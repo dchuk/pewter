@@ -441,13 +441,29 @@ impl PupEngine {
         expert_cache_mib: Option<usize>,
         max_seq: usize,
     ) -> Result<Self> {
+        Self::new_with_options(pupbin_path, engram_mode, expert_cache_mib, max_seq, true)
+    }
+
+    /// Open a `.pupbin` archive with explicit DFlash2 weight mapping control.
+    /// When `enable_dflash == false`, skips mapping the 0.41 GB DFlash2 drafter section.
+    pub fn new_with_options(
+        pupbin_path: &Path,
+        engram_mode: EngramMode,
+        expert_cache_mib: Option<usize>,
+        max_seq: usize,
+        enable_dflash: bool,
+    ) -> Result<Self> {
         let mut ctx = MetalContext::new()?;
         let cache_dir = default_shader_cache_dir();
         ctx.compile_library(SHADER_SOURCES, cache_dir.as_deref())?;
 
         let file = PupBinFile::open(pupbin_path)?;
         let shared_buf = file.shared_metal_buf(&ctx.device)?;
-        let dflash_buf = file.dflash_metal_buf(&ctx.device)?;
+        let dflash_buf = if enable_dflash {
+            file.dflash_metal_buf(&ctx.device)?
+        } else {
+            None
+        };
 
         let expert_store = match expert_cache_mib {
             Some(mib) => ExpertStore::open_bounded(pupbin_path, &file, mib, &ctx.device)?,
@@ -603,6 +619,11 @@ impl PupEngine {
             valid_vocab: self.manifest.valid_vocab as u32,
         };
         let out_rows = m_active * 16;
+        let grid_x = if batch == 1 {
+            out_rows.div_ceil(4)
+        } else {
+            out_rows.div_ceil(32)
+        };
         MetalContext::dispatch_1d(
             encoder,
             pso,
@@ -614,7 +635,7 @@ impl PupEngine {
                 (out_logits_buf.raw(), out_byte_off),
             ],
             &[(5, bytemuck::bytes_of(&params))],
-            (out_rows.div_ceil(4), 1, 1),
+            (grid_x, 1, 1),
             (128, 1, 1),
         );
         Ok(())
@@ -699,7 +720,7 @@ impl PupEngine {
                     (out_logits_buf.raw(), out_byte_off),
                 ],
                 &[(4, bytemuck::bytes_of(&params))],
-                (m.div_ceil(4), 1, 1),
+                (m.div_ceil(32), 1, 1),
                 (128, 1, 1),
             );
         }
@@ -798,6 +819,20 @@ impl PupEngine {
         verify_len: usize,
         keep: usize,
     ) -> Result<()> {
+        let cb = self.rollback_async(state, verify_len, keep)?;
+        cb.waitUntilCompleted();
+        Ok(())
+    }
+
+    /// Commit GPU rollback asynchronously and immediately restore CPU-side PLE/QSA cursors.
+    /// Returns the committed `MTLCommandBuffer` so callers (e.g. DFlash2) can enqueue disjoint
+    /// `append_and_propose` GPU work before waiting, eliminating an extra CPU-GPU sync stall.
+    pub fn rollback_async(
+        &self,
+        state: &mut ModelState,
+        verify_len: usize,
+        keep: usize,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         if verify_len > MAX_VERIFY_LEN || keep > verify_len {
             bail!(
                 "Invalid rollback(verify_len={verify_len}, keep={keep}); max verify_len is {MAX_VERIFY_LEN}"
@@ -915,8 +950,7 @@ impl PupEngine {
 
         state.seq_pos = state.snap_seq_pos + keep;
 
-        cb.waitUntilCompleted();
-        Ok(())
+        Ok(cb)
     }
 
     // =========================================================================
@@ -1108,27 +1142,9 @@ impl PupEngine {
                 }
             }
 
-            // C. Residual inject: h_4stream += hc_inj_w * sub_out
-            {
-                let pso_inj = self.ctx.pipeline("hc_residual_inject_8192")?;
-                let inj_p = HcInjectParams { t: t_len as u32 };
-                MetalContext::dispatch_2d(
-                    &enc,
-                    pso_inj,
-                    &[
-                        (state.scratch.h_4stream.raw(), 0),
-                        (state.scratch.sub_out.raw(), 0),
-                        (state.scratch.hc_inj_w.raw(), 0),
-                    ],
-                    &[(3, bytemuck::bytes_of(&inj_p))],
-                    (8, t_len, 1),
-                    (256, 1, 1),
-                );
-                MetalContext::barrier_buffers(&enc, &[state.scratch.h_4stream.raw()]);
-            }
-
-            // D. `mlp_hyper_connection`: h_4stream -> hc_normed, hc_inj_w, x_mixed
-            self.encode_hc_mix(&enc, state, lw.mlp_hc, t_len, true, 0)?;
+            // C + D. Fused residual inject (`h_4stream += hc_inj_w * sub_out`) + `mlp_hyper_connection`
+            // prologue (RMSNorm + next `hc_inj_w`) in ONE dispatch (eliminating 40 launches & DRAM round-trips!)
+            self.encode_hc_inject_and_mix(&enc, state, lw.mlp_hc, t_len, true)?;
 
             // E. MoE (8 routed 9-bit LUT experts || Q8 shared expert) + fused 4-stream HC inject!
             (cb, enc) = self.encode_moe_layer(
@@ -1404,7 +1420,7 @@ impl PupEngine {
                     (y_buf.raw(), y_off),
                 ],
                 &[(4, bytemuck::bytes_of(&params))],
-                (m.div_ceil(4), 1, 1),
+                (m.div_ceil(32), 1, 1),
                 (128, 1, 1),
             );
         } else {
@@ -1536,6 +1552,67 @@ impl PupEngine {
             MetalContext::barrier_buffers(enc, &[state.scratch.hc_normed.raw()]);
         }
 
+        self.encode_hc_down_up_mix(enc, state, hc, t_len)
+    }
+
+    /// Fused `hc_residual_inject_8192` + `hc_prologue_8192` + down/up/mix (saves 1 dispatch + 1 DRAM pass).
+    fn encode_hc_inject_and_mix(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &ModelState,
+        hc: HcOff,
+        t_len: usize,
+        has_inj: bool,
+    ) -> Result<()> {
+        let pso_fused = self.ctx.pipeline("hc_inject_and_prologue_8192")?;
+        let pro_p = HcPrologueParams {
+            t: t_len as u32,
+            has_inj: has_inj as u32,
+            eps: NORM_EPS,
+            pad: 0,
+        };
+        MetalContext::dispatch_1d(
+            enc,
+            pso_fused,
+            &[
+                (state.scratch.h_4stream.raw(), 0),
+                (state.scratch.sub_out.raw(), 0),
+                (state.scratch.hc_inj_w.raw(), 0),
+                (self.shared_buf.raw(), hc.norm_p1),
+                (self.shared_buf.raw(), hc.inj),
+                (state.scratch.hc_normed.raw(), 0),
+                (state.scratch.hc_inj_w.raw(), 0),
+            ],
+            &[(7, bytemuck::bytes_of(&pro_p))],
+            (t_len, 1, 1),
+            (256, 1, 1),
+        );
+        if has_inj {
+            MetalContext::barrier_buffers(
+                enc,
+                &[
+                    state.scratch.h_4stream.raw(),
+                    state.scratch.hc_normed.raw(),
+                    state.scratch.hc_inj_w.raw(),
+                ],
+            );
+        } else {
+            MetalContext::barrier_buffers(
+                enc,
+                &[state.scratch.h_4stream.raw(), state.scratch.hc_normed.raw()],
+            );
+        }
+
+        self.encode_hc_down_up_mix(enc, state, hc, t_len)
+    }
+
+    fn encode_hc_down_up_mix(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &ModelState,
+        hc: HcOff,
+        t_len: usize,
+    ) -> Result<()> {
         if t_len <= MAX_VERIFY_LEN {
             let bp = HcBatchParams {
                 b: t_len as u32,
@@ -1570,7 +1647,7 @@ impl PupEngine {
                         (state.scratch.hc_down_f32.raw(), 0),
                     ],
                     &[(4, bytemuck::bytes_of(&bp))],
-                    (256, 1, 1),
+                    (32, 1, 1),
                     (128, 1, 1),
                 );
             }

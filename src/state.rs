@@ -6,6 +6,8 @@
 //! - Layer-1 PLE n-gram context & dilated conv1d state + rollback history
 //! - `ScratchArena` for all activations up to `max_chunk` (default 512) and `max_verify` (8)
 
+use std::collections::HashSet;
+
 use anyhow::{Result, bail};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLDevice;
@@ -20,7 +22,7 @@ pub const DEFAULT_MAX_CHUNK: usize = 512;
 pub const MAX_VERIFY_LEN: usize = 8;
 
 /// Default maximum QSA KV sequence length.
-pub const DEFAULT_MAX_SEQ: usize = 8192;
+pub const DEFAULT_MAX_SEQ: usize = 4096;
 
 /// Number of QSA sparse indexer selected 4-token blocks (`512 * 4 = 2048` tokens).
 pub const QSA_K_SEL: usize = 512;
@@ -61,15 +63,39 @@ pub struct GdnLayerState {
 
 impl GdnLayerState {
     pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
+        Self::new_with_options(device, true)
+    }
+
+    pub fn new_with_options(
+        device: &ProtocolObject<dyn MTLDevice>,
+        enable_dflash: bool,
+    ) -> Result<Self> {
+        let (conv_history, replay_k, replay_v, replay_g, replay_beta) = if enable_dflash {
+            (
+                MtlBuffer::alloc(device, (3 + MAX_VERIFY_LEN) * 8192 * 2)?,
+                MtlBuffer::alloc(device, MAX_VERIFY_LEN * 16 * 128 * 2)?,
+                MtlBuffer::alloc(device, MAX_VERIFY_LEN * 32 * 128 * 2)?,
+                MtlBuffer::alloc(device, MAX_VERIFY_LEN * 32 * 4)?,
+                MtlBuffer::alloc(device, MAX_VERIFY_LEN * 32 * 4)?,
+            )
+        } else {
+            (
+                MtlBuffer::alloc(device, 16)?,
+                MtlBuffer::alloc(device, 16)?,
+                MtlBuffer::alloc(device, 16)?,
+                MtlBuffer::alloc(device, 16)?,
+                MtlBuffer::alloc(device, 16)?,
+            )
+        };
         Ok(Self {
             conv_state: MtlBuffer::alloc(device, 3 * 8192 * 2)?,
             conv_state_alt: MtlBuffer::alloc(device, 3 * 8192 * 2)?,
-            conv_history: MtlBuffer::alloc(device, (3 + MAX_VERIFY_LEN) * 8192 * 2)?,
+            conv_history,
             ssm_state: MtlBuffer::alloc(device, 32 * 128 * 128 * 4)?,
-            replay_k: MtlBuffer::alloc(device, MAX_VERIFY_LEN * 16 * 128 * 2)?,
-            replay_v: MtlBuffer::alloc(device, MAX_VERIFY_LEN * 32 * 128 * 2)?,
-            replay_g: MtlBuffer::alloc(device, MAX_VERIFY_LEN * 32 * 4)?,
-            replay_beta: MtlBuffer::alloc(device, MAX_VERIFY_LEN * 32 * 4)?,
+            replay_k,
+            replay_v,
+            replay_g,
+            replay_beta,
         })
     }
 
@@ -188,12 +214,28 @@ pub struct PleState {
 
 impl PleState {
     pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
+        Self::new_with_options(device, true)
+    }
+
+    pub fn new_with_options(
+        device: &ProtocolObject<dyn MTLDevice>,
+        enable_dflash: bool,
+    ) -> Result<Self> {
+        let conv_history = if enable_dflash {
+            MtlBuffer::alloc(device, (9 + MAX_VERIFY_LEN) * 8192 * 2)?
+        } else {
+            MtlBuffer::alloc(device, 16)?
+        };
         Ok(Self {
             ngram_ctx: [ENGRAM_EOS_ID, ENGRAM_EOS_ID],
             conv_state: MtlBuffer::alloc(device, 9 * 8192 * 2)?,
             conv_state_alt: MtlBuffer::alloc(device, 9 * 8192 * 2)?,
-            conv_history: MtlBuffer::alloc(device, (9 + MAX_VERIFY_LEN) * 8192 * 2)?,
-            snap_ngram_hist: Vec::with_capacity(2 + MAX_VERIFY_LEN),
+            conv_history,
+            snap_ngram_hist: if enable_dflash {
+                Vec::with_capacity(2 + MAX_VERIFY_LEN)
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -306,47 +348,93 @@ impl ScratchArena {
         max_seq: usize,
         vocab_size: usize,
     ) -> Result<Self> {
+        Self::new_with_options(device, max_chunk, max_verify, max_seq, vocab_size, true)
+    }
+
+    pub fn new_with_options(
+        device: &ProtocolObject<dyn MTLDevice>,
+        max_chunk: usize,
+        max_verify: usize,
+        max_seq: usize,
+        vocab_size: usize,
+        enable_dflash: bool,
+    ) -> Result<Self> {
         let max_blks = max_seq / 4;
         let max_prefill_tiles = (256 + (max_chunk * 8) / 32).max(512);
         let max_argmax_parts = vocab_size.div_ceil(8192).max(32);
+        let logits_verify = if enable_dflash { max_verify } else { 1 };
+        // Short prompts (2 <= T <= 8) still use small-batch HC and QSA split-KV scratch
+        // even when DFlash2 verification is disabled.
+        let smallb_verify = max_verify.max(MAX_VERIFY_LEN);
+
+        // Strictly non-overlapping activation scratch pools (verified against `src/model.rs`
+        // stage liveness & barrier chains across PLE, HC, GDN, QSA, and MoE):
+        //
+        // - pool_a (~33.6 MB @ chunk=512): moe_dn_out (33.6M), moe_gu_out (16.8M, separated
+        //   from moe_dn_out by barrier(moe_mid_rot)), qkvz (12.6M), hc_up (8.4M)
+        // - pool_b (~8.4 MB): hc_normed (8.4M), ple_gated (8.4M), gdn_v (4.2M),
+        //   qsa_q_rot (4.2M), moe_mid_rot (4.2M)
+        // - pool_c (~8.4 MB): ple_gated_normed (8.4M), qsa_gate (4.2M), gdn_q (2.1M),
+        //   moe_x_rot (2.1M)
+        // - pool_d (~4.2 MB @ seq<=8192): attn_y (4.2M), idx_scores (2.1M@4k / 4.2M@8k,
+        //   separated from attn_y by barrier(sel_blocks)), ple_val (2.1M), moe_sh_out (2.1M)
+        // - pool_e (~2.1 MB): gdn_k (2.1M), qsa_part_o (2.1M), sub_out (2.1M, separated
+        //   from gdn_k / qsa_part_o by barrier(attn_y)), moe_sh_gu (1.05M)
+        let pool_a_bytes = (max_chunk * 8 * 2048 * 4).max(max_chunk * 12288 * 2);
+        let pool_b_bytes = (max_chunk * 8192 * 2).max(max_chunk * 8 * 512 * 2);
+        let pool_c_bytes = max_chunk * 8192 * 2;
+        let pool_d_bytes = (max_chunk * 4096 * 2).max(max_chunk * max_blks * 4);
+        let pool_e_bytes = (max_chunk * 2048 * 2).max(16 * smallb_verify * 16 * 256 * 4);
+
+        let pool_a = MtlBuffer::alloc(device, pool_a_bytes)?;
+        let pool_b = MtlBuffer::alloc(device, pool_b_bytes)?;
+        let pool_c = MtlBuffer::alloc(device, pool_c_bytes)?;
+        let pool_d = MtlBuffer::alloc(device, pool_d_bytes)?;
+        let pool_e = MtlBuffer::alloc(device, pool_e_bytes)?;
+
+        let taps_buf = if enable_dflash {
+            MtlBuffer::alloc(device, max_verify * DFLASH_NUM_TAPS * 2048 * 2)?
+        } else {
+            MtlBuffer::alloc(device, 16)?
+        };
 
         Ok(Self {
             max_chunk,
-            max_verify,
+            max_verify: logits_verify,
             max_seq,
             vocab_size,
             max_prefill_tiles,
 
             tokens_u32: MtlBuffer::alloc(device, max_chunk * 4)?,
             h_4stream: MtlBuffer::alloc(device, max_chunk * 8192 * 2)?,
-            hc_normed: MtlBuffer::alloc(device, max_chunk * 8192 * 2)?,
+            hc_normed: pool_b.clone(),
             hc_inj_w: MtlBuffer::alloc(device, max_chunk * 4 * 2)?,
-            hc_down_f32: MtlBuffer::alloc(device, max_verify * 256 * 4)?,
+            hc_down_f32: MtlBuffer::alloc(device, smallb_verify * 256 * 4)?,
             hc_down_bf16: MtlBuffer::alloc(device, max_chunk * 256 * 2)?,
-            hc_up: MtlBuffer::alloc(device, max_chunk * 8192 * 2)?,
+            hc_up: pool_a.clone(),
             x_mixed: MtlBuffer::alloc(device, max_chunk * 2048 * 2)?,
-            sub_out: MtlBuffer::alloc(device, max_chunk * 2048 * 2)?,
+            sub_out: pool_e.clone(),
 
-            qkvz: MtlBuffer::alloc(device, max_chunk * 12288 * 2)?,
-            gdn_q: MtlBuffer::alloc(device, max_chunk * 16 * 128 * 2)?,
-            gdn_k: MtlBuffer::alloc(device, max_chunk * 16 * 128 * 2)?,
-            gdn_v: MtlBuffer::alloc(device, max_chunk * 32 * 128 * 2)?,
+            qkvz: pool_a.clone(),
+            gdn_q: pool_c.clone(),
+            gdn_k: pool_e.clone(),
+            gdn_v: pool_b.clone(),
             gdn_ab: MtlBuffer::alloc(device, max_chunk * 64 * 2)?,
             gdn_g: MtlBuffer::alloc(device, max_chunk * 32 * 4)?,
             gdn_beta: MtlBuffer::alloc(device, max_chunk * 32 * 4)?,
-            qsa_q_rot: MtlBuffer::alloc(device, max_chunk * 16 * 256 * 2)?,
-            qsa_gate: MtlBuffer::alloc(device, max_chunk * 4096 * 2)?,
-            ple_val: MtlBuffer::alloc(device, max_chunk * 2048 * 2)?,
-            ple_gated: MtlBuffer::alloc(device, max_chunk * 8192 * 2)?,
-            ple_gated_normed: MtlBuffer::alloc(device, max_chunk * 8192 * 2)?,
+            qsa_q_rot: pool_b.clone(),
+            qsa_gate: pool_c.clone(),
+            ple_val: pool_d.clone(),
+            ple_gated: pool_b.clone(),
+            ple_gated_normed: pool_c.clone(),
 
-            attn_y: MtlBuffer::alloc(device, max_chunk * 4096 * 2)?,
-            qsa_part_o: MtlBuffer::alloc(device, 16 * max_verify * 16 * 256 * 4)?,
-            qsa_part_m: MtlBuffer::alloc(device, 16 * max_verify * 16 * 4)?,
-            qsa_part_l: MtlBuffer::alloc(device, 16 * max_verify * 16 * 4)?,
+            attn_y: pool_d.clone(),
+            qsa_part_o: pool_e.clone(),
+            qsa_part_m: MtlBuffer::alloc(device, 16 * smallb_verify * 16 * 4)?,
+            qsa_part_l: MtlBuffer::alloc(device, 16 * smallb_verify * 16 * 4)?,
             idx_qk: MtlBuffer::alloc(device, max_chunk * 640 * 2)?,
             idx_q: MtlBuffer::alloc(device, max_chunk * 4 * 128 * 2)?,
-            idx_scores: MtlBuffer::alloc(device, max_chunk * max_blks * 4)?,
+            idx_scores: pool_d.clone(),
             sel_blocks: MtlBuffer::alloc(device, max_chunk * QSA_K_SEL * 4)?,
 
             engram_emb: MtlBuffer::alloc(device, max_chunk * 2048 * 2)?,
@@ -357,13 +445,13 @@ impl ScratchArena {
             moe_sgate_bf16: MtlBuffer::alloc(device, max_chunk * 2)?,
             moe_exp_ids: MtlBuffer::alloc(device, max_chunk * 8 * 4)?,
             moe_exp_w: MtlBuffer::alloc(device, max_chunk * 8 * 4)?,
-            moe_x_rot: MtlBuffer::alloc(device, max_chunk * 2048 * 2)?,
-            moe_gu_out: MtlBuffer::alloc(device, max_chunk * 8 * 1024 * 4)?,
-            moe_mid_rot: MtlBuffer::alloc(device, max_chunk * 8 * 512 * 2)?,
-            moe_dn_out: MtlBuffer::alloc(device, max_chunk * 8 * 2048 * 4)?,
-            moe_sh_gu: MtlBuffer::alloc(device, max_chunk * 1024 * 2)?,
+            moe_x_rot: pool_c,
+            moe_gu_out: pool_a.clone(),
+            moe_mid_rot: pool_b,
+            moe_dn_out: pool_a,
+            moe_sh_gu: pool_e,
             moe_sh_mid: MtlBuffer::alloc(device, max_chunk * 512 * 2)?,
-            moe_sh_out: MtlBuffer::alloc(device, max_chunk * 2048 * 2)?,
+            moe_sh_out: pool_d,
 
             moe_smallb_n_active: MtlBuffer::alloc(device, 4)?,
             moe_smallb_slot_e: MtlBuffer::alloc(device, 16 * 8 * 2)?,
@@ -381,76 +469,87 @@ impl ScratchArena {
 
             slot_map_u32: MtlBuffer::alloc(device, 256 * 4)?,
 
-            logits_f32: MtlBuffer::alloc(device, max_verify * vocab_size * 4)?,
-            argmax_part_val: MtlBuffer::alloc(device, max_verify * max_argmax_parts * 4)?,
-            argmax_part_idx: MtlBuffer::alloc(device, max_verify * max_argmax_parts * 4)?,
-            out_ids_u32: MtlBuffer::alloc(device, max_verify * 4)?,
-            taps_buf: MtlBuffer::alloc(device, max_verify * DFLASH_NUM_TAPS * 2048 * 2)?,
+            logits_f32: MtlBuffer::alloc(device, logits_verify * vocab_size * 4)?,
+            argmax_part_val: MtlBuffer::alloc(device, logits_verify * max_argmax_parts * 4)?,
+            argmax_part_idx: MtlBuffer::alloc(device, logits_verify * max_argmax_parts * 4)?,
+            out_ids_u32: MtlBuffer::alloc(device, logits_verify * 4)?,
+            taps_buf,
         })
     }
 
+    /// Exact unique resident Metal bytes owned by this `ScratchArena` (deduplicated across aliased pools).
     pub fn resident_bytes(&self) -> usize {
-        self.tokens_u32.len()
-            + self.h_4stream.len()
-            + self.hc_normed.len()
-            + self.hc_inj_w.len()
-            + self.hc_down_f32.len()
-            + self.hc_down_bf16.len()
-            + self.hc_up.len()
-            + self.x_mixed.len()
-            + self.sub_out.len()
-            + self.qkvz.len()
-            + self.gdn_q.len()
-            + self.gdn_k.len()
-            + self.gdn_v.len()
-            + self.gdn_ab.len()
-            + self.gdn_g.len()
-            + self.gdn_beta.len()
-            + self.qsa_q_rot.len()
-            + self.qsa_gate.len()
-            + self.ple_val.len()
-            + self.ple_gated.len()
-            + self.ple_gated_normed.len()
-            + self.attn_y.len()
-            + self.qsa_part_o.len()
-            + self.qsa_part_m.len()
-            + self.qsa_part_l.len()
-            + self.idx_qk.len()
-            + self.idx_q.len()
-            + self.idx_scores.len()
-            + self.sel_blocks.len()
-            + self.engram_emb.len()
-            + self.engram_idx.len()
-            + self.moe_router.len()
-            + self.moe_sgate.len()
-            + self.moe_sgate_bf16.len()
-            + self.moe_exp_ids.len()
-            + self.moe_exp_w.len()
-            + self.moe_x_rot.len()
-            + self.moe_gu_out.len()
-            + self.moe_mid_rot.len()
-            + self.moe_dn_out.len()
-            + self.moe_sh_gu.len()
-            + self.moe_sh_mid.len()
-            + self.moe_sh_out.len()
-            + self.moe_smallb_n_active.len()
-            + self.moe_smallb_slot_e.len()
-            + self.moe_smallb_slot_off.len()
-            + self.moe_smallb_slot_cnt.len()
-            + self.moe_smallb_sorted_tok.len()
-            + self.moe_smallb_tok_row_map.len()
-            + self.moe_prefill_sorted_tok.len()
-            + self.moe_prefill_inv_perm.len()
-            + self.moe_prefill_n_tiles.len()
-            + self.moe_prefill_tile_e.len()
-            + self.moe_prefill_tile_off.len()
-            + self.moe_prefill_tile_cnt.len()
-            + self.slot_map_u32.len()
-            + self.logits_f32.len()
-            + self.argmax_part_val.len()
-            + self.argmax_part_idx.len()
-            + self.out_ids_u32.len()
-            + self.taps_buf.len()
+        let bufs: [&MtlBuffer; 61] = [
+            &self.tokens_u32,
+            &self.h_4stream,
+            &self.hc_normed,
+            &self.hc_inj_w,
+            &self.hc_down_f32,
+            &self.hc_down_bf16,
+            &self.hc_up,
+            &self.x_mixed,
+            &self.sub_out,
+            &self.qkvz,
+            &self.gdn_q,
+            &self.gdn_k,
+            &self.gdn_v,
+            &self.gdn_ab,
+            &self.gdn_g,
+            &self.gdn_beta,
+            &self.qsa_q_rot,
+            &self.qsa_gate,
+            &self.ple_val,
+            &self.ple_gated,
+            &self.ple_gated_normed,
+            &self.attn_y,
+            &self.qsa_part_o,
+            &self.qsa_part_m,
+            &self.qsa_part_l,
+            &self.idx_qk,
+            &self.idx_q,
+            &self.idx_scores,
+            &self.sel_blocks,
+            &self.engram_emb,
+            &self.engram_idx,
+            &self.moe_router,
+            &self.moe_sgate,
+            &self.moe_sgate_bf16,
+            &self.moe_exp_ids,
+            &self.moe_exp_w,
+            &self.moe_x_rot,
+            &self.moe_gu_out,
+            &self.moe_mid_rot,
+            &self.moe_dn_out,
+            &self.moe_sh_gu,
+            &self.moe_sh_mid,
+            &self.moe_sh_out,
+            &self.moe_smallb_n_active,
+            &self.moe_smallb_slot_e,
+            &self.moe_smallb_slot_off,
+            &self.moe_smallb_slot_cnt,
+            &self.moe_smallb_sorted_tok,
+            &self.moe_smallb_tok_row_map,
+            &self.moe_prefill_sorted_tok,
+            &self.moe_prefill_inv_perm,
+            &self.moe_prefill_n_tiles,
+            &self.moe_prefill_tile_e,
+            &self.moe_prefill_tile_off,
+            &self.moe_prefill_tile_cnt,
+            &self.slot_map_u32,
+            &self.logits_f32,
+            &self.argmax_part_val,
+            &self.argmax_part_idx,
+            &self.out_ids_u32,
+            &self.taps_buf,
+        ];
+        let mut seen = HashSet::with_capacity(bufs.len());
+        let mut total = 0usize;
+        for buf in bufs {
+            if seen.insert(buf.contents_ptr() as usize) {
+                total += buf.len();
+            }
+        }
+        total
     }
 }
 
@@ -471,6 +570,16 @@ impl ModelState {
         max_seq: usize,
         vocab_size: usize,
     ) -> Result<Self> {
+        Self::new_with_options(device, num_layers, max_seq, vocab_size, true)
+    }
+
+    pub fn new_with_options(
+        device: &ProtocolObject<dyn MTLDevice>,
+        num_layers: usize,
+        max_seq: usize,
+        vocab_size: usize,
+        enable_dflash: bool,
+    ) -> Result<Self> {
         let mut num_gdn = 0usize;
         let mut num_qsa = 0usize;
         for l in 0..num_layers {
@@ -483,7 +592,7 @@ impl ModelState {
 
         let mut gdn = Vec::with_capacity(num_gdn);
         for _ in 0..num_gdn {
-            gdn.push(GdnLayerState::new(device)?);
+            gdn.push(GdnLayerState::new_with_options(device, enable_dflash)?);
         }
 
         let mut qsa = Vec::with_capacity(num_qsa);
@@ -491,13 +600,14 @@ impl ModelState {
             qsa.push(QsaLayerState::new(device, max_seq, DEFAULT_MAX_CHUNK)?);
         }
 
-        let ple = PleState::new(device)?;
-        let scratch = ScratchArena::new(
+        let ple = PleState::new_with_options(device, enable_dflash)?;
+        let scratch = ScratchArena::new_with_options(
             device,
             DEFAULT_MAX_CHUNK,
             MAX_VERIFY_LEN,
             max_seq,
             vocab_size,
+            enable_dflash,
         )?;
 
         Ok(Self {
@@ -528,5 +638,106 @@ impl ModelState {
         let gdn_b: usize = self.gdn.iter().map(|g| g.resident_bytes()).sum();
         let qsa_b: usize = self.qsa.iter().map(|q| q.resident_bytes()).sum();
         gdn_b + qsa_b + self.ple.resident_bytes() + self.scratch.resident_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metal::MetalContext;
+
+    #[test]
+    fn scratch_arena_aliasing_and_dflash_options_reduce_ram() {
+        let Ok(ctx) = MetalContext::new() else {
+            // Headless / sandboxed test runner without Metal GPU access.
+            return;
+        };
+        let vocab = 248_320usize;
+
+        let state_df_4k = ModelState::new_with_options(&ctx.device, 40, 4096, vocab, true)
+            .expect("ModelState(dflash=true, 4k)");
+        let state_nodf_4k = ModelState::new_with_options(&ctx.device, 40, 4096, vocab, false)
+            .expect("ModelState(dflash=false, 4k)");
+        let state_df_8k = ModelState::new_with_options(&ctx.device, 40, 8192, vocab, true)
+            .expect("ModelState(dflash=true, 8k)");
+
+        let s = &state_df_4k.scratch;
+        // Verify mutually exclusive pools share backing MTLBuffers
+        assert_eq!(s.moe_dn_out.contents_ptr(), s.qkvz.contents_ptr());
+        assert_eq!(s.moe_dn_out.contents_ptr(), s.hc_up.contents_ptr());
+        assert_eq!(s.moe_dn_out.contents_ptr(), s.moe_gu_out.contents_ptr());
+
+        assert_eq!(s.hc_normed.contents_ptr(), s.ple_gated.contents_ptr());
+        assert_eq!(s.hc_normed.contents_ptr(), s.gdn_v.contents_ptr());
+        assert_eq!(s.hc_normed.contents_ptr(), s.qsa_q_rot.contents_ptr());
+        assert_eq!(s.hc_normed.contents_ptr(), s.moe_mid_rot.contents_ptr());
+
+        assert_eq!(s.ple_gated_normed.contents_ptr(), s.qsa_gate.contents_ptr());
+        assert_eq!(s.ple_gated_normed.contents_ptr(), s.gdn_q.contents_ptr());
+        assert_eq!(s.ple_gated_normed.contents_ptr(), s.moe_x_rot.contents_ptr());
+
+        assert_eq!(s.attn_y.contents_ptr(), s.idx_scores.contents_ptr());
+        assert_eq!(s.attn_y.contents_ptr(), s.ple_val.contents_ptr());
+        assert_eq!(s.attn_y.contents_ptr(), s.moe_sh_out.contents_ptr());
+
+        assert_eq!(s.gdn_k.contents_ptr(), s.qsa_part_o.contents_ptr());
+        assert_eq!(s.gdn_k.contents_ptr(), s.sub_out.contents_ptr());
+        assert_eq!(s.gdn_k.contents_ptr(), s.moe_sh_gu.contents_ptr());
+
+        // Verify simultaneously live buffers NEVER share a backing MTLBuffer
+        // PLE stage: qkvz, ple_gated, ple_gated_normed, ple_val, h_4stream, engram_emb
+        assert_ne!(s.qkvz.contents_ptr(), s.ple_gated.contents_ptr());
+        assert_ne!(s.qkvz.contents_ptr(), s.ple_gated_normed.contents_ptr());
+        assert_ne!(s.ple_gated.contents_ptr(), s.ple_gated_normed.contents_ptr());
+        assert_ne!(s.ple_val.contents_ptr(), s.qkvz.contents_ptr());
+        assert_ne!(s.ple_val.contents_ptr(), s.ple_gated.contents_ptr());
+        assert_ne!(s.ple_val.contents_ptr(), s.ple_gated_normed.contents_ptr());
+        // HC stage: hc_normed vs hc_up vs h_4stream vs x_mixed
+        assert_ne!(s.hc_normed.contents_ptr(), s.hc_up.contents_ptr());
+        assert_ne!(s.hc_normed.contents_ptr(), s.h_4stream.contents_ptr());
+        assert_ne!(s.hc_up.contents_ptr(), s.x_mixed.contents_ptr());
+        // QSA stage: qkvz, qsa_q_rot, qsa_gate, idx_scores/attn_y, qsa_part_o, sel_blocks
+        assert_ne!(s.qsa_q_rot.contents_ptr(), s.qsa_gate.contents_ptr());
+        assert_ne!(s.qsa_gate.contents_ptr(), s.attn_y.contents_ptr());
+        assert_ne!(s.qsa_q_rot.contents_ptr(), s.attn_y.contents_ptr());
+        assert_ne!(s.qsa_part_o.contents_ptr(), s.attn_y.contents_ptr());
+        assert_ne!(s.sel_blocks.contents_ptr(), s.attn_y.contents_ptr());
+        // MoE stage: moe_dn_out, moe_mid_rot, moe_x_rot, moe_sh_out, moe_sh_gu
+        assert_ne!(s.moe_dn_out.contents_ptr(), s.moe_mid_rot.contents_ptr());
+        assert_ne!(s.moe_dn_out.contents_ptr(), s.moe_sh_out.contents_ptr());
+        assert_ne!(s.moe_gu_out.contents_ptr(), s.moe_x_rot.contents_ptr());
+        assert_ne!(s.moe_gu_out.contents_ptr(), s.moe_sh_out.contents_ptr());
+
+        // Deduplicated ScratchArena resident_bytes should be < 90 MB (down from ~159 MB unpooled)
+        let scratch_df = state_df_4k.scratch.resident_bytes();
+        let scratch_nodf = state_nodf_4k.scratch.resident_bytes();
+        assert!(
+            scratch_df < 90_000_000,
+            "expected pooled ScratchArena(dflash=true) < 90 MB, got {scratch_df}"
+        );
+        assert!(
+            scratch_nodf + 6_500_000 < scratch_df,
+            "expected dflash=false to save >= 6.5 MB in ScratchArena (got nodf={scratch_nodf} vs df={scratch_df})"
+        );
+
+        // ModelState(dflash=false) saves >= 15 MB vs dflash=true (GDN replay/conv_history + PLE + logits + taps)
+        let total_df_4k = state_df_4k.resident_bytes();
+        let total_nodf_4k = state_nodf_4k.resident_bytes();
+        let total_df_8k = state_df_8k.resident_bytes();
+        assert!(
+            total_nodf_4k + 15_000_000 < total_df_4k,
+            "expected dflash=false to save >= 15 MB total (nodf={total_nodf_4k} vs df={total_df_4k})"
+        );
+        // 4k max_seq saves >= 24 MB vs 8k max_seq in QSA KV caches
+        assert!(
+            total_df_4k + 24_000_000 < total_df_8k,
+            "expected max_seq=4096 to save >= 24 MB vs 8192 (4k={total_df_4k} vs 8k={total_df_8k})"
+        );
+
+        // Non-dflash logits_f32 is sized for 1 row while smallb scratch still supports short prompts <= 8
+        assert_eq!(state_nodf_4k.scratch.max_verify, 1);
+        assert_eq!(state_nodf_4k.scratch.logits_f32.len(), vocab * 4);
+        assert_eq!(state_nodf_4k.scratch.taps_buf.len(), 16);
+        assert_eq!(state_nodf_4k.scratch.hc_down_f32.len(), MAX_VERIFY_LEN * 256 * 4);
     }
 }

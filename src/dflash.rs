@@ -700,7 +700,7 @@ impl DFlashDrafter {
                 pso,
                 &bufs,
                 &[(4, bytemuck::bytes_of(&params))],
-                (m.div_ceil(4), 1, 1),
+                (m.div_ceil(32), 1, 1),
                 (128, 1, 1),
             );
         } else {
@@ -717,22 +717,13 @@ impl DFlashDrafter {
         Ok(())
     }
 
-    /// Project target hidden taps `[n_tokens, 10240]` bf16 into all 5 DFlash2 layers'
-    /// circular context KV ring in ONE single `MTLCommandBuffer`.
-    pub fn append_context_hidden(
+    /// Encode projecting target hidden taps `[n_tokens, 10240]` bf16 into all 5 DFlash2 layers'
+    /// circular context KV ring onto an active serial compute encoder, updating `ring` cursors.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_append_context_hidden_enc(
         &self,
         ctx: &MetalContext,
-        ring: &mut DFlashRingState,
-        taps_buf: &MtlBuffer,
-        n_tokens: usize,
-    ) -> Result<()> {
-        self.append_context_hidden_at(ctx, ring, taps_buf, 0, n_tokens)
-    }
-
-    /// Same as [`Self::append_context_hidden`], starting at byte offset `taps_byte_offset` in `taps_buf`.
-    pub fn append_context_hidden_at(
-        &self,
-        ctx: &MetalContext,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         ring: &mut DFlashRingState,
         taps_buf: &MtlBuffer,
         taps_byte_offset: usize,
@@ -760,9 +751,6 @@ impl DFlashDrafter {
         let pso_norm = ctx.pipeline("rmsnorm_f32w")?;
         let pso_ctx_kv = ctx.pipeline("dflash_ctx_kv_prep")?;
 
-        let cb = ctx.new_command_buffer();
-        let enc = MetalContext::new_serial_encoder(&cb);
-
         let tap_row_bytes = self.fc_in_dim * 2; // bf16
         let mut offset_tok = 0usize;
         while offset_tok < total_to_write {
@@ -772,7 +760,7 @@ impl DFlashDrafter {
             // 1. fc: [chunk, 10240] -> ctx_h [chunk, 2048]
             Self::encode_q8_proj(
                 ctx,
-                &enc,
+                enc,
                 taps_buf,
                 tap_off,
                 &self.dflash_buf,
@@ -794,7 +782,7 @@ impl DFlashDrafter {
                 eps: DFLASH_RMS_EPS,
             };
             MetalContext::dispatch_1d(
-                &enc,
+                enc,
                 pso_norm,
                 &[
                     (ring.ctx_h.raw(), 0),
@@ -820,7 +808,7 @@ impl DFlashDrafter {
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 Self::encode_q8_proj(
                     ctx,
-                    &enc,
+                    enc,
                     &ring.ctx_h_norm,
                     0,
                     &self.dflash_buf,
@@ -834,7 +822,7 @@ impl DFlashDrafter {
                 )?;
 
                 MetalContext::dispatch_3d(
-                    &enc,
+                    enc,
                     pso_ctx_kv,
                     &[
                         (ring.ctx_kv.raw(), 0),
@@ -854,7 +842,73 @@ impl DFlashDrafter {
             offset_tok += chunk;
         }
 
+        ring.seq_pos = cur_seq_pos;
+        ring.write_head = cur_write_head;
+        ring.ctx_len = cur_ctx_len;
+        Ok(())
+    }
+
+    /// Encode projecting target hidden taps `[n_tokens, 10240]` bf16 into all 5 DFlash2 layers'
+    /// circular context KV ring onto an existing `MTLCommandBuffer` (without committing).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_append_context_hidden_into(
+        &self,
+        ctx: &MetalContext,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        ring: &mut DFlashRingState,
+        taps_buf: &MtlBuffer,
+        taps_byte_offset: usize,
+        n_tokens: usize,
+    ) -> Result<()> {
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        let enc = MetalContext::new_serial_encoder(cb);
+        let res = self.encode_append_context_hidden_enc(
+            ctx,
+            &enc,
+            ring,
+            taps_buf,
+            taps_byte_offset,
+            n_tokens,
+        );
         enc.endEncoding();
+        res
+    }
+
+    /// Project target hidden taps `[n_tokens, 10240]` bf16 into all 5 DFlash2 layers'
+    /// circular context KV ring in ONE single `MTLCommandBuffer`.
+    pub fn append_context_hidden(
+        &self,
+        ctx: &MetalContext,
+        ring: &mut DFlashRingState,
+        taps_buf: &MtlBuffer,
+        n_tokens: usize,
+    ) -> Result<()> {
+        self.append_context_hidden_at(ctx, ring, taps_buf, 0, n_tokens)
+    }
+
+    /// Same as [`Self::append_context_hidden`], starting at byte offset `taps_byte_offset` in `taps_buf`.
+    pub fn append_context_hidden_at(
+        &self,
+        ctx: &MetalContext,
+        ring: &mut DFlashRingState,
+        taps_buf: &MtlBuffer,
+        taps_byte_offset: usize,
+        n_tokens: usize,
+    ) -> Result<()> {
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        let cb = ctx.new_command_buffer();
+        self.encode_append_context_hidden_into(
+            ctx,
+            &cb,
+            ring,
+            taps_buf,
+            taps_byte_offset,
+            n_tokens,
+        )?;
         cb.commit();
         cb.waitUntilCompleted();
         if let Some(err) = cb.error() {
@@ -863,19 +917,16 @@ impl DFlashDrafter {
                 err.localizedDescription()
             );
         }
-
-        ring.seq_pos = cur_seq_pos;
-        ring.write_head = cur_write_head;
-        ring.ctx_len = cur_ctx_len;
         Ok(())
     }
 
-    /// Run one complete 5-layer DFlash2 block pass + shortlist LM head + top-16 + Q8 bilinear
-    /// lattice walk in ONE SINGLE `MTLCommandBuffer`, returning `[u32; 7]` draft tokens.
+    /// Encode one complete 5-layer DFlash2 block pass + shortlist LM head + top-16 + Q8 bilinear
+    /// lattice walk onto an active serial compute encoder.
     #[allow(clippy::too_many_arguments)]
-    pub fn propose_block(
+    fn encode_propose_block_enc(
         &self,
         ctx: &MetalContext,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         shared_buf: &MtlBuffer,
         embed_q_off: usize,
         embed_s_off: usize,
@@ -884,7 +935,7 @@ impl DFlashDrafter {
         ring: &mut DFlashRingState,
         shortlist: &mut DFlashShortlist,
         anchor_tok: u32,
-    ) -> Result<[u32; DFLASH_NUM_PROPOSALS]> {
+    ) -> Result<()> {
         shortlist.sync();
         let m_active = shortlist.num_tiles();
         if m_active == 0 {
@@ -917,9 +968,6 @@ impl DFlashDrafter {
         let pso_topk16 = ctx.pipeline("dflash_topk16_shortlist")?;
         let pso_lattice = ctx.pipeline("dflash_bilinear_lattice")?;
 
-        let cb = ctx.new_command_buffer();
-        let enc = MetalContext::new_serial_encoder(&cb);
-
         // 1. Embed [anchor, MASK x 7] -> ring.hidden [8, 2048] bf16 (tile4 = 0)
         let emb_p = EmbedQ8Params {
             t: DFLASH_BLOCK_SIZE as u32,
@@ -928,7 +976,7 @@ impl DFlashDrafter {
             vocab_size: self.vocab_size as u32,
         };
         MetalContext::dispatch_2d(
-            &enc,
+            enc,
             pso_embed,
             &[
                 (ring.block_tokens.raw(), 0),
@@ -1002,7 +1050,7 @@ impl DFlashDrafter {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             // 2a. input_norm: hidden -> x_norm
             MetalContext::dispatch_1d(
-                &enc,
+                enc,
                 pso_norm,
                 &[
                     (ring.hidden.raw(), 0),
@@ -1017,7 +1065,7 @@ impl DFlashDrafter {
             // 2b. Optional attention_conv (side=0)
             let qkv_in = if let Some(conv) = layer.attn_conv {
                 MetalContext::dispatch_1d(
-                    &enc,
+                    enc,
                     pso_bf16,
                     &[
                         (ring.x_norm.raw(), 0),
@@ -1029,7 +1077,7 @@ impl DFlashDrafter {
                     (128, 1, 1),
                 );
                 MetalContext::dispatch_2d(
-                    &enc,
+                    enc,
                     pso_conv,
                     &[
                         (ring.x_norm.raw(), 0),
@@ -1050,7 +1098,7 @@ impl DFlashDrafter {
             // 2c. Fused QKV projection: [8, 2048] -> [8, 2560]
             Self::encode_q8_proj(
                 ctx,
-                &enc,
+                enc,
                 qkv_in,
                 0,
                 &self.dflash_buf,
@@ -1065,7 +1113,7 @@ impl DFlashDrafter {
 
             // 2d. QK-norm (f32) + NeoX RoPE + transpose -> q [16,8,128], blk_k/v [2,8,128]
             MetalContext::dispatch_3d(
-                &enc,
+                enc,
                 pso_qk_rope,
                 &[
                     (ring.qkv.raw(), 0),
@@ -1082,7 +1130,7 @@ impl DFlashDrafter {
 
             // 2e. Circular-ring + block causal GQA-8 attention
             MetalContext::dispatch_3d(
-                &enc,
+                enc,
                 pso_attn,
                 &[
                     (ring.q.raw(), 0),
@@ -1101,7 +1149,7 @@ impl DFlashDrafter {
             );
             if splits > 1 {
                 MetalContext::dispatch_3d(
-                    &enc,
+                    enc,
                     pso_attn_p2,
                     &[
                         (ring.part_o.raw(), 0),
@@ -1118,7 +1166,7 @@ impl DFlashDrafter {
             // 2f. o_proj: attn_out -> conv_out
             Self::encode_q8_proj(
                 ctx,
-                &enc,
+                enc,
                 &ring.attn_out,
                 0,
                 &self.dflash_buf,
@@ -1134,7 +1182,7 @@ impl DFlashDrafter {
             // 2g. attention_conv (side=1, fused residual into ring.hidden) or plain residual add
             if let Some(conv) = layer.attn_conv {
                 MetalContext::dispatch_2d(
-                    &enc,
+                    enc,
                     pso_conv,
                     &[
                         (ring.conv_out.raw(), 0),
@@ -1149,7 +1197,7 @@ impl DFlashDrafter {
                 );
             } else {
                 MetalContext::dispatch_1d(
-                    &enc,
+                    enc,
                     pso_add,
                     &[
                         (ring.hidden.raw(), 0),
@@ -1164,7 +1212,7 @@ impl DFlashDrafter {
 
             // 2h. post_attn_norm: hidden -> x_norm
             MetalContext::dispatch_1d(
-                &enc,
+                enc,
                 pso_norm,
                 &[
                     (ring.hidden.raw(), 0),
@@ -1179,7 +1227,7 @@ impl DFlashDrafter {
             // 2i. Optional mlp_conv (side=0)
             let mlp_in = if let Some(conv) = layer.mlp_conv {
                 MetalContext::dispatch_1d(
-                    &enc,
+                    enc,
                     pso_bf16,
                     &[
                         (ring.x_norm.raw(), 0),
@@ -1191,7 +1239,7 @@ impl DFlashDrafter {
                     (128, 1, 1),
                 );
                 MetalContext::dispatch_2d(
-                    &enc,
+                    enc,
                     pso_conv,
                     &[
                         (ring.x_norm.raw(), 0),
@@ -1212,7 +1260,7 @@ impl DFlashDrafter {
             // 2j. gate_up -> SwiGLU -> down
             Self::encode_q8_proj(
                 ctx,
-                &enc,
+                enc,
                 mlp_in,
                 0,
                 &self.dflash_buf,
@@ -1226,7 +1274,7 @@ impl DFlashDrafter {
             )?;
 
             MetalContext::dispatch_2d(
-                &enc,
+                enc,
                 pso_swiglu,
                 &[(ring.mlp_gu.raw(), 0), (ring.mlp_mid.raw(), 0)],
                 &[(2, bytemuck::bytes_of(&swiglu_p))],
@@ -1236,7 +1284,7 @@ impl DFlashDrafter {
 
             Self::encode_q8_proj(
                 ctx,
-                &enc,
+                enc,
                 &ring.mlp_mid,
                 0,
                 &self.dflash_buf,
@@ -1252,7 +1300,7 @@ impl DFlashDrafter {
             // 2k. mlp_conv (side=1, fused residual into ring.hidden) or plain residual add
             if let Some(conv) = layer.mlp_conv {
                 MetalContext::dispatch_2d(
-                    &enc,
+                    enc,
                     pso_conv,
                     &[
                         (ring.mlp_out.raw(), 0),
@@ -1267,7 +1315,7 @@ impl DFlashDrafter {
                 );
             } else {
                 MetalContext::dispatch_1d(
-                    &enc,
+                    enc,
                     pso_add,
                     &[
                         (ring.hidden.raw(), 0),
@@ -1283,7 +1331,7 @@ impl DFlashDrafter {
 
         // 3. Final RMSNorm: ring.hidden -> ring.x_norm [8, 2048]
         MetalContext::dispatch_1d(
-            &enc,
+            enc,
             pso_norm,
             &[
                 (ring.hidden.raw(), 0),
@@ -1306,7 +1354,7 @@ impl DFlashDrafter {
             valid_vocab: self.valid_vocab as u32,
         };
         MetalContext::dispatch_1d(
-            &enc,
+            enc,
             pso_lm_short,
             &[
                 (ring.x_norm.raw(), proposal_hs_off),
@@ -1316,7 +1364,7 @@ impl DFlashDrafter {
                 (ring.shortlist_logits.raw(), 0),
             ],
             &[(5, bytemuck::bytes_of(&sl_p))],
-            ((m_active * 16).div_ceil(4), 1, 1),
+            ((m_active * 16).div_ceil(32), 1, 1),
             (128, 1, 1),
         );
 
@@ -1332,7 +1380,7 @@ impl DFlashDrafter {
             pad2: 0,
         };
         MetalContext::dispatch_1d(
-            &enc,
+            enc,
             pso_topk16,
             &[
                 (ring.shortlist_logits.raw(), 0),
@@ -1353,7 +1401,7 @@ impl DFlashDrafter {
             pad: 0,
         };
         MetalContext::dispatch_1d(
-            &enc,
+            enc,
             pso_bf16,
             &[
                 (ring.x_norm.raw(), proposal_hs_off),
@@ -1373,7 +1421,7 @@ impl DFlashDrafter {
             anchor_id: safe_anchor,
         };
         MetalContext::dispatch_1d(
-            &enc,
+            enc,
             pso_lattice,
             &[
                 (ring.cand_ids.raw(), 0),
@@ -1390,7 +1438,70 @@ impl DFlashDrafter {
             (512, 1, 1),
         );
 
+        Ok(())
+    }
+
+    /// Encode one complete 5-layer DFlash2 block pass + shortlist LM head + top-16 + Q8 bilinear
+    /// lattice walk onto an existing `MTLCommandBuffer` (without committing).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_propose_block_into(
+        &self,
+        ctx: &MetalContext,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        shared_buf: &MtlBuffer,
+        embed_q_off: usize,
+        embed_s_off: usize,
+        lm_q_off: usize,
+        lm_s_off: usize,
+        ring: &mut DFlashRingState,
+        shortlist: &mut DFlashShortlist,
+        anchor_tok: u32,
+    ) -> Result<()> {
+        let enc = MetalContext::new_serial_encoder(cb);
+        let res = self.encode_propose_block_enc(
+            ctx,
+            &enc,
+            shared_buf,
+            embed_q_off,
+            embed_s_off,
+            lm_q_off,
+            lm_s_off,
+            ring,
+            shortlist,
+            anchor_tok,
+        );
         enc.endEncoding();
+        res
+    }
+
+    /// Run one complete 5-layer DFlash2 block pass + shortlist LM head + top-16 + Q8 bilinear
+    /// lattice walk in ONE SINGLE `MTLCommandBuffer`, returning `[u32; 7]` draft tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_block(
+        &self,
+        ctx: &MetalContext,
+        shared_buf: &MtlBuffer,
+        embed_q_off: usize,
+        embed_s_off: usize,
+        lm_q_off: usize,
+        lm_s_off: usize,
+        ring: &mut DFlashRingState,
+        shortlist: &mut DFlashShortlist,
+        anchor_tok: u32,
+    ) -> Result<[u32; DFLASH_NUM_PROPOSALS]> {
+        let cb = ctx.new_command_buffer();
+        self.encode_propose_block_into(
+            ctx,
+            &cb,
+            shared_buf,
+            embed_q_off,
+            embed_s_off,
+            lm_q_off,
+            lm_s_off,
+            ring,
+            shortlist,
+            anchor_tok,
+        )?;
         cb.commit();
         cb.waitUntilCompleted();
         if let Some(err) = cb.error() {
@@ -1404,6 +1515,78 @@ impl DFlashDrafter {
         drafts.copy_from_slice(ring.draft_out.as_slice::<u32>(DFLASH_NUM_PROPOSALS));
         Ok(drafts)
     }
+
+    /// Chain BOTH `append_context_hidden(keep)` AND the next cycle's `propose_block(anchor_tok)`
+    /// inside ONE SINGLE `MTLCommandBuffer` (and one serial compute encoder), eliminating one
+    /// CPU-GPU sync and host bubble per speculative cycle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_and_propose(
+        &self,
+        ctx: &MetalContext,
+        shared_buf: &MtlBuffer,
+        embed_q_off: usize,
+        embed_s_off: usize,
+        lm_q_off: usize,
+        lm_s_off: usize,
+        ring: &mut DFlashRingState,
+        shortlist: &mut DFlashShortlist,
+        taps_buf: &MtlBuffer,
+        keep: usize,
+        anchor_tok: u32,
+    ) -> Result<[u32; DFLASH_NUM_PROPOSALS]> {
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        let res = (|| -> Result<()> {
+            self.encode_append_context_hidden_enc(ctx, &enc, ring, taps_buf, 0, keep)?;
+            self.encode_propose_block_enc(
+                ctx,
+                &enc,
+                shared_buf,
+                embed_q_off,
+                embed_s_off,
+                lm_q_off,
+                lm_s_off,
+                ring,
+                shortlist,
+                anchor_tok,
+            )
+        })();
+        enc.endEncoding();
+        res?;
+
+        cb.commit();
+        cb.waitUntilCompleted();
+        if let Some(err) = cb.error() {
+            bail!(
+                "Metal command buffer failed in DFlashDrafter::append_and_propose: {}",
+                err.localizedDescription()
+            );
+        }
+
+        let mut drafts = [0u32; DFLASH_NUM_PROPOSALS];
+        drafts.copy_from_slice(ring.draft_out.as_slice::<u32>(DFLASH_NUM_PROPOSALS));
+        Ok(drafts)
+    }
+}
+
+/// Lossless greedy verification of `k` (`<= 7`) DFlash2 proposals against target argmax predictions
+/// `target_preds` (length `>= k + 1`, where `target_preds[i]` is the target's greedy next token
+/// after block position `i`).
+///
+/// Returns `(n_accepted, next_token)` where `keep = n_accepted + 1` tokens are committed
+/// (`drafts[0..n_accepted]` followed by bonus/correction `next_token`).
+pub fn verify_greedy_k(drafts: &[u32], target_preds: &[u32]) -> (usize, u32) {
+    assert!(
+        !target_preds.is_empty(),
+        "verify_greedy_k requires at least 1 target prediction"
+    );
+    let max_check = drafts.len().min(target_preds.len().saturating_sub(1));
+    let mut n_accepted = 0usize;
+    while n_accepted < max_check && target_preds[n_accepted] == drafts[n_accepted] {
+        n_accepted += 1;
+    }
+    let next_token = target_preds[n_accepted];
+    (n_accepted, next_token)
 }
 
 /// Lossless greedy verification of 7 DFlash2 proposals against target argmax predictions
@@ -1413,15 +1596,33 @@ impl DFlashDrafter {
 /// Returns `(n_accepted, next_token)` where `keep = n_accepted + 1` tokens are committed
 /// (`drafts[0..n_accepted]` followed by bonus/correction `next_token`).
 pub fn verify_greedy(drafts: &[u32; DFLASH_NUM_PROPOSALS], target_preds: &[u32]) -> (usize, u32) {
-    assert!(
-        !target_preds.is_empty(),
-        "verify_greedy requires at least 1 target prediction"
-    );
-    let max_check = drafts.len().min(target_preds.len().saturating_sub(1));
-    let mut n_accepted = 0usize;
-    while n_accepted < max_check && target_preds[n_accepted] == drafts[n_accepted] {
-        n_accepted += 1;
+    verify_greedy_k(drafts, target_preds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_greedy_k_handles_adaptive_lengths() {
+        let drafts = [10, 20, 30, 40, 50, 60, 70];
+
+        // k = 3: 0 accepted -> correction token at index 0
+        assert_eq!(verify_greedy_k(&drafts[..3], &[99, 20, 30, 40]), (0, 99));
+        // k = 3: 2 accepted -> correction token at index 2
+        assert_eq!(verify_greedy_k(&drafts[..3], &[10, 20, 88, 40]), (2, 88));
+        // k = 3: all 3 accepted -> bonus token at index 3
+        assert_eq!(verify_greedy_k(&drafts[..3], &[10, 20, 30, 77]), (3, 77));
+
+        // k = 5: all 5 accepted -> bonus token at index 5
+        assert_eq!(
+            verify_greedy_k(&drafts[..5], &[10, 20, 30, 40, 50, 55]),
+            (5, 55)
+        );
+
+        // k = 7: matches verify_greedy identically
+        let preds = [10, 20, 30, 40, 99, 60, 70, 80];
+        assert_eq!(verify_greedy(&drafts, &preds), (4, 99));
+        assert_eq!(verify_greedy_k(&drafts, &preds), (4, 99));
     }
-    let next_token = target_preds[n_accepted];
-    (n_accepted, next_token)
 }

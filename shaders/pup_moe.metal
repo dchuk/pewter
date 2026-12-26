@@ -511,6 +511,35 @@ kernel void pup_swiglu_split(
 // 3. T=1 Indexed 9-Bit LUT SoA Expert Kernels + Fused Combine-Inject
 // =============================================================================
 
+// Fast independent 9-bit LUT index macros (uchar4 byte extract + single shift+mask)
+#define PUP_LUT_IDX0(lb, hb) (uint((lb).x) | (((hb) << 8) & 0x100u))
+#define PUP_LUT_IDX1(lb, hb) (uint((lb).y) | (((hb) << 7) & 0x100u))
+#define PUP_LUT_IDX2(lb, hb) (uint((lb).z) | (((hb) << 6) & 0x100u))
+#define PUP_LUT_IDX3(lb, hb) (uint((lb).w) | (((hb) << 5) & 0x100u))
+
+#define PUP_UNPACK_W4_1(LUT, XG, V, HW, SA, SB) {                                      \
+    { const uchar4 _b = as_type<uchar4>((V).x);                                        \
+      SA = metal::fma(LUT[uint(_b.x) | (((HW) << 8) & 0x100u)], (XG)[ 0], SA);         \
+      SB = metal::fma(LUT[uint(_b.y) | (((HW) << 7) & 0x100u)], (XG)[ 1], SB);         \
+      SA = metal::fma(LUT[uint(_b.z) | (((HW) << 6) & 0x100u)], (XG)[ 2], SA);         \
+      SB = metal::fma(LUT[uint(_b.w) | (((HW) << 5) & 0x100u)], (XG)[ 3], SB); }       \
+    { const uchar4 _b = as_type<uchar4>((V).y);                                        \
+      SA = metal::fma(LUT[uint(_b.x) | (((HW) << 4) & 0x100u)], (XG)[ 4], SA);         \
+      SB = metal::fma(LUT[uint(_b.y) | (((HW) << 3) & 0x100u)], (XG)[ 5], SB);         \
+      SA = metal::fma(LUT[uint(_b.z) | (((HW) << 2) & 0x100u)], (XG)[ 6], SA);         \
+      SB = metal::fma(LUT[uint(_b.w) | (((HW) << 1) & 0x100u)], (XG)[ 7], SB); }       \
+    { const uchar4 _b = as_type<uchar4>((V).z);                                        \
+      SA = metal::fma(LUT[uint(_b.x) | ( (HW)       & 0x100u)], (XG)[ 8], SA);         \
+      SB = metal::fma(LUT[uint(_b.y) | (((HW) >> 1) & 0x100u)], (XG)[ 9], SB);         \
+      SA = metal::fma(LUT[uint(_b.z) | (((HW) >> 2) & 0x100u)], (XG)[10], SA);         \
+      SB = metal::fma(LUT[uint(_b.w) | (((HW) >> 3) & 0x100u)], (XG)[11], SB); }       \
+    { const uchar4 _b = as_type<uchar4>((V).w);                                        \
+      SA = metal::fma(LUT[uint(_b.x) | (((HW) >> 4) & 0x100u)], (XG)[12], SA);         \
+      SB = metal::fma(LUT[uint(_b.y) | (((HW) >> 5) & 0x100u)], (XG)[13], SB);         \
+      SA = metal::fma(LUT[uint(_b.z) | (((HW) >> 6) & 0x100u)], (XG)[14], SA);         \
+      SB = metal::fma(LUT[uint(_b.w) | (((HW) >> 7) & 0x100u)], (XG)[15], SB); }       \
+}
+
 struct PupMoeExecParams {
     uint top_k;               // 8
     uint use_slot_map;        // 0 -> slot_id = exp_id; 1 -> slot_id = slot_map[exp_id]
@@ -550,8 +579,9 @@ kernel void pup_moe_gu_t1(
     threadgroup half4* tg_x   = reinterpret_cast<threadgroup half4*>(tg_x_u4);
     const device uint4* lut4  = reinterpret_cast<const device uint4*>(lut_f16);
     const device uint4* x_u4  = reinterpret_cast<const device uint4*>(x_rot);
-    for (uint i = tid; i < 164u; i += 128u) {
-        tg_u4[i] = lut4[i];
+    tg_u4[tid] = lut4[tid];
+    if (tid < 36u) {
+        tg_u4[tid + 128u] = lut4[tid + 128u];
     }
     tg_x_u4[tid]        = x_u4[tid];
     tg_x_u4[tid + 128u] = x_u4[tid + 128u];
@@ -577,39 +607,22 @@ kernel void pup_moe_gu_t1(
         const threadgroup half4* x_kb = tg_x + kb * 128u;
 
         half4 s0a = half4(0.0h), s0b = half4(0.0h);
+        uint4 v = lo_kb[0u];
         for (uint g = 0u; g < 4u; ++g) {
-            const uint4 v = lo_kb[g * 32u];
+            const uint4 vn = lo_kb[(g + 1u) * 32u];
             const uint hw = ((g < 2u) ? hi.x : hi.y) >> ((g & 1u) * 16u);
-            const threadgroup half4* xg = x_kb + g * 16u;
-            const uint ws[4] = {v.x, v.y, v.z, v.w};
-            #pragma unroll
-            for (uint w = 0u; w < 4u; ++w) {
-                const uint lo = ws[w];
-                const uint bsh = w * 4u;
-                s0a = metal::fma(tg_lut[(lo         & 0xFFu) | (((hw >> (bsh + 0u)) & 1u) << 8)], xg[w * 4u + 0u], s0a);
-                s0b = metal::fma(tg_lut[((lo >>  8) & 0xFFu) | (((hw >> (bsh + 1u)) & 1u) << 8)], xg[w * 4u + 1u], s0b);
-                s0a = metal::fma(tg_lut[((lo >> 16) & 0xFFu) | (((hw >> (bsh + 2u)) & 1u) << 8)], xg[w * 4u + 2u], s0a);
-                s0b = metal::fma(tg_lut[((lo >> 24) & 0xFFu) | (((hw >> (bsh + 3u)) & 1u) << 8)], xg[w * 4u + 3u], s0b);
-            }
+            PUP_UNPACK_W4_1(tg_lut, x_kb + g * 16u, v, hw, s0a, s0b);
+            v = vn;
         }
         const half4 s0 = s0a + s0b;
         acc = metal::fma(float(sc.x), (float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)), acc);
 
         half4 s1a = half4(0.0h), s1b = half4(0.0h);
         for (uint g = 4u; g < 8u; ++g) {
-            const uint4 v = lo_kb[g * 32u];
+            const uint4 vn = (g < 7u) ? lo_kb[(g + 1u) * 32u] : v;
             const uint hw = ((g < 6u) ? hi.z : hi.w) >> ((g & 1u) * 16u);
-            const threadgroup half4* xg = x_kb + g * 16u;
-            const uint ws[4] = {v.x, v.y, v.z, v.w};
-            #pragma unroll
-            for (uint w = 0u; w < 4u; ++w) {
-                const uint lo = ws[w];
-                const uint bsh = w * 4u;
-                s1a = metal::fma(tg_lut[(lo         & 0xFFu) | (((hw >> (bsh + 0u)) & 1u) << 8)], xg[w * 4u + 0u], s1a);
-                s1b = metal::fma(tg_lut[((lo >>  8) & 0xFFu) | (((hw >> (bsh + 1u)) & 1u) << 8)], xg[w * 4u + 1u], s1b);
-                s1a = metal::fma(tg_lut[((lo >> 16) & 0xFFu) | (((hw >> (bsh + 2u)) & 1u) << 8)], xg[w * 4u + 2u], s1a);
-                s1b = metal::fma(tg_lut[((lo >> 24) & 0xFFu) | (((hw >> (bsh + 3u)) & 1u) << 8)], xg[w * 4u + 3u], s1b);
-            }
+            PUP_UNPACK_W4_1(tg_lut, x_kb + g * 16u, v, hw, s1a, s1b);
+            v = vn;
         }
         const half4 s1 = s1a + s1b;
         acc = metal::fma(float(sc.y), (float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w)), acc);
@@ -667,41 +680,20 @@ kernel void pup_moe_dn2d_t1(
     const uint4 hi = (reinterpret_cast<const device uint4*>(ep + kPupDnHiOff))[blk0 * 32ul + ulong(lane)];
     const half2 sc = (reinterpret_cast<const device half2*>(ep + kPupDnScOff))[blk0 * 32ul + ulong(lane)];
 
-    float acc = 0.0f;
     half4 s0a = half4(0.0h), s0b = half4(0.0h);
     for (uint g = 0u; g < 4u; ++g) {
         const uint4 v = lo_kb[g * 32u];
         const uint hw = ((g < 2u) ? hi.x : hi.y) >> ((g & 1u) * 16u);
-        const threadgroup half4* xg = tg_m + g * 16u;
-        const uint ws[4] = {v.x, v.y, v.z, v.w};
-        #pragma unroll
-        for (uint w = 0u; w < 4u; ++w) {
-            const uint lo = ws[w];
-            const uint bsh = w * 4u;
-            s0a = metal::fma(tg_lut[(lo         & 0xFFu) | (((hw >> (bsh + 0u)) & 1u) << 8)], xg[w * 4u + 0u], s0a);
-            s0b = metal::fma(tg_lut[((lo >>  8) & 0xFFu) | (((hw >> (bsh + 1u)) & 1u) << 8)], xg[w * 4u + 1u], s0b);
-            s0a = metal::fma(tg_lut[((lo >> 16) & 0xFFu) | (((hw >> (bsh + 2u)) & 1u) << 8)], xg[w * 4u + 2u], s0a);
-            s0b = metal::fma(tg_lut[((lo >> 24) & 0xFFu) | (((hw >> (bsh + 3u)) & 1u) << 8)], xg[w * 4u + 3u], s0b);
-        }
+        PUP_UNPACK_W4_1(tg_lut, tg_m + g * 16u, v, hw, s0a, s0b);
     }
     const half4 s0 = s0a + s0b;
-    acc = metal::fma(float(sc.x), (float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)), acc);
+    float acc = float(sc.x) * ((float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)));
 
     half4 s1a = half4(0.0h), s1b = half4(0.0h);
     for (uint g = 4u; g < 8u; ++g) {
         const uint4 v = lo_kb[g * 32u];
         const uint hw = ((g < 6u) ? hi.z : hi.w) >> ((g & 1u) * 16u);
-        const threadgroup half4* xg = tg_m + g * 16u;
-        const uint ws[4] = {v.x, v.y, v.z, v.w};
-        #pragma unroll
-        for (uint w = 0u; w < 4u; ++w) {
-            const uint lo = ws[w];
-            const uint bsh = w * 4u;
-            s1a = metal::fma(tg_lut[(lo         & 0xFFu) | (((hw >> (bsh + 0u)) & 1u) << 8)], xg[w * 4u + 0u], s1a);
-            s1b = metal::fma(tg_lut[((lo >>  8) & 0xFFu) | (((hw >> (bsh + 1u)) & 1u) << 8)], xg[w * 4u + 1u], s1b);
-            s1a = metal::fma(tg_lut[((lo >> 16) & 0xFFu) | (((hw >> (bsh + 2u)) & 1u) << 8)], xg[w * 4u + 2u], s1a);
-            s1b = metal::fma(tg_lut[((lo >> 24) & 0xFFu) | (((hw >> (bsh + 3u)) & 1u) << 8)], xg[w * 4u + 3u], s1b);
-        }
+        PUP_UNPACK_W4_1(tg_lut, tg_m + g * 16u, v, hw, s1a, s1b);
     }
     const half4 s1 = s1a + s1b;
     acc = metal::fma(float(sc.y), (float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w)), acc);
@@ -946,10 +938,11 @@ kernel void pup_moe_smallb_gu(
     threadgroup half4* tg_lut = reinterpret_cast<threadgroup half4*>(tg_u4);
     threadgroup half4* tg_x   = reinterpret_cast<threadgroup half4*>(tg_x_u4);
     const device uint4* lut4  = reinterpret_cast<const device uint4*>(lut_f16);
-    for (uint i = tid; i < 164u; i += 128u) {
-        tg_u4[i] = lut4[i];
+    tg_u4[tid] = lut4[tid];
+    if (tid < 36u) {
+        tg_u4[tid + 128u] = lut4[tid + 128u];
     }
-    if (cnt == 1u) {
+    if (cnt <= 2u) {
         const uint xi = uint(sorted_tok[off]);
         const device uint4* x_u4 = reinterpret_cast<const device uint4*>(x_in) + ulong(xi) * 256ul;
         tg_x_u4[tid]        = x_u4[tid];
@@ -971,7 +964,7 @@ kernel void pup_moe_smallb_gu(
     const uint out_row = tile * 32u + lane;
 
     if (cnt == 1u) {
-        // ~75% of buckets in B=8: 0 arrays, TG-cached x, 2-chain half4 ILP
+        // ~75% of buckets in B=8: 0 arrays, TG-cached x, 2-chain half4 ILP, fast uchar4 + hb>>=4
         float acc = 0.0f;
         for (uint kb = 0u; kb < NB512; ++kb) {
             const uint4 hi = hi_base[ulong(kb) * 32ul];
@@ -985,15 +978,15 @@ kernel void pup_moe_smallb_gu(
                     const uint g = g_base + gi;
                     const uint4 v = lo_kb[g * 32u];
                     const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
-                    const uint hw = hi_w >> ((gi & 1u) * 16u);
+                    uint hb = hi_w >> ((gi & 1u) * 16u);
                     const threadgroup half4* xg = x_kb + g * 16u;
                     for (uint w = 0u; w < 4u; ++w) {
-                        const uint lo = (w < 2u) ? ((w == 0u) ? v.x : v.y) : ((w == 2u) ? v.z : v.w);
-                        const uint bsh = w * 4u;
-                        s0a = metal::fma(tg_lut[(lo         & 0xFFu) | (((hw >> (bsh + 0u)) & 1u) << 8)], xg[w * 4u + 0u], s0a);
-                        s0b = metal::fma(tg_lut[((lo >>  8) & 0xFFu) | (((hw >> (bsh + 1u)) & 1u) << 8)], xg[w * 4u + 1u], s0b);
-                        s0a = metal::fma(tg_lut[((lo >> 16) & 0xFFu) | (((hw >> (bsh + 2u)) & 1u) << 8)], xg[w * 4u + 2u], s0a);
-                        s0b = metal::fma(tg_lut[((lo >> 24) & 0xFFu) | (((hw >> (bsh + 3u)) & 1u) << 8)], xg[w * 4u + 3u], s0b);
+                        const uchar4 b = as_type<uchar4>(v[w]);
+                        s0a = metal::fma(tg_lut[PUP_LUT_IDX0(b, hb)], xg[w * 4u + 0u], s0a);
+                        s0b = metal::fma(tg_lut[PUP_LUT_IDX1(b, hb)], xg[w * 4u + 1u], s0b);
+                        s0a = metal::fma(tg_lut[PUP_LUT_IDX2(b, hb)], xg[w * 4u + 2u], s0a);
+                        s0b = metal::fma(tg_lut[PUP_LUT_IDX3(b, hb)], xg[w * 4u + 3u], s0b);
+                        hb >>= 4;
                     }
                 }
                 const half4 s0 = s0a + s0b;
@@ -1003,15 +996,15 @@ kernel void pup_moe_smallb_gu(
         }
         out[ulong(off) * ulong(OUT_DIM) + ulong(out_row)] = acc;
     } else if (cnt == 2u) {
-        // ~20% of buckets in B=8: 0 arrays, 2 scalar pairs (s0a/s0b per token), 1 LUT lookup per weight
+        // ~20% of buckets in B=8: tok0 TG-cached + tok1 L1, 1 LUT lookup per weight
         const device half4* x4_all = reinterpret_cast<const device half4*>(x_in);
-        const device half4* x0_ptr = x4_all + ulong(sorted_tok[off + 0u]) * ulong(IN_DIM4);
         const device half4* x1_ptr = x4_all + ulong(sorted_tok[off + 1u]) * ulong(IN_DIM4);
         float acc0 = 0.0f, acc1 = 0.0f;
         for (uint kb = 0u; kb < NB512; ++kb) {
             const uint4 hi = hi_base[ulong(kb) * 32ul];
             const half2 sc = sc_base[ulong(kb) * 32ul];
             const device uint4* lo_kb = lo_base + ulong(kb) * 256ul;
+            const threadgroup half4* x0_kb = tg_x + kb * 128u;
             const ulong k4_kb = ulong(kb) * 128ul;
             for (uint h = 0u; h < 2u; ++h) {
                 const uint g_base = h * 4u;
@@ -1021,24 +1014,24 @@ kernel void pup_moe_smallb_gu(
                     const uint g = g_base + gi;
                     const uint4 v = lo_kb[g * 32u];
                     const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
-                    const uint hw = hi_w >> ((gi & 1u) * 16u);
-                    const device half4* xg0 = x0_ptr + k4_kb + ulong(g * 16u);
+                    uint hb = hi_w >> ((gi & 1u) * 16u);
+                    const threadgroup half4* xg0 = x0_kb + g * 16u;
                     const device half4* xg1 = x1_ptr + k4_kb + ulong(g * 16u);
                     for (uint w = 0u; w < 4u; ++w) {
-                        const uint lo = (w < 2u) ? ((w == 0u) ? v.x : v.y) : ((w == 2u) ? v.z : v.w);
-                        const uint bsh = w * 4u;
-                        const half4 w0 = tg_lut[(lo         & 0xFFu) | (((hw >> (bsh + 0u)) & 1u) << 8)];
+                        const uchar4 b = as_type<uchar4>(v[w]);
+                        const half4 w0 = tg_lut[PUP_LUT_IDX0(b, hb)];
                         s0a_0 = metal::fma(w0, xg0[w * 4u + 0u], s0a_0);
                         s0a_1 = metal::fma(w0, xg1[w * 4u + 0u], s0a_1);
-                        const half4 w1 = tg_lut[((lo >>  8) & 0xFFu) | (((hw >> (bsh + 1u)) & 1u) << 8)];
+                        const half4 w1 = tg_lut[PUP_LUT_IDX1(b, hb)];
                         s0b_0 = metal::fma(w1, xg0[w * 4u + 1u], s0b_0);
                         s0b_1 = metal::fma(w1, xg1[w * 4u + 1u], s0b_1);
-                        const half4 w2 = tg_lut[((lo >> 16) & 0xFFu) | (((hw >> (bsh + 2u)) & 1u) << 8)];
+                        const half4 w2 = tg_lut[PUP_LUT_IDX2(b, hb)];
                         s0a_0 = metal::fma(w2, xg0[w * 4u + 2u], s0a_0);
                         s0a_1 = metal::fma(w2, xg1[w * 4u + 2u], s0a_1);
-                        const half4 w3 = tg_lut[((lo >> 24) & 0xFFu) | (((hw >> (bsh + 3u)) & 1u) << 8)];
+                        const half4 w3 = tg_lut[PUP_LUT_IDX3(b, hb)];
                         s0b_0 = metal::fma(w3, xg0[w * 4u + 3u], s0b_0);
                         s0b_1 = metal::fma(w3, xg1[w * 4u + 3u], s0b_1);
+                        hb >>= 4;
                     }
                 }
                 const half4 s0_0 = s0a_0 + s0b_0;
@@ -1073,14 +1066,14 @@ kernel void pup_moe_smallb_gu(
                         const uint g = g_base + gi;
                         const uint4 v = lo_kb[g * 32u];
                         const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
-                        const uint hw = hi_w >> ((gi & 1u) * 16u);
+                        uint hb = hi_w >> ((gi & 1u) * 16u);
                         const uint k4_g = k4_kb + g * 16u;
                         for (uint w = 0u; w < 4u; ++w) {
-                            const uint lo = (w < 2u) ? ((w == 0u) ? v.x : v.y) : ((w == 2u) ? v.z : v.w);
-                            const uint bsh = w * 4u;
+                            const uchar4 b = as_type<uchar4>(v[w]);
                             const uint ko = k4_g + w * 4u;
                             for (uint q = 0u; q < 4u; ++q) {
-                                const half4 wv = tg_lut[((lo >> (q * 8u)) & 0xFFu) | (((hw >> (bsh + q)) & 1u) << 8)];
+                                const half4 wv = tg_lut[uint(b[q]) | ((hb << 8) & 0x100u)];
+                                hb >>= 1;
                                 s0 = metal::fma(wv, x4_all[xo0 + ko + q], s0);
                                 s1 = metal::fma(wv, x4_all[xo1 + ko + q], s1);
                                 s2 = metal::fma(wv, x4_all[xo2 + ko + q], s2);
@@ -1141,8 +1134,9 @@ kernel void pup_moe_smallb_dn(
     threadgroup half4* tg_lut = reinterpret_cast<threadgroup half4*>(tg_u4);
     threadgroup half4* tg_m   = reinterpret_cast<threadgroup half4*>(tg_m_u4);
     const device uint4* lut4  = reinterpret_cast<const device uint4*>(lut_f16);
-    for (uint i = tid; i < 164u; i += 128u) {
-        tg_u4[i] = lut4[i];
+    tg_u4[tid] = lut4[tid];
+    if (tid < 36u) {
+        tg_u4[tid + 128u] = lut4[tid + 128u];
     }
     if (cnt <= 2u) {
         const device uint4* mid4_off = reinterpret_cast<const device uint4*>(mid_in) + ulong(off) * 64ul;
@@ -1167,7 +1161,7 @@ kernel void pup_moe_smallb_dn(
     const uint out_row = tile * 32u + lane;
 
     if (cnt == 1u) {
-        // ~75% of buckets: 0 arrays, TG-cached mid_in
+        // ~75% of buckets: 0 arrays, TG-cached mid_in, fast uchar4 + hb>>=4
         float acc = 0.0f;
         for (uint h = 0u; h < 2u; ++h) {
             const uint g_base = h * 4u;
@@ -1176,15 +1170,15 @@ kernel void pup_moe_smallb_dn(
                 const uint g = g_base + gi;
                 const uint4 v = lo_kb[g * 32u];
                 const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
-                const uint hw = hi_w >> ((gi & 1u) * 16u);
+                uint hb = hi_w >> ((gi & 1u) * 16u);
                 const threadgroup half4* xg = tg_m + g * 16u;
                 for (uint w = 0u; w < 4u; ++w) {
-                    const uint lo = (w < 2u) ? ((w == 0u) ? v.x : v.y) : ((w == 2u) ? v.z : v.w);
-                    const uint bsh = w * 4u;
-                    s0a = metal::fma(tg_lut[(lo         & 0xFFu) | (((hw >> (bsh + 0u)) & 1u) << 8)], xg[w * 4u + 0u], s0a);
-                    s0b = metal::fma(tg_lut[((lo >>  8) & 0xFFu) | (((hw >> (bsh + 1u)) & 1u) << 8)], xg[w * 4u + 1u], s0b);
-                    s0a = metal::fma(tg_lut[((lo >> 16) & 0xFFu) | (((hw >> (bsh + 2u)) & 1u) << 8)], xg[w * 4u + 2u], s0a);
-                    s0b = metal::fma(tg_lut[((lo >> 24) & 0xFFu) | (((hw >> (bsh + 3u)) & 1u) << 8)], xg[w * 4u + 3u], s0b);
+                    const uchar4 b = as_type<uchar4>(v[w]);
+                    s0a = metal::fma(tg_lut[PUP_LUT_IDX0(b, hb)], xg[w * 4u + 0u], s0a);
+                    s0b = metal::fma(tg_lut[PUP_LUT_IDX1(b, hb)], xg[w * 4u + 1u], s0b);
+                    s0a = metal::fma(tg_lut[PUP_LUT_IDX2(b, hb)], xg[w * 4u + 2u], s0a);
+                    s0b = metal::fma(tg_lut[PUP_LUT_IDX3(b, hb)], xg[w * 4u + 3u], s0b);
+                    hb >>= 4;
                 }
             }
             const half4 s0 = s0a + s0b;
@@ -1203,24 +1197,24 @@ kernel void pup_moe_smallb_dn(
                 const uint g = g_base + gi;
                 const uint4 v = lo_kb[g * 32u];
                 const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
-                const uint hw = hi_w >> ((gi & 1u) * 16u);
+                uint hb = hi_w >> ((gi & 1u) * 16u);
                 const threadgroup half4* xg0 = tg_m + g * 16u;
                 const threadgroup half4* xg1 = tg_m + 128u + g * 16u;
                 for (uint w = 0u; w < 4u; ++w) {
-                    const uint lo = (w < 2u) ? ((w == 0u) ? v.x : v.y) : ((w == 2u) ? v.z : v.w);
-                    const uint bsh = w * 4u;
-                    const half4 w0 = tg_lut[(lo         & 0xFFu) | (((hw >> (bsh + 0u)) & 1u) << 8)];
+                    const uchar4 b = as_type<uchar4>(v[w]);
+                    const half4 w0 = tg_lut[PUP_LUT_IDX0(b, hb)];
                     s0a_0 = metal::fma(w0, xg0[w * 4u + 0u], s0a_0);
                     s0a_1 = metal::fma(w0, xg1[w * 4u + 0u], s0a_1);
-                    const half4 w1 = tg_lut[((lo >>  8) & 0xFFu) | (((hw >> (bsh + 1u)) & 1u) << 8)];
+                    const half4 w1 = tg_lut[PUP_LUT_IDX1(b, hb)];
                     s0b_0 = metal::fma(w1, xg0[w * 4u + 1u], s0b_0);
                     s0b_1 = metal::fma(w1, xg1[w * 4u + 1u], s0b_1);
-                    const half4 w2 = tg_lut[((lo >> 16) & 0xFFu) | (((hw >> (bsh + 2u)) & 1u) << 8)];
+                    const half4 w2 = tg_lut[PUP_LUT_IDX2(b, hb)];
                     s0a_0 = metal::fma(w2, xg0[w * 4u + 2u], s0a_0);
                     s0a_1 = metal::fma(w2, xg1[w * 4u + 2u], s0a_1);
-                    const half4 w3 = tg_lut[((lo >> 24) & 0xFFu) | (((hw >> (bsh + 3u)) & 1u) << 8)];
+                    const half4 w3 = tg_lut[PUP_LUT_IDX3(b, hb)];
                     s0b_0 = metal::fma(w3, xg0[w * 4u + 3u], s0b_0);
                     s0b_1 = metal::fma(w3, xg1[w * 4u + 3u], s0b_1);
+                    hb >>= 4;
                 }
             }
             const half4 s0_0 = s0a_0 + s0b_0;
@@ -1249,14 +1243,14 @@ kernel void pup_moe_smallb_dn(
                     const uint g = g_base + gi;
                     const uint4 v = lo_kb[g * 32u];
                     const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
-                    const uint hw = hi_w >> ((gi & 1u) * 16u);
+                    uint hb = hi_w >> ((gi & 1u) * 16u);
                     const uint k4_g = g * 16u;
                     for (uint w = 0u; w < 4u; ++w) {
-                        const uint lo = (w < 2u) ? ((w == 0u) ? v.x : v.y) : ((w == 2u) ? v.z : v.w);
-                        const uint bsh = w * 4u;
+                        const uchar4 b = as_type<uchar4>(v[w]);
                         const uint ko = k4_g + w * 4u;
                         for (uint q = 0u; q < 4u; ++q) {
-                            const half4 wv = tg_lut[((lo >> (q * 8u)) & 0xFFu) | (((hw >> (bsh + q)) & 1u) << 8)];
+                            const half4 wv = tg_lut[uint(b[q]) | ((hb << 8) & 0x100u)];
+                            hb >>= 1;
                             s0 = metal::fma(wv, x4_all[xo0 + ko + q], s0);
                             s1 = metal::fma(wv, x4_all[xo1 + ko + q], s1);
                             s2 = metal::fma(wv, x4_all[xo2 + ko + q], s2);
@@ -1598,22 +1592,12 @@ kernel void pup_moe_prefill_mma_gu(
 
     const uint sg_m = sg >> 1;
     const uint sg_n = sg & 1u;
-    const bool do_mma = (sg_m == 0u) || (tok_cnt > 16u);
 
-    // Reading 2.6 KB LUT from L1 cache frees 2.6 KB TG SRAM -> 6.9 KB/TG -> 4 TGs/core (+33% occupancy!)
+    // Reading 2.6 KB LUT from L1 cache frees 2.6 KB TG SRAM -> 6.9 KB/TG -> 4 TGs/core!
     const device half4* d_lut = reinterpret_cast<const device half4*>(lut_f16);
     threadgroup half  sX[32 * 36];  // 2,304 B
     threadgroup half4 sW4[64 * 9];  // 4,608 B (64 rows x 36 halfs, row-major!)
     threadgroup half* sW = reinterpret_cast<threadgroup half*>(sW4);
-
-    simdgroup_float8x8 C[2][4];
-    #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-    }
 
     const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
     const device uchar* ep = experts_buf + ulong(slot_id) * kPupExpertStrideBytes;
@@ -1636,6 +1620,103 @@ kernel void pup_moe_prefill_mma_gu(
     const ulong x_row_base = x_v ? (ulong(sorted_tok[tok_off + x_tok]) * ulong(IN_DIM) + ulong(x_qtr) * 8ul) : 0ul;
     threadgroup uint4* sx_dst = reinterpret_cast<threadgroup uint4*>(sX + x_tok * 36u + x_qtr * 8u);
 
+    // Scoped Split-K across sg_m for tok_cnt <= 16 (~55% of tiles at T=512!):
+    // All 4 SGs stay active at full 2x4 tile efficiency (half K-steps/SG, zero idle SGs, maxTG=704!).
+    if (tok_cnt <= 16u) {
+        simdgroup_float8x8 C[2][4];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        if (!x_v && x_tok < 16u) {
+            *sx_dst = uint4(0u);
+        }
+        const uint k_off = sg_m * 16u;
+
+        for (uint kb = 0u; kb < NB512; ++kb) {
+            const uint4 hi = hi_base[ulong(kb) * 32ul];
+            const half2 sc = sc_base[ulong(kb) * 32ul];
+            const device uint4* lo_kb = lo_base + ulong(kb) * 256ul;
+            const ulong k_kb = ulong(kb) * 512ul;
+
+            for (uint g = 0u; g < 8u; ++g) {
+                const uint4 qv  = lo_kb[g * 32u];
+                const uint hi_w = (g < 4u) ? ((g < 2u) ? hi.x : hi.y) : ((g < 6u) ? hi.z : hi.w);
+                const uint hw   = hi_w >> ((g & 1u) * 16u);
+                const half s_h  = (g < 4u) ? sc.x : sc.y;
+                const ulong k_g = k_kb + ulong(g * 64u);
+
+                for (uint half_i = 0u; half_i < 2u; ++half_i) {
+                    if (x_v) {
+                        *sx_dst = *(reinterpret_cast<const device uint4*>(x_f16 + x_row_base + k_g + ulong(half_i * 32u)));
+                    }
+                    const uint lw = (half_i == 0u) ? ((w_half == 0u) ? qv.x : qv.y) : ((w_half == 0u) ? qv.z : qv.w);
+                    const uchar4 lb = as_type<uchar4>(lw);
+                    const uint hb = hw >> (half_i * 8u + w_half * 4u);
+                    sw_dst[0] = d_lut[PUP_LUT_IDX0(lb, hb)] * s_h;
+                    sw_dst[1] = d_lut[PUP_LUT_IDX1(lb, hb)] * s_h;
+                    sw_dst[2] = d_lut[PUP_LUT_IDX2(lb, hb)] * s_h;
+                    sw_dst[3] = d_lut[PUP_LUT_IDX3(lb, hb)] * s_h;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    #pragma unroll
+                    for (uint ks = 0u; ks < 16u; ks += 8u) {
+                        simdgroup_half8x8 A0, A1, Bmat[4];
+                        simdgroup_load(A0, sX + 0u * 36u + k_off + ks, 36ul);
+                        simdgroup_load(A1, sX + 8u * 36u + k_off + ks, 36ul);
+                        #pragma unroll
+                        for (uint j = 0u; j < 4u; ++j)
+                            simdgroup_load(Bmat[j], sW + (sg_n * 32u + j * 8u) * 36u + k_off + ks, 36ul, ulong2(0, 0), true);
+                        #pragma unroll
+                        for (uint j = 0u; j < 4u; ++j) {
+                            simdgroup_multiply_accumulate(C[0][j], A0, Bmat[j], C[0][j]);
+                            simdgroup_multiply_accumulate(C[1][j], A1, Bmat[j], C[1][j]);
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+
+        threadgroup float* sC = reinterpret_cast<threadgroup float*>(sW4);
+        threadgroup float* myC = sC + sg * 128u;
+        const uint m_base = n_blk * 64u + sg_n * 32u;
+        for (uint bi = 0u; bi < 2u; ++bi) {
+            const uint t_base = bi * 8u;
+            for (uint bj = 0u; bj < 2u; ++bj) {
+                simdgroup_store(C[bi][bj * 2u + 0u], myC + 0u, 16ul);
+                simdgroup_store(C[bi][bj * 2u + 1u], myC + 8u, 16ul);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg_m == 0u) {
+                    const threadgroup float* peerC = sC + (sg + 2u) * 128u;
+                    const uint mb = m_base + bj * 16u;
+                    for (uint r = 0u; r < 8u; r += 2u) {
+                        const uint lr = r + (lane >> 4);
+                        const uint lc = lane & 15u;
+                        if ((t_base + lr) < tok_cnt) {
+                            const uint idx = lr * 16u + lc;
+                            out[ulong(tok_off + t_base + lr) * ulong(OUT_DIM) + ulong(mb + lc)] = myC[idx] + peerC[idx];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        return;
+    }
+
+    // tok_cnt > 16: full 2x2 SG layout (M=32, N=64)
+    simdgroup_float8x8 C[2][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    if (!x_v) {
+        *sx_dst = uint4(0u);
+    }
+
     for (uint kb = 0u; kb < NB512; ++kb) {
         const uint4 hi = hi_base[ulong(kb) * 32ul];
         const half2 sc = sc_base[ulong(kb) * 32ul];
@@ -1650,28 +1731,30 @@ kernel void pup_moe_prefill_mma_gu(
             const ulong k_g = k_kb + ulong(g * 64u);
 
             for (uint half_i = 0u; half_i < 2u; ++half_i) {
-                *sx_dst = x_v ? *(reinterpret_cast<const device uint4*>(x_f16 + x_row_base + k_g + ulong(half_i * 32u))) : uint4(0u);
+                if (x_v) {
+                    *sx_dst = *(reinterpret_cast<const device uint4*>(x_f16 + x_row_base + k_g + ulong(half_i * 32u)));
+                }
                 const uint lw = (half_i == 0u) ? ((w_half == 0u) ? qv.x : qv.y) : ((w_half == 0u) ? qv.z : qv.w);
+                const uchar4 lb = as_type<uchar4>(lw);
                 const uint hb = hw >> (half_i * 8u + w_half * 4u);
-                sw_dst[0] = d_lut[(lw         & 0xFFu) | (((hb >> 0u) & 1u) << 8)] * s_h;
-                sw_dst[1] = d_lut[((lw >>  8) & 0xFFu) | (((hb >> 1u) & 1u) << 8)] * s_h;
-                sw_dst[2] = d_lut[((lw >> 16) & 0xFFu) | (((hb >> 2u) & 1u) << 8)] * s_h;
-                sw_dst[3] = d_lut[((lw >> 24) & 0xFFu) | (((hb >> 3u) & 1u) << 8)] * s_h;
+                sw_dst[0] = d_lut[PUP_LUT_IDX0(lb, hb)] * s_h;
+                sw_dst[1] = d_lut[PUP_LUT_IDX1(lb, hb)] * s_h;
+                sw_dst[2] = d_lut[PUP_LUT_IDX2(lb, hb)] * s_h;
+                sw_dst[3] = d_lut[PUP_LUT_IDX3(lb, hb)] * s_h;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (do_mma) {
+
+                #pragma unroll
+                for (uint ks = 0u; ks < 32u; ks += 8u) {
+                    simdgroup_half8x8 A0, A1, Bmat[4];
+                    simdgroup_load(A0, sX + (sg_m * 16u + 0u) * 36u + ks, 36ul);
+                    simdgroup_load(A1, sX + (sg_m * 16u + 8u) * 36u + ks, 36ul);
                     #pragma unroll
-                    for (uint ks = 0u; ks < 32u; ks += 8u) {
-                        simdgroup_half8x8 A0, A1, Bmat[4];
-                        simdgroup_load(A0, sX + (sg_m * 16u + 0u) * 36u + ks, 36ul);
-                        simdgroup_load(A1, sX + (sg_m * 16u + 8u) * 36u + ks, 36ul);
-                        #pragma unroll
-                        for (uint j = 0u; j < 4u; ++j)
-                            simdgroup_load(Bmat[j], sW + (sg_n * 32u + j * 8u) * 36u + ks, 36ul, ulong2(0, 0), true);
-                        #pragma unroll
-                        for (uint j = 0u; j < 4u; ++j) {
-                            simdgroup_multiply_accumulate(C[0][j], A0, Bmat[j], C[0][j]);
-                            simdgroup_multiply_accumulate(C[1][j], A1, Bmat[j], C[1][j]);
-                        }
+                    for (uint j = 0u; j < 4u; ++j)
+                        simdgroup_load(Bmat[j], sW + (sg_n * 32u + j * 8u) * 36u + ks, 36ul, ulong2(0, 0), true);
+                    #pragma unroll
+                    for (uint j = 0u; j < 4u; ++j) {
+                        simdgroup_multiply_accumulate(C[0][j], A0, Bmat[j], C[0][j]);
+                        simdgroup_multiply_accumulate(C[1][j], A1, Bmat[j], C[1][j]);
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1679,25 +1762,23 @@ kernel void pup_moe_prefill_mma_gu(
         }
     }
 
-    if (do_mma) {
-        threadgroup float* myC = reinterpret_cast<threadgroup float*>(sW4) + sg * 128u;
-        const uint m_base = n_blk * 64u + sg_n * 32u;
-        for (uint bi = 0u; bi < 2u; ++bi) {
-            const uint t_base = sg_m * 16u + bi * 8u;
-            for (uint bj = 0u; bj < 2u; ++bj) {
-                simdgroup_store(C[bi][bj * 2u + 0u], myC + 0u, 16ul);
-                simdgroup_store(C[bi][bj * 2u + 1u], myC + 8u, 16ul);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                const uint mb = m_base + bj * 16u;
-                for (uint r = 0u; r < 8u; r += 2u) {
-                    const uint lr = r + (lane >> 4);
-                    const uint lc = lane & 15u;
-                    if ((t_base + lr) < tok_cnt) {
-                        out[ulong(tok_off + t_base + lr) * ulong(OUT_DIM) + ulong(mb + lc)] = myC[lr * 16u + lc];
-                    }
+    threadgroup float* myC = reinterpret_cast<threadgroup float*>(sW4) + sg * 128u;
+    const uint m_base = n_blk * 64u + sg_n * 32u;
+    for (uint bi = 0u; bi < 2u; ++bi) {
+        const uint t_base = sg_m * 16u + bi * 8u;
+        for (uint bj = 0u; bj < 2u; ++bj) {
+            simdgroup_store(C[bi][bj * 2u + 0u], myC + 0u, 16ul);
+            simdgroup_store(C[bi][bj * 2u + 1u], myC + 8u, 16ul);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const uint mb = m_base + bj * 16u;
+            for (uint r = 0u; r < 8u; r += 2u) {
+                const uint lr = r + (lane >> 4);
+                const uint lc = lane & 15u;
+                if ((t_base + lr) < tok_cnt) {
+                    out[ulong(tok_off + t_base + lr) * ulong(OUT_DIM) + ulong(mb + lc)] = myC[lr * 16u + lc];
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }
@@ -1740,28 +1821,15 @@ kernel void pup_moe_prefill_mma_dn(
 
     const uint sg_m = sg >> 1;
     const uint sg_n = sg & 1u;
-    const bool do_mma = (sg_m == 0u) || (tok_cnt > 16u);
 
-    // Reading 2.6 KB LUT from L1 cache frees 2.6 KB TG SRAM -> 6.9 KB/TG -> 4 TGs/core (+33% occupancy!)
     const device half4* d_lut = reinterpret_cast<const device half4*>(lut_f16);
     threadgroup half  sX[32 * 36];  // 2,304 B
     threadgroup half4 sW4[64 * 9];  // 4,608 B (64 rows x 36 halfs, row-major!)
     threadgroup half* sW = reinterpret_cast<threadgroup half*>(sW4);
 
-    simdgroup_float8x8 C[2][4];
-    #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-    }
-
     const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
     const device uchar* ep = experts_buf + ulong(slot_id) * kPupExpertStrideBytes;
 
-    // All 128 threads cooperate on contiguous half4 unpack into row-major sW4:
-    // tid 0..63 -> K=0..15 (sw_dst[0..3]), tid 64..127 -> K=16..31 (sw_dst[4..7])
     const uint w_row  = tid & 63u;
     const uint w_half = tid >> 6;
     const uint w_tile = n_blk * 2u + (w_row >> 5);
@@ -1778,6 +1846,93 @@ kernel void pup_moe_prefill_mma_dn(
     const ulong x_row_base = x_v ? (ulong(tok_off + x_tok) * ulong(IN_DIM) + ulong(x_qtr) * 8ul) : 0ul;
     threadgroup uint4* sx_dst = reinterpret_cast<threadgroup uint4*>(sX + x_tok * 36u + x_qtr * 8u);
 
+    if (tok_cnt <= 16u) {
+        simdgroup_float8x8 C[2][4];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        if (!x_v && x_tok < 16u) {
+            *sx_dst = uint4(0u);
+        }
+        const uint k_off = sg_m * 16u;
+
+        for (uint g = 0u; g < 8u; ++g) {
+            const uint4 qv  = lo_kb[g * 32u];
+            const uint hi_w = (g < 4u) ? ((g < 2u) ? hi.x : hi.y) : ((g < 6u) ? hi.z : hi.w);
+            const uint hw   = hi_w >> ((g & 1u) * 16u);
+            const half s_h  = (g < 4u) ? sc.x : sc.y;
+            const ulong k_g = ulong(g * 64u);
+
+            for (uint half_i = 0u; half_i < 2u; ++half_i) {
+                if (x_v) {
+                    *sx_dst = *(reinterpret_cast<const device uint4*>(mid_f16 + x_row_base + k_g + ulong(half_i * 32u)));
+                }
+                const uint lw = (half_i == 0u) ? ((w_half == 0u) ? qv.x : qv.y) : ((w_half == 0u) ? qv.z : qv.w);
+                const uchar4 lb = as_type<uchar4>(lw);
+                const uint hb = hw >> (half_i * 8u + w_half * 4u);
+                sw_dst[0] = d_lut[PUP_LUT_IDX0(lb, hb)] * s_h;
+                sw_dst[1] = d_lut[PUP_LUT_IDX1(lb, hb)] * s_h;
+                sw_dst[2] = d_lut[PUP_LUT_IDX2(lb, hb)] * s_h;
+                sw_dst[3] = d_lut[PUP_LUT_IDX3(lb, hb)] * s_h;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                #pragma unroll
+                for (uint ks = 0u; ks < 16u; ks += 8u) {
+                    simdgroup_half8x8 A0, A1, Bmat[4];
+                    simdgroup_load(A0, sX + 0u * 36u + k_off + ks, 36ul);
+                    simdgroup_load(A1, sX + 8u * 36u + k_off + ks, 36ul);
+                    #pragma unroll
+                    for (uint j = 0u; j < 4u; ++j)
+                        simdgroup_load(Bmat[j], sW + (sg_n * 32u + j * 8u) * 36u + k_off + ks, 36ul, ulong2(0, 0), true);
+                    #pragma unroll
+                    for (uint j = 0u; j < 4u; ++j) {
+                        simdgroup_multiply_accumulate(C[0][j], A0, Bmat[j], C[0][j]);
+                        simdgroup_multiply_accumulate(C[1][j], A1, Bmat[j], C[1][j]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        threadgroup float* sC = reinterpret_cast<threadgroup float*>(sW4);
+        threadgroup float* myC = sC + sg * 128u;
+        const uint m_base = n_blk * 64u + sg_n * 32u;
+        for (uint bi = 0u; bi < 2u; ++bi) {
+            const uint t_base = bi * 8u;
+            for (uint bj = 0u; bj < 2u; ++bj) {
+                simdgroup_store(C[bi][bj * 2u + 0u], myC + 0u, 16ul);
+                simdgroup_store(C[bi][bj * 2u + 1u], myC + 8u, 16ul);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg_m == 0u) {
+                    const threadgroup float* peerC = sC + (sg + 2u) * 128u;
+                    const uint mb = m_base + bj * 16u;
+                    for (uint r = 0u; r < 8u; r += 2u) {
+                        const uint lr = r + (lane >> 4);
+                        const uint lc = lane & 15u;
+                        if ((t_base + lr) < tok_cnt) {
+                            const uint idx = lr * 16u + lc;
+                            out[ulong(tok_off + t_base + lr) * ulong(OUT_DIM) + ulong(mb + lc)] = myC[idx] + peerC[idx];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        return;
+    }
+
+    simdgroup_float8x8 C[2][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    if (!x_v) {
+        *sx_dst = uint4(0u);
+    }
+
     for (uint g = 0u; g < 8u; ++g) {
         const uint4 qv  = lo_kb[g * 32u];
         const uint hi_w = (g < 4u) ? ((g < 2u) ? hi.x : hi.y) : ((g < 6u) ? hi.z : hi.w);
@@ -1786,53 +1941,53 @@ kernel void pup_moe_prefill_mma_dn(
         const ulong k_g = ulong(g * 64u);
 
         for (uint half_i = 0u; half_i < 2u; ++half_i) {
-            *sx_dst = x_v ? *(reinterpret_cast<const device uint4*>(mid_f16 + x_row_base + k_g + ulong(half_i * 32u))) : uint4(0u);
+            if (x_v) {
+                *sx_dst = *(reinterpret_cast<const device uint4*>(mid_f16 + x_row_base + k_g + ulong(half_i * 32u)));
+            }
             const uint lw = (half_i == 0u) ? ((w_half == 0u) ? qv.x : qv.y) : ((w_half == 0u) ? qv.z : qv.w);
+            const uchar4 lb = as_type<uchar4>(lw);
             const uint hb = hw >> (half_i * 8u + w_half * 4u);
-            sw_dst[0] = d_lut[(lw         & 0xFFu) | (((hb >> 0u) & 1u) << 8)] * s_h;
-            sw_dst[1] = d_lut[((lw >>  8) & 0xFFu) | (((hb >> 1u) & 1u) << 8)] * s_h;
-            sw_dst[2] = d_lut[((lw >> 16) & 0xFFu) | (((hb >> 2u) & 1u) << 8)] * s_h;
-            sw_dst[3] = d_lut[((lw >> 24) & 0xFFu) | (((hb >> 3u) & 1u) << 8)] * s_h;
+            sw_dst[0] = d_lut[PUP_LUT_IDX0(lb, hb)] * s_h;
+            sw_dst[1] = d_lut[PUP_LUT_IDX1(lb, hb)] * s_h;
+            sw_dst[2] = d_lut[PUP_LUT_IDX2(lb, hb)] * s_h;
+            sw_dst[3] = d_lut[PUP_LUT_IDX3(lb, hb)] * s_h;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (do_mma) {
+
+            #pragma unroll
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                simdgroup_half8x8 A0, A1, Bmat[4];
+                simdgroup_load(A0, sX + (sg_m * 16u + 0u) * 36u + ks, 36ul);
+                simdgroup_load(A1, sX + (sg_m * 16u + 8u) * 36u + ks, 36ul);
                 #pragma unroll
-                for (uint ks = 0u; ks < 32u; ks += 8u) {
-                    simdgroup_half8x8 A0, A1, Bmat[4];
-                    simdgroup_load(A0, sX + (sg_m * 16u + 0u) * 36u + ks, 36ul);
-                    simdgroup_load(A1, sX + (sg_m * 16u + 8u) * 36u + ks, 36ul);
-                    #pragma unroll
-                    for (uint j = 0u; j < 4u; ++j)
-                        simdgroup_load(Bmat[j], sW + (sg_n * 32u + j * 8u) * 36u + ks, 36ul, ulong2(0, 0), true);
-                    #pragma unroll
-                    for (uint j = 0u; j < 4u; ++j) {
-                        simdgroup_multiply_accumulate(C[0][j], A0, Bmat[j], C[0][j]);
-                        simdgroup_multiply_accumulate(C[1][j], A1, Bmat[j], C[1][j]);
-                    }
+                for (uint j = 0u; j < 4u; ++j)
+                    simdgroup_load(Bmat[j], sW + (sg_n * 32u + j * 8u) * 36u + ks, 36ul, ulong2(0, 0), true);
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    simdgroup_multiply_accumulate(C[0][j], A0, Bmat[j], C[0][j]);
+                    simdgroup_multiply_accumulate(C[1][j], A1, Bmat[j], C[1][j]);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
-    if (do_mma) {
-        threadgroup float* myC = reinterpret_cast<threadgroup float*>(sW4) + sg * 128u;
-        const uint m_base = n_blk * 64u + sg_n * 32u;
-        for (uint bi = 0u; bi < 2u; ++bi) {
-            const uint t_base = sg_m * 16u + bi * 8u;
-            for (uint bj = 0u; bj < 2u; ++bj) {
-                simdgroup_store(C[bi][bj * 2u + 0u], myC + 0u, 16ul);
-                simdgroup_store(C[bi][bj * 2u + 1u], myC + 8u, 16ul);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                const uint mb = m_base + bj * 16u;
-                for (uint r = 0u; r < 8u; r += 2u) {
-                    const uint lr = r + (lane >> 4);
-                    const uint lc = lane & 15u;
-                    if ((t_base + lr) < tok_cnt) {
-                        out[ulong(tok_off + t_base + lr) * ulong(OUT_DIM) + ulong(mb + lc)] = myC[lr * 16u + lc];
-                    }
+    threadgroup float* myC = reinterpret_cast<threadgroup float*>(sW4) + sg * 128u;
+    const uint m_base = n_blk * 64u + sg_n * 32u;
+    for (uint bi = 0u; bi < 2u; ++bi) {
+        const uint t_base = sg_m * 16u + bi * 8u;
+        for (uint bj = 0u; bj < 2u; ++bj) {
+            simdgroup_store(C[bi][bj * 2u + 0u], myC + 0u, 16ul);
+            simdgroup_store(C[bi][bj * 2u + 1u], myC + 8u, 16ul);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const uint mb = m_base + bj * 16u;
+            for (uint r = 0u; r < 8u; r += 2u) {
+                const uint lr = r + (lane >> 4);
+                const uint lc = lane & 15u;
+                if ((t_base + lr) < tok_cnt) {
+                    out[ulong(tok_off + t_base + lr) * ulong(OUT_DIM) + ulong(mb + lc)] = myC[lr * 16u + lc];
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }

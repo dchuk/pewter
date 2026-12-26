@@ -432,7 +432,77 @@ impl EngramTable {
                     Ok(())
                 };
 
-                if indices.len() >= 8 {
+                if indices.len() >= 128 {
+                    // Prefill path: deduplicate + sort by (shard, row) for NVMe locality and
+                    // coalesce same-page 4KB scale reads within each shard.
+                    let mut uniq: Vec<u32> = indices.to_vec();
+                    uniq.sort_unstable();
+                    uniq.dedup();
+
+                    // Group unique indices by shard so each shard's reads run sequentially in
+                    // ascending offset order, parallelized across shards with rayon.
+                    let mut by_shard: Vec<Vec<(usize, usize)>> = vec![Vec::new(); fds.len()];
+                    for (u_pos, &idx) in uniq.iter().enumerate() {
+                        let sh = (idx as usize) / rows_per_shard;
+                        let rw = (idx as usize) - sh * rows_per_shard;
+                        if sh >= fds.len() {
+                            bail!("Engram index {idx} out of bounds (shard {sh})");
+                        }
+                        by_shard[sh].push((u_pos, rw));
+                    }
+
+                    let mut uniq_decoded = vec![0u16; uniq.len() * 128];
+                    let uniq_ptr = uniq_decoded.as_mut_ptr() as usize;
+
+                    by_shard
+                        .par_iter()
+                        .enumerate()
+                        .try_for_each(|(sh, items)| -> Result<()> {
+                            if items.is_empty() {
+                                return Ok(());
+                            }
+                            let fd = fds[sh];
+                            let mut sc_page = [0u8; 4098];
+                            let mut sc_page_off: isize = -1;
+                            let mut raw_buf = [0u8; 32];
+                            let shard_end_sc = trits_bps + self.scale_bytes_per_shard;
+                            for &(u_pos, rw) in items {
+                                let e0 = rw * 128;
+                                let b0 = e0 / 5;
+                                let d0 = e0 - b0 * 5;
+                                let n_bytes = (d0 + 128 + 4) / 5;
+                                pread_exact(fd, &mut raw_buf[..n_bytes], b0 as libc::off_t)?;
+
+                                let sc_abs = trits_bps + rw * 2;
+                                let page_base = (sc_abs & !4095usize) as isize;
+                                if page_base != sc_page_off {
+                                    let avail = (shard_end_sc - page_base as usize).min(4098);
+                                    pread_exact(fd, &mut sc_page[..avail], page_base as libc::off_t)?;
+                                    sc_page_off = page_base;
+                                }
+                                let in_page = sc_abs - page_base as usize;
+                                let sc = f16::from_le_bytes([
+                                    sc_page[in_page],
+                                    sc_page[in_page + 1],
+                                ])
+                                .to_f32();
+                                let dst = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (uniq_ptr as *mut u16).add(u_pos * 128),
+                                        128,
+                                    )
+                                };
+                                decode_row(&raw_buf[..n_bytes], d0, sc, dst);
+                            }
+                            Ok(())
+                        })?;
+
+                    for (i, &idx) in indices.iter().enumerate() {
+                        let u_pos = uniq.binary_search(&idx).expect("deduped index missing");
+                        out_bf16[i * 128..(i + 1) * 128]
+                            .copy_from_slice(&uniq_decoded[u_pos * 128..(u_pos + 1) * 128]);
+                    }
+                } else if indices.len() >= 8 {
                     out_bf16[..needed]
                         .par_chunks_exact_mut(128)
                         .zip(indices.par_iter())
