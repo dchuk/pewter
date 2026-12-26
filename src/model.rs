@@ -1,0 +1,3451 @@
+//! Full 40-layer `LoyalAI/Pack-of-Pups` Metal inference engine.
+//!
+//! Supports:
+//! - Single-token decode (`T == 1`): 1 `MTLCommandBuffer` across all 40 layers + LM head + GPU argmax
+//!   with concurrent compute dispatch (GDN `qkvz` || `ab`, QSA `qkv` || `idx_qk`, MoE routed || shared).
+//! - Small-batch / DFlash2 speculative verify (`2 <= T <= 8`): weight-stationary Q8 GEMV, bucketed
+//!   9-bit LUT MoE, DFlash2 `post_next_hc_mix` taps at layers `[20, 24, 28, 32, 36]`, full FP32 logits,
+//!   and exact zero-copy rollback snapshots (`capture_snapshots` + `rollback`).
+//! - Prompt prefill (`T > 8`, auto-chunked in 512-token chunks): `simdgroup_half8x8` MMA Q8/BF16 GEMM,
+//!   TQ4 MMA attention, zero-expansion MMA MoE, and last-token-only logits.
+//! - Both `ExpertStore::Resident` (9.31 GB zero-copy mmap, 0 mid-layer syncs) and
+//!   `ExpertStore::BoundedSlru` (hard-bounded SLRU slab pool via `F_NOCACHE` `pread`).
+//! - All 3 Layer-2 Engram modes (`MetalNocopy`, `CpuMmap`, `SsdStream` with async Layer-0 overlap).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Result, anyhow, bail};
+use bytemuck::{Pod, Zeroable};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{
+    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder,
+};
+
+use crate::engram::{AsyncEngramPrefetch, EngramMode, EngramTable};
+use crate::expert_cache::ExpertStore;
+use crate::format::{PupBinFile, PupBinManifest};
+use crate::metal::{MetalContext, MtlBuffer};
+use crate::state::{MAX_VERIFY_LEN, ModelState, QSA_K_SEL};
+
+/// Layers whose post-`attn_hyper_connection` `x_mixed` feeds DFlash2's 5 context taps.
+/// (`post_next_hc_mix` for `k in [19, 23, 27, 31, 35]` -> layers `[20, 24, 28, 32, 36]`).
+pub const DFLASH_TAP_LAYERS: [usize; 5] = [20, 24, 28, 32, 36];
+
+/// Exact QSA RoPE log2 frequency step: `-log2(1e7) / 32.0` (`rotary_dim = 64, base = 1e7`).
+const QSA_NEG_LOG2_STEP: f32 = -0.726_671_76_f32;
+
+/// QSA attention scale `1 / sqrt(256)`.
+const QSA_ATTN_SCALE: f32 = 0.0625_f32;
+
+/// Standard RMSNorm / LayerNorm epsilon.
+const NORM_EPS: f32 = 1e-6_f32;
+
+const SHADER_SOURCES: &[(&str, &str)] = &[
+    ("common", include_str!("../shaders/common.metal")),
+    ("q8_gemv", include_str!("../shaders/q8_gemv.metal")),
+    ("hc_ple", include_str!("../shaders/hc_ple.metal")),
+    ("gdn_qsa", include_str!("../shaders/gdn_qsa.metal")),
+    ("pup_moe", include_str!("../shaders/pup_moe.metal")),
+    ("dflash", include_str!("../shaders/dflash.metal")),
+];
+
+// =============================================================================
+// Shader Parameter Structs (100% verbatim match to Metal constant structs)
+// =============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EmbedQ8Params {
+    t: u32,
+    d: u32,
+    tile4: u32,
+    vocab_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ArgmaxVocabParams {
+    b: u32,
+    vocab_stride: u32,
+    valid_vocab: u32,
+    parts: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Q8GemvParams {
+    m: u32,
+    n: u32,
+    b: u32,
+    out_f32: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Q8ShortlistParams {
+    b: u32,
+    n: u32,
+    m_active: u32,
+    valid_vocab: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Bf16MatmulParams {
+    m: u32,
+    n: u32,
+    b: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HcPrologueParams {
+    t: u32,
+    has_inj: u32,
+    eps: f32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HcBatchParams {
+    b: u32,
+    apply_silu_div4: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HcEpilogueParams {
+    t: u32,
+    is_permuted_2048x4: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HcInjectParams {
+    t: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PleGatedParams {
+    t: u32,
+    eps: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PleConvParams {
+    t: u32,
+    write_history: u32,
+    keep: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EngramGatherParams {
+    num_rows: u32,
+    rows_per_shard: u32,
+    trits_per_shard: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GdnConvGatesParams {
+    t: u32,
+    qkv_stride: u32,
+    apply_l2norm: u32,
+    write_history: u32,
+    keep: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GdnStepT1Params {
+    z_offset: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GdnRecurrenceParams {
+    t: u32,
+    write_state: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GdnNormGatedParams {
+    t: u32,
+    z_stride: u32,
+    z_offset: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QsaPrepPackParams {
+    t: u32,
+    pos0: u32,
+    k_cap: u32,
+    q_row_stride: u32,
+    k_row_stride: u32,
+    v_row_stride: u32,
+    eps: f32,
+    neg_log2_step: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QsaTq4AttnParams {
+    l_q: u32,
+    k_cap: u32,
+    k_sel: i32,
+    past_len: i32,
+    splits: u32,
+    has_sparse: u32,
+    has_gate: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QsaIdxPoolParams {
+    n_new_blks: u32,
+    blk_off: u32,
+    raw_stride: u32,
+    raw_offset: u32,
+    eps: f32,
+    neg_log2_step: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QsaIdxScoreTopkParams {
+    t: u32,
+    n_blks: u32,
+    k_sel: u32,
+    pos0: i32,
+    q_raw_stride: u32,
+    eps: f32,
+    neg_log2_step: f32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PupRouterT1Params {
+    norm_topk: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PupWhtParams {
+    rows: u32,
+    in_dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PupSwigluParams {
+    rows: u32,
+    inter: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PupMoeExecParams {
+    top_k: u32,
+    use_slot_map: u32,
+    do_inject: u32,
+    t: u32,
+    apply_sgate_sigmoid: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PupRouteParams {
+    t: u32,
+    norm_topk: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+// =============================================================================
+// Pre-Resolved Byte Offsets into `shared_buf` (Zero HashMap Lookups at Runtime)
+// =============================================================================
+
+#[derive(Clone, Copy)]
+struct Q8Off {
+    q: usize,
+    s: usize,
+}
+
+#[derive(Clone, Copy)]
+struct HcOff {
+    norm_p1: usize,
+    inj: usize, // unused for final `hc_mixer`
+    down: Q8Off,
+    up: Q8Off,
+}
+
+#[derive(Clone, Copy)]
+struct PleWeights {
+    kv: Q8Off, // fused [key_proj (8192x2048), value_proj (2048x2048)]
+    norm_key_p1: usize,
+    norm_query_p1: usize,
+    norm_conv_p1: usize,
+    conv_w: usize,
+    multipliers: [i64; 3],
+    vocab_sizes: [i64; 16],
+    offsets: [i64; 16],
+}
+
+#[derive(Clone, Copy)]
+struct GdnWeights {
+    gdn_idx: usize,
+    qkvz: Q8Off,
+    out: Q8Off,
+    ab: usize,
+    conv_w: usize,
+    a_log: usize,
+    dt_bias: usize,
+    norm_w: usize,
+}
+
+#[derive(Clone, Copy)]
+struct QsaWeights {
+    qsa_idx: usize,
+    qkv: Q8Off,
+    o: Q8Off,
+    q_norm_p1: usize,
+    k_norm_p1: usize,
+    idx_qk: usize,
+    idx_q_norm_p1: usize,
+    idx_k_norm_p1: usize,
+}
+
+#[derive(Clone, Copy)]
+enum AttnWeights {
+    Gdn(GdnWeights),
+    Qsa(QsaWeights),
+}
+
+#[derive(Clone, Copy)]
+struct MoeWeights {
+    router: usize,
+    shared_gate: usize,
+    shared_gu: Q8Off,
+    shared_dn: Q8Off,
+}
+
+#[derive(Clone, Copy)]
+struct LayerWeights {
+    attn_hc: HcOff,
+    attn: AttnWeights,
+    mlp_hc: HcOff,
+    moe: MoeWeights,
+}
+
+#[derive(Clone, Copy)]
+struct SharedWeights {
+    lut_f16: usize,
+    signs_2048: usize,
+    signs_512: usize,
+    embed: Q8Off,
+    lm_head: Q8Off,
+    hc_mixer: HcOff,
+    ple: Option<PleWeights>,
+}
+
+// =============================================================================
+// Public Control & Output Types
+// =============================================================================
+
+/// Controls which token positions compute final HC mix + LM head FP32 logits + GPU argmax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogitsMode {
+    /// Skip final HC mixer and LM head (used for intermediate prefill chunks).
+    None,
+    /// Compute logits & argmax only for the final token of the input slice (prompt prefill).
+    LastTokenOnly,
+    /// Compute logits & argmax for all tokens in the input slice (`T <= 8`, decode & verify).
+    AllTokens,
+}
+
+/// Output of `PupEngine::forward_step`.
+///
+/// Full FP32 logits reside in `state.scratch.logits_f32` (`logits_rows * vocab_size` floats)
+/// to avoid per-step heap copies; call [`ForwardOut::logits_slice`] to borrow them directly.
+#[derive(Debug, Clone)]
+pub struct ForwardOut {
+    /// GPU-computed greedy argmax token IDs over `0..valid_vocab` (`len == logits_rows`).
+    pub argmax_ids: Vec<u32>,
+    /// Number of valid logit rows written into `state.scratch.logits_f32` (`0`, `1`, or `T`).
+    pub logits_rows: usize,
+}
+
+impl ForwardOut {
+    /// Borrow the FP32 logits slice (`[logits_rows * vocab_size]`) from `state.scratch.logits_f32`.
+    pub fn logits_slice<'a>(&self, state: &'a ModelState, vocab_size: usize) -> &'a [f32] {
+        state
+            .scratch
+            .logits_f32
+            .as_slice::<f32>(self.logits_rows * vocab_size)
+    }
+}
+
+// =============================================================================
+// PupEngine
+// =============================================================================
+
+/// Full 40-layer `Pack-of-Pups` inference engine.
+pub struct PupEngine {
+    pub ctx: MetalContext,
+    pub manifest: PupBinManifest,
+    pub shared_buf: MtlBuffer,
+    pub expert_store: ExpertStore,
+    pub engram: Arc<EngramTable>,
+    engram_prefetch: Option<AsyncEngramPrefetch>,
+    pub dflash_buf: Option<MtlBuffer>,
+    pub default_max_seq: usize,
+    shared: SharedWeights,
+    layers: Vec<LayerWeights>,
+    // Keep the backing `.pupbin` mmap alive for the lifetime of `shared_buf`, `expert_store`, `dflash_buf`.
+    _file: PupBinFile,
+}
+
+impl PupEngine {
+    /// Open a `.pupbin` archive, compile all Metal shaders (cached in `~/.cache/pups-metal/`),
+    /// bind zero-copy Metal buffers, and open the Layer-2 Engram table.
+    pub fn new(
+        pupbin_path: &Path,
+        engram_mode: EngramMode,
+        expert_cache_mib: Option<usize>,
+        max_seq: usize,
+    ) -> Result<Self> {
+        let mut ctx = MetalContext::new()?;
+        let cache_dir = default_shader_cache_dir();
+        ctx.compile_library(SHADER_SOURCES, cache_dir.as_deref())?;
+
+        let file = PupBinFile::open(pupbin_path)?;
+        let shared_buf = file.shared_metal_buf(&ctx.device)?;
+        let dflash_buf = file.dflash_metal_buf(&ctx.device)?;
+
+        let expert_store = match expert_cache_mib {
+            Some(mib) => ExpertStore::open_bounded(pupbin_path, &file, mib, &ctx.device)?,
+            None => ExpertStore::open_resident(&file, &ctx.device)?,
+        };
+
+        let engram_dir = resolve_engram_dir(pupbin_path, &file.manifest.engram_dir);
+        let engram = Arc::new(EngramTable::open(
+            &engram_dir,
+            file.manifest.engram_rows_per_shard,
+            file.manifest.engram_width,
+            engram_mode,
+            if engram_mode == EngramMode::MetalNocopy {
+                Some(ctx.device.as_ref())
+            } else {
+                None
+            },
+        )?);
+        let engram_prefetch = if engram.supports_gpu_gather() {
+            None
+        } else {
+            Some(AsyncEngramPrefetch::start(Arc::clone(&engram)))
+        };
+
+        let (shared, layers) = resolve_weights(&file)?;
+        let manifest = file.manifest.clone();
+
+        Ok(Self {
+            ctx,
+            manifest,
+            shared_buf,
+            expert_store,
+            engram,
+            engram_prefetch,
+            dflash_buf,
+            default_max_seq: max_seq,
+            shared,
+            layers,
+            _file: file,
+        })
+    }
+
+    /// Allocate a fresh, pre-sized static GPU `ModelState` for a generation sequence.
+    pub fn new_state(&self, max_seq: usize) -> Result<ModelState> {
+        ModelState::new(
+            &self.ctx.device,
+            self.manifest.num_layers,
+            max_seq,
+            self.manifest.vocab_size,
+        )
+    }
+
+    /// Exact total resident Metal unified-memory bytes across shared weights, routed experts,
+    /// Metal-resident Engram shards (if `MetalNocopy`), DFlash2 weights, and `ModelState`.
+    pub fn active_ram_bytes(&self, state: &ModelState) -> usize {
+        let engram_bytes = self
+            .engram
+            .metal_buffers()
+            .map(|(lo, hi, sc)| lo.len() + hi.len() + sc.len())
+            .unwrap_or(0);
+        let dflash_bytes = self.dflash_buf.as_ref().map(|b| b.len()).unwrap_or(0);
+        self.shared_buf.len()
+            + self.expert_store.resident_bytes()
+            + engram_bytes
+            + dflash_bytes
+            + state.resident_bytes()
+    }
+
+    /// Look up a `dflash.*` tensor's byte offset relative to `dflash_buf`.
+    pub fn dflash_tensor_offset(&self, name: &str) -> Result<usize> {
+        let loc = self
+            .manifest
+            .tensors
+            .get(name)
+            .ok_or_else(|| anyhow!("DFlash2 tensor '{name}' not found in manifest"))?;
+        Ok(loc.offset as usize)
+    }
+
+    /// Encode single-stream (`tile4 = 0`) Q8 embedding lookup `[count, 2048]` BF16 onto an
+    /// active compute command encoder (used by `dflash.rs` without extra command buffers).
+    pub fn encode_embed_tokens_1stream(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        tokens_buf: &MtlBuffer,
+        tokens_byte_off: usize,
+        out_buf: &MtlBuffer,
+        out_byte_off: usize,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let pso = self.ctx.pipeline("embed_q8_tile4")?;
+        let params = EmbedQ8Params {
+            t: count as u32,
+            d: self.manifest.hidden_size as u32,
+            tile4: 0,
+            vocab_size: self.manifest.vocab_size as u32,
+        };
+        MetalContext::dispatch_2d(
+            encoder,
+            pso,
+            &[
+                (tokens_buf.raw(), tokens_byte_off),
+                (self.shared_buf.raw(), self.shared.embed.q),
+                (self.shared_buf.raw(), self.shared.embed.s),
+                (out_buf.raw(), out_byte_off),
+            ],
+            &[(4, bytemuck::bytes_of(&params))],
+            (self.manifest.hidden_size.div_ceil(256), count, 1),
+            (256, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Synchronous helper for single-stream Q8 token embedding `[tokens.len(), 2048]` BF16.
+    pub fn embed_tokens_1stream(&self, tokens: &[u32], out_buf: &MtlBuffer) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let tok_buf = MtlBuffer::from_slice(&self.ctx.device, tokens)?;
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        self.encode_embed_tokens_1stream(&enc, &tok_buf, 0, out_buf, 0, tokens.len())?;
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Ok(())
+    }
+
+    /// Encode zero-copy 16-row tile shortlist LM head onto an active compute command encoder
+    /// (used by `dflash.rs` for fast shortlist drafting).
+    pub fn encode_lm_head_shortlist(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &MtlBuffer,
+        x_byte_off: usize,
+        tile_ids_buf: &MtlBuffer,
+        tile_ids_byte_off: usize,
+        out_logits_buf: &MtlBuffer,
+        out_byte_off: usize,
+        batch: usize,
+        m_active: usize,
+    ) -> Result<()> {
+        if batch == 0 || m_active == 0 {
+            return Ok(());
+        }
+        let pso = self.ctx.pipeline("q8_lm_head_shortlist")?;
+        let params = Q8ShortlistParams {
+            b: batch as u32,
+            n: self.manifest.hidden_size as u32,
+            m_active: m_active as u32,
+            valid_vocab: self.manifest.valid_vocab as u32,
+        };
+        let out_rows = m_active * 16;
+        MetalContext::dispatch_1d(
+            encoder,
+            pso,
+            &[
+                (x_buf.raw(), x_byte_off),
+                (self.shared_buf.raw(), self.shared.lm_head.q),
+                (self.shared_buf.raw(), self.shared.lm_head.s),
+                (tile_ids_buf.raw(), tile_ids_byte_off),
+                (out_logits_buf.raw(), out_byte_off),
+            ],
+            &[(5, bytemuck::bytes_of(&params))],
+            (out_rows.div_ceil(4), 1, 1),
+            (128, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Synchronous helper for zero-copy 16-row tile shortlist LM head `[batch, m_active * 16]` FP32.
+    pub fn lm_head_shortlist(
+        &self,
+        x_buf: &MtlBuffer,
+        tile_ids_buf: &MtlBuffer,
+        out_logits_buf: &MtlBuffer,
+        batch: usize,
+        m_active: usize,
+    ) -> Result<()> {
+        if batch == 0 || m_active == 0 {
+            return Ok(());
+        }
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        self.encode_lm_head_shortlist(
+            &enc,
+            x_buf,
+            0,
+            tile_ids_buf,
+            0,
+            out_logits_buf,
+            0,
+            batch,
+            m_active,
+        )?;
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Ok(())
+    }
+
+    /// Encode full-vocabulary Q8 LM head `[batch, vocab_size]` FP32 onto an active compute encoder.
+    pub fn encode_lm_head_full(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &MtlBuffer,
+        x_byte_off: usize,
+        out_logits_buf: &MtlBuffer,
+        out_byte_off: usize,
+        batch: usize,
+    ) -> Result<()> {
+        if batch == 0 {
+            return Ok(());
+        }
+        let m = self.manifest.vocab_size;
+        let n = self.manifest.hidden_size;
+        let params = Q8GemvParams {
+            m: m as u32,
+            n: n as u32,
+            b: batch as u32,
+            out_f32: 1,
+        };
+        if batch == 1 {
+            let pso = self.ctx.pipeline("q8_lm_head_t1")?;
+            MetalContext::dispatch_1d(
+                encoder,
+                pso,
+                &[
+                    (x_buf.raw(), x_byte_off),
+                    (self.shared_buf.raw(), self.shared.lm_head.q),
+                    (self.shared_buf.raw(), self.shared.lm_head.s),
+                    (out_logits_buf.raw(), out_byte_off),
+                ],
+                &[(4, bytemuck::bytes_of(&params))],
+                (m.div_ceil(8), 1, 1),
+                (128, 1, 1),
+            );
+        } else {
+            let pso = self.ctx.pipeline("q8_lm_head_batch")?;
+            MetalContext::dispatch_1d(
+                encoder,
+                pso,
+                &[
+                    (x_buf.raw(), x_byte_off),
+                    (self.shared_buf.raw(), self.shared.lm_head.q),
+                    (self.shared_buf.raw(), self.shared.lm_head.s),
+                    (out_logits_buf.raw(), out_byte_off),
+                ],
+                &[(4, bytemuck::bytes_of(&params))],
+                (m.div_ceil(4), 1, 1),
+                (128, 1, 1),
+            );
+        }
+        Ok(())
+    }
+
+    /// Run a full 40-layer forward pass over `tokens` (seamlessly supporting `T == 1` decode,
+    /// `2 <= T <= 8` DFlash2 verify, and arbitrary-length prompt prefill auto-chunked by `max_chunk`).
+    ///
+    /// - `compute_logits`: `None`, `LastTokenOnly` (prefill), or `AllTokens` (`T <= 8`).
+    /// - `tap_out`: optional `(buf, base_byte_offset)` receiving `[tokens.len(), 10240]` BF16
+    ///   DFlash2 taps (`post_next_hc_mix` at layers `[20, 24, 28, 32, 36]`).
+    /// - `capture_snapshots`: when `true` (`T <= 8`), preserves GDN `ssm_state` untouched (`write_state=0`)
+    ///   while recording replay `(k, v, g, beta)` + `conv_history`, QSA `idx_raw_tail` backup, and PLE
+    ///   `conv_history` + `snap_ngram_hist` so [`PupEngine::rollback`] can commit exactly `keep` tokens.
+    pub fn forward_step(
+        &mut self,
+        state: &mut ModelState,
+        tokens: &[u32],
+        compute_logits: LogitsMode,
+        tap_out: Option<(&MtlBuffer, usize)>,
+        capture_snapshots: bool,
+    ) -> Result<ForwardOut> {
+        if tokens.is_empty() {
+            return Ok(ForwardOut {
+                argmax_ids: Vec::new(),
+                logits_rows: 0,
+            });
+        }
+        if capture_snapshots && tokens.len() > MAX_VERIFY_LEN {
+            bail!(
+                "capture_snapshots only supports <= {} tokens, got {}",
+                MAX_VERIFY_LEN,
+                tokens.len()
+            );
+        }
+        if compute_logits == LogitsMode::AllTokens && tokens.len() > state.scratch.max_verify {
+            bail!(
+                "LogitsMode::AllTokens supports at most {} tokens, got {}",
+                state.scratch.max_verify,
+                tokens.len()
+            );
+        }
+        if let Some(q0) = state.qsa.first() {
+            let end_pos = state.seq_pos + tokens.len();
+            if end_pos > q0.max_seq {
+                bail!(
+                    "Sequence length {} exceeds allocated max_seq {}",
+                    end_pos,
+                    q0.max_seq
+                );
+            }
+        }
+
+        if capture_snapshots {
+            state.snap_seq_pos = state.seq_pos;
+        }
+
+        let max_chunk = state.scratch.max_chunk;
+        let total_len = tokens.len();
+        let mut last_out = ForwardOut {
+            argmax_ids: Vec::new(),
+            logits_rows: 0,
+        };
+
+        let mut offset = 0usize;
+        while offset < total_len {
+            let chunk_len = (total_len - offset).min(max_chunk);
+            let is_last = offset + chunk_len == total_len;
+            let chunk_logits = if is_last {
+                compute_logits
+            } else {
+                LogitsMode::None
+            };
+            let chunk_tap = tap_out.map(|(buf, base_byte_off)| {
+                (buf, base_byte_off + offset * 10240 * 2)
+            });
+            last_out = self.forward_chunk(
+                state,
+                &tokens[offset..offset + chunk_len],
+                chunk_logits,
+                chunk_tap,
+                capture_snapshots,
+            )?;
+            offset += chunk_len;
+        }
+
+        Ok(last_out)
+    }
+
+    /// Roll back all 30 GDN layers, 10 QSA layers, and Layer-1 PLE after a `capture_snapshots`
+    /// verify pass of `verify_len` tokens, committing exactly `keep` accepted tokens (`0 <= keep <= verify_len`).
+    pub fn rollback(
+        &self,
+        state: &mut ModelState,
+        verify_len: usize,
+        keep: usize,
+    ) -> Result<()> {
+        if verify_len > MAX_VERIFY_LEN || keep > verify_len {
+            bail!(
+                "Invalid rollback(verify_len={verify_len}, keep={keep}); max verify_len is {MAX_VERIFY_LEN}"
+            );
+        }
+
+        // 1. GPU rollback: all 30 GDN conv states + SSM replays + Layer-1 PLE conv state in ONE CB!
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_concurrent_encoder(&cb);
+
+        let pso_gdn_conv_rb = self.ctx.pipeline("gdn_rollback_conv_state")?;
+        let pso_gdn_replay = self.ctx.pipeline("gdn_replay_ssm")?;
+        let gdn_conv_p = GdnConvGatesParams {
+            t: 0,
+            qkv_stride: 0,
+            apply_l2norm: 0,
+            write_history: 0,
+            keep: keep as u32,
+            pad: 0,
+        };
+        let gdn_replay_p = GdnRecurrenceParams {
+            t: keep as u32,
+            write_state: 1,
+            pad0: 0,
+            pad1: 0,
+        };
+
+        for gdn in &state.gdn {
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_gdn_conv_rb,
+                &[(gdn.conv_history.raw(), 0), (gdn.conv_state.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&gdn_conv_p))],
+                (32, 3, 1),
+                (256, 1, 1),
+            );
+            if keep > 0 {
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_gdn_replay,
+                    &[
+                        (gdn.replay_k.raw(), 0),
+                        (gdn.replay_v.raw(), 0),
+                        (gdn.replay_g.raw(), 0),
+                        (gdn.replay_beta.raw(), 0),
+                        (gdn.ssm_state.raw(), 0),
+                        (gdn.ssm_state.raw(), 0),
+                    ],
+                    &[(6, bytemuck::bytes_of(&gdn_replay_p))],
+                    (1, 8, 32),
+                    (32, 4, 1),
+                );
+            }
+        }
+
+        if self.shared.ple.is_some() {
+            let pso_ple_rb = self.ctx.pipeline("ple_rollback_conv_state")?;
+            let ple_p = PleConvParams {
+                t: 0,
+                write_history: 0,
+                keep: keep as u32,
+                pad: 0,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_ple_rb,
+                &[
+                    (state.ple.conv_history.raw(), 0),
+                    (state.ple.conv_state.raw(), 0),
+                ],
+                &[(2, bytemuck::bytes_of(&ple_p))],
+                (32, 9, 1),
+                (256, 1, 1),
+            );
+        }
+
+        enc.endEncoding();
+        cb.commit();
+
+        // 2. CPU-side PLE n-gram context & QSA cursor / raw-tail restoration (overlaps GPU rollback!)
+        if self.shared.ple.is_some() {
+            if state.ple.snap_ngram_hist.len() < keep + 2 {
+                bail!(
+                    "PLE snap_ngram_hist length {} too short for keep={keep}",
+                    state.ple.snap_ngram_hist.len()
+                );
+            }
+            state.ple.ngram_ctx = [
+                state.ple.snap_ngram_hist[keep],
+                state.ple.snap_ngram_hist[keep + 1],
+            ];
+        }
+
+        for qsa in &mut state.qsa {
+            let new_offset = qsa.snap_offset + keep;
+            let new_n_pooled = new_offset / 4;
+            let new_tail_len = new_offset % 4;
+            if new_tail_len > 0 {
+                let start_tok = ((qsa.snap_tail_len + keep) / 4) * 4;
+                let src_start = start_tok * 128;
+                let src_end = (start_tok + new_tail_len) * 128;
+                if src_end > qsa.snap_raw_tail_backup.len() {
+                    bail!(
+                        "QSA snap_raw_tail_backup too short: need {src_end}, have {}",
+                        qsa.snap_raw_tail_backup.len()
+                    );
+                }
+                let dst = qsa.idx_raw_tail.as_mut_slice::<u16>(new_tail_len * 128);
+                dst.copy_from_slice(&qsa.snap_raw_tail_backup[src_start..src_end]);
+            }
+            qsa.offset = new_offset;
+            qsa.n_pooled = new_n_pooled;
+            qsa.tail_len = new_tail_len;
+        }
+
+        state.seq_pos = state.snap_seq_pos + keep;
+
+        cb.waitUntilCompleted();
+        Ok(())
+    }
+
+    // =========================================================================
+    // Internal Chunk Forward Execution
+    // =========================================================================
+
+    fn forward_chunk(
+        &mut self,
+        state: &mut ModelState,
+        tokens: &[u32],
+        compute_logits: LogitsMode,
+        tap_out: Option<(&MtlBuffer, usize)>,
+        capture_snapshots: bool,
+    ) -> Result<ForwardOut> {
+        let t_len = tokens.len();
+        let use_t1_fast = t_len == 1 && !capture_snapshots;
+        let is_prefill = t_len > MAX_VERIFY_LEN;
+
+        // Upload token IDs into unified memory scratch buffer.
+        state.scratch.tokens_u32.as_mut_slice::<u32>(t_len).copy_from_slice(tokens);
+
+        // Prepare Layer-1 PLE n-gram indices & async Engram prefetch (runs during Layer 0!).
+        let has_ple = self.shared.ple.is_some();
+        let engram_gpu_gather = self.engram.supports_gpu_gather();
+        if let Some(ple_w) = self.shared.ple {
+            if capture_snapshots {
+                state.ple.snap_ngram_hist.clear();
+                state.ple.snap_ngram_hist.push(state.ple.ngram_ctx[0]);
+                state.ple.snap_ngram_hist.push(state.ple.ngram_ctx[1]);
+                for &tok in tokens {
+                    state.ple.snap_ngram_hist.push(tok as i64);
+                }
+            }
+            let indices = EngramTable::compute_ngram_indices(
+                tokens,
+                &mut state.ple.ngram_ctx,
+                &ple_w.multipliers,
+                &ple_w.vocab_sizes,
+                &ple_w.offsets,
+            );
+            if engram_gpu_gather {
+                state
+                    .scratch
+                    .engram_idx
+                    .as_mut_slice::<u32>(indices.len())
+                    .copy_from_slice(&indices);
+            } else if let Some(ref prefetcher) = self.engram_prefetch {
+                prefetcher.prefetch(indices, state.scratch.engram_emb.clone(), 0);
+            } else {
+                let dst = state.scratch.engram_emb.as_mut_slice::<u16>(t_len * 2048);
+                self.engram.gather_cpu_bf16(&indices, dst)?;
+            }
+        }
+
+        let mut cb = self.ctx.new_command_buffer();
+        let mut enc = MetalContext::new_concurrent_encoder(&cb);
+
+        // ---------------------------------------------------------------------
+        // 1. Q8 Embedding + 4-Stream HC Tiling (and concurrent GPU Engram gather!)
+        // ---------------------------------------------------------------------
+        {
+            let pso_emb = self.ctx.pipeline("embed_q8_tile4")?;
+            let emb_p = EmbedQ8Params {
+                t: t_len as u32,
+                d: self.manifest.hidden_size as u32,
+                tile4: 1,
+                vocab_size: self.manifest.vocab_size as u32,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_emb,
+                &[
+                    (state.scratch.tokens_u32.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.embed.q),
+                    (self.shared_buf.raw(), self.shared.embed.s),
+                    (state.scratch.h_4stream.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&emb_p))],
+                (self.manifest.hidden_size.div_ceil(256), t_len, 1),
+                (256, 1, 1),
+            );
+
+            if has_ple
+                && engram_gpu_gather
+                && let Some((trits_lo, trits_hi, scales_f16)) = self.engram.metal_buffers()
+            {
+                let pso_eng = self.ctx.pipeline("engram_ternary_gather")?;
+                let eng_p = EngramGatherParams {
+                    num_rows: (t_len * 16) as u32,
+                    rows_per_shard: self.engram.rows_per_shard as u32,
+                    trits_per_shard: self.engram.trits_bytes_per_shard as u32,
+                    pad: 0,
+                };
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_eng,
+                    &[
+                        (trits_lo.raw(), 0),
+                        (trits_hi.raw(), 0),
+                        (scales_f16.raw(), 0),
+                        (state.scratch.engram_idx.raw(), 0),
+                        (state.scratch.engram_emb.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&eng_p))],
+                    (t_len * 16, 1, 1),
+                    (128, 1, 1),
+                );
+            }
+            MetalContext::barrier_buffers(&enc, &[state.scratch.h_4stream.raw()]);
+        }
+
+        // ---------------------------------------------------------------------
+        // 2. 40 Transformer Layers
+        // ---------------------------------------------------------------------
+        let num_layers = self.layers.len();
+        for layer_idx in 0..num_layers {
+            let lw = self.layers[layer_idx];
+
+            // Layer-1 PLE runs BEFORE `attn_hyper_connection`!
+            if layer_idx == 1
+                && let Some(ple_w) = self.shared.ple
+            {
+                if !engram_gpu_gather && self.engram_prefetch.is_some() {
+                    // Commit Layer 0 asynchronously on GPU while waiting for CPU/NVMe Engram prefetch.
+                    enc.endEncoding();
+                    cb.commit();
+                    if let Some(ref prefetcher) = self.engram_prefetch {
+                        prefetcher.wait()?;
+                    }
+                    cb = self.ctx.new_command_buffer();
+                    enc = MetalContext::new_concurrent_encoder(&cb);
+                } else if engram_gpu_gather {
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.engram_emb.raw()]);
+                }
+                self.encode_layer1_ple(&enc, state, ple_w, t_len, capture_snapshots)?;
+            }
+
+            // A. `attn_hyper_connection`: h_4stream -> hc_normed, hc_inj_w, x_mixed
+            self.encode_hc_mix(&enc, state, lw.attn_hc, t_len, true, 0)?;
+
+            // Capture DFlash2 `post_next_hc_mix` tap right AFTER `attn_hyper_connection`!
+            if let Some((taps_buf, base_byte_off)) = tap_out
+                && let Some(slot) = DFLASH_TAP_LAYERS.iter().position(|&l| l == layer_idx)
+            {
+                enc.endEncoding();
+                let blit = cb
+                    .blitCommandEncoder()
+                    .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+                for t in 0..t_len {
+                    let src_off = t * 2048 * 2;
+                    let dst_off = base_byte_off + (t * 10240 + slot * 2048) * 2;
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            state.scratch.x_mixed.raw(),
+                            src_off,
+                            taps_buf.raw(),
+                            dst_off,
+                            2048 * 2,
+                        );
+                    }
+                }
+                blit.endEncoding();
+                enc = MetalContext::new_concurrent_encoder(&cb);
+            }
+
+            // B. Sequence Mixing: GDN (30 layers) or QSA (10 layers) -> sub_out
+            match lw.attn {
+                AttnWeights::Gdn(gdn_w) => {
+                    self.encode_gdn_layer(
+                        &enc,
+                        state,
+                        gdn_w,
+                        t_len,
+                        use_t1_fast,
+                        is_prefill,
+                        capture_snapshots,
+                    )?;
+                }
+                AttnWeights::Qsa(qsa_w) => {
+                    enc = self.encode_qsa_layer(
+                        &cb,
+                        enc,
+                        state,
+                        qsa_w,
+                        t_len,
+                        is_prefill,
+                        capture_snapshots,
+                    )?;
+                }
+            }
+
+            // C. Residual inject: h_4stream += hc_inj_w * sub_out
+            {
+                let pso_inj = self.ctx.pipeline("hc_residual_inject_8192")?;
+                let inj_p = HcInjectParams { t: t_len as u32 };
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_inj,
+                    &[
+                        (state.scratch.h_4stream.raw(), 0),
+                        (state.scratch.sub_out.raw(), 0),
+                        (state.scratch.hc_inj_w.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&inj_p))],
+                    (8, t_len, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_buffers(&enc, &[state.scratch.h_4stream.raw()]);
+            }
+
+            // D. `mlp_hyper_connection`: h_4stream -> hc_normed, hc_inj_w, x_mixed
+            self.encode_hc_mix(&enc, state, lw.mlp_hc, t_len, true, 0)?;
+
+            // E. MoE (8 routed 9-bit LUT experts || Q8 shared expert) + fused 4-stream HC inject!
+            (cb, enc) = self.encode_moe_layer(
+                cb,
+                enc,
+                state,
+                layer_idx,
+                lw.moe,
+                t_len,
+                use_t1_fast,
+                is_prefill,
+            )?;
+        }
+
+        // ---------------------------------------------------------------------
+        // 3. Final HC Mixer + LM Head + 2-Stage GPU ArgMax
+        // ---------------------------------------------------------------------
+        let logits_rows = match compute_logits {
+            LogitsMode::None => 0usize,
+            LogitsMode::LastTokenOnly => {
+                let last_h_byte_off = (t_len - 1) * 8192 * 2;
+                self.encode_hc_mix(&enc, state, self.shared.hc_mixer, 1, false, last_h_byte_off)?;
+                self.encode_lm_head_full(
+                    &enc,
+                    &state.scratch.x_mixed,
+                    0,
+                    &state.scratch.logits_f32,
+                    0,
+                    1,
+                )?;
+                MetalContext::barrier_buffers(&enc, &[state.scratch.logits_f32.raw()]);
+                self.encode_argmax_2stage(&enc, state, 1)?;
+                1usize
+            }
+            LogitsMode::AllTokens => {
+                self.encode_hc_mix(&enc, state, self.shared.hc_mixer, t_len, false, 0)?;
+                self.encode_lm_head_full(
+                    &enc,
+                    &state.scratch.x_mixed,
+                    0,
+                    &state.scratch.logits_f32,
+                    0,
+                    t_len,
+                )?;
+                MetalContext::barrier_buffers(&enc, &[state.scratch.logits_f32.raw()]);
+                self.encode_argmax_2stage(&enc, state, t_len)?;
+                t_len
+            }
+        };
+
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        // Finalize QSA snapshot tail backups on CPU after verify GPU completion.
+        if capture_snapshots {
+            for qsa in &mut state.qsa {
+                let total_rows = qsa.snap_tail_len + t_len;
+                let total_elems = total_rows * 128;
+                qsa.snap_raw_tail_backup.clear();
+                qsa.snap_raw_tail_backup
+                    .extend_from_slice(qsa.idx_raw_tail.as_slice::<u16>(total_elems));
+                let n_new_blks = total_rows / 4;
+                let new_tail = total_rows % 4;
+                if n_new_blks > 0 && new_tail > 0 {
+                    let src_start = n_new_blks * 4 * 128;
+                    let dst = qsa.idx_raw_tail.as_mut_slice::<u16>(new_tail * 128);
+                    dst.copy_from_slice(&qsa.snap_raw_tail_backup[src_start..total_elems]);
+                }
+            }
+        }
+
+        state.seq_pos += t_len;
+
+        let argmax_ids = if logits_rows > 0 {
+            state.scratch.out_ids_u32.as_slice::<u32>(logits_rows).to_vec()
+        } else {
+            Vec::new()
+        };
+
+        Ok(ForwardOut {
+            argmax_ids,
+            logits_rows,
+        })
+    }
+
+    /// Cold-DRAM per-component GPU breakdown across all 40 layers for `t_len` in {1, 8, 512}.
+    pub fn profile_breakdown(&mut self, state: &mut ModelState, t_len: usize) -> Result<()> {
+        let is_prefill = t_len > MAX_VERIFY_LEN;
+        let use_t1 = t_len == 1;
+
+        let time_op = |f: &mut dyn FnMut(&mut Self, &mut ModelState) -> Result<()>,
+                       eng: &mut Self,
+                       st: &mut ModelState,
+                       iters: usize|
+         -> Result<f64> {
+            f(eng, st)?; // warmup
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                f(eng, st)?;
+            }
+            Ok(t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64))
+        };
+
+        let iters = if t_len >= 64 { 2 } else { 4 };
+
+        // 1. 81x HC
+        let hc_ms = time_op(
+            &mut |eng, st| {
+                let cb = eng.ctx.new_command_buffer();
+                let enc = MetalContext::new_concurrent_encoder(&cb);
+                for l in 0..eng.layers.len() {
+                    let lw = eng.layers[l];
+                    eng.encode_hc_mix(&enc, st, lw.attn_hc, t_len, true, 0)?;
+                    eng.encode_hc_mix(&enc, st, lw.mlp_hc, t_len, true, 0)?;
+                }
+                eng.encode_hc_mix(&enc, st, eng.shared.hc_mixer, t_len.min(1), false, 0)?;
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                Ok(())
+            },
+            self,
+            state,
+            iters,
+        )?;
+
+        // 2. 30x GDN
+        let gdn_ms = time_op(
+            &mut |eng, st| {
+                let cb = eng.ctx.new_command_buffer();
+                let enc = MetalContext::new_concurrent_encoder(&cb);
+                for l in 0..eng.layers.len() {
+                    if let AttnWeights::Gdn(gdn_w) = eng.layers[l].attn {
+                        eng.encode_gdn_layer(&enc, st, gdn_w, t_len, use_t1, is_prefill, false)?;
+                    }
+                }
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                Ok(())
+            },
+            self,
+            state,
+            iters,
+        )?;
+
+        // 3. 10x QSA (reset offsets each iter so KV cache doesn't overflow)
+        let qsa_ms = time_op(
+            &mut |eng, st| {
+                for q in &mut st.qsa {
+                    q.offset = 64;
+                    q.n_pooled = 16;
+                    q.tail_len = 0;
+                }
+                let cb = eng.ctx.new_command_buffer();
+                let mut enc = MetalContext::new_concurrent_encoder(&cb);
+                for l in 0..eng.layers.len() {
+                    if let AttnWeights::Qsa(qsa_w) = eng.layers[l].attn {
+                        enc = eng.encode_qsa_layer(&cb, enc, st, qsa_w, t_len, is_prefill, false)?;
+                    }
+                }
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                Ok(())
+            },
+            self,
+            state,
+            iters,
+        )?;
+
+        // 4. 40x MoE
+        let moe_ms = time_op(
+            &mut |eng, st| {
+                let mut cb = eng.ctx.new_command_buffer();
+                let mut enc = MetalContext::new_concurrent_encoder(&cb);
+                for l in 0..eng.layers.len() {
+                    let moe_w = eng.layers[l].moe;
+                    (cb, enc) =
+                        eng.encode_moe_layer(cb, enc, st, l, moe_w, t_len, use_t1, is_prefill)?;
+                }
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                Ok(())
+            },
+            self,
+            state,
+            iters,
+        )?;
+
+        // 5. LM head (1 row for prefill/T=1, 8 rows for T=8)
+        let lm_b = if is_prefill { 1 } else { t_len };
+        let lm_ms = time_op(
+            &mut |eng, st| {
+                let cb = eng.ctx.new_command_buffer();
+                let enc = MetalContext::new_concurrent_encoder(&cb);
+                eng.encode_lm_head_full(
+                    &enc,
+                    &st.scratch.x_mixed,
+                    0,
+                    &st.scratch.logits_f32,
+                    0,
+                    lm_b,
+                )?;
+                MetalContext::barrier_buffers(&enc, &[st.scratch.logits_f32.raw()]);
+                eng.encode_argmax_2stage(&enc, st, lm_b)?;
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                Ok(())
+            },
+            self,
+            state,
+            iters,
+        )?;
+
+        let sum = hc_ms + gdn_ms + qsa_ms + moe_ms + lm_ms;
+        println!(
+            "PROFILE T={:<3}: sum={:6.2}ms | 81xHC={:5.2}ms | 30xGDN={:6.2}ms | 10xQSA={:5.2}ms | 40xMoE={:6.2}ms | LM(B={})={:5.2}ms",
+            t_len, sum, hc_ms, gdn_ms, qsa_ms, moe_ms, lm_b, lm_ms
+        );
+        Ok(())
+    }
+
+    // =========================================================================
+    // Helper: Q8 Linear Dispatch (T == 1, 2 <= T <= 8, T > 8)
+    // =========================================================================
+
+    fn encode_q8_linear(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &MtlBuffer,
+        x_off: usize,
+        w: Q8Off,
+        y_buf: &MtlBuffer,
+        y_off: usize,
+        m: usize,
+        n: usize,
+        t_len: usize,
+    ) -> Result<()> {
+        let params = Q8GemvParams {
+            m: m as u32,
+            n: n as u32,
+            b: t_len as u32,
+            out_f32: 0,
+        };
+        if t_len == 1 {
+            let pso = self.ctx.pipeline("q8_gemv_t1")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso,
+                &[
+                    (x_buf.raw(), x_off),
+                    (self.shared_buf.raw(), w.q),
+                    (self.shared_buf.raw(), w.s),
+                    (y_buf.raw(), y_off),
+                ],
+                &[(4, bytemuck::bytes_of(&params))],
+                (m.div_ceil(8), 1, 1),
+                (128, 1, 1),
+            );
+        } else if t_len <= MAX_VERIFY_LEN {
+            let pso = self.ctx.pipeline("q8_gemv_smallb")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso,
+                &[
+                    (x_buf.raw(), x_off),
+                    (self.shared_buf.raw(), w.q),
+                    (self.shared_buf.raw(), w.s),
+                    (y_buf.raw(), y_off),
+                ],
+                &[(4, bytemuck::bytes_of(&params))],
+                (m.div_ceil(4), 1, 1),
+                (128, 1, 1),
+            );
+        } else {
+            let pso = self.ctx.pipeline("q8_gemm_prefill")?;
+            MetalContext::dispatch_2d(
+                enc,
+                pso,
+                &[
+                    (x_buf.raw(), x_off),
+                    (self.shared_buf.raw(), w.q),
+                    (self.shared_buf.raw(), w.s),
+                    (y_buf.raw(), y_off),
+                ],
+                &[(4, bytemuck::bytes_of(&params))],
+                (m.div_ceil(64), t_len.div_ceil(32), 1),
+                (128, 1, 1),
+            );
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    // Helper: BF16 Linear Dispatch (BF16 out or FP32 out)
+    // =========================================================================
+
+    fn encode_bf16_linear(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &MtlBuffer,
+        w_off: usize,
+        y_buf: &MtlBuffer,
+        m: usize,
+        n: usize,
+        t_len: usize,
+        out_f32: bool,
+    ) -> Result<()> {
+        let params = Bf16MatmulParams {
+            m: m as u32,
+            n: n as u32,
+            b: t_len as u32,
+            pad: 0,
+        };
+        if out_f32 {
+            let pso = self.ctx.pipeline("bf16_gemv_small_f32")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso,
+                &[
+                    (x_buf.raw(), 0),
+                    (self.shared_buf.raw(), w_off),
+                    (y_buf.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&params))],
+                (m.div_ceil(4), 1, 1),
+                (128, 1, 1),
+            );
+        } else if t_len <= MAX_VERIFY_LEN {
+            let pso = self.ctx.pipeline("bf16_gemv_small")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso,
+                &[
+                    (x_buf.raw(), 0),
+                    (self.shared_buf.raw(), w_off),
+                    (y_buf.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&params))],
+                (m.div_ceil(4), 1, 1),
+                (128, 1, 1),
+            );
+        } else {
+            let pso = self.ctx.pipeline("bf16_gemm_prefill")?;
+            MetalContext::dispatch_2d(
+                enc,
+                pso,
+                &[
+                    (x_buf.raw(), 0),
+                    (self.shared_buf.raw(), w_off),
+                    (y_buf.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&params))],
+                (m.div_ceil(64), t_len.div_ceil(32), 1),
+                (128, 1, 1),
+            );
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    // Helper: 4-Stream HyperConnection Mix (Prologue + Down + Up + Mix)
+    // =========================================================================
+
+    fn encode_hc_mix(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &ModelState,
+        hc: HcOff,
+        t_len: usize,
+        has_inj: bool,
+        h_byte_off: usize,
+    ) -> Result<()> {
+        let pso_pro = self.ctx.pipeline("hc_prologue_8192")?;
+        let pro_p = HcPrologueParams {
+            t: t_len as u32,
+            has_inj: has_inj as u32,
+            eps: NORM_EPS,
+            pad: 0,
+        };
+        MetalContext::dispatch_1d(
+            enc,
+            pso_pro,
+            &[
+                (state.scratch.h_4stream.raw(), h_byte_off),
+                (self.shared_buf.raw(), hc.norm_p1),
+                (self.shared_buf.raw(), hc.inj),
+                (state.scratch.hc_normed.raw(), 0),
+                (state.scratch.hc_inj_w.raw(), 0),
+            ],
+            &[(5, bytemuck::bytes_of(&pro_p))],
+            (t_len, 1, 1),
+            (256, 1, 1),
+        );
+        if has_inj {
+            MetalContext::barrier_buffers(
+                enc,
+                &[state.scratch.hc_normed.raw(), state.scratch.hc_inj_w.raw()],
+            );
+        } else {
+            MetalContext::barrier_buffers(enc, &[state.scratch.hc_normed.raw()]);
+        }
+
+        if t_len <= MAX_VERIFY_LEN {
+            let bp = HcBatchParams {
+                b: t_len as u32,
+                apply_silu_div4: 0,
+                pad0: 0,
+                pad1: 0,
+            };
+            if t_len == 1 {
+                let pso_dn = self.ctx.pipeline("hc_down_silu_q8")?;
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_dn,
+                    &[
+                        (state.scratch.hc_normed.raw(), 0),
+                        (self.shared_buf.raw(), hc.down.q),
+                        (self.shared_buf.raw(), hc.down.s),
+                        (state.scratch.hc_down_f32.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&bp))],
+                    (64, 1, 1),
+                    (128, 1, 1),
+                );
+            } else {
+                let pso_dn = self.ctx.pipeline("hc_down_silu_q8_smallb")?;
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_dn,
+                    &[
+                        (state.scratch.hc_normed.raw(), 0),
+                        (self.shared_buf.raw(), hc.down.q),
+                        (self.shared_buf.raw(), hc.down.s),
+                        (state.scratch.hc_down_f32.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&bp))],
+                    (256, 1, 1),
+                    (128, 1, 1),
+                );
+            }
+            MetalContext::barrier_buffers(&enc, &[state.scratch.hc_down_f32.raw()]);
+
+            let pso_up = self.ctx.pipeline("hc_up_mix_q8")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso_up,
+                &[
+                    (state.scratch.hc_down_f32.raw(), 0),
+                    (state.scratch.hc_normed.raw(), 0),
+                    (self.shared_buf.raw(), hc.up.q),
+                    (self.shared_buf.raw(), hc.up.s),
+                    (state.scratch.x_mixed.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&bp))],
+                (512, 1, 1),
+                (128, 1, 1),
+            );
+        } else {
+            // Prefill (T > 8): MMA Q8 GEMM down -> silu(x*0.25) -> MMA Q8 GEMM up -> epilogue mix
+            self.encode_q8_linear(
+                enc,
+                &state.scratch.hc_normed,
+                0,
+                hc.down,
+                &state.scratch.hc_down_bf16,
+                0,
+                256,
+                8192,
+                t_len,
+            )?;
+            MetalContext::barrier_buffers(&enc, &[state.scratch.hc_down_bf16.raw()]);
+
+            let pso_silu = self.ctx.pipeline("hc_silu_div4_bf16")?;
+            let sp = HcBatchParams {
+                b: (t_len * 256) as u32,
+                apply_silu_div4: 0,
+                pad0: 0,
+                pad1: 0,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                pso_silu,
+                &[(state.scratch.hc_down_bf16.raw(), 0)],
+                &[(1, bytemuck::bytes_of(&sp))],
+                ((t_len * 256).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.hc_down_bf16.raw()]);
+
+            self.encode_q8_linear(
+                enc,
+                &state.scratch.hc_down_bf16,
+                0,
+                hc.up,
+                &state.scratch.hc_up,
+                0,
+                8192,
+                256,
+                t_len,
+            )?;
+            MetalContext::barrier_buffers(&enc, &[state.scratch.hc_up.raw()]);
+
+            let pso_epi = self.ctx.pipeline("hc_epilogue_mix_8192")?;
+            let epi_p = HcEpilogueParams {
+                t: t_len as u32,
+                is_permuted_2048x4: 1,
+                pad0: 0,
+                pad1: 0,
+            };
+            MetalContext::dispatch_2d(
+                enc,
+                pso_epi,
+                &[
+                    (state.scratch.hc_up.raw(), 0),
+                    (state.scratch.hc_normed.raw(), 0),
+                    (state.scratch.x_mixed.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&epi_p))],
+                (8, t_len, 1),
+                (256, 1, 1),
+            );
+        }
+
+        MetalContext::barrier_buffers(&enc, &[state.scratch.x_mixed.raw()]);
+        Ok(())
+    }
+
+    // =========================================================================
+    // Helper: Layer-1 PLE (Engram Key/Value + Gated Value + Dilated Conv1d Inject)
+    // =========================================================================
+
+    fn encode_layer1_ple(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &mut ModelState,
+        ple: PleWeights,
+        t_len: usize,
+        capture_snapshots: bool,
+    ) -> Result<()> {
+        let (val_buf, val_off) = if t_len == 1 {
+            // Single fused [10240, 2048] Q8 GEMV into `qkvz`: [0..8192]=key_raw, [8192..10240]=value!
+            self.encode_q8_linear(
+                enc,
+                &state.scratch.engram_emb,
+                0,
+                ple.kv,
+                &state.scratch.qkvz,
+                0,
+                10240,
+                2048,
+                1,
+            )?;
+            MetalContext::barrier_buffers(&enc, &[state.scratch.qkvz.raw()]);
+            (&state.scratch.qkvz, 8192 * 2)
+        } else {
+            // Concurrent split key_proj [8192, 2048] -> qkvz and value_proj [2048, 2048] -> ple_val
+            // so `ple_gated_value` gets contiguous [T, 8192] key_raw and [T, 2048] value!
+            let key_w = ple.kv;
+            let val_w = Q8Off {
+                q: ple.kv.q + 8192 * 2048,
+                s: ple.kv.s + 8192 * 16 * 2,
+            };
+            self.encode_q8_linear(
+                enc,
+                &state.scratch.engram_emb,
+                0,
+                key_w,
+                &state.scratch.qkvz,
+                0,
+                8192,
+                2048,
+                t_len,
+            )?;
+            self.encode_q8_linear(
+                enc,
+                &state.scratch.engram_emb,
+                0,
+                val_w,
+                &state.scratch.ple_val,
+                0,
+                2048,
+                2048,
+                t_len,
+            )?;
+            MetalContext::barrier_buffers(
+                &enc,
+                &[state.scratch.qkvz.raw(), state.scratch.ple_val.raw()],
+            );
+            (&state.scratch.ple_val, 0)
+        };
+
+        let pso_gv = self.ctx.pipeline("ple_gated_value")?;
+        let gv_p = PleGatedParams {
+            t: t_len as u32,
+            eps: NORM_EPS,
+            pad0: 0,
+            pad1: 0,
+        };
+        MetalContext::dispatch_1d(
+            enc,
+            pso_gv,
+            &[
+                (state.scratch.qkvz.raw(), 0),
+                (state.scratch.h_4stream.raw(), 0),
+                (val_buf.raw(), val_off),
+                (self.shared_buf.raw(), ple.norm_key_p1),
+                (self.shared_buf.raw(), ple.norm_query_p1),
+                (self.shared_buf.raw(), ple.norm_conv_p1),
+                (state.scratch.ple_gated.raw(), 0),
+                (state.scratch.ple_gated_normed.raw(), 0),
+            ],
+            &[(8, bytemuck::bytes_of(&gv_p))],
+            (t_len * 4, 1, 1),
+            (512, 1, 1),
+        );
+        MetalContext::barrier_buffers(
+            &enc,
+            &[
+                state.scratch.ple_gated.raw(),
+                state.scratch.ple_gated_normed.raw(),
+            ],
+        );
+
+        let pso_conv = self.ctx.pipeline("ple_norm_conv_inject")?;
+        let conv_p = PleConvParams {
+            t: t_len as u32,
+            write_history: capture_snapshots as u32,
+            keep: 0,
+            pad: 0,
+        };
+        MetalContext::dispatch_2d(
+            enc,
+            pso_conv,
+            &[
+                (state.ple.conv_state.raw(), 0),
+                (state.scratch.ple_gated_normed.raw(), 0),
+                (self.shared_buf.raw(), ple.conv_w),
+                (state.scratch.ple_gated.raw(), 0),
+                (state.scratch.h_4stream.raw(), 0),
+                (state.ple.conv_state_alt.raw(), 0),
+                (state.ple.conv_history.raw(), 0),
+            ],
+            &[(7, bytemuck::bytes_of(&conv_p))],
+            (32, t_len, 1),
+            (256, 1, 1),
+        );
+        std::mem::swap(&mut state.ple.conv_state, &mut state.ple.conv_state_alt);
+        MetalContext::barrier_buffers(&enc, &[state.scratch.h_4stream.raw()]);
+        Ok(())
+    }
+
+    // =========================================================================
+    // Helper: Gated DeltaNet (GDN) Layer (30 layers)
+    // =========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_gdn_layer(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &mut ModelState,
+        w: GdnWeights,
+        t_len: usize,
+        use_t1_fast: bool,
+        _is_prefill: bool,
+        capture_snapshots: bool,
+    ) -> Result<()> {
+        // 1. Concurrent `in_proj_qkvz [12288, 2048]` Q8 || `in_proj_ab [64, 2048]` BF16
+        self.encode_q8_linear(
+            enc,
+            &state.scratch.x_mixed,
+            0,
+            w.qkvz,
+            &state.scratch.qkvz,
+            0,
+            12288,
+            2048,
+            t_len,
+        )?;
+        self.encode_bf16_linear(
+            enc,
+            &state.scratch.x_mixed,
+            w.ab,
+            &state.scratch.gdn_ab,
+            64,
+            2048,
+            t_len,
+            false,
+        )?;
+        MetalContext::barrier_buffers(
+            &enc,
+            &[state.scratch.qkvz.raw(), state.scratch.gdn_ab.raw()],
+        );
+
+        let gdn = &mut state.gdn[w.gdn_idx];
+
+        // When `capture_snapshots` is active, write K/V/g/beta directly into replay buffers!
+        let (k_buf, v_buf, g_buf, b_buf) = if capture_snapshots {
+            (&gdn.replay_k, &gdn.replay_v, &gdn.replay_g, &gdn.replay_beta)
+        } else {
+            (
+                &state.scratch.gdn_k,
+                &state.scratch.gdn_v,
+                &state.scratch.gdn_g,
+                &state.scratch.gdn_beta,
+            )
+        };
+
+        // 2. Causal conv1d + SiLU + in-register L2-norm on Q & K + FP32 g/beta gates
+        let pso_cg = self.ctx.pipeline("gdn_conv_and_gates")?;
+        let cg_p = GdnConvGatesParams {
+            t: t_len as u32,
+            qkv_stride: 12288,
+            apply_l2norm: 1,
+            write_history: capture_snapshots as u32,
+            keep: 0,
+            pad: 0,
+        };
+        MetalContext::dispatch_3d(
+            enc,
+            pso_cg,
+            &[
+                (state.scratch.qkvz.raw(), 0),
+                (gdn.conv_state.raw(), 0),
+                (self.shared_buf.raw(), w.conv_w),
+                (state.scratch.gdn_ab.raw(), 0),
+                (self.shared_buf.raw(), w.a_log),
+                (self.shared_buf.raw(), w.dt_bias),
+                (state.scratch.gdn_q.raw(), 0),
+                (k_buf.raw(), 0),
+                (v_buf.raw(), 0),
+                (g_buf.raw(), 0),
+                (b_buf.raw(), 0),
+                (gdn.conv_state_alt.raw(), 0),
+                (gdn.conv_history.raw(), 0),
+            ],
+            &[(13, bytemuck::bytes_of(&cg_p))],
+            (1, t_len.div_ceil(4), 64),
+            (32, 1, 1),
+        );
+        std::mem::swap(&mut gdn.conv_state, &mut gdn.conv_state_alt);
+        MetalContext::barrier_buffers(
+            &enc,
+            &[
+                state.scratch.gdn_q.raw(),
+                k_buf.raw(),
+                v_buf.raw(),
+                g_buf.raw(),
+                b_buf.raw(),
+            ],
+        );
+
+        // 3. Delta-Rule Recurrence + Gated RMSNorm (raw `norm_w`, NO +1.0!)
+        if use_t1_fast {
+            let pso_t1 = self.ctx.pipeline("gdn_step_t1_fused")?;
+            let t1_p = GdnStepT1Params {
+                z_offset: 8192,
+                eps: NORM_EPS,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                pso_t1,
+                &[
+                    (state.scratch.gdn_q.raw(), 0),
+                    (k_buf.raw(), 0),
+                    (v_buf.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (b_buf.raw(), 0),
+                    (state.scratch.qkvz.raw(), 0),
+                    (self.shared_buf.raw(), w.norm_w),
+                    (gdn.ssm_state.raw(), 0),
+                    (state.scratch.attn_y.raw(), 0),
+                ],
+                &[(9, bytemuck::bytes_of(&t1_p))],
+                (32, 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+        } else {
+            let pso_rec = self.ctx.pipeline("gdn_recurrence_multi")?;
+            let rec_p = GdnRecurrenceParams {
+                t: t_len as u32,
+                write_state: (!capture_snapshots) as u32,
+                pad0: 0,
+                pad1: 0,
+            };
+            MetalContext::dispatch_3d(
+                enc,
+                pso_rec,
+                &[
+                    (state.scratch.gdn_q.raw(), 0),
+                    (k_buf.raw(), 0),
+                    (v_buf.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (b_buf.raw(), 0),
+                    (gdn.ssm_state.raw(), 0),
+                    (state.scratch.attn_y.raw(), 0),
+                    (gdn.ssm_state.raw(), 0),
+                ],
+                &[(8, bytemuck::bytes_of(&rec_p))],
+                (1, 8, 32),
+                (32, 4, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+
+            let pso_norm = self.ctx.pipeline("gdn_norm_sigmoid_128")?;
+            let norm_p = GdnNormGatedParams {
+                t: t_len as u32,
+                z_stride: 12288,
+                z_offset: 8192,
+                eps: NORM_EPS,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                pso_norm,
+                &[
+                    (state.scratch.attn_y.raw(), 0),
+                    (state.scratch.qkvz.raw(), 0),
+                    (self.shared_buf.raw(), w.norm_w),
+                    (state.scratch.attn_y.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&norm_p))],
+                (t_len * 32, 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+        }
+
+        // 4. `out_proj [2048, 4096]` Q8 -> `sub_out`
+        self.encode_q8_linear(
+            enc,
+            &state.scratch.attn_y,
+            0,
+            w.out,
+            &state.scratch.sub_out,
+            0,
+            2048,
+            4096,
+            t_len,
+        )?;
+        MetalContext::barrier_buffers(&enc, &[state.scratch.sub_out.raw()]);
+        Ok(())
+    }
+
+    // =========================================================================
+    // Helper: QSA Full Attention + TQ4 KV + Sparse Indexer (10 layers)
+    // =========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_qsa_layer(
+        &self,
+        cb: &ProtocolObject<dyn objc2_metal::MTLCommandBuffer>,
+        mut enc: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+        state: &mut ModelState,
+        w: QsaWeights,
+        t_len: usize,
+        is_prefill: bool,
+        capture_snapshots: bool,
+    ) -> Result<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>> {
+        // 1. Concurrent `in_proj_qkv [9216, 2048]` Q8 || `index_qk_proj [640, 2048]` BF16
+        self.encode_q8_linear(
+            &enc,
+            &state.scratch.x_mixed,
+            0,
+            w.qkv,
+            &state.scratch.qkvz,
+            0,
+            9216,
+            2048,
+            t_len,
+        )?;
+        self.encode_bf16_linear(
+            &enc,
+            &state.scratch.x_mixed,
+            w.idx_qk,
+            &state.scratch.idx_qk,
+            640,
+            2048,
+            t_len,
+            false,
+        )?;
+        MetalContext::barrier_buffers(
+            &enc,
+            &[state.scratch.qkvz.raw(), state.scratch.idx_qk.raw()],
+        );
+
+        let qsa = &mut state.qsa[w.qsa_idx];
+        let pos0 = qsa.offset;
+        if capture_snapshots {
+            qsa.snap_offset = qsa.offset;
+            qsa.snap_n_pooled = qsa.n_pooled;
+            qsa.snap_tail_len = qsa.tail_len;
+        }
+
+        // 2. Q/gate split + Q/K zero-centered norm + Partial NeoX RoPE + direct TQ4 KV pack!
+        {
+            let pso_prep = self.ctx.pipeline("qsa_qk_norm_rope_tq4_pack")?;
+            let prep_p = QsaPrepPackParams {
+                t: t_len as u32,
+                pos0: pos0 as u32,
+                k_cap: qsa.max_seq as u32,
+                q_row_stride: 9216,
+                k_row_stride: 9216,
+                v_row_stride: 9216,
+                eps: NORM_EPS,
+                neg_log2_step: QSA_NEG_LOG2_STEP,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_prep,
+                &[
+                    (state.scratch.qkvz.raw(), 0),
+                    (state.scratch.qkvz.raw(), 8192 * 2),
+                    (state.scratch.qkvz.raw(), (8192 + 512) * 2),
+                    (self.shared_buf.raw(), w.q_norm_p1),
+                    (self.shared_buf.raw(), w.k_norm_p1),
+                    (state.scratch.qsa_q_rot.raw(), 0),
+                    (state.scratch.qsa_gate.raw(), 0),
+                    (qsa.k_codes.raw(), 0),
+                    (qsa.k_scales.raw(), 0),
+                    (qsa.v_codes.raw(), 0),
+                    (qsa.v_scales.raw(), 0),
+                ],
+                &[(11, bytemuck::bytes_of(&prep_p))],
+                (20, t_len, 1),
+                (128, 1, 1),
+            );
+        }
+
+        // 3. Maintain Sparse Indexer Pooled K (`idx_raw_tail` + `qsa_indexer_pool_k`)
+        let old_tail = qsa.tail_len;
+        let total_unpooled = old_tail + t_len;
+        let pso_pool = self.ctx.pipeline("qsa_indexer_pool_k")?;
+
+        if capture_snapshots {
+            // Preserve all `old_tail + t_len` raw K rows contiguously in `idx_raw_tail` for rollback!
+            enc.endEncoding();
+            let blit = cb
+                .blitCommandEncoder()
+                .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+            for t in 0..t_len {
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        state.scratch.idx_qk.raw(),
+                        (t * 640 + 512) * 2,
+                        qsa.idx_raw_tail.raw(),
+                        (old_tail + t) * 128 * 2,
+                        128 * 2,
+                    );
+                }
+            }
+            blit.endEncoding();
+            enc = MetalContext::new_concurrent_encoder(cb);
+
+            let n_new_blks = total_unpooled / 4;
+            if n_new_blks > 0 {
+                let pool_p = QsaIdxPoolParams {
+                    n_new_blks: n_new_blks as u32,
+                    blk_off: qsa.n_pooled as u32,
+                    raw_stride: 128,
+                    raw_offset: 0,
+                    eps: NORM_EPS,
+                    neg_log2_step: QSA_NEG_LOG2_STEP,
+                };
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_pool,
+                    &[
+                        (qsa.idx_raw_tail.raw(), 0),
+                        (self.shared_buf.raw(), w.idx_k_norm_p1),
+                        (qsa.idx_pooled_k.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&pool_p))],
+                    (1, n_new_blks.div_ceil(4), 1),
+                    (32, 4, 1),
+                );
+            }
+            qsa.n_pooled += n_new_blks;
+            qsa.tail_len = total_unpooled % 4;
+        } else if total_unpooled < 4 {
+            // Append `t_len` (1..3) rows into `idx_raw_tail[old_tail..old_tail+t_len]`
+            enc.endEncoding();
+            let blit = cb
+                .blitCommandEncoder()
+                .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+            for t in 0..t_len {
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        state.scratch.idx_qk.raw(),
+                        (t * 640 + 512) * 2,
+                        qsa.idx_raw_tail.raw(),
+                        (old_tail + t) * 128 * 2,
+                        128 * 2,
+                    );
+                }
+            }
+            blit.endEncoding();
+            enc = MetalContext::new_concurrent_encoder(cb);
+            qsa.tail_len = total_unpooled;
+        } else if old_tail == 0 {
+            // Pool complete 4-token blocks directly from `idx_qk` (0 extra copy!)
+            let n_new_blks = t_len / 4;
+            let new_tail = t_len % 4;
+            let pool_p = QsaIdxPoolParams {
+                n_new_blks: n_new_blks as u32,
+                blk_off: qsa.n_pooled as u32,
+                raw_stride: 640,
+                raw_offset: 512,
+                eps: NORM_EPS,
+                neg_log2_step: QSA_NEG_LOG2_STEP,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_pool,
+                &[
+                    (state.scratch.idx_qk.raw(), 0),
+                    (self.shared_buf.raw(), w.idx_k_norm_p1),
+                    (qsa.idx_pooled_k.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&pool_p))],
+                (1, n_new_blks.div_ceil(4), 1),
+                (32, 4, 1),
+            );
+            if new_tail > 0 {
+                enc.endEncoding();
+                let blit = cb
+                    .blitCommandEncoder()
+                    .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+                for j in 0..new_tail {
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            state.scratch.idx_qk.raw(),
+                            ((n_new_blks * 4 + j) * 640 + 512) * 2,
+                            qsa.idx_raw_tail.raw(),
+                            j * 128 * 2,
+                            128 * 2,
+                        );
+                    }
+                }
+                blit.endEncoding();
+                enc = MetalContext::new_concurrent_encoder(cb);
+            }
+            qsa.n_pooled += n_new_blks;
+            qsa.tail_len = new_tail;
+        } else {
+            // Complete the pending 4-token block using `fill = 4 - old_tail` rows, pool it,
+            // then pool any remaining full blocks directly from `idx_qk` and save new tail.
+            let fill = 4 - old_tail;
+            enc.endEncoding();
+            let blit = cb
+                .blitCommandEncoder()
+                .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+            for j in 0..fill {
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        state.scratch.idx_qk.raw(),
+                        (j * 640 + 512) * 2,
+                        qsa.idx_raw_tail.raw(),
+                        (old_tail + j) * 128 * 2,
+                        128 * 2,
+                    );
+                }
+            }
+            blit.endEncoding();
+            enc = MetalContext::new_concurrent_encoder(cb);
+
+            let pool_first = QsaIdxPoolParams {
+                n_new_blks: 1,
+                blk_off: qsa.n_pooled as u32,
+                raw_stride: 128,
+                raw_offset: 0,
+                eps: NORM_EPS,
+                neg_log2_step: QSA_NEG_LOG2_STEP,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_pool,
+                &[
+                    (qsa.idx_raw_tail.raw(), 0),
+                    (self.shared_buf.raw(), w.idx_k_norm_p1),
+                    (qsa.idx_pooled_k.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&pool_first))],
+                (1, 1, 1),
+                (32, 4, 1),
+            );
+
+            let rem = t_len - fill;
+            let more_blks = rem / 4;
+            let new_tail = rem % 4;
+            if more_blks > 0 {
+                let pool_rest = QsaIdxPoolParams {
+                    n_new_blks: more_blks as u32,
+                    blk_off: (qsa.n_pooled + 1) as u32,
+                    raw_stride: 640,
+                    raw_offset: 512,
+                    eps: NORM_EPS,
+                    neg_log2_step: QSA_NEG_LOG2_STEP,
+                };
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_pool,
+                    &[
+                        (state.scratch.idx_qk.raw(), fill * 640 * 2),
+                        (self.shared_buf.raw(), w.idx_k_norm_p1),
+                        (qsa.idx_pooled_k.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&pool_rest))],
+                    (1, more_blks.div_ceil(4), 1),
+                    (32, 4, 1),
+                );
+            }
+            if new_tail > 0 {
+                // Separate blit encoder automatically waits for `pool_first` reading `idx_raw_tail`.
+                enc.endEncoding();
+                let blit = cb
+                    .blitCommandEncoder()
+                    .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+                for j in 0..new_tail {
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            state.scratch.idx_qk.raw(),
+                            ((fill + more_blks * 4 + j) * 640 + 512) * 2,
+                            qsa.idx_raw_tail.raw(),
+                            j * 128 * 2,
+                            128 * 2,
+                        );
+                    }
+                }
+                blit.endEncoding();
+                enc = MetalContext::new_concurrent_encoder(cb);
+            }
+            qsa.n_pooled += 1 + more_blks;
+            qsa.tail_len = new_tail;
+        }
+
+        qsa.offset = pos0 + t_len;
+
+        // 4. Sparse Indexer Block Selection (activates automatically once `n_pooled > 512`)
+        let has_sparse = qsa.n_pooled > QSA_K_SEL;
+        if has_sparse {
+            MetalContext::barrier_buffers(&enc, &[qsa.idx_pooled_k.raw()]);
+            let idx_p = QsaIdxScoreTopkParams {
+                t: t_len as u32,
+                n_blks: qsa.n_pooled as u32,
+                k_sel: QSA_K_SEL as u32,
+                pos0: pos0 as i32,
+                q_raw_stride: 640,
+                eps: NORM_EPS,
+                neg_log2_step: QSA_NEG_LOG2_STEP,
+                pad: 0,
+            };
+            let pso_iq = self.ctx.pipeline("qsa_indexer_q_norm_rope")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_iq,
+                &[
+                    (state.scratch.idx_qk.raw(), 0),
+                    (self.shared_buf.raw(), w.idx_q_norm_p1),
+                    (state.scratch.idx_q.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&idx_p))],
+                (1, t_len, 1),
+                (32, 4, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.idx_q.raw()]);
+
+            let pso_sc = self.ctx.pipeline("qsa_indexer_score")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_sc,
+                &[
+                    (state.scratch.idx_q.raw(), 0),
+                    (qsa.idx_pooled_k.raw(), 0),
+                    (state.scratch.idx_scores.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&idx_p))],
+                (qsa.n_pooled.div_ceil(16), t_len, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.idx_scores.raw()]);
+
+            let pso_tk = self.ctx.pipeline("qsa_indexer_score_topk")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_tk,
+                &[
+                    (state.scratch.idx_scores.raw(), 0),
+                    (state.scratch.sel_blocks.raw(), 0),
+                ],
+                &[(2, bytemuck::bytes_of(&idx_p))],
+                (1, t_len, 1),
+                (256, 1, 1),
+            );
+        }
+
+        // Sync before attention reads Q, gate, TQ4 KV, and (if sparse) `sel_blocks`.
+        MetalContext::barrier_buffers(
+            &enc,
+            &[
+                state.scratch.qsa_q_rot.raw(),
+                state.scratch.qsa_gate.raw(),
+                qsa.k_codes.raw(),
+                qsa.k_scales.raw(),
+                qsa.v_codes.raw(),
+                qsa.v_scales.raw(),
+                state.scratch.sel_blocks.raw(),
+            ],
+        );
+
+        // 5. Hadamard-Domain TQ4 GQA-8 Attention + Fused `sigmoid(gate)` -> `attn_y [T, 4096]`
+        if !is_prefill {
+            let active_blks = if has_sparse {
+                QSA_K_SEL
+            } else {
+                (pos0 + t_len) / 4
+            };
+            let splits: u32 = if t_len == 1 {
+                if active_blks >= 256 {
+                    8
+                } else if active_blks >= 64 {
+                    4
+                } else {
+                    1
+                }
+            } else if active_blks >= 256 {
+                4
+            } else {
+                1
+            };
+            let attn_p = QsaTq4AttnParams {
+                l_q: t_len as u32,
+                k_cap: qsa.max_seq as u32,
+                k_sel: QSA_K_SEL as i32,
+                past_len: pos0 as i32,
+                splits,
+                has_sparse: has_sparse as u32,
+                has_gate: 1,
+                scale: QSA_ATTN_SCALE,
+            };
+            let pso_dec = self.ctx.pipeline("qsa_tq4_attn_decode")?;
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_dec,
+                &[
+                    (state.scratch.qsa_q_rot.raw(), 0),
+                    (qsa.k_codes.raw(), 0),
+                    (qsa.k_scales.raw(), 0),
+                    (qsa.v_codes.raw(), 0),
+                    (qsa.v_scales.raw(), 0),
+                    (state.scratch.sel_blocks.raw(), 0),
+                    (state.scratch.qsa_gate.raw(), 0),
+                    (state.scratch.attn_y.raw(), 0),
+                    (state.scratch.qsa_part_o.raw(), 0),
+                    (state.scratch.qsa_part_m.raw(), 0),
+                    (state.scratch.qsa_part_l.raw(), 0),
+                ],
+                &[(11, bytemuck::bytes_of(&attn_p))],
+                (1, 2, t_len * (splits as usize)),
+                (32, 8, 1),
+            );
+            if splits > 1 {
+                MetalContext::barrier_buffers(
+                    &enc,
+                    &[
+                        state.scratch.qsa_part_o.raw(),
+                        state.scratch.qsa_part_m.raw(),
+                        state.scratch.qsa_part_l.raw(),
+                    ],
+                );
+                let pso_p2 = self.ctx.pipeline("qsa_tq4_attn_decode_p2")?;
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_p2,
+                    &[
+                        (state.scratch.qsa_part_o.raw(), 0),
+                        (state.scratch.qsa_part_m.raw(), 0),
+                        (state.scratch.qsa_part_l.raw(), 0),
+                        (state.scratch.qsa_gate.raw(), 0),
+                        (state.scratch.attn_y.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&attn_p))],
+                    (1, 16, t_len),
+                    (32, 4, 1),
+                );
+            }
+        } else {
+            let attn_p = QsaTq4AttnParams {
+                l_q: t_len as u32,
+                k_cap: qsa.max_seq as u32,
+                k_sel: QSA_K_SEL as i32,
+                past_len: pos0 as i32,
+                splits: 1,
+                has_sparse: has_sparse as u32,
+                has_gate: 1,
+                scale: QSA_ATTN_SCALE,
+            };
+            let pso_pre = self.ctx.pipeline("qsa_tq4_attn_prefill")?;
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_pre,
+                &[
+                    (state.scratch.qsa_q_rot.raw(), 0),
+                    (qsa.k_codes.raw(), 0),
+                    (qsa.k_scales.raw(), 0),
+                    (qsa.v_codes.raw(), 0),
+                    (qsa.v_scales.raw(), 0),
+                    (state.scratch.sel_blocks.raw(), 0),
+                    (state.scratch.qsa_gate.raw(), 0),
+                    (state.scratch.attn_y.raw(), 0),
+                ],
+                &[(8, bytemuck::bytes_of(&attn_p))],
+                (1, 2, t_len),
+                (32, 4, 1),
+            );
+        }
+        MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+
+        // 6. `o_proj [2048, 4096]` Q8 -> `sub_out`
+        self.encode_q8_linear(
+            &enc,
+            &state.scratch.attn_y,
+            0,
+            w.o,
+            &state.scratch.sub_out,
+            0,
+            2048,
+            4096,
+            t_len,
+        )?;
+        MetalContext::barrier_buffers(&enc, &[state.scratch.sub_out.raw()]);
+
+        Ok(enc)
+    }
+
+    // =========================================================================
+    // Helper: MoE Layer (T=1, Small-B 2..8, Prefill >8; Resident & BoundedSlru)
+    // =========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_moe_layer(
+        &mut self,
+        mut cb: Retained<ProtocolObject<dyn objc2_metal::MTLCommandBuffer>>,
+        mut enc: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+        state: &ModelState,
+        layer_idx: usize,
+        w: MoeWeights,
+        t_len: usize,
+        use_t1_fast: bool,
+        is_prefill: bool,
+    ) -> Result<(
+        Retained<ProtocolObject<dyn objc2_metal::MTLCommandBuffer>>,
+        Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    )> {
+        let use_slot_map = !self.expert_store.is_resident();
+
+        if use_t1_fast {
+            // --- T == 1 Ultra-Fast Path (Multi-TG Router GEMV || WHT512 || Shared Expert!) ---
+            let pso_rt_gemv = self.ctx.pipeline("pup_router_gemv_t1")?;
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_rt_gemv,
+                &[
+                    (state.scratch.x_mixed.raw(), 0),
+                    (self.shared_buf.raw(), w.router),
+                    (self.shared_buf.raw(), w.shared_gate),
+                    (state.scratch.moe_router.raw(), 0),
+                    (state.scratch.moe_sgate.raw(), 0),
+                ],
+                &[],
+                (33, 1, 1),
+                (256, 1, 1),
+            );
+
+            let pso_wht = self.ctx.pipeline("pup_wht512_signs")?;
+            let wht_p = PupWhtParams {
+                rows: 1,
+                in_dim: 2048,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_wht,
+                &[
+                    (state.scratch.x_mixed.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.signs_2048),
+                    (state.scratch.moe_x_rot.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&wht_p))],
+                (4, 1, 1),
+                (32, 1, 1),
+            );
+
+            self.encode_q8_linear(
+                &enc,
+                &state.scratch.x_mixed,
+                0,
+                w.shared_gu,
+                &state.scratch.moe_sh_gu,
+                0,
+                1024,
+                2048,
+                1,
+            )?;
+
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_router.raw()]);
+
+            let pso_rt_fin = self.ctx.pipeline("pup_router_topk8_finish")?;
+            let rt_p = PupRouterT1Params {
+                norm_topk: 1,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_rt_fin,
+                &[
+                    (state.scratch.moe_router.raw(), 0),
+                    (state.scratch.moe_exp_ids.raw(), 0),
+                    (state.scratch.moe_exp_w.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&rt_p))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+
+            if use_slot_map {
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                let raw_ids = state.scratch.moe_exp_ids.as_slice::<u32>(8);
+                let mut uniq = [0u16; 8];
+                let mut n_uniq = 0usize;
+                for &id in raw_ids {
+                    let e = id as u16;
+                    if !uniq[..n_uniq].contains(&e) {
+                        uniq[n_uniq] = e;
+                        n_uniq += 1;
+                    }
+                }
+                let mut slot_map = [0u32; 256];
+                if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
+                    cache.ensure_experts(layer_idx as u16, &uniq[..n_uniq], &mut slot_map)?;
+                }
+                state
+                    .scratch
+                    .slot_map_u32
+                    .as_mut_slice::<u32>(256)
+                    .copy_from_slice(&slot_map);
+                cb = self.ctx.new_command_buffer();
+                enc = MetalContext::new_concurrent_encoder(&cb);
+            } else {
+                MetalContext::barrier_buffers(
+                    &enc,
+                    &[
+                        state.scratch.moe_exp_ids.raw(),
+                        state.scratch.moe_x_rot.raw(),
+                        state.scratch.moe_sh_gu.raw(),
+                    ],
+                );
+            }
+
+            let experts_buf = self.layer_experts_buf(layer_idx);
+            let exec_p = PupMoeExecParams {
+                top_k: 8,
+                use_slot_map: use_slot_map as u32,
+                do_inject: 0,
+                t: 1,
+                apply_sgate_sigmoid: 0,
+            };
+
+            // Concurrent: routed `gu_t1` || shared `swiglu_split`
+            let pso_gu = self.ctx.pipeline("pup_moe_gu_t1")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_gu,
+                &[
+                    (state.scratch.moe_x_rot.raw(), 0),
+                    (state.scratch.moe_exp_ids.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.lut_f16),
+                    (state.scratch.slot_map_u32.raw(), 0),
+                    (state.scratch.moe_gu_out.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (128, 1, 1),
+            );
+            let pso_sh_act = self.ctx.pipeline("pup_swiglu_split")?;
+            let sh_act_p = PupSwigluParams {
+                rows: 1,
+                inter: 512,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_sh_act,
+                &[
+                    (state.scratch.moe_sh_gu.raw(), 0),
+                    (state.scratch.moe_sh_mid.raw(), 0),
+                ],
+                &[(2, bytemuck::bytes_of(&sh_act_p))],
+                (2, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_buffers(
+                &enc,
+                &[state.scratch.moe_gu_out.raw(), state.scratch.moe_sh_mid.raw()],
+            );
+
+            // Concurrent: routed `swiglu_wht512` || shared `dn`
+            let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+            let mid_p = PupWhtParams {
+                rows: 8,
+                in_dim: 512,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_mid,
+                &[
+                    (state.scratch.moe_gu_out.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.signs_512),
+                    (state.scratch.moe_mid_rot.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&mid_p))],
+                (8, 1, 1),
+                (32, 1, 1),
+            );
+            self.encode_q8_linear(
+                &enc,
+                &state.scratch.moe_sh_mid,
+                0,
+                w.shared_dn,
+                &state.scratch.moe_sh_out,
+                0,
+                2048,
+                512,
+                1,
+            )?;
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
+
+            let pso_dn = self.ctx.pipeline("pup_moe_dn2d_t1")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_dn,
+                &[
+                    (state.scratch.moe_mid_rot.raw(), 0),
+                    (state.scratch.moe_exp_ids.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.lut_f16),
+                    (state.scratch.slot_map_u32.raw(), 0),
+                    (state.scratch.moe_dn_out.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_buffers(
+                &enc,
+                &[
+                    state.scratch.moe_dn_out.raw(),
+                    state.scratch.moe_sh_out.raw(),
+                    state.scratch.moe_exp_w.raw(),
+                    state.scratch.moe_sgate.raw(),
+                ],
+            );
+
+            let pso_comb = self.ctx.pipeline("pup_moe_t1_reduce_combine_inject")?;
+            let comb_p = PupMoeExecParams {
+                top_k: 8,
+                use_slot_map: use_slot_map as u32,
+                do_inject: 1,
+                t: 1,
+                apply_sgate_sigmoid: 0,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_comb,
+                &[
+                    (state.scratch.moe_dn_out.raw(), 0),
+                    (state.scratch.moe_exp_w.raw(), 0),
+                    (state.scratch.moe_sh_out.raw(), 0),
+                    (state.scratch.moe_sgate.raw(), 0),
+                    (state.scratch.hc_inj_w.raw(), 0),
+                    (state.scratch.h_4stream.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&comb_p))],
+                (8, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.h_4stream.raw()]);
+        } else if !is_prefill {
+            // --- Small-Batch (1 <= T <= 8, DFlash2 verify!) ---
+            self.encode_bf16_linear(
+                &enc,
+                &state.scratch.x_mixed,
+                w.router,
+                &state.scratch.moe_router,
+                256,
+                2048,
+                t_len,
+                true,
+            )?;
+            self.encode_bf16_linear(
+                &enc,
+                &state.scratch.x_mixed,
+                w.shared_gate,
+                &state.scratch.moe_sgate,
+                1,
+                2048,
+                t_len,
+                true,
+            )?;
+            let pso_wht = self.ctx.pipeline("pup_wht512_signs")?;
+            let wht_p = PupWhtParams {
+                rows: t_len as u32,
+                in_dim: 2048,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_wht,
+                &[
+                    (state.scratch.x_mixed.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.signs_2048),
+                    (state.scratch.moe_x_rot.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&wht_p))],
+                (t_len * 4, 1, 1),
+                (32, 1, 1),
+            );
+            self.encode_q8_linear(
+                &enc,
+                &state.scratch.x_mixed,
+                0,
+                w.shared_gu,
+                &state.scratch.moe_sh_gu,
+                0,
+                1024,
+                2048,
+                t_len,
+            )?;
+            MetalContext::barrier_buffers(
+                &enc,
+                &[state.scratch.moe_router.raw(), state.scratch.moe_sh_gu.raw()],
+            );
+
+            let pso_rb = self.ctx.pipeline("pup_moe_smallb_route_bucket")?;
+            let route_p = PupRouteParams {
+                t: t_len as u32,
+                norm_topk: 1,
+                pad0: 0,
+                pad1: 0,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_rb,
+                &[
+                    (state.scratch.moe_router.raw(), 0),
+                    (state.scratch.moe_exp_w.raw(), 0),
+                    (state.scratch.moe_smallb_n_active.raw(), 0),
+                    (state.scratch.moe_smallb_slot_e.raw(), 0),
+                    (state.scratch.moe_smallb_slot_off.raw(), 0),
+                    (state.scratch.moe_smallb_slot_cnt.raw(), 0),
+                    (state.scratch.moe_smallb_sorted_tok.raw(), 0),
+                    (state.scratch.moe_smallb_tok_row_map.raw(), 0),
+                ],
+                &[(8, bytemuck::bytes_of(&route_p))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            let pso_sh_act = self.ctx.pipeline("pup_swiglu_split")?;
+            let sh_act_p = PupSwigluParams {
+                rows: t_len as u32,
+                inter: 512,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_sh_act,
+                &[
+                    (state.scratch.moe_sh_gu.raw(), 0),
+                    (state.scratch.moe_sh_mid.raw(), 0),
+                ],
+                &[(2, bytemuck::bytes_of(&sh_act_p))],
+                (2, t_len, 1),
+                (256, 1, 1),
+            );
+
+            if use_slot_map {
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                let n_active = state.scratch.moe_smallb_n_active.as_slice::<u32>(1)[0] as usize;
+                let uniq = state.scratch.moe_smallb_slot_e.as_slice::<u16>(n_active);
+                let mut slot_map = [0u32; 256];
+                if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
+                    cache.ensure_experts(layer_idx as u16, uniq, &mut slot_map)?;
+                }
+                state
+                    .scratch
+                    .slot_map_u32
+                    .as_mut_slice::<u32>(256)
+                    .copy_from_slice(&slot_map);
+                cb = self.ctx.new_command_buffer();
+                enc = MetalContext::new_concurrent_encoder(&cb);
+            } else {
+                MetalContext::barrier_buffers(
+                    &enc,
+                    &[
+                        state.scratch.moe_smallb_n_active.raw(),
+                        state.scratch.moe_smallb_slot_e.raw(),
+                        state.scratch.moe_smallb_slot_off.raw(),
+                        state.scratch.moe_smallb_slot_cnt.raw(),
+                        state.scratch.moe_smallb_sorted_tok.raw(),
+                        state.scratch.moe_smallb_tok_row_map.raw(),
+                        state.scratch.moe_x_rot.raw(),
+                        state.scratch.moe_sh_mid.raw(),
+                    ],
+                );
+            }
+
+            let experts_buf = self.layer_experts_buf(layer_idx);
+            let exec_p = PupMoeExecParams {
+                top_k: 8,
+                use_slot_map: use_slot_map as u32,
+                do_inject: 0,
+                t: t_len as u32,
+                apply_sgate_sigmoid: 0,
+            };
+
+            let pso_gu = self.ctx.pipeline("pup_moe_smallb_gu")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_gu,
+                &[
+                    (state.scratch.moe_x_rot.raw(), 0),
+                    (state.scratch.moe_smallb_n_active.raw(), 0),
+                    (state.scratch.moe_smallb_slot_e.raw(), 0),
+                    (state.scratch.moe_smallb_slot_off.raw(), 0),
+                    (state.scratch.moe_smallb_slot_cnt.raw(), 0),
+                    (state.scratch.moe_smallb_sorted_tok.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.lut_f16),
+                    (state.scratch.slot_map_u32.raw(), 0),
+                    (state.scratch.moe_gu_out.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&exec_p))],
+                (8, t_len * 8, 1),
+                (128, 1, 1),
+            );
+            self.encode_q8_linear(
+                &enc,
+                &state.scratch.moe_sh_mid,
+                0,
+                w.shared_dn,
+                &state.scratch.moe_sh_out,
+                0,
+                2048,
+                512,
+                t_len,
+            )?;
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
+
+            let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+            let mid_p = PupWhtParams {
+                rows: (t_len * 8) as u32,
+                in_dim: 512,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_mid,
+                &[
+                    (state.scratch.moe_gu_out.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.signs_512),
+                    (state.scratch.moe_mid_rot.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&mid_p))],
+                (t_len * 8, 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
+
+            let pso_dn = self.ctx.pipeline("pup_moe_smallb_dn")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_dn,
+                &[
+                    (state.scratch.moe_mid_rot.raw(), 0),
+                    (state.scratch.moe_smallb_n_active.raw(), 0),
+                    (state.scratch.moe_smallb_slot_e.raw(), 0),
+                    (state.scratch.moe_smallb_slot_off.raw(), 0),
+                    (state.scratch.moe_smallb_slot_cnt.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.lut_f16),
+                    (state.scratch.slot_map_u32.raw(), 0),
+                    (state.scratch.moe_dn_out.raw(), 0),
+                ],
+                &[(9, bytemuck::bytes_of(&exec_p))],
+                (16, t_len * 8, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_buffers(
+                &enc,
+                &[
+                    state.scratch.moe_dn_out.raw(),
+                    state.scratch.moe_sh_out.raw(),
+                    state.scratch.moe_sgate.raw(),
+                    state.scratch.moe_exp_w.raw(),
+                    state.scratch.moe_smallb_tok_row_map.raw(),
+                ],
+            );
+
+            let pso_comb = self.ctx.pipeline("pup_moe_smallb_combine_inject")?;
+            let comb_p = PupMoeExecParams {
+                top_k: 8,
+                use_slot_map: use_slot_map as u32,
+                do_inject: 1,
+                t: t_len as u32,
+                apply_sgate_sigmoid: 1, // `bf16_gemv_small_f32` outputs raw pre-sigmoid logits!
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_comb,
+                &[
+                    (state.scratch.moe_dn_out.raw(), 0),
+                    (state.scratch.moe_smallb_tok_row_map.raw(), 0),
+                    (state.scratch.moe_exp_w.raw(), 0),
+                    (state.scratch.moe_sh_out.raw(), 0),
+                    (state.scratch.moe_sgate.raw(), 0),
+                    (state.scratch.hc_inj_w.raw(), 0),
+                    (state.scratch.h_4stream.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&comb_p))],
+                (8, t_len, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.h_4stream.raw()]);
+        } else {
+            // --- Prefill (T > 8): Counting Sort + Zero-Expansion simdgroup_half8x8 MMA ---
+            self.encode_bf16_linear(
+                &enc,
+                &state.scratch.x_mixed,
+                w.router,
+                &state.scratch.moe_router,
+                256,
+                2048,
+                t_len,
+                true,
+            )?;
+            self.encode_bf16_linear(
+                &enc,
+                &state.scratch.x_mixed,
+                w.shared_gate,
+                &state.scratch.moe_sgate_bf16,
+                1,
+                2048,
+                t_len,
+                false,
+            )?;
+            let pso_wht = self.ctx.pipeline("pup_wht512_signs")?;
+            let wht_p = PupWhtParams {
+                rows: t_len as u32,
+                in_dim: 2048,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_wht,
+                &[
+                    (state.scratch.x_mixed.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.signs_2048),
+                    (state.scratch.moe_x_rot.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&wht_p))],
+                (t_len * 4, 1, 1),
+                (32, 1, 1),
+            );
+            self.encode_q8_linear(
+                &enc,
+                &state.scratch.x_mixed,
+                0,
+                w.shared_gu,
+                &state.scratch.moe_sh_gu,
+                0,
+                1024,
+                2048,
+                t_len,
+            )?;
+            MetalContext::barrier_buffers(
+                &enc,
+                &[state.scratch.moe_router.raw(), state.scratch.moe_sh_gu.raw()],
+            );
+
+            let route_p = PupRouteParams {
+                t: t_len as u32,
+                norm_topk: 1,
+                pad0: 0,
+                pad1: 0,
+            };
+            let pso_st = self.ctx.pipeline("pup_moe_prefill_softmax_topk")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_st,
+                &[
+                    (state.scratch.moe_router.raw(), 0),
+                    (state.scratch.moe_exp_ids.raw(), 0),
+                    (state.scratch.moe_exp_w.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&route_p))],
+                (1, t_len.div_ceil(4), 1),
+                (32, 4, 1),
+            );
+            let pso_sh_act = self.ctx.pipeline("pup_swiglu_split")?;
+            let sh_act_p = PupSwigluParams {
+                rows: t_len as u32,
+                inter: 512,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_sh_act,
+                &[
+                    (state.scratch.moe_sh_gu.raw(), 0),
+                    (state.scratch.moe_sh_mid.raw(), 0),
+                ],
+                &[(2, bytemuck::bytes_of(&sh_act_p))],
+                (2, t_len, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_exp_ids.raw()]);
+
+            let pso_cs = self.ctx.pipeline("pup_moe_prefill_counting_sort_tiles")?;
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_cs,
+                &[
+                    (state.scratch.moe_exp_ids.raw(), 0),
+                    (state.scratch.moe_prefill_sorted_tok.raw(), 0),
+                    (state.scratch.moe_prefill_inv_perm.raw(), 0),
+                    (state.scratch.moe_prefill_n_tiles.raw(), 0),
+                    (state.scratch.moe_prefill_tile_e.raw(), 0),
+                    (state.scratch.moe_prefill_tile_off.raw(), 0),
+                    (state.scratch.moe_prefill_tile_cnt.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&route_p))],
+                (1, 1, 1),
+                (512, 1, 1),
+            );
+
+            let dispatch_tiles = if use_slot_map {
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                let n_tiles = state.scratch.moe_prefill_n_tiles.as_slice::<u32>(3)[2] as usize;
+                let tile_es = state.scratch.moe_prefill_tile_e.as_slice::<u16>(n_tiles);
+                let mut seen = [false; 256];
+                let mut uniq = Vec::with_capacity(256);
+                for &e in tile_es {
+                    let eu = e as usize;
+                    if eu < 256 && !seen[eu] {
+                        seen[eu] = true;
+                        uniq.push(e);
+                    }
+                }
+                let mut slot_map = [0u32; 256];
+                if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
+                    cache.ensure_experts(layer_idx as u16, &uniq, &mut slot_map)?;
+                }
+                state
+                    .scratch
+                    .slot_map_u32
+                    .as_mut_slice::<u32>(256)
+                    .copy_from_slice(&slot_map);
+                cb = self.ctx.new_command_buffer();
+                enc = MetalContext::new_concurrent_encoder(&cb);
+                n_tiles.max(1)
+            } else {
+                MetalContext::barrier_buffers(
+                    &enc,
+                    &[
+                        state.scratch.moe_prefill_sorted_tok.raw(),
+                        state.scratch.moe_prefill_inv_perm.raw(),
+                        state.scratch.moe_prefill_n_tiles.raw(),
+                        state.scratch.moe_prefill_tile_e.raw(),
+                        state.scratch.moe_prefill_tile_off.raw(),
+                        state.scratch.moe_prefill_tile_cnt.raw(),
+                        state.scratch.moe_x_rot.raw(),
+                        state.scratch.moe_sh_mid.raw(),
+                    ],
+                );
+                (t_len * 8)
+                    .min(256 + (t_len * 8) / 32)
+                    .min(state.scratch.max_prefill_tiles)
+            };
+
+            let experts_buf = self.layer_experts_buf(layer_idx);
+            let exec_p = PupMoeExecParams {
+                top_k: 8,
+                use_slot_map: use_slot_map as u32,
+                do_inject: 0,
+                t: t_len as u32,
+                apply_sgate_sigmoid: 0,
+            };
+
+            let pso_gu = self.ctx.pipeline("pup_moe_prefill_mma_gu")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_gu,
+                &[
+                    (state.scratch.moe_x_rot.raw(), 0),
+                    (state.scratch.moe_prefill_n_tiles.raw(), 0),
+                    (state.scratch.moe_prefill_tile_e.raw(), 0),
+                    (state.scratch.moe_prefill_tile_off.raw(), 0),
+                    (state.scratch.moe_prefill_tile_cnt.raw(), 0),
+                    (state.scratch.moe_prefill_sorted_tok.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.lut_f16),
+                    (state.scratch.slot_map_u32.raw(), 0),
+                    (state.scratch.moe_gu_out.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&exec_p))],
+                (16, dispatch_tiles, 1),
+                (128, 1, 1),
+            );
+            self.encode_q8_linear(
+                &enc,
+                &state.scratch.moe_sh_mid,
+                0,
+                w.shared_dn,
+                &state.scratch.moe_sh_out,
+                0,
+                2048,
+                512,
+                t_len,
+            )?;
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
+
+            let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+            let mid_p = PupWhtParams {
+                rows: (t_len * 8) as u32,
+                in_dim: 512,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_mid,
+                &[
+                    (state.scratch.moe_gu_out.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.signs_512),
+                    (state.scratch.moe_mid_rot.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&mid_p))],
+                (t_len * 8, 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
+
+            let pso_dn = self.ctx.pipeline("pup_moe_prefill_mma_dn")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_dn,
+                &[
+                    (state.scratch.moe_mid_rot.raw(), 0),
+                    (state.scratch.moe_prefill_n_tiles.raw(), 0),
+                    (state.scratch.moe_prefill_tile_e.raw(), 0),
+                    (state.scratch.moe_prefill_tile_off.raw(), 0),
+                    (state.scratch.moe_prefill_tile_cnt.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.lut_f16),
+                    (state.scratch.slot_map_u32.raw(), 0),
+                    (state.scratch.moe_dn_out.raw(), 0),
+                ],
+                &[(9, bytemuck::bytes_of(&exec_p))],
+                (32, dispatch_tiles, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_buffers(
+                &enc,
+                &[
+                    state.scratch.moe_dn_out.raw(),
+                    state.scratch.moe_sh_out.raw(),
+                    state.scratch.moe_sgate_bf16.raw(),
+                    state.scratch.moe_exp_w.raw(),
+                    state.scratch.moe_prefill_inv_perm.raw(),
+                ],
+            );
+
+            let pso_comb = self.ctx.pipeline("pup_moe_prefill_combine")?;
+            let comb_p = PupMoeExecParams {
+                top_k: 8,
+                use_slot_map: use_slot_map as u32,
+                do_inject: 1,
+                t: t_len as u32,
+                apply_sgate_sigmoid: 1,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_comb,
+                &[
+                    (state.scratch.moe_dn_out.raw(), 0),
+                    (state.scratch.moe_prefill_inv_perm.raw(), 0),
+                    (state.scratch.moe_exp_w.raw(), 0),
+                    (state.scratch.moe_sh_out.raw(), 0),
+                    (state.scratch.moe_sgate_bf16.raw(), 0),
+                    (state.scratch.hc_inj_w.raw(), 0),
+                    (state.scratch.h_4stream.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&comb_p))],
+                (8, t_len, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.h_4stream.raw()]);
+        }
+
+        Ok((cb, enc))
+    }
+
+    // =========================================================================
+    // Helper: 2-Stage Parallel GPU Vocabulary ArgMax (`valid_vocab = 248077`)
+    // =========================================================================
+
+    fn encode_argmax_2stage(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &ModelState,
+        batch: usize,
+    ) -> Result<()> {
+        let valid_vocab = self.manifest.valid_vocab;
+        let parts = valid_vocab.div_ceil(8192);
+        let params = ArgmaxVocabParams {
+            b: batch as u32,
+            vocab_stride: self.manifest.vocab_size as u32,
+            valid_vocab: valid_vocab as u32,
+            parts: parts as u32,
+        };
+        let pso_p1 = self.ctx.pipeline("argmax_vocab_f32_p1")?;
+        MetalContext::dispatch_2d(
+            enc,
+            pso_p1,
+            &[
+                (state.scratch.logits_f32.raw(), 0),
+                (state.scratch.argmax_part_val.raw(), 0),
+                (state.scratch.argmax_part_idx.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&params))],
+            (parts, batch, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_buffers(
+            enc,
+            &[
+                state.scratch.argmax_part_val.raw(),
+                state.scratch.argmax_part_idx.raw(),
+            ],
+        );
+        let pso_p2 = self.ctx.pipeline("argmax_vocab_f32_p2")?;
+        MetalContext::dispatch_1d(
+            enc,
+            pso_p2,
+            &[
+                (state.scratch.argmax_part_val.raw(), 0),
+                (state.scratch.argmax_part_idx.raw(), 0),
+                (state.scratch.out_ids_u32.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&params))],
+            (batch, 1, 1),
+            (32, 1, 1),
+        );
+        Ok(())
+    }
+
+    #[inline]
+    fn layer_experts_buf(&self, layer_idx: usize) -> &MtlBuffer {
+        match &self.expert_store {
+            ExpertStore::Resident { layer_bufs } => &layer_bufs[layer_idx],
+            ExpertStore::BoundedSlru(cache) => cache.slab_buf(),
+        }
+    }
+}
+
+// =============================================================================
+// Weight Resolution & Path Helpers
+// =============================================================================
+
+fn default_shader_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/pups-metal"))
+}
+
+fn resolve_engram_dir(pupbin_path: &Path, manifest_dir: &str) -> PathBuf {
+    let candidate = PathBuf::from(manifest_dir);
+    if candidate.join("lookup").is_dir() {
+        return candidate;
+    }
+    if let Some(parent) = pupbin_path.parent()
+        && parent.join("lookup").is_dir()
+    {
+        return parent.to_path_buf();
+    }
+    candidate
+}
+
+fn off(file: &PupBinFile, name: &str) -> Result<usize> {
+    Ok(file.tensor(name)?.offset as usize)
+}
+
+fn q8_off(file: &PupBinFile, prefix: &str) -> Result<Q8Off> {
+    Ok(Q8Off {
+        q: off(file, &format!("{prefix}.q"))?,
+        s: off(file, &format!("{prefix}.s"))?,
+    })
+}
+
+fn hc_off(file: &PupBinFile, prefix: &str, has_inj: bool) -> Result<HcOff> {
+    Ok(HcOff {
+        norm_p1: off(file, &format!("{prefix}.norm_p1"))?,
+        inj: if has_inj {
+            off(file, &format!("{prefix}.inj"))?
+        } else {
+            0
+        },
+        down: q8_off(file, &format!("{prefix}.down"))?,
+        up: q8_off(file, &format!("{prefix}.up"))?,
+    })
+}
+
+fn read_i64_array<const N: usize>(file: &PupBinFile, name: &str) -> Result<[i64; N]> {
+    let bytes = file.tensor_bytes(name)?;
+    if bytes.len() != N * 8 {
+        bail!(
+            "Tensor '{name}' expected {} bytes ({N} i64s), got {}",
+            N * 8,
+            bytes.len()
+        );
+    }
+    let mut out = [0i64; N];
+    for (dst, chunk) in out.iter_mut().zip(bytes.chunks_exact(8)) {
+        *dst = i64::from_le_bytes(chunk.try_into().unwrap());
+    }
+    Ok(out)
+}
+
+fn resolve_weights(file: &PupBinFile) -> Result<(SharedWeights, Vec<LayerWeights>)> {
+    let num_layers = file.manifest.num_layers;
+
+    let ple = if num_layers > 1 && file.manifest.tensors.contains_key("l1.ple.kv.q") {
+        Some(PleWeights {
+            kv: q8_off(file, "l1.ple.kv")?,
+            norm_key_p1: off(file, "l1.ple.norm_key_p1")?,
+            norm_query_p1: off(file, "l1.ple.norm_query_p1")?,
+            norm_conv_p1: off(file, "l1.ple.norm_conv_p1")?,
+            conv_w: off(file, "l1.ple.conv_w")?,
+            multipliers: read_i64_array::<3>(file, "l1.ple.multipliers")?,
+            vocab_sizes: read_i64_array::<16>(file, "l1.ple.vocab_sizes")?,
+            offsets: read_i64_array::<16>(file, "l1.ple.offsets")?,
+        })
+    } else {
+        None
+    };
+
+    let shared = SharedWeights {
+        lut_f16: off(file, "lut_f16")?,
+        signs_2048: off(file, "signs_2048")?,
+        signs_512: off(file, "signs_512")?,
+        embed: q8_off(file, "embed")?,
+        lm_head: q8_off(file, "lm_head")?,
+        hc_mixer: hc_off(file, "hc_mixer", false)?,
+        ple,
+    };
+
+    let mut layers = Vec::with_capacity(num_layers);
+    let mut gdn_idx = 0usize;
+    let mut qsa_idx = 0usize;
+
+    for i in 0..num_layers {
+        let attn_hc = hc_off(file, &format!("l{i}.attn_hc"), true)?;
+        let mlp_hc = hc_off(file, &format!("l{i}.mlp_hc"), true)?;
+        let attn = if !(i + 1).is_multiple_of(4) {
+            let g = GdnWeights {
+                gdn_idx,
+                qkvz: q8_off(file, &format!("l{i}.gdn.qkvz"))?,
+                out: q8_off(file, &format!("l{i}.gdn.out"))?,
+                ab: off(file, &format!("l{i}.gdn.ab"))?,
+                conv_w: off(file, &format!("l{i}.gdn.conv_w"))?,
+                a_log: off(file, &format!("l{i}.gdn.a_log"))?,
+                dt_bias: off(file, &format!("l{i}.gdn.dt_bias"))?,
+                norm_w: off(file, &format!("l{i}.gdn.norm_w"))?,
+            };
+            gdn_idx += 1;
+            AttnWeights::Gdn(g)
+        } else {
+            let q = QsaWeights {
+                qsa_idx,
+                qkv: q8_off(file, &format!("l{i}.qsa.qkv"))?,
+                o: q8_off(file, &format!("l{i}.qsa.o"))?,
+                q_norm_p1: off(file, &format!("l{i}.qsa.q_norm_p1"))?,
+                k_norm_p1: off(file, &format!("l{i}.qsa.k_norm_p1"))?,
+                idx_qk: off(file, &format!("l{i}.qsa.idx_qk"))?,
+                idx_q_norm_p1: off(file, &format!("l{i}.qsa.idx_q_norm_p1"))?,
+                idx_k_norm_p1: off(file, &format!("l{i}.qsa.idx_k_norm_p1"))?,
+            };
+            qsa_idx += 1;
+            AttnWeights::Qsa(q)
+        };
+
+        let moe = MoeWeights {
+            router: off(file, &format!("l{i}.moe.router"))?,
+            shared_gate: off(file, &format!("l{i}.moe.shared_gate"))?,
+            shared_gu: q8_off(file, &format!("l{i}.moe.shared_gu"))?,
+            shared_dn: q8_off(file, &format!("l{i}.moe.shared_dn"))?,
+        };
+
+        layers.push(LayerWeights {
+            attn_hc,
+            attn,
+            mlp_hc,
+            moe,
+        });
+    }
+
+    Ok((shared, layers))
+}

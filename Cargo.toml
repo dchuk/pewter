@@ -1,0 +1,52 @@
+[package]
+name = "pups-metal"
+version = "0.1.0"
+edition = "2024"
+description = "Native Apple Silicon Rust + Metal inference engine for LoyalAI/Pack-of-Pups"
+
+[[bin]]
+name = "pups"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+half = { version = "2", features = ["num-traits"] }
+libc = "0.2"
+memmap2 = "0.9"
+minijinja = { version = "2", features = ["builtins", "json"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSError", "NSData", "NSURL", "NSAutoreleasePool"] }
+objc2-metal = { version = "0.3", features = [
+    "MTLDevice",
+    "MTLCommandQueue",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLBuffer",
+    "MTLResource",
+    "MTLLibrary",
+    "MTLHeap",
+    "MTLTypes",
+    "MTLBinaryArchive",
+    "MTLIndirectCommandBuffer",
+    "MTLIndirectCommandEncoder",
+    "MTLEvent",
+    "MTLBlitCommandEncoder",
+] }
+rayon = "1"
+safetensors = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-stream = "0.1"
+futures = "0.3"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
