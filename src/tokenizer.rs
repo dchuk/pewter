@@ -191,12 +191,115 @@ impl PupTokenizer {
         enable_thinking: bool,
     ) -> Result<String> {
         if let Some(ref tmpl_src) = self.chat_template
-            && let Ok(rendered) =
-                Self::render_jinja_src(tmpl_src, messages, enable_thinking, &self.bos_token, &self.eos_token)
+            && let Ok(rendered) = Self::render_jinja_src(
+                tmpl_src,
+                messages,
+                enable_thinking,
+                &self.bos_token,
+                &self.eos_token,
+            )
         {
             return Ok(rendered);
         }
         Ok(Self::fallback_chat_template(messages, enable_thinking))
+    }
+
+    /// Render rich OpenAI-format JSON chat messages (supporting `tools`, assistant `tool_calls`,
+    /// `role: "tool"`, `content: null`, multimodal content parts, and `reasoning_content`) using
+    /// the checkpoint's Jinja2 `chat_template`, falling back cleanly to the exact Qwen4 template.
+    pub fn apply_chat_template_json(
+        &self,
+        messages: &[JsonValue],
+        tools: Option<&[JsonValue]>,
+        enable_thinking: bool,
+    ) -> Result<String> {
+        let non_empty_tools = tools.filter(|t| !t.is_empty());
+        if let Some(ref tmpl_src) = self.chat_template
+            && let Ok(rendered) = Self::render_jinja_json_src(
+                tmpl_src,
+                messages,
+                non_empty_tools,
+                enable_thinking,
+                &self.bos_token,
+                &self.eos_token,
+            )
+        {
+            return Ok(rendered);
+        }
+        Ok(Self::fallback_chat_template_json(
+            messages,
+            non_empty_tools,
+            enable_thinking,
+        ))
+    }
+
+    /// Normalize OpenAI-format JSON messages before passing them into Qwen4's Jinja template:
+    /// - Parses stringified `tool_calls[].function.arguments` (and flat `tool_calls[].arguments`)
+    ///   into JSON objects (defaulting to `{}` if empty, null, or invalid JSON).
+    /// - Preserves `content: null`, `role: "tool"`, `tool_call_id`, `name`, and `reasoning_content`.
+    fn normalize_messages_for_template(messages: &[JsonValue]) -> Vec<JsonValue> {
+        fn normalize_args_field(obj: &mut serde_json::Map<String, JsonValue>) {
+            let Some(args) = obj.get_mut("arguments") else {
+                return;
+            };
+            match args {
+                JsonValue::Object(_) => {}
+                JsonValue::String(s) => {
+                    let trimmed = s.trim();
+                    let parsed = if trimmed.is_empty() {
+                        JsonValue::Object(serde_json::Map::new())
+                    } else {
+                        match serde_json::from_str::<JsonValue>(trimmed) {
+                            Ok(JsonValue::Object(map)) => JsonValue::Object(map),
+                            _ => JsonValue::Object(serde_json::Map::new()),
+                        }
+                    };
+                    *args = parsed;
+                }
+                _ => {
+                    *args = JsonValue::Object(serde_json::Map::new());
+                }
+            }
+        }
+
+        messages
+            .iter()
+            .map(|msg| {
+                let mut cloned = msg.clone();
+                if let Some(map) = cloned.as_object_mut()
+                    && let Some(JsonValue::Array(calls)) = map.get_mut("tool_calls")
+                {
+                    for call in calls.iter_mut() {
+                        if let Some(call_map) = call.as_object_mut() {
+                            if let Some(JsonValue::Object(fn_map)) = call_map.get_mut("function") {
+                                normalize_args_field(fn_map);
+                            } else {
+                                normalize_args_field(call_map);
+                            }
+                        }
+                    }
+                }
+                cloned
+            })
+            .collect()
+    }
+
+    fn build_jinja_env(tmpl_src: &str) -> Result<Environment<'_>> {
+        let mut env = Environment::new();
+        env.set_unknown_method_callback(pycompat_unknown_method);
+        env.add_filter("strip", |s: String| s.trim().to_string());
+        env.add_filter("lstrip", |s: String| s.trim_start().to_string());
+        env.add_filter("rstrip", |s: String| s.trim_end().to_string());
+        env.add_filter("string", |v: Value| v.to_string());
+        env.add_function(
+            "raise_exception",
+            |msg: String| -> std::result::Result<String, Error> {
+                Err(Error::new(ErrorKind::InvalidOperation, msg))
+            },
+        );
+        env.add_template("chat", tmpl_src)
+            .map_err(|e| anyhow!("Jinja template compile error: {e}"))?;
+        Ok(env)
     }
 
     fn render_jinja_src(
@@ -206,17 +309,7 @@ impl PupTokenizer {
         bos_token: &str,
         eos_token: &str,
     ) -> Result<String> {
-        let mut env = Environment::new();
-        env.set_unknown_method_callback(pycompat_unknown_method);
-        env.add_filter("strip", |s: String| s.trim().to_string());
-        env.add_filter("lstrip", |s: String| s.trim_start().to_string());
-        env.add_filter("rstrip", |s: String| s.trim_end().to_string());
-        env.add_function("raise_exception", |msg: String| -> std::result::Result<String, Error> {
-            Err(Error::new(ErrorKind::InvalidOperation, msg))
-        });
-
-        env.add_template("chat", tmpl_src)
-            .map_err(|e| anyhow!("Jinja template compile error: {e}"))?;
+        let env = Self::build_jinja_env(tmpl_src)?;
         let tmpl = env
             .get_template("chat")
             .map_err(|e| anyhow!("Jinja template lookup error: {e}"))?;
@@ -234,6 +327,40 @@ impl PupTokenizer {
         let rendered = tmpl
             .render(context! {
                 messages => msg_vals,
+                add_generation_prompt => true,
+                enable_thinking => enable_thinking,
+                bos_token => bos_token,
+                eos_token => eos_token,
+            })
+            .map_err(|e| anyhow!("Jinja template render error: {e}"))?;
+
+        Ok(rendered)
+    }
+
+    fn render_jinja_json_src(
+        tmpl_src: &str,
+        messages: &[JsonValue],
+        tools: Option<&[JsonValue]>,
+        enable_thinking: bool,
+        bos_token: &str,
+        eos_token: &str,
+    ) -> Result<String> {
+        let env = Self::build_jinja_env(tmpl_src)?;
+        let tmpl = env
+            .get_template("chat")
+            .map_err(|e| anyhow!("Jinja template lookup error: {e}"))?;
+
+        let norm_msgs = Self::normalize_messages_for_template(messages);
+        let msg_vals = Value::from_serialize(&norm_msgs);
+        let tools_val = match tools {
+            Some(ts) if !ts.is_empty() => Value::from_serialize(ts),
+            _ => Value::from(()),
+        };
+
+        let rendered = tmpl
+            .render(context! {
+                messages => msg_vals,
+                tools => tools_val,
                 add_generation_prompt => true,
                 enable_thinking => enable_thinking,
                 bos_token => bos_token,
@@ -282,6 +409,266 @@ impl PupTokenizer {
                 }
             }
         }
+        out.push_str("<|im_start|>assistant\n<think>");
+        if !enable_thinking {
+            out.push_str("</think>");
+        }
+        out
+    }
+
+    fn render_json_content_fallback(content: Option<&JsonValue>) -> String {
+        match content {
+            None | Some(JsonValue::Null) => String::new(),
+            Some(JsonValue::String(s)) => s.clone(),
+            Some(JsonValue::Array(items)) => {
+                let mut out = String::new();
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        out.push_str(s);
+                    } else if let Some(map) = item.as_object() {
+                        match map.get("type").and_then(|v| v.as_str()) {
+                            Some("text") | None => {
+                                if let Some(t) = map.get("text").and_then(|v| v.as_str()) {
+                                    out.push_str(t);
+                                }
+                            }
+                            Some("image" | "image_url") => {
+                                out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
+                            }
+                            Some("video" | "video_url") => {
+                                out.push_str("<|vision_start|><|video_pad|><|vision_end|>");
+                            }
+                            Some("audio" | "audio_url") => {
+                                out.push_str("<|audio_start|><|audio_pad|><|audio_end|>");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                out
+            }
+            Some(other) => serde_json::to_string(other).unwrap_or_default(),
+        }
+    }
+
+    fn render_tools_fallback(tools: &[JsonValue]) -> String {
+        let mut out = String::from(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for tool in tools {
+            if let Some(map) = tool.as_object() {
+                if map.get("type").and_then(|v| v.as_str()) == Some("function")
+                    && map.contains_key("function")
+                {
+                    if let Ok(s) = serde_json::to_string(tool) {
+                        out.push_str(&s);
+                    }
+                } else if let Some(func) = map.get("function") {
+                    let wrapped = serde_json::json!({ "type": "function", "function": func });
+                    if let Ok(s) = serde_json::to_string(&wrapped) {
+                        out.push_str(&s);
+                    }
+                } else {
+                    let wrapped = serde_json::json!({ "type": "function", "function": tool });
+                    if let Ok(s) = serde_json::to_string(&wrapped) {
+                        out.push_str(&s);
+                    }
+                }
+                out.push('\n');
+            }
+        }
+        out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+        out.push_str(
+            "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>",
+        );
+        out
+    }
+
+    fn render_tool_calls_fallback(tool_calls: &[JsonValue]) -> String {
+        let mut out = String::new();
+        for tc in tool_calls {
+            let Some(map) = tc.as_object() else {
+                continue;
+            };
+            let (name, args) = if let Some(fn_map) = map.get("function").and_then(|v| v.as_object())
+            {
+                (
+                    fn_map.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    fn_map.get("arguments"),
+                )
+            } else {
+                (
+                    map.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    map.get("arguments"),
+                )
+            };
+            out.push_str("<tool_call>\n<function=");
+            out.push_str(name);
+            out.push_str(">\n");
+            if let Some(JsonValue::Object(arg_map)) = args {
+                for (k, v) in arg_map {
+                    out.push_str("<parameter=");
+                    out.push_str(k);
+                    out.push_str(">\n");
+                    if let Some(s) = v.as_str() {
+                        out.push_str(s);
+                    } else if let Ok(js) = serde_json::to_string(v) {
+                        out.push_str(&js);
+                    }
+                    out.push_str("\n</parameter>\n");
+                }
+            }
+            out.push_str("</function>\n</tool_call>");
+        }
+        out
+    }
+
+    /// Exact Qwen4 / Pack-of-Pups JSON chat template fallback matching `chat_template.jinja`,
+    /// including `<tools>...</tools>`, `<tool_call>` blocks, and `tool_call_id` ordering.
+    fn fallback_chat_template_json(
+        messages: &[JsonValue],
+        tools: Option<&[JsonValue]>,
+        enable_thinking: bool,
+    ) -> String {
+        let norm_msgs = Self::normalize_messages_for_template(messages);
+        let effort = if enable_thinking { "high" } else { "off" };
+        let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
+        if let Some(ts) = tools
+            && !ts.is_empty()
+        {
+            out.push_str("\n\n");
+            out.push_str(&Self::render_tools_fallback(ts));
+        }
+        out.push_str("<|im_end|>\n");
+
+        // Reorder consecutive text-only `tool` results by preceding assistant's `tool_calls` IDs
+        // when every explicit `tool_call_id` resolves (mirrors `chat_template.jinja`).
+        let mut ordered: Vec<&JsonValue> = Vec::with_capacity(norm_msgs.len());
+        let mut call_ids: Vec<String> = Vec::new();
+        let mut pending: Vec<(Option<usize>, &JsonValue)> = Vec::new();
+        let mut unresolved = false;
+
+        fn flush_pending<'a>(
+            ordered: &mut Vec<&'a JsonValue>,
+            pending: &mut Vec<(Option<usize>, &'a JsonValue)>,
+            unresolved: &mut bool,
+        ) {
+            if !*unresolved {
+                pending.sort_by_key(|(pos, _)| pos.unwrap_or(usize::MAX));
+            }
+            for (_, m) in pending.drain(..) {
+                ordered.push(m);
+            }
+            *unresolved = false;
+        }
+
+        for msg in &norm_msgs {
+            let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if role != "tool" {
+                flush_pending(&mut ordered, &mut pending, &mut unresolved);
+                if role == "assistant" {
+                    call_ids.clear();
+                    if let Some(JsonValue::Array(calls)) = msg.get("tool_calls") {
+                        for call in calls {
+                            if let Some(id_val) = call.get("id")
+                                && !id_val.is_null()
+                            {
+                                let id_str = match id_val {
+                                    JsonValue::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                };
+                                call_ids.push(id_str);
+                            }
+                        }
+                    }
+                }
+                ordered.push(msg);
+            } else {
+                let content = msg.get("content");
+                match content {
+                    Some(JsonValue::Array(parts)) => {
+                        for part in parts {
+                            if !part.is_string()
+                                && part.get("type").and_then(|v| v.as_str()) != Some("text")
+                            {
+                                unresolved = true;
+                            }
+                        }
+                    }
+                    Some(JsonValue::Null) | Some(JsonValue::String(_)) | None => {}
+                    _ => unresolved = true,
+                }
+                let pos = msg.get("tool_call_id").and_then(|cid| {
+                    if cid.is_null() {
+                        return None;
+                    }
+                    let cid_str = match cid {
+                        JsonValue::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    call_ids.iter().position(|c| c == &cid_str)
+                });
+                if pos.is_none() {
+                    unresolved = true;
+                }
+                pending.push((pos, msg));
+            }
+        }
+        flush_pending(&mut ordered, &mut pending, &mut unresolved);
+
+        for msg in ordered {
+            let raw_role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let role = if raw_role == "developer" {
+                "system"
+            } else {
+                raw_role
+            };
+            match role {
+                "system" | "user" => {
+                    let content = Self::render_json_content_fallback(msg.get("content"));
+                    out.push_str("<|im_start|>");
+                    out.push_str(role);
+                    out.push('\n');
+                    out.push_str(&content);
+                    out.push_str("<|im_end|>\n");
+                }
+                "assistant" => {
+                    let reasoning = msg
+                        .get("reasoning_content")
+                        .or_else(|| msg.get("reasoning"))
+                        .map(|v| Self::render_json_content_fallback(Some(v)))
+                        .unwrap_or_default();
+                    let reasoning = reasoning.trim();
+                    let content = Self::render_json_content_fallback(msg.get("content"));
+                    let content = content.trim();
+                    out.push_str("<|im_start|>assistant\n<think>");
+                    out.push_str(reasoning);
+                    out.push_str("</think>");
+                    out.push_str(content);
+                    if let Some(JsonValue::Array(tcs)) = msg.get("tool_calls")
+                        && !tcs.is_empty()
+                    {
+                        out.push_str(&Self::render_tool_calls_fallback(tcs));
+                    }
+                    out.push_str("<|im_end|>\n");
+                }
+                "tool" => {
+                    let content = Self::render_json_content_fallback(msg.get("content"));
+                    out.push_str("<|im_start|>tool\n");
+                    out.push_str(&content);
+                    out.push_str("\n<|im_end|>\n");
+                }
+                other => {
+                    let content = Self::render_json_content_fallback(msg.get("content"));
+                    out.push_str("<|im_start|>");
+                    out.push_str(other);
+                    out.push('\n');
+                    out.push_str(&content);
+                    out.push_str("<|im_end|>\n");
+                }
+            }
+        }
+
         out.push_str("<|im_start|>assistant\n<think>");
         if !enable_thinking {
             out.push_str("</think>");
@@ -403,5 +790,145 @@ mod tests {
             m_on,
             "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n<|im_start|>user\nHow are you?<|im_end|>\n<|im_start|>assistant\n<think>"
         );
+    }
+
+    #[test]
+    fn apply_chat_template_json_tools_and_tool_results() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file from disk",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        })];
+
+        // OpenAI sends tool_calls[].function.arguments as a JSON-encoded string,
+        // assistant content as null, and subsequent tool results with role="tool".
+        let messages = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": "Read src/lib.rs and Cargo.toml"
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"src/lib.rs\",\"limit\":50}"
+                        }
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"Cargo.toml\"}"
+                        }
+                    }
+                ]
+            }),
+            // Deliberately out-of-order tool results to verify tool_call_id sorting.
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_2",
+                "name": "read_file",
+                "content": "[package]\nname = \"demo\""
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "name": "read_file",
+                "content": "pub fn hi() {}"
+            }),
+        ];
+
+        let fallback = PupTokenizer::fallback_chat_template_json(&messages, Some(&tools), false);
+        assert!(fallback.contains("<tools>\n"));
+        assert!(fallback.contains("\"name\":\"read_file\""));
+        assert!(fallback.contains("<tool_call>\n<function=read_file>\n"));
+        assert!(fallback.contains("<parameter=path>\nsrc/lib.rs\n</parameter>\n"));
+        assert!(fallback.contains("<parameter=limit>\n50\n</parameter>\n"));
+        assert!(fallback.contains("<|im_start|>tool\npub fn hi() {}\n<|im_end|>\n<|im_start|>tool\n[package]\nname = \"demo\"\n<|im_end|>\n"));
+        assert!(fallback.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        // Verify exact rendering against the real HF chat_template.jinja when cached locally.
+        if let Some(home) = std::env::var_os("HOME") {
+            let snapshots = std::path::PathBuf::from(home)
+                .join(".cache/huggingface/hub/models--LoyalAI--Pack-of-Pups/snapshots");
+            if let Ok(rd) = fs::read_dir(&snapshots)
+                && let Some(jinja_path) = rd
+                    .filter_map(|e| e.ok().map(|e| e.path().join("chat_template.jinja")))
+                    .find(|p| p.is_file())
+            {
+                let tmpl = fs::read_to_string(&jinja_path).unwrap();
+                let rendered = PupTokenizer::render_jinja_json_src(
+                    &tmpl,
+                    &messages,
+                    Some(&tools),
+                    false,
+                    "",
+                    "<|im_end|>",
+                )
+                .expect("HF chat_template.jinja must render OpenAI tools + tool_calls + tool results");
+
+                assert!(rendered.contains("<tools>\n"));
+                assert!(rendered.contains("</tools>\n"));
+                assert!(rendered.contains("<tool_call>\n<function=read_file>\n"));
+                assert!(rendered.contains("<parameter=path>\nsrc/lib.rs\n</parameter>\n"));
+                assert!(rendered.contains("<parameter=limit>\n50\n</parameter>\n"));
+                assert!(rendered.contains("<parameter=path>\nCargo.toml\n</parameter>\n"));
+                // Tool results must be sorted to match call_1 before call_2!
+                let idx_lib = rendered.find("<|im_start|>tool\npub fn hi() {}").unwrap();
+                let idx_cargo = rendered.find("<|im_start|>tool\n[package]").unwrap();
+                assert!(idx_lib < idx_cargo, "tool results should be sorted by tool_call_id");
+                assert!(rendered.ends_with("<|im_start|>assistant\n<think></think>"));
+                // Verify fallback_chat_template_json matches the real HF chat_template.jinja!
+                assert_eq!(fallback, rendered);
+
+                // Also verify empty/invalid JSON string arguments normalize cleanly to {} without throwing.
+                let bad_args_msgs = vec![
+                    serde_json::json!({"role": "user", "content": "ping"}),
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_empty",
+                            "type": "function",
+                            "function": {"name": "noop", "arguments": ""}
+                        }, {
+                            "id": "call_invalid",
+                            "type": "function",
+                            "function": {"name": "noop2", "arguments": "not-json"}
+                        }]
+                    }),
+                    serde_json::json!({"role": "tool", "tool_call_id": "call_empty", "content": "ok"}),
+                    serde_json::json!({"role": "tool", "tool_call_id": "call_invalid", "content": "ok"}),
+                ];
+                let rendered_bad = PupTokenizer::render_jinja_json_src(
+                    &tmpl,
+                    &bad_args_msgs,
+                    Some(&tools),
+                    true,
+                    "",
+                    "<|im_end|>",
+                )
+                .expect("empty/invalid tool_call arguments should normalize safely");
+                assert!(rendered_bad.contains("<tool_call>\n<function=noop>\n</function>\n</tool_call>"));
+                assert!(rendered_bad.contains("<tool_call>\n<function=noop2>\n</function>\n</tool_call>"));
+                assert!(rendered_bad.ends_with("<|im_start|>assistant\n<think>"));
+            }
+        }
     }
 }

@@ -188,10 +188,11 @@ impl MtlBuffer {
     }
 }
 
-/// Core Metal runtime context holding device, command queue, and compiled compute pipelines.
+/// Core Metal runtime context holding device, primary + auxiliary command queues, and compiled pipelines.
 pub struct MetalContext {
     pub device: Retained<ProtocolObject<dyn MTLDevice>>,
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    pub aux_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pub pipelines: HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
 }
 
@@ -202,9 +203,13 @@ impl MetalContext {
         let queue = device
             .newCommandQueue()
             .context("Failed to create Metal command queue")?;
+        let aux_queue = device
+            .newCommandQueue()
+            .context("Failed to create auxiliary Metal command queue")?;
         Ok(Self {
             device,
             queue,
+            aux_queue,
             pipelines: HashMap::new(),
         })
     }
@@ -354,11 +359,19 @@ impl MetalContext {
             .ok_or_else(|| anyhow!("Metal compute pipeline '{name}' not found"))
     }
 
-    /// Allocate a new command buffer on this context's command queue.
+    /// Allocate a new command buffer on this context's primary command queue.
     pub fn new_command_buffer(&self) -> Retained<ProtocolObject<dyn MTLCommandBuffer>> {
         self.queue
             .commandBuffer()
             .expect("Metal commandQueue.commandBuffer() returned nil")
+    }
+
+    /// Allocate a new command buffer on the auxiliary command queue (used to overlap
+    /// DFlash2 `append_and_propose` concurrently with target `rollback_async` on idle GPU cores).
+    pub fn new_aux_command_buffer(&self) -> Retained<ProtocolObject<dyn MTLCommandBuffer>> {
+        self.aux_queue
+            .commandBuffer()
+            .expect("Metal aux commandQueue.commandBuffer() returned nil")
     }
 
     /// Create a concurrent compute command encoder (`MTLDispatchType::Concurrent`).

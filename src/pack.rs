@@ -13,8 +13,44 @@ use serde::Deserialize;
 use crate::format::{
     EXPERT_DN_HI_OFF, EXPERT_DN_LO_OFF, EXPERT_DN_SC_OFF, EXPERT_GU_HI_OFF, EXPERT_GU_LO_OFF,
     EXPERT_GU_SC_OFF, EXPERT_STRIDE_BYTES, LAYER_EXPERTS_BYTES, PAGE_ALIGN, PUPBIN_MAGIC,
-    PupBinManifest, TensorLoc,
+    PUPBIN_VERSION, PUPBIN_VERSION_V2, PupBinManifest, TensorLoc,
 };
+
+/// Deterministic SplitMix64 seed for Hadamard-Q4 Rademacher sign vector (`signs_128`).
+pub const HADAMARD_SIGNS_SEED: u64 = 0x5055_5053_0000_0128;
+
+/// Configuration options for `.pupbin` v1/v2 packing.
+#[derive(Debug, Clone)]
+pub struct PackOptions {
+    /// Bit-width for dense target projections (GDN, QSA, HC, PLE, MoE shared expert): `8`, `6`, or `4`.
+    pub dense_bits: u8,
+    /// Bit-width for `lm_head`: `8` or `6`.
+    pub lm_head_bits: u8,
+    /// Bit-width for `embed`: `8` or `6`.
+    pub embed_bits: u8,
+    /// Bit-width for DFlash2 projections (`fc`, `qkv`, `o`, `gate_up`, `down`): `8` or `4`.
+    pub dflash_bits: u8,
+    /// When true (`dense_bits == 4`), pre-rotate dense Q4 weights by `H_128 * diag(signs_128)`.
+    pub hadamard_q4: bool,
+    /// Place `embed.*` in a separate 4 KB-aligned section outside `shared_buf` (`.pupbin` v2).
+    pub separate_embed: bool,
+    /// Optional cap on the number of transformer layers packed.
+    pub max_layers: Option<usize>,
+}
+
+impl Default for PackOptions {
+    fn default() -> Self {
+        Self {
+            dense_bits: 8,
+            lm_head_bits: 8,
+            embed_bits: 8,
+            dflash_bits: 4,
+            hadamard_q4: false,
+            separate_embed: true,
+            max_layers: None,
+        }
+    }
+}
 
 const TENSOR_ALIGN: u64 = 256;
 const HEADER_RESERVE: u64 = 512 * 1024; // 512 KiB (exact multiple of 4096)
@@ -367,31 +403,347 @@ fn quantize_f32_to_q8_g128(weights_f32: &[f32], rows: usize, cols: usize) -> Res
     Ok((q_out, s_out))
 }
 
-/// Permute HC `input_mix_weight_up` from `[4, 2048, 256]` -> `[2048, 4, 256]` (and scales `[4, 2048, 2]` -> `[2048, 4, 2]`).
-fn permute_hc_up(q_u8: &[u8], s_f16: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-    if q_u8.len() != 8192 * 256 {
-        bail!("Expected HC up q length {}, got {}", 8192 * 256, q_u8.len());
+/// Generate deterministic Rademacher sign vector `signs_128` in `{-1.0, +1.0}` via SplitMix64.
+pub fn generate_signs_128() -> [f32; 128] {
+    let mut state = HADAMARD_SIGNS_SEED;
+    let mut signs = [1.0f32; 128];
+    for s in signs.iter_mut() {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        *s = if (z & 1) == 0 { 1.0 } else { -1.0 };
     }
-    if s_f16.len() != 8192 * 2 * 2 {
+    signs
+}
+
+/// Convert `signs_128` (`{-1.0, +1.0}`) to little-endian `f16` bytes (`256` B).
+pub fn signs_128_to_f16_bytes(signs: &[f32; 128]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    for &s in signs {
+        out.extend_from_slice(&f16::from_f32(s).to_le_bytes());
+    }
+    out
+}
+
+/// In-place orthonormal Sylvester Walsh-Hadamard transform of length 128 (`H_128 * 1/sqrt(128)`).
+#[inline]
+pub fn fwht_128_orthonormal(v: &mut [f32; 128]) {
+    let mut len = 1usize;
+    while len < 128 {
+        let step = len * 2;
+        for base in (0..128).step_by(step) {
+            for j in 0..len {
+                let a = v[base + j];
+                let b = v[base + j + len];
+                v[base + j] = a + b;
+                v[base + j + len] = a - b;
+            }
+        }
+        len = step;
+    }
+    let inv_sqrt_128 = (1.0f64 / 128.0f64.sqrt()) as f32;
+    for x in v.iter_mut() {
+        *x *= inv_sqrt_128;
+    }
+}
+
+/// Rotate a 128-element block in-place by `H_128 * diag(signs_128)`:
+/// multiply elementwise by `signs_128`, then apply orthonormal FWHT-128.
+#[inline]
+pub fn rotate_block_128(v: &mut [f32; 128], signs: &[f32; 128]) {
+    for i in 0..128 {
+        v[i] *= signs[i];
+    }
+    fwht_128_orthonormal(v);
+}
+
+/// Quantize a single 128-element group to symmetric Q4_0 (`q in 1..=15`, dequant `(q - 8) * s`).
+/// Writes 64 packed bytes into `q_dst` and 2 little-endian `f16` bytes into `s_dst`.
+#[inline]
+fn quantize_group128_q4(wg: &[f32; 128], q_dst: &mut [u8], s_dst: &mut [u8]) {
+    let mut amax = 0.0f32;
+    for &v in wg {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    let s_raw = (amax / 7.0).max(1e-8);
+    let s_h = f16::from_f32(s_raw);
+    let s_eff = s_h.to_f32().max(1e-8);
+    let inv_s = 1.0 / s_eff;
+    let sb = s_h.to_le_bytes();
+    s_dst[0] = sb[0];
+    s_dst[1] = sb[1];
+
+    for j in 0..64usize {
+        let q0 = ((wg[2 * j] * inv_s).round().clamp(-7.0, 7.0) as i32 + 8) as u8;
+        let q1 = ((wg[2 * j + 1] * inv_s).round().clamp(-7.0, 7.0) as i32 + 8) as u8;
+        q_dst[j] = (q0 & 0xF) | ((q1 & 0xF) << 4);
+    }
+}
+
+/// Quantize a single 128-element group to symmetric Q6_0 (`q in 1..=63`, dequant `(q - 32) * s`).
+/// Writes 64 bytes into `ql_dst`, 32 bytes into `qh_dst`, and 2 little-endian `f16` bytes into `s_dst`.
+#[inline]
+fn quantize_group128_q6(wg: &[f32; 128], ql_dst: &mut [u8], qh_dst: &mut [u8], s_dst: &mut [u8]) {
+    let mut amax = 0.0f32;
+    for &v in wg {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    let s_raw = (amax / 31.0).max(1e-8);
+    let s_h = f16::from_f32(s_raw);
+    let s_eff = s_h.to_f32().max(1e-8);
+    let inv_s = 1.0 / s_eff;
+    let sb = s_h.to_le_bytes();
+    s_dst[0] = sb[0];
+    s_dst[1] = sb[1];
+
+    let mut q = [0u8; 128];
+    for k in 0..128usize {
+        q[k] = ((wg[k] * inv_s).round().clamp(-31.0, 31.0) as i32 + 32) as u8;
+    }
+    for j in 0..64usize {
+        ql_dst[j] = (q[2 * j] & 0xF) | ((q[2 * j + 1] & 0xF) << 4);
+    }
+    for j in 0..32usize {
+        qh_dst[j] = ((q[4 * j] >> 4) & 3)
+            | (((q[4 * j + 1] >> 4) & 3) << 2)
+            | (((q[4 * j + 2] >> 4) & 3) << 4)
+            | (((q[4 * j + 3] >> 4) & 3) << 6);
+    }
+}
+
+/// Quantize a 2D float weight `[rows, cols]` (`cols % 128 == 0`) to Q4_0 group-128,
+/// optionally pre-rotating each 128-element block by `H_128 * diag(signs_128)`.
+///
+/// Returns `(q_u8: [rows, cols/2], s_f16: [rows, cols/128])`.
+pub fn quantize_f32_to_q4_g128(
+    weights_f32: &[f32],
+    rows: usize,
+    cols: usize,
+    hadamard_signs: Option<&[f32; 128]>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    if !cols.is_multiple_of(128) {
+        bail!("quantize_f32_to_q4_g128 requires cols % 128 == 0, got {cols}");
+    }
+    if weights_f32.len() != rows * cols {
         bail!(
-            "Expected HC up s length {}, got {}",
-            8192 * 4,
-            s_f16.len()
+            "Weight length {} != {} * {}",
+            weights_f32.len(),
+            rows,
+            cols
         );
     }
-    let mut q_perm = vec![0u8; q_u8.len()];
-    let mut s_perm = vec![0u8; s_f16.len()];
+    let n_groups = cols / 128;
+    let q_row_bytes = cols / 2;
+    let mut q_out = vec![0u8; rows * q_row_bytes];
+    let mut s_out = vec![0u8; rows * n_groups * 2];
+
+    q_out
+        .par_chunks_exact_mut(q_row_bytes)
+        .zip(s_out.par_chunks_exact_mut(n_groups * 2))
+        .enumerate()
+        .for_each(|(r, (q_row, s_row))| {
+            let w_row = &weights_f32[r * cols..(r + 1) * cols];
+            let mut blk = [0.0f32; 128];
+            for g in 0..n_groups {
+                blk.copy_from_slice(&w_row[g * 128..(g + 1) * 128]);
+                if let Some(signs) = hadamard_signs {
+                    rotate_block_128(&mut blk, signs);
+                }
+                quantize_group128_q4(
+                    &blk,
+                    &mut q_row[g * 64..(g + 1) * 64],
+                    &mut s_row[g * 2..(g + 1) * 2],
+                );
+            }
+        });
+
+    Ok((q_out, s_out))
+}
+
+/// Quantize a 2D float weight `[rows, cols]` (`cols % 128 == 0`) to Q6_0 group-128.
+///
+/// Returns `(ql_u8: [rows, cols/2], qh_u8: [rows, cols/4], s_f16: [rows, cols/128])`.
+pub fn quantize_f32_to_q6_g128(
+    weights_f32: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    if !cols.is_multiple_of(128) {
+        bail!("quantize_f32_to_q6_g128 requires cols % 128 == 0, got {cols}");
+    }
+    if weights_f32.len() != rows * cols {
+        bail!(
+            "Weight length {} != {} * {}",
+            weights_f32.len(),
+            rows,
+            cols
+        );
+    }
+    let n_groups = cols / 128;
+    let ql_row_bytes = cols / 2;
+    let qh_row_bytes = cols / 4;
+    let mut ql_out = vec![0u8; rows * ql_row_bytes];
+    let mut qh_out = vec![0u8; rows * qh_row_bytes];
+    let mut s_out = vec![0u8; rows * n_groups * 2];
+
+    ql_out
+        .par_chunks_exact_mut(ql_row_bytes)
+        .zip(qh_out.par_chunks_exact_mut(qh_row_bytes))
+        .zip(s_out.par_chunks_exact_mut(n_groups * 2))
+        .enumerate()
+        .for_each(|(r, ((ql_row, qh_row), s_row))| {
+            let w_row = &weights_f32[r * cols..(r + 1) * cols];
+            let mut blk = [0.0f32; 128];
+            for g in 0..n_groups {
+                blk.copy_from_slice(&w_row[g * 128..(g + 1) * 128]);
+                quantize_group128_q6(
+                    &blk,
+                    &mut ql_row[g * 64..(g + 1) * 64],
+                    &mut qh_row[g * 32..(g + 1) * 32],
+                    &mut s_row[g * 2..(g + 1) * 2],
+                );
+            }
+        });
+
+    Ok((ql_out, qh_out, s_out))
+}
+
+/// Stream-requantize Q8 group-128 `(q8, s_f16)` directly to Q4_0 group-128 without allocating a full `f32` matrix.
+fn requant_q8_to_q4_g128(
+    q8: &[u8],
+    s_f16: &[u8],
+    rows: usize,
+    cols: usize,
+    hadamard_signs: Option<&[f32; 128]>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    if !cols.is_multiple_of(128) {
+        bail!("requant_q8_to_q4_g128 requires cols % 128 == 0, got {cols}");
+    }
+    let n_groups = cols / 128;
+    if q8.len() != rows * cols {
+        bail!("Q8 q len {} != {} * {}", q8.len(), rows, cols);
+    }
+    if s_f16.len() != rows * n_groups * 2 {
+        bail!("Q8 s len {} != {} * {} * 2", s_f16.len(), rows, n_groups);
+    }
+    let q_row_bytes = cols / 2;
+    let mut q_out = vec![0u8; rows * q_row_bytes];
+    let mut s_out = vec![0u8; rows * n_groups * 2];
+
+    q_out
+        .par_chunks_exact_mut(q_row_bytes)
+        .zip(s_out.par_chunks_exact_mut(n_groups * 2))
+        .enumerate()
+        .for_each(|(r, (q_row, s_row))| {
+            let q8_row = &q8[r * cols..(r + 1) * cols];
+            let s8_row = &s_f16[r * n_groups * 2..(r + 1) * n_groups * 2];
+            let mut blk = [0.0f32; 128];
+            for g in 0..n_groups {
+                let sc = f16::from_le_bytes([s8_row[2 * g], s8_row[2 * g + 1]])
+                    .to_f32()
+                    .max(1e-8);
+                let src = &q8_row[g * 128..(g + 1) * 128];
+                for k in 0..128 {
+                    blk[k] = ((src[k] as f32) - 127.0) * sc;
+                }
+                if let Some(signs) = hadamard_signs {
+                    rotate_block_128(&mut blk, signs);
+                }
+                quantize_group128_q4(
+                    &blk,
+                    &mut q_row[g * 64..(g + 1) * 64],
+                    &mut s_row[g * 2..(g + 1) * 2],
+                );
+            }
+        });
+
+    Ok((q_out, s_out))
+}
+
+/// Stream-requantize Q8 group-128 `(q8, s_f16)` directly to Q6_0 group-128 without allocating a full `f32` matrix.
+fn requant_q8_to_q6_g128(
+    q8: &[u8],
+    s_f16: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    if !cols.is_multiple_of(128) {
+        bail!("requant_q8_to_q6_g128 requires cols % 128 == 0, got {cols}");
+    }
+    let n_groups = cols / 128;
+    if q8.len() != rows * cols {
+        bail!("Q8 q len {} != {} * {}", q8.len(), rows, cols);
+    }
+    if s_f16.len() != rows * n_groups * 2 {
+        bail!("Q8 s len {} != {} * {} * 2", s_f16.len(), rows, n_groups);
+    }
+    let ql_row_bytes = cols / 2;
+    let qh_row_bytes = cols / 4;
+    let mut ql_out = vec![0u8; rows * ql_row_bytes];
+    let mut qh_out = vec![0u8; rows * qh_row_bytes];
+    let mut s_out = vec![0u8; rows * n_groups * 2];
+
+    ql_out
+        .par_chunks_exact_mut(ql_row_bytes)
+        .zip(qh_out.par_chunks_exact_mut(qh_row_bytes))
+        .zip(s_out.par_chunks_exact_mut(n_groups * 2))
+        .enumerate()
+        .for_each(|(r, ((ql_row, qh_row), s_row))| {
+            let q8_row = &q8[r * cols..(r + 1) * cols];
+            let s8_row = &s_f16[r * n_groups * 2..(r + 1) * n_groups * 2];
+            let mut blk = [0.0f32; 128];
+            for g in 0..n_groups {
+                let sc = f16::from_le_bytes([s8_row[2 * g], s8_row[2 * g + 1]])
+                    .to_f32()
+                    .max(1e-8);
+                let src = &q8_row[g * 128..(g + 1) * 128];
+                for k in 0..128 {
+                    blk[k] = ((src[k] as f32) - 127.0) * sc;
+                }
+                quantize_group128_q6(
+                    &blk,
+                    &mut ql_row[g * 64..(g + 1) * 64],
+                    &mut qh_row[g * 32..(g + 1) * 32],
+                    &mut s_row[g * 2..(g + 1) * 2],
+                );
+            }
+        });
+
+    Ok((ql_out, qh_out, s_out))
+}
+
+/// Permute HC `input_mix_weight_up` rows from `[4, 2048, row_bytes]` -> `[2048, 4, row_bytes]`.
+fn permute_hc_up_rows(data: &[u8], row_bytes: usize) -> Result<Vec<u8>> {
+    if data.len() != 8192 * row_bytes {
+        bail!(
+            "Expected HC up byte length {}, got {}",
+            8192 * row_bytes,
+            data.len()
+        );
+    }
+    let mut out = vec![0u8; data.len()];
     for col in 0..2048usize {
         for stream in 0..4usize {
             let src_row = stream * 2048 + col;
             let dst_row = col * 4 + stream;
-            q_perm[dst_row * 256..(dst_row + 1) * 256]
-                .copy_from_slice(&q_u8[src_row * 256..(src_row + 1) * 256]);
-            s_perm[dst_row * 4..(dst_row + 1) * 4]
-                .copy_from_slice(&s_f16[src_row * 4..(src_row + 1) * 4]);
+            out[dst_row * row_bytes..(dst_row + 1) * row_bytes]
+                .copy_from_slice(&data[src_row * row_bytes..(src_row + 1) * row_bytes]);
         }
     }
-    Ok((q_perm, s_perm))
+    Ok(out)
+}
+
+/// Permute HC `input_mix_weight_up` from `[4, 2048, 256]` -> `[2048, 4, 256]` (and scales `[4, 2048, 2]` -> `[2048, 4, 2]`).
+fn permute_hc_up(q_u8: &[u8], s_f16: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((permute_hc_up_rows(q_u8, 256)?, permute_hc_up_rows(s_f16, 4)?))
 }
 
 /// Helper for streaming 256-byte-aligned tensors into a section of a `BufWriter<File>`.
@@ -568,14 +920,86 @@ fn repack_single_expert_proj(
     }
 }
 
+/// Write a Q8 source weight `(q_u8, s_f16)` as Q8, Q6_0, or (Hadamard-)Q4_0 into a `SectionWriter`.
+#[allow(clippy::too_many_arguments)]
+fn write_quantized_from_q8(
+    sw: &mut SectionWriter<'_>,
+    dst_prefix: &str,
+    q_u8: &[u8],
+    s_f16: &[u8],
+    rows: usize,
+    cols: usize,
+    bits: u8,
+    hadamard_signs: Option<&[f32; 128]>,
+) -> Result<()> {
+    match bits {
+        8 => {
+            sw.write_tensor(format!("{dst_prefix}.q"), q_u8, vec![rows, cols], "u8")?;
+            sw.write_tensor(format!("{dst_prefix}.s"), s_f16, vec![rows, cols / 128], "f16")?;
+        }
+        6 => {
+            let (ql, qh, s) = requant_q8_to_q6_g128(q_u8, s_f16, rows, cols)?;
+            sw.write_tensor(format!("{dst_prefix}.ql"), &ql, vec![rows, cols / 2], "u8")?;
+            sw.write_tensor(format!("{dst_prefix}.qh"), &qh, vec![rows, cols / 4], "u8")?;
+            sw.write_tensor(format!("{dst_prefix}.s"), &s, vec![rows, cols / 128], "f16")?;
+        }
+        4 => {
+            let (q, s) = requant_q8_to_q4_g128(q_u8, s_f16, rows, cols, hadamard_signs)?;
+            sw.write_tensor(format!("{dst_prefix}.q"), &q, vec![rows, cols / 2], "q4_0")?;
+            sw.write_tensor(format!("{dst_prefix}.s"), &s, vec![rows, cols / 128], "f16")?;
+        }
+        other => bail!("Unsupported quantization bit-width {other} for '{dst_prefix}'"),
+    }
+    Ok(())
+}
+
 /// Pack a `LoyalAI/Pack-of-Pups` HuggingFace directory (plus optional `DFlash2` drafter)
-/// into a single zero-copy mmap-ready `.pupbin` file.
+/// into a single zero-copy mmap-ready `.pupbin` file using default v2 options.
 pub fn pack_pupbin(
     hf_dir: &Path,
     out_path: &Path,
     dflash_dir: Option<&Path>,
     max_layers: Option<usize>,
 ) -> Result<()> {
+    pack_pupbin_with_options(
+        hf_dir,
+        out_path,
+        dflash_dir,
+        PackOptions {
+            max_layers,
+            ..PackOptions::default()
+        },
+    )
+}
+
+/// Pack a `LoyalAI/Pack-of-Pups` HuggingFace directory (plus optional `DFlash2` drafter)
+/// into a `.pupbin` v1 or v2 file with explicit precision and section-layout options.
+pub fn pack_pupbin_with_options(
+    hf_dir: &Path,
+    out_path: &Path,
+    dflash_dir: Option<&Path>,
+    opts: PackOptions,
+) -> Result<()> {
+    if !matches!(opts.dense_bits, 4 | 6 | 8) {
+        bail!("Unsupported dense_bits={} (expected 4, 6, or 8)", opts.dense_bits);
+    }
+    if !matches!(opts.lm_head_bits, 6 | 8) {
+        bail!("Unsupported lm_head_bits={} (expected 6 or 8)", opts.lm_head_bits);
+    }
+    if !matches!(opts.embed_bits, 6 | 8) {
+        bail!("Unsupported embed_bits={} (expected 6 or 8)", opts.embed_bits);
+    }
+    if !matches!(opts.dflash_bits, 4 | 8) {
+        bail!("Unsupported dflash_bits={} (expected 4 or 8)", opts.dflash_bits);
+    }
+    let use_hadamard_q4 = opts.dense_bits == 4 && opts.hadamard_q4;
+    let signs_128 = generate_signs_128();
+    let hadamard_opt = if use_hadamard_q4 {
+        Some(&signs_128)
+    } else {
+        None
+    };
+
     let pack_json_path = hf_dir.join("pack.json");
     let pack_meta: PackMeta = serde_json::from_str(
         &fs::read_to_string(&pack_json_path)
@@ -599,7 +1023,8 @@ pub fn pack_pupbin(
         }
     };
 
-    let num_layers = max_layers
+    let num_layers = opts
+        .max_layers
         .map(|m| m.min(cfg.num_hidden_layers))
         .unwrap_or(cfg.num_hidden_layers);
     let hidden_size = cfg.hidden_size;
@@ -650,6 +1075,9 @@ pub fn pack_pupbin(
     let mut tensors: BTreeMap<String, TensorLoc> = BTreeMap::new();
     let shared_section_offset = HEADER_RESERVE;
 
+    let emb_mm = MmapSafeTensors::open(&hf_dir.join("embeddings.safetensors"))?;
+    let emb = emb_mm.tensors()?;
+
     // -------------------------------------------------------------------------
     // 1. Write `shared` section
     // -------------------------------------------------------------------------
@@ -671,40 +1099,53 @@ pub fn pack_pupbin(
             vec![512],
             "f32",
         )?;
+        if use_hadamard_q4 {
+            let signs_128_bytes = signs_128_to_f16_bytes(&signs_128);
+            sw.write_tensor("signs_128", &signs_128_bytes, vec![128], "f16")?;
+        }
 
-        // Embeddings & LM Head (`embeddings.safetensors`)
+        // Embeddings (inline inside `shared` only when `!opts.separate_embed`) & LM Head
         {
-            let emb_mm = MmapSafeTensors::open(&hf_dir.join("embeddings.safetensors"))?;
-            let emb = emb_mm.tensors()?;
-
-            let eq = emb.tensor("model.language_model.embed_tokens.weight.q")?;
-            let es = emb.tensor("model.language_model.embed_tokens.weight.s")?;
-            sw.write_tensor("embed.q", eq.data(), vec![vocab_size, hidden_size], "u8")?;
-            sw.write_tensor(
-                "embed.s",
-                &view_to_clamped_f16_bytes(&es)?,
-                vec![vocab_size, hidden_size / 128],
-                "f16",
-            )?;
+            if !opts.separate_embed {
+                let eq = emb.tensor("model.language_model.embed_tokens.weight.q")?;
+                let es = emb.tensor("model.language_model.embed_tokens.weight.s")?;
+                let es_f16 = view_to_clamped_f16_bytes(&es)?;
+                write_quantized_from_q8(
+                    &mut sw,
+                    "embed",
+                    eq.data(),
+                    &es_f16,
+                    vocab_size,
+                    hidden_size,
+                    opts.embed_bits,
+                    None,
+                )?;
+            }
 
             let lq = emb.tensor("lm_head.weight.q")?;
             let ls = emb.tensor("lm_head.weight.s")?;
-            sw.write_tensor("lm_head.q", lq.data(), vec![vocab_size, hidden_size], "u8")?;
-            sw.write_tensor(
-                "lm_head.s",
-                &view_to_clamped_f16_bytes(&ls)?,
-                vec![vocab_size, hidden_size / 128],
-                "f16",
+            let ls_f16 = view_to_clamped_f16_bytes(&ls)?;
+            write_quantized_from_q8(
+                &mut sw,
+                "lm_head",
+                lq.data(),
+                &ls_f16,
+                vocab_size,
+                hidden_size,
+                opts.lm_head_bits,
+                None,
             )?;
         }
 
-        // Small BF16/I64 + Shared Q8 tensors
+        // Small BF16/I64 + Shared Q8/Q6/Q4 tensors
         let small_mm = MmapSafeTensors::open(&hf_dir.join("small.safetensors"))?;
         let small = small_mm.tensors()?;
         let shared_mm = MmapSafeTensors::open(&hf_dir.join("shared.safetensors"))?;
         let shared = shared_mm.tensors()?;
 
-        let write_q8 = |sw: &mut SectionWriter<'_>, dst_prefix: &str, src_key: &str| -> Result<()> {
+        let dense_bits = opts.dense_bits;
+
+        let write_dense = |sw: &mut SectionWriter<'_>, dst_prefix: &str, src_key: &str| -> Result<()> {
             let shape = pack_meta
                 .shapes
                 .get(src_key)
@@ -716,17 +1157,20 @@ pub fn pack_pupbin(
             let sv = shared
                 .tensor(&format!("{src_key}.s"))
                 .with_context(|| format!("Missing '{src_key}.s'"))?;
-            sw.write_tensor(&format!("{dst_prefix}.q"), qv.data(), vec![m, n], "u8")?;
-            sw.write_tensor(
-                &format!("{dst_prefix}.s"),
-                &view_to_clamped_f16_bytes(&sv)?,
-                vec![m, n / 128],
-                "f16",
-            )?;
-            Ok(())
+            let s_f16 = view_to_clamped_f16_bytes(&sv)?;
+            write_quantized_from_q8(
+                sw,
+                dst_prefix,
+                qv.data(),
+                &s_f16,
+                m,
+                n,
+                dense_bits,
+                hadamard_opt,
+            )
         };
 
-        let write_q8_fused =
+        let write_dense_fused =
             |sw: &mut SectionWriter<'_>, dst_prefix: &str, src_keys: &[String]| -> Result<()> {
                 let mut total_m = 0usize;
                 let mut cols = 0usize;
@@ -753,14 +1197,16 @@ pub fn pack_pupbin(
                     q_cat.extend_from_slice(qv.data());
                     s_cat.extend_from_slice(&view_to_clamped_f16_bytes(&sv)?);
                 }
-                sw.write_tensor(&format!("{dst_prefix}.q"), &q_cat, vec![total_m, cols], "u8")?;
-                sw.write_tensor(
-                    &format!("{dst_prefix}.s"),
+                write_quantized_from_q8(
+                    sw,
+                    dst_prefix,
+                    &q_cat,
                     &s_cat,
-                    vec![total_m, cols / 128],
-                    "f16",
-                )?;
-                Ok(())
+                    total_m,
+                    cols,
+                    dense_bits,
+                    hadamard_opt,
+                )
             };
 
         let write_hc_up =
@@ -772,9 +1218,46 @@ pub fn pack_pupbin(
                     .tensor(&format!("{src_key}.s"))
                     .with_context(|| format!("Missing '{src_key}.s'"))?;
                 let s_clamped = view_to_clamped_f16_bytes(&sv)?;
-                let (qp, sp) = permute_hc_up(qv.data(), &s_clamped)?;
-                sw.write_tensor(&format!("{dst_prefix}.q"), &qp, vec![2048, 4, 256], "u8")?;
-                sw.write_tensor(&format!("{dst_prefix}.s"), &sp, vec![2048, 4, 2], "f16")?;
+                match dense_bits {
+                    8 => {
+                        let (qp, sp) = permute_hc_up(qv.data(), &s_clamped)?;
+                        sw.write_tensor(format!("{dst_prefix}.q"), &qp, vec![2048, 4, 256], "u8")?;
+                        sw.write_tensor(format!("{dst_prefix}.s"), &sp, vec![2048, 4, 2], "f16")?;
+                    }
+                    6 => {
+                        let (ql, qh, s) = requant_q8_to_q6_g128(qv.data(), &s_clamped, 8192, 256)?;
+                        let qlp = permute_hc_up_rows(&ql, 128)?;
+                        let qhp = permute_hc_up_rows(&qh, 64)?;
+                        let sp = permute_hc_up_rows(&s, 4)?;
+                        sw.write_tensor(
+                            format!("{dst_prefix}.ql"),
+                            &qlp,
+                            vec![2048, 4, 128],
+                            "u8",
+                        )?;
+                        sw.write_tensor(
+                            format!("{dst_prefix}.qh"),
+                            &qhp,
+                            vec![2048, 4, 64],
+                            "u8",
+                        )?;
+                        sw.write_tensor(format!("{dst_prefix}.s"), &sp, vec![2048, 4, 2], "f16")?;
+                    }
+                    4 => {
+                        let (q, s) =
+                            requant_q8_to_q4_g128(qv.data(), &s_clamped, 8192, 256, hadamard_opt)?;
+                        let qp = permute_hc_up_rows(&q, 128)?;
+                        let sp = permute_hc_up_rows(&s, 4)?;
+                        sw.write_tensor(
+                            format!("{dst_prefix}.q"),
+                            &qp,
+                            vec![2048, 4, 128],
+                            "q4_0",
+                        )?;
+                        sw.write_tensor(format!("{dst_prefix}.s"), &sp, vec![2048, 4, 2], "f16")?;
+                    }
+                    other => bail!("Unsupported dense_bits={other} for HC up"),
+                }
                 Ok(())
             };
 
@@ -788,7 +1271,7 @@ pub fn pack_pupbin(
                 vec![8192],
                 "f32",
             )?;
-            write_q8(
+            write_dense(
                 &mut sw,
                 "hc_mixer.down",
                 "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
@@ -824,7 +1307,7 @@ pub fn pack_pupbin(
                     inj_v.shape().to_vec(),
                     "bf16",
                 )?;
-                write_q8(
+                write_dense(
                     &mut sw,
                     &format!("l{i}.{hc_dst}.down"),
                     &format!("{pfx}.{hc_src}.input_mix_weight_down.weight"),
@@ -838,7 +1321,7 @@ pub fn pack_pupbin(
 
             // Layer 1 (index 1, i.e. 2nd layer): PLE / Engram
             if i == 1 {
-                write_q8_fused(
+                write_dense_fused(
                     &mut sw,
                     "l1.ple.kv",
                     &[
@@ -874,7 +1357,7 @@ pub fn pack_pupbin(
 
             // GDN vs QSA
             if !(i + 1).is_multiple_of(4) {
-                write_q8_fused(
+                write_dense_fused(
                     &mut sw,
                     &format!("l{i}.gdn.qkvz"),
                     &[
@@ -882,7 +1365,7 @@ pub fn pack_pupbin(
                         format!("{pfx}.linear_attn.in_proj_z.weight"),
                     ],
                 )?;
-                write_q8(
+                write_dense(
                     &mut sw,
                     &format!("l{i}.gdn.out"),
                     &format!("{pfx}.linear_attn.out_proj.weight"),
@@ -924,7 +1407,7 @@ pub fn pack_pupbin(
                     "bf16",
                 )?;
             } else {
-                write_q8_fused(
+                write_dense_fused(
                     &mut sw,
                     &format!("l{i}.qsa.qkv"),
                     &[
@@ -933,7 +1416,7 @@ pub fn pack_pupbin(
                         format!("{pfx}.self_attn.v_proj.weight"),
                     ],
                 )?;
-                write_q8(
+                write_dense(
                     &mut sw,
                     &format!("l{i}.qsa.o"),
                     &format!("{pfx}.self_attn.o_proj.weight"),
@@ -999,7 +1482,7 @@ pub fn pack_pupbin(
                 vec![1, 2048],
                 "bf16",
             )?;
-            write_q8_fused(
+            write_dense_fused(
                 &mut sw,
                 &format!("l{i}.moe.shared_gu"),
                 &[
@@ -1007,7 +1490,7 @@ pub fn pack_pupbin(
                     format!("{pfx}.mlp.shared_expert.up_proj.weight"),
                 ],
             )?;
-            write_q8(
+            write_dense(
                 &mut sw,
                 &format!("l{i}.moe.shared_dn"),
                 &format!("{pfx}.mlp.shared_expert.down_proj.weight"),
@@ -1018,9 +1501,40 @@ pub fn pack_pupbin(
     };
 
     // -------------------------------------------------------------------------
+    // 1b. Optional separate 4 KB-aligned `embed` section (`.pupbin` v2)
+    // -------------------------------------------------------------------------
+    let (embed_offset, embed_size) = if opts.separate_embed {
+        let emb_off = shared_section_offset + shared_section_len;
+        let mut esw = SectionWriter::new(&mut writer, &mut tensors);
+        let eq = emb.tensor("model.language_model.embed_tokens.weight.q")?;
+        let es = emb.tensor("model.language_model.embed_tokens.weight.s")?;
+        let es_f16 = view_to_clamped_f16_bytes(&es)?;
+        write_quantized_from_q8(
+            &mut esw,
+            "embed",
+            eq.data(),
+            &es_f16,
+            vocab_size,
+            hidden_size,
+            opts.embed_bits,
+            None,
+        )?;
+        let emb_len = esw.finish_section()?;
+        (emb_off, emb_len)
+    } else {
+        (0u64, 0u64)
+    };
+    drop(emb);
+    drop(emb_mm);
+
+    // -------------------------------------------------------------------------
     // 2. Stream-repack routed experts (1 layer at a time, parallel across 256 experts)
     // -------------------------------------------------------------------------
-    let experts_section_offset = shared_section_offset + shared_section_len;
+    let experts_section_offset = if embed_size > 0 {
+        embed_offset + embed_size
+    } else {
+        shared_section_offset + shared_section_len
+    };
     let mut exp_files: Vec<String> = pack_meta
         .files
         .iter()
@@ -1164,7 +1678,7 @@ pub fn pack_pupbin(
     // -------------------------------------------------------------------------
     let (dflash_section_offset, dflash_section_len) = if let Some(df_dir) = dflash_dir {
         let df_off = experts_section_offset + experts_section_len;
-        let df_len = pack_dflash_section(df_dir, &mut writer, &mut tensors)?;
+        let df_len = pack_dflash_section(df_dir, &mut writer, &mut tensors, opts.dflash_bits)?;
         (df_off, df_len)
     } else {
         (0u64, 0u64)
@@ -1178,8 +1692,19 @@ pub fn pack_pupbin(
         .to_string_lossy()
         .into_owned();
 
+    let is_v2 = opts.dense_bits != 8
+        || opts.lm_head_bits != 8
+        || opts.embed_bits != 8
+        || opts.dflash_bits != 8
+        || use_hadamard_q4
+        || opts.separate_embed;
+
     let manifest = PupBinManifest {
-        version: 1,
+        version: if is_v2 {
+            PUPBIN_VERSION_V2
+        } else {
+            PUPBIN_VERSION
+        },
         num_layers,
         hidden_size,
         vocab_size,
@@ -1195,6 +1720,13 @@ pub fn pack_pupbin(
         engram_rows_per_shard,
         engram_width,
         engram_dir: engram_dir_str,
+        dense_bits: opts.dense_bits,
+        lm_head_bits: opts.lm_head_bits,
+        embed_bits: opts.embed_bits,
+        dflash_bits: opts.dflash_bits,
+        hadamard_q4: use_hadamard_q4,
+        embed_offset,
+        embed_size,
     };
 
     let manifest_json = serde_json::to_vec(&manifest).context("Failed to serialize manifest")?;
@@ -1216,13 +1748,20 @@ pub fn pack_pupbin(
 }
 
 /// Pack `RadixArk/Qwen4-35B-A3B-Dflash2` safetensors into the `dflash` section.
-/// Large 2D projections & codebooks are quantized to Q8 group-128; small conv/selector
-/// projections and norms are kept in BF16 / FP32.
+/// Projections (`fc`, `qkv` [including `ctx_kv` rows 2048..2560], `o`, `gate_up`, `down`) are
+/// quantized to Q4_0 (`dflash_bits == 4`, standard group-128 without Hadamard) or Q8 (`dflash_bits == 8`).
+/// Candidate selector codebooks (`pred`, `succ`) stay Q8 for the Q8 bilinear lattice shader;
+/// conv/selector projections and norms stay BF16 / FP32.
 fn pack_dflash_section(
     dflash_dir: &Path,
     writer: &mut BufWriter<File>,
     tensors: &mut BTreeMap<String, TensorLoc>,
+    dflash_bits: u8,
 ) -> Result<u64> {
+    if !matches!(dflash_bits, 4 | 8) {
+        bail!("Unsupported DFlash2 bit-width {dflash_bits} (expected 4 or 8)");
+    }
+
     let df_cfg: DFlashConfigJson = {
         let p = dflash_dir.join("config.json");
         if p.is_file() {
@@ -1297,7 +1836,27 @@ fn pack_dflash_section(
         Ok(())
     };
 
-    let write_df_q8_fused =
+    let write_df_proj =
+        |sw: &mut SectionWriter<'_>, dst_prefix: &str, v: &TensorView<'_>| -> Result<()> {
+            let shape = v.shape();
+            if shape.len() != 2 {
+                bail!("Expected 2D weight for '{dst_prefix}', got {shape:?}");
+            }
+            let (m, n) = (shape[0], shape[1]);
+            let wf = view_to_f32(v)?;
+            if dflash_bits == 4 {
+                let (q, s) = quantize_f32_to_q4_g128(&wf, m, n, None)?;
+                sw.write_tensor(format!("{dst_prefix}.q"), &q, vec![m, n / 2], "q4_0")?;
+                sw.write_tensor(format!("{dst_prefix}.s"), &s, vec![m, n / 128], "f16")?;
+            } else {
+                let (q, s) = quantize_f32_to_q8_g128(&wf, m, n)?;
+                sw.write_tensor(format!("{dst_prefix}.q"), &q, vec![m, n], "u8")?;
+                sw.write_tensor(format!("{dst_prefix}.s"), &s, vec![m, n / 128], "f16")?;
+            }
+            Ok(())
+        };
+
+    let write_df_proj_fused =
         |sw: &mut SectionWriter<'_>, dst_prefix: &str, views: &[TensorView<'_>]| -> Result<()> {
             let mut total_m = 0usize;
             let cols = views[0].shape()[1];
@@ -1310,14 +1869,20 @@ fn pack_dflash_section(
                 total_m += sh[0];
                 w_cat.extend_from_slice(&view_to_f32(v)?);
             }
-            let (q, s) = quantize_f32_to_q8_g128(&w_cat, total_m, cols)?;
-            sw.write_tensor(format!("{dst_prefix}.q"), &q, vec![total_m, cols], "u8")?;
-            sw.write_tensor(format!("{dst_prefix}.s"), &s, vec![total_m, cols / 128], "f16")?;
+            if dflash_bits == 4 {
+                let (q, s) = quantize_f32_to_q4_g128(&w_cat, total_m, cols, None)?;
+                sw.write_tensor(format!("{dst_prefix}.q"), &q, vec![total_m, cols / 2], "q4_0")?;
+                sw.write_tensor(format!("{dst_prefix}.s"), &s, vec![total_m, cols / 128], "f16")?;
+            } else {
+                let (q, s) = quantize_f32_to_q8_g128(&w_cat, total_m, cols)?;
+                sw.write_tensor(format!("{dst_prefix}.q"), &q, vec![total_m, cols], "u8")?;
+                sw.write_tensor(format!("{dst_prefix}.s"), &s, vec![total_m, cols / 128], "f16")?;
+            }
             Ok(())
         };
 
     // Top-level DFlash2 tensors
-    write_df_q8(&mut sw, "dflash.fc", &find_tensor("fc.weight")?)?;
+    write_df_proj(&mut sw, "dflash.fc", &find_tensor("fc.weight")?)?;
     let hn = find_tensor("hidden_norm.weight")?;
     sw.write_tensor(
         "dflash.hidden_norm",
@@ -1333,7 +1898,7 @@ fn pack_dflash_section(
         "f32",
     )?;
 
-    // CandidateSelector (hidden_projection kept BF16; codebooks quantized Q8 group-128)
+    // CandidateSelector (hidden_projection kept BF16; codebooks ALWAYS Q8 group-128 for bilinear lattice shader)
     let hp = find_tensor("candidate_selector.hidden_projection.weight")?;
     sw.write_tensor(
         "dflash.selector.hidden_proj",
@@ -1392,21 +1957,21 @@ fn pack_dflash_section(
             }
         }
 
-        // Fused QKV, O, fused Gate+Up, Down (Q8 group-128)
+        // Fused QKV (rows 2048..2560 = ctx_kv), O, fused Gate+Up, Down (Q4_0 or Q8 group-128)
         let qv = find_tensor(&format!("{lp}.self_attn.q_proj.weight"))?;
         let kv = find_tensor(&format!("{lp}.self_attn.k_proj.weight"))?;
         let vv = find_tensor(&format!("{lp}.self_attn.v_proj.weight"))?;
-        write_df_q8_fused(&mut sw, &format!("{dp}.qkv"), &[qv, kv, vv])?;
+        write_df_proj_fused(&mut sw, &format!("{dp}.qkv"), &[qv, kv, vv])?;
 
         let ov = find_tensor(&format!("{lp}.self_attn.o_proj.weight"))?;
-        write_df_q8(&mut sw, &format!("{dp}.o"), &ov)?;
+        write_df_proj(&mut sw, &format!("{dp}.o"), &ov)?;
 
         let gv = find_tensor(&format!("{lp}.mlp.gate_proj.weight"))?;
         let uv = find_tensor(&format!("{lp}.mlp.up_proj.weight"))?;
-        write_df_q8_fused(&mut sw, &format!("{dp}.gate_up"), &[gv, uv])?;
+        write_df_proj_fused(&mut sw, &format!("{dp}.gate_up"), &[gv, uv])?;
 
         let dv = find_tensor(&format!("{lp}.mlp.down_proj.weight"))?;
-        write_df_q8(&mut sw, &format!("{dp}.down"), &dv)?;
+        write_df_proj(&mut sw, &format!("{dp}.down"), &dv)?;
     }
 
     sw.finish_section()
@@ -1415,6 +1980,46 @@ fn pack_dflash_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dequant_q4_g128(q: &[u8], s: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+        let n_groups = cols / 128;
+        let mut out = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for g in 0..n_groups {
+                let s_off = (r * n_groups + g) * 2;
+                let sc = f16::from_le_bytes([s[s_off], s[s_off + 1]]).to_f32();
+                let q_base = r * (cols / 2) + g * 64;
+                for j in 0..64 {
+                    let b = q[q_base + j];
+                    let q0 = (b & 0xF) as i32 - 8;
+                    let q1 = ((b >> 4) & 0xF) as i32 - 8;
+                    out[r * cols + g * 128 + 2 * j] = (q0 as f32) * sc;
+                    out[r * cols + g * 128 + 2 * j + 1] = (q1 as f32) * sc;
+                }
+            }
+        }
+        out
+    }
+
+    fn dequant_q6_g128(ql: &[u8], qh: &[u8], s: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+        let n_groups = cols / 128;
+        let mut out = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for g in 0..n_groups {
+                let s_off = (r * n_groups + g) * 2;
+                let sc = f16::from_le_bytes([s[s_off], s[s_off + 1]]).to_f32();
+                let ql_base = r * (cols / 2) + g * 64;
+                let qh_base = r * (cols / 4) + g * 32;
+                for k in 0..128 {
+                    let lo4 = (ql[ql_base + (k >> 1)] >> ((k & 1) * 4)) & 0xF;
+                    let hi2 = (qh[qh_base + (k >> 2)] >> ((k & 3) * 2)) & 0x3;
+                    let q6 = (((hi2 << 4) | lo4) as i32) - 32;
+                    out[r * cols + g * 128 + k] = (q6 as f32) * sc;
+                }
+            }
+        }
+        out
+    }
 
     #[test]
     fn base3_table_matches_div_mod() {
@@ -1450,5 +2055,192 @@ mod tests {
                 assert!((v - f16::from_f32(expected).to_f32()).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn hadamard_128_signs_orthogonality() {
+        let signs = generate_signs_128();
+        let signs_bytes = signs_128_to_f16_bytes(&signs);
+        assert_eq!(signs_bytes.len(), 256);
+        let mut n_pos = 0usize;
+        for (i, &s) in signs.iter().enumerate() {
+            assert!(s == 1.0 || s == -1.0);
+            if s > 0.0 {
+                n_pos += 1;
+            }
+            let rt = f16::from_le_bytes([signs_bytes[2 * i], signs_bytes[2 * i + 1]]).to_f32();
+            assert_eq!(rt, s);
+        }
+        assert!(n_pos > 32 && n_pos < 96, "Expected balanced Rademacher signs, got {n_pos}/128 +1");
+
+        // Verify dot(rot(x), rot(w)) == dot(x, w) to < 1e-5 across diverse vectors.
+        for seed in 0..8usize {
+            let mut x = [0.0f32; 128];
+            let mut w = [0.0f32; 128];
+            for i in 0..128 {
+                let t = (seed * 131 + i) as f32;
+                x[i] = (t * 0.173).sin() * 1.3 + (t * 0.037).cos() * 0.5;
+                w[i] = (t * 0.291).cos() * 0.9 - (t * 0.089).sin() * 0.4;
+            }
+            let dot_orig: f32 = x.iter().zip(w.iter()).map(|(a, b)| a * b).sum();
+            let mut rx = x;
+            let mut rw = w;
+            rotate_block_128(&mut rx, &signs);
+            rotate_block_128(&mut rw, &signs);
+            let dot_rot: f32 = rx.iter().zip(rw.iter()).map(|(a, b)| a * b).sum();
+            let err = (dot_orig - dot_rot).abs();
+            assert!(
+                err < 1e-5,
+                "H_128 * signs_128 orthogonality failed (seed={seed}): orig={dot_orig}, rot={dot_rot}, err={err}"
+            );
+        }
+    }
+
+    #[test]
+    fn q4_0_roundtrip_and_hadamard_beats_plain_on_outliers() {
+        let signs = generate_signs_128();
+        let rows = 4;
+        let cols = 256;
+        let mut weights = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                weights[r * cols + c] = (((r * 257 + c * 13) as f32) * 0.19).sin() * 0.35;
+            }
+        }
+        let (q, s) = quantize_f32_to_q4_g128(&weights, rows, cols, None).unwrap();
+        assert_eq!(q.len(), rows * (cols / 2));
+        assert_eq!(s.len(), rows * (cols / 128) * 2);
+        // Check symmetric nibble bounds: every nibble must be in 1..=15.
+        for &b in &q {
+            let lo = b & 0xF;
+            let hi = (b >> 4) & 0xF;
+            assert!((1..=15).contains(&lo), "Q4 lo nibble out of range: {lo}");
+            assert!((1..=15).contains(&hi), "Q4 hi nibble out of range: {hi}");
+        }
+        let deq = dequant_q4_g128(&q, &s, rows, cols);
+        for r in 0..rows {
+            for g in 0..(cols / 128) {
+                let s_off = (r * (cols / 128) + g) * 2;
+                let sc = f16::from_le_bytes([s[s_off], s[s_off + 1]]).to_f32();
+                for k in 0..128 {
+                    let idx = r * cols + g * 128 + k;
+                    let err = (weights[idx] - deq[idx]).abs();
+                    assert!(
+                        err <= sc * 0.5 + 1e-5,
+                        "Q4 roundtrip error {err} > 0.5*scale ({sc}) at ({r},{g},{k})"
+                    );
+                }
+            }
+        }
+
+        // Outlier-heavy vector test: 1 massive channel outlier + 127 normal channels.
+        let mut w_out = [0.0f32; 128];
+        let mut x_vec = [0.0f32; 128];
+        for i in 0..128 {
+            w_out[i] = ((i as f32) * 0.37).sin() * 0.25;
+            x_vec[i] = ((i as f32) * 0.23 + 0.5).cos() * 0.8;
+        }
+        w_out[7] = 14.0; // Severe outlier!
+
+        let true_dot: f32 = x_vec.iter().zip(w_out.iter()).map(|(a, b)| a * b).sum();
+
+        // Plain Q4_0 error
+        let (qp, sp) = quantize_f32_to_q4_g128(&w_out, 1, 128, None).unwrap();
+        let w_plain = dequant_q4_g128(&qp, &sp, 1, 128);
+        let plain_mse: f32 = w_out
+            .iter()
+            .zip(w_plain.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / 128.0;
+        let plain_dot: f32 = x_vec.iter().zip(w_plain.iter()).map(|(a, b)| a * b).sum();
+        let plain_dot_err = (true_dot - plain_dot).abs();
+
+        // Hadamard-Q4_0 error
+        let (qh, sh) = quantize_f32_to_q4_g128(&w_out, 1, 128, Some(&signs)).unwrap();
+        let w_had_rot = dequant_q4_g128(&qh, &sh, 1, 128);
+        let mut x_rot = x_vec;
+        rotate_block_128(&mut x_rot, &signs);
+        let had_dot: f32 = x_rot.iter().zip(w_had_rot.iter()).map(|(a, b)| a * b).sum();
+        let had_dot_err = (true_dot - had_dot).abs();
+
+        // Inverse-rotate dequantized Hadamard weights to compare elementwise MSE.
+        let mut w_had_back: [f32; 128] = w_had_rot.try_into().unwrap();
+        fwht_128_orthonormal(&mut w_had_back);
+        for i in 0..128 {
+            w_had_back[i] *= signs[i];
+        }
+        let had_mse: f32 = w_out
+            .iter()
+            .zip(w_had_back.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / 128.0;
+
+        assert!(
+            had_mse < plain_mse * 0.25,
+            "Expected Hadamard-Q4 MSE ({had_mse}) << plain Q4 MSE ({plain_mse})"
+        );
+        assert!(
+            had_dot_err < plain_dot_err,
+            "Expected Hadamard-Q4 dot err ({had_dot_err}) < plain Q4 dot err ({plain_dot_err})"
+        );
+    }
+
+    #[test]
+    fn q6_0_pack_unpack_roundtrip_accuracy() {
+        let rows = 6;
+        let cols = 384;
+        let mut weights = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let amp = if (r + c) % 17 == 0 { 3.5 } else { 0.45 };
+                weights[r * cols + c] = (((r * 193 + c * 29) as f32) * 0.13).sin() * amp;
+            }
+        }
+        let (ql, qh, s) = quantize_f32_to_q6_g128(&weights, rows, cols).unwrap();
+        assert_eq!(ql.len(), rows * (cols / 2));
+        assert_eq!(qh.len(), rows * (cols / 4));
+        assert_eq!(s.len(), rows * (cols / 128) * 2);
+
+        let deq = dequant_q6_g128(&ql, &qh, &s, rows, cols);
+        let n_groups = cols / 128;
+        for r in 0..rows {
+            for g in 0..n_groups {
+                let s_off = (r * n_groups + g) * 2;
+                let sc = f16::from_le_bytes([s[s_off], s[s_off + 1]]).to_f32();
+                for k in 0..128 {
+                    let idx = r * cols + g * 128 + k;
+                    let err = (weights[idx] - deq[idx]).abs();
+                    assert!(
+                        err <= sc * 0.5 + 1e-5,
+                        "Q6_0 roundtrip error {err} > 0.5*scale ({sc}) at ({r},{g},{k})"
+                    );
+                }
+            }
+        }
+
+        // Also verify streaming Q8 -> Q6 requant matches f32 -> Q6 bit-for-bit.
+        let (q8, s8) = quantize_f32_to_q8_g128(&weights, rows, cols).unwrap();
+        let (ql_stream, qh_stream, s_stream) = requant_q8_to_q6_g128(&q8, &s8, rows, cols).unwrap();
+        let mut deq_q8 = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for g in 0..n_groups {
+                let sc = f16::from_le_bytes([
+                    s8[(r * n_groups + g) * 2],
+                    s8[(r * n_groups + g) * 2 + 1],
+                ])
+                .to_f32()
+                .max(1e-8);
+                for k in 0..128 {
+                    let idx = r * cols + g * 128 + k;
+                    deq_q8[idx] = ((q8[idx] as f32) - 127.0) * sc;
+                }
+            }
+        }
+        let (ql_ref, qh_ref, s_ref) = quantize_f32_to_q6_g128(&deq_q8, rows, cols).unwrap();
+        assert_eq!(ql_stream, ql_ref);
+        assert_eq!(qh_stream, qh_ref);
+        assert_eq!(s_stream, s_ref);
     }
 }

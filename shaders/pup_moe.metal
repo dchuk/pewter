@@ -858,35 +858,52 @@ kernel void pup_moe_smallb_route_bucket(
         }
     }
 
-    const uint active = (cnt > 0u) ? 1u : 0u;
-    const uint slot_excl = metal::simd_prefix_exclusive_sum(active);
-    const uint slot_tot  = metal::simd_sum(active);
-    const uint row_excl  = metal::simd_prefix_exclusive_sum(cnt);
-    const uint row_tot   = metal::simd_sum(cnt);
+    // 3-tier heavy-first ordering: cnt>=3 first, cnt==2 second, cnt==1 last!
+    // Launches slowest buckets at t=0 so fast cnt==1 buckets balance the tail across all 16 GPU cores.
+    const uint t3 = (cnt >= 3u) ? 1u : 0u;
+    const uint t2 = (cnt == 2u) ? 1u : 0u;
+    const uint t1 = (cnt == 1u) ? 1u : 0u;
+    const uint e3 = metal::simd_prefix_exclusive_sum(t3);
+    const uint s3 = metal::simd_sum(t3);
+    const uint e2 = metal::simd_prefix_exclusive_sum(t2);
+    const uint s2 = metal::simd_sum(t2);
+    const uint e1 = metal::simd_prefix_exclusive_sum(t1);
+    const uint s1 = metal::simd_sum(t1);
+    const uint row_excl = metal::simd_prefix_exclusive_sum(cnt);
+    const uint row_tot  = metal::simd_sum(cnt);
     if (lane == 0u) {
-        sg_slot_sums[sg] = slot_tot;
+        sg_slot_sums[sg] = (s3 << 20) | (s2 << 10) | s1;
         sg_row_sums[sg]  = row_tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg == 0u) {
-        const uint sv = (lane < 8u) ? sg_slot_sums[lane] : 0u;
-        const uint so = metal::simd_prefix_exclusive_sum(sv);
+        const uint pk = (lane < 8u) ? sg_slot_sums[lane] : 0u;
+        const uint o3 = metal::simd_prefix_exclusive_sum(pk >> 20);
+        const uint o2 = metal::simd_prefix_exclusive_sum((pk >> 10) & 0x3FFu);
+        const uint o1 = metal::simd_prefix_exclusive_sum(pk & 0x3FFu);
         const uint rv = (lane < 8u) ? sg_row_sums[lane] : 0u;
         const uint ro = metal::simd_prefix_exclusive_sum(rv);
         if (lane < 8u) {
-            sg_slot_offs[lane] = so;
+            sg_slot_offs[lane] = (o3 << 20) | (o2 << 10) | o1;
             sg_row_offs[lane]  = ro;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint slot    = sg_slot_offs[sg] + slot_excl;
-    const uint row_off = sg_row_offs[sg]  + row_excl;
+    const uint tot3 = (sg_slot_offs[7] >> 20) + (sg_slot_sums[7] >> 20);
+    const uint tot2 = ((sg_slot_offs[7] >> 10) & 0x3FFu) + ((sg_slot_sums[7] >> 10) & 0x3FFu);
+    const uint tot1 = (sg_slot_offs[7] & 0x3FFu) + (sg_slot_sums[7] & 0x3FFu);
+    const uint my_o = sg_slot_offs[sg];
+    const uint slot = (t3 != 0u)
+        ? ((my_o >> 20) + e3)
+        : ((t2 != 0u) ? (tot3 + ((my_o >> 10) & 0x3FFu) + e2)
+                      : (tot3 + tot2 + (my_o & 0x3FFu) + e1));
+    const uint row_off = sg_row_offs[sg] + row_excl;
     if (tid == 0u) {
-        n_active_out[0] = sg_slot_offs[7] + sg_slot_sums[7];
+        n_active_out[0] = tot3 + tot2 + tot1;
     }
-    if (active != 0u) {
+    if (cnt > 0u) {
         slot_e[slot]   = ushort(tid);
         slot_off[slot] = ushort(row_off);
         slot_cnt[slot] = ushort(cnt);
@@ -964,39 +981,37 @@ kernel void pup_moe_smallb_gu(
     const uint out_row = tile * 32u + lane;
 
     if (cnt == 1u) {
-        // ~75% of buckets in B=8: 0 arrays, TG-cached x, 2-chain half4 ILP, fast uchar4 + hb>>=4
+        // ~75% of buckets in B=8: unrolled PUP_UNPACK_W4_1 + 1-ahead uint4 prefetch
         float acc = 0.0f;
         for (uint kb = 0u; kb < NB512; ++kb) {
             const uint4 hi = hi_base[ulong(kb) * 32ul];
             const half2 sc = sc_base[ulong(kb) * 32ul];
             const device uint4* lo_kb = lo_base + ulong(kb) * 256ul;
             const threadgroup half4* x_kb = tg_x + kb * 128u;
-            for (uint h = 0u; h < 2u; ++h) {
-                const uint g_base = h * 4u;
-                half4 s0a = half4(0.0h), s0b = half4(0.0h);
-                for (uint gi = 0u; gi < 4u; ++gi) {
-                    const uint g = g_base + gi;
-                    const uint4 v = lo_kb[g * 32u];
-                    const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
-                    uint hb = hi_w >> ((gi & 1u) * 16u);
-                    const threadgroup half4* xg = x_kb + g * 16u;
-                    for (uint w = 0u; w < 4u; ++w) {
-                        const uchar4 b = as_type<uchar4>(v[w]);
-                        s0a = metal::fma(tg_lut[PUP_LUT_IDX0(b, hb)], xg[w * 4u + 0u], s0a);
-                        s0b = metal::fma(tg_lut[PUP_LUT_IDX1(b, hb)], xg[w * 4u + 1u], s0b);
-                        s0a = metal::fma(tg_lut[PUP_LUT_IDX2(b, hb)], xg[w * 4u + 2u], s0a);
-                        s0b = metal::fma(tg_lut[PUP_LUT_IDX3(b, hb)], xg[w * 4u + 3u], s0b);
-                        hb >>= 4;
-                    }
-                }
-                const half4 s0 = s0a + s0b;
-                const float sc_f = (h == 0u) ? float(sc.x) : float(sc.y);
-                acc = metal::fma(sc_f, (float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)), acc);
+            half4 s0a = half4(0.0h), s0b = half4(0.0h);
+            uint4 v = lo_kb[0u];
+            for (uint g = 0u; g < 4u; ++g) {
+                const uint4 vn = lo_kb[(g + 1u) * 32u];
+                const uint hw = ((g < 2u) ? hi.x : hi.y) >> ((g & 1u) * 16u);
+                PUP_UNPACK_W4_1(tg_lut, x_kb + g * 16u, v, hw, s0a, s0b);
+                v = vn;
             }
+            const half4 s0 = s0a + s0b;
+            acc = metal::fma(float(sc.x), (float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)), acc);
+
+            half4 s1a = half4(0.0h), s1b = half4(0.0h);
+            for (uint g = 4u; g < 8u; ++g) {
+                const uint4 vn = (g < 7u) ? lo_kb[(g + 1u) * 32u] : v;
+                const uint hw = ((g < 6u) ? hi.z : hi.w) >> ((g & 1u) * 16u);
+                PUP_UNPACK_W4_1(tg_lut, x_kb + g * 16u, v, hw, s1a, s1b);
+                v = vn;
+            }
+            const half4 s1 = s1a + s1b;
+            acc = metal::fma(float(sc.y), (float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w)), acc);
         }
         out[ulong(off) * ulong(OUT_DIM) + ulong(out_row)] = acc;
     } else if (cnt == 2u) {
-        // ~20% of buckets in B=8: tok0 TG-cached + tok1 L1, 1 LUT lookup per weight
+        // ~20% of buckets in B=8: tok0 TG-cached + tok1 L1, 1 LUT lookup per weight, 1-ahead prefetch
         const device half4* x4_all = reinterpret_cast<const device half4*>(x_in);
         const device half4* x1_ptr = x4_all + ulong(sorted_tok[off + 1u]) * ulong(IN_DIM4);
         float acc0 = 0.0f, acc1 = 0.0f;
@@ -1006,13 +1021,14 @@ kernel void pup_moe_smallb_gu(
             const device uint4* lo_kb = lo_base + ulong(kb) * 256ul;
             const threadgroup half4* x0_kb = tg_x + kb * 128u;
             const ulong k4_kb = ulong(kb) * 128ul;
+            uint4 v = lo_kb[0u];
             for (uint h = 0u; h < 2u; ++h) {
                 const uint g_base = h * 4u;
                 half4 s0a_0 = half4(0.0h), s0b_0 = half4(0.0h);
                 half4 s0a_1 = half4(0.0h), s0b_1 = half4(0.0h);
                 for (uint gi = 0u; gi < 4u; ++gi) {
                     const uint g = g_base + gi;
-                    const uint4 v = lo_kb[g * 32u];
+                    const uint4 vn = (g < 7u) ? lo_kb[(g + 1u) * 32u] : v;
                     const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
                     uint hb = hi_w >> ((gi & 1u) * 16u);
                     const threadgroup half4* xg0 = x0_kb + g * 16u;
@@ -1033,6 +1049,7 @@ kernel void pup_moe_smallb_gu(
                         s0b_1 = metal::fma(w3, xg1[w * 4u + 3u], s0b_1);
                         hb >>= 4;
                     }
+                    v = vn;
                 }
                 const half4 s0_0 = s0a_0 + s0b_0;
                 const half4 s0_1 = s0a_1 + s0b_1;
@@ -1161,41 +1178,39 @@ kernel void pup_moe_smallb_dn(
     const uint out_row = tile * 32u + lane;
 
     if (cnt == 1u) {
-        // ~75% of buckets: 0 arrays, TG-cached mid_in, fast uchar4 + hb>>=4
-        float acc = 0.0f;
-        for (uint h = 0u; h < 2u; ++h) {
-            const uint g_base = h * 4u;
-            half4 s0a = half4(0.0h), s0b = half4(0.0h);
-            for (uint gi = 0u; gi < 4u; ++gi) {
-                const uint g = g_base + gi;
-                const uint4 v = lo_kb[g * 32u];
-                const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
-                uint hb = hi_w >> ((gi & 1u) * 16u);
-                const threadgroup half4* xg = tg_m + g * 16u;
-                for (uint w = 0u; w < 4u; ++w) {
-                    const uchar4 b = as_type<uchar4>(v[w]);
-                    s0a = metal::fma(tg_lut[PUP_LUT_IDX0(b, hb)], xg[w * 4u + 0u], s0a);
-                    s0b = metal::fma(tg_lut[PUP_LUT_IDX1(b, hb)], xg[w * 4u + 1u], s0b);
-                    s0a = metal::fma(tg_lut[PUP_LUT_IDX2(b, hb)], xg[w * 4u + 2u], s0a);
-                    s0b = metal::fma(tg_lut[PUP_LUT_IDX3(b, hb)], xg[w * 4u + 3u], s0b);
-                    hb >>= 4;
-                }
-            }
-            const half4 s0 = s0a + s0b;
-            const float sc_f = (h == 0u) ? float(sc.x) : float(sc.y);
-            acc = metal::fma(sc_f, (float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)), acc);
+        // ~75% of buckets: unrolled PUP_UNPACK_W4_1 + 1-ahead uint4 prefetch (zero h-loop overhead!)
+        half4 s0a = half4(0.0h), s0b = half4(0.0h);
+        uint4 v = lo_kb[0u];
+        for (uint g = 0u; g < 4u; ++g) {
+            const uint4 vn = lo_kb[(g + 1u) * 32u];
+            const uint hw = ((g < 2u) ? hi.x : hi.y) >> ((g & 1u) * 16u);
+            PUP_UNPACK_W4_1(tg_lut, tg_m + g * 16u, v, hw, s0a, s0b);
+            v = vn;
         }
+        const half4 s0 = s0a + s0b;
+        float acc = float(sc.x) * ((float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)));
+
+        half4 s1a = half4(0.0h), s1b = half4(0.0h);
+        for (uint g = 4u; g < 8u; ++g) {
+            const uint4 vn = (g < 7u) ? lo_kb[(g + 1u) * 32u] : v;
+            const uint hw = ((g < 6u) ? hi.z : hi.w) >> ((g & 1u) * 16u);
+            PUP_UNPACK_W4_1(tg_lut, tg_m + g * 16u, v, hw, s1a, s1b);
+            v = vn;
+        }
+        const half4 s1 = s1a + s1b;
+        acc = metal::fma(float(sc.y), (float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w)), acc);
         out[ulong(off) * ulong(OUT_DIM) + ulong(out_row)] = acc;
     } else if (cnt == 2u) {
         // ~20% of buckets: 0 arrays, BOTH mid_in tokens TG-cached!
         float acc0 = 0.0f, acc1 = 0.0f;
+        uint4 v = lo_kb[0u];
         for (uint h = 0u; h < 2u; ++h) {
             const uint g_base = h * 4u;
             half4 s0a_0 = half4(0.0h), s0b_0 = half4(0.0h);
             half4 s0a_1 = half4(0.0h), s0b_1 = half4(0.0h);
             for (uint gi = 0u; gi < 4u; ++gi) {
                 const uint g = g_base + gi;
-                const uint4 v = lo_kb[g * 32u];
+                const uint4 vn = (g < 7u) ? lo_kb[(g + 1u) * 32u] : v;
                 const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
                 uint hb = hi_w >> ((gi & 1u) * 16u);
                 const threadgroup half4* xg0 = tg_m + g * 16u;
@@ -1216,6 +1231,7 @@ kernel void pup_moe_smallb_dn(
                     s0b_1 = metal::fma(w3, xg1[w * 4u + 3u], s0b_1);
                     hb >>= 4;
                 }
+                v = vn;
             }
             const half4 s0_0 = s0a_0 + s0b_0;
             const half4 s0_1 = s0a_1 + s0b_1;
@@ -1620,8 +1636,81 @@ kernel void pup_moe_prefill_mma_gu(
     const ulong x_row_base = x_v ? (ulong(sorted_tok[tok_off + x_tok]) * ulong(IN_DIM) + ulong(x_qtr) * 8ul) : 0ul;
     threadgroup uint4* sx_dst = reinterpret_cast<threadgroup uint4*>(sX + x_tok * 36u + x_qtr * 8u);
 
-    // Scoped Split-K across sg_m for tok_cnt <= 16 (~55% of tiles at T=512!):
-    // All 4 SGs stay active at full 2x4 tile efficiency (half K-steps/SG, zero idle SGs, maxTG=704!).
+    // Dedicated Split-K fast path for tok_cnt <= 8 (~32% of tiles at T=512!):
+    // Skips dead A1/C[1] rows completely (half the MMAs, zero branches inside K-loop)!
+    if (tok_cnt <= 8u) {
+        simdgroup_float8x8 C0[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            C0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        if (!x_v && x_tok < 8u) {
+            *sx_dst = uint4(0u);
+        }
+        const uint k_off = sg_m * 16u;
+
+        for (uint kb = 0u; kb < NB512; ++kb) {
+            const uint4 hi = hi_base[ulong(kb) * 32ul];
+            const half2 sc = sc_base[ulong(kb) * 32ul];
+            const device uint4* lo_kb = lo_base + ulong(kb) * 256ul;
+            const ulong k_kb = ulong(kb) * 512ul;
+
+            for (uint g = 0u; g < 8u; ++g) {
+                const uint4 qv  = lo_kb[g * 32u];
+                const uint hi_w = (g < 4u) ? ((g < 2u) ? hi.x : hi.y) : ((g < 6u) ? hi.z : hi.w);
+                const uint hw   = hi_w >> ((g & 1u) * 16u);
+                const half s_h  = (g < 4u) ? sc.x : sc.y;
+                const ulong k_g = k_kb + ulong(g * 64u);
+
+                for (uint half_i = 0u; half_i < 2u; ++half_i) {
+                    if (x_v) {
+                        *sx_dst = *(reinterpret_cast<const device uint4*>(x_f16 + x_row_base + k_g + ulong(half_i * 32u)));
+                    }
+                    const uint lw = (half_i == 0u) ? ((w_half == 0u) ? qv.x : qv.y) : ((w_half == 0u) ? qv.z : qv.w);
+                    const uchar4 lb = as_type<uchar4>(lw);
+                    const uint hb = hw >> (half_i * 8u + w_half * 4u);
+                    sw_dst[0] = d_lut[PUP_LUT_IDX0(lb, hb)] * s_h;
+                    sw_dst[1] = d_lut[PUP_LUT_IDX1(lb, hb)] * s_h;
+                    sw_dst[2] = d_lut[PUP_LUT_IDX2(lb, hb)] * s_h;
+                    sw_dst[3] = d_lut[PUP_LUT_IDX3(lb, hb)] * s_h;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    #pragma unroll
+                    for (uint ks = 0u; ks < 16u; ks += 8u) {
+                        simdgroup_half8x8 A0, Bmat[4];
+                        simdgroup_load(A0, sX + 0u * 36u + k_off + ks, 36ul);
+                        #pragma unroll
+                        for (uint j = 0u; j < 4u; ++j)
+                            simdgroup_load(Bmat[j], sW + (sg_n * 32u + j * 8u) * 36u + k_off + ks, 36ul, ulong2(0, 0), true);
+                        #pragma unroll
+                        for (uint j = 0u; j < 4u; ++j) {
+                            simdgroup_multiply_accumulate(C0[j], A0, Bmat[j], C0[j]);
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+
+        threadgroup float* sC = reinterpret_cast<threadgroup float*>(sW4);
+        threadgroup float* myC = sC + sg * 256u;
+        const uint m_base = n_blk * 64u + sg_n * 32u;
+        #pragma unroll
+        for (uint bj = 0u; bj < 4u; ++bj) {
+            simdgroup_store(C0[bj], myC + bj * 8u, 32ul);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_m == 0u) {
+            const threadgroup float* peerC = sC + (sg + 2u) * 256u;
+            for (uint r = 0u; r < tok_cnt; ++r) {
+                const uint idx = r * 32u + lane;
+                out[ulong(tok_off + r) * ulong(OUT_DIM) + ulong(m_base + lane)] = myC[idx] + peerC[idx];
+            }
+        }
+        return;
+    }
+
+    // Scoped Split-K across sg_m for 9 <= tok_cnt <= 16:
+    // All 4 SGs stay active at full 2x4 tile efficiency (half K-steps/SG, zero idle SGs).
     if (tok_cnt <= 16u) {
         simdgroup_float8x8 C[2][4];
         #pragma unroll
@@ -1680,26 +1769,25 @@ kernel void pup_moe_prefill_mma_gu(
         }
 
         threadgroup float* sC = reinterpret_cast<threadgroup float*>(sW4);
-        threadgroup float* myC = sC + sg * 128u;
+        threadgroup float* myC = sC + sg * 256u;
         const uint m_base = n_blk * 64u + sg_n * 32u;
         for (uint bi = 0u; bi < 2u; ++bi) {
             const uint t_base = bi * 8u;
-            for (uint bj = 0u; bj < 2u; ++bj) {
-                simdgroup_store(C[bi][bj * 2u + 0u], myC + 0u, 16ul);
-                simdgroup_store(C[bi][bj * 2u + 1u], myC + 8u, 16ul);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sg_m == 0u) {
-                    const threadgroup float* peerC = sC + (sg + 2u) * 128u;
-                    const uint mb = m_base + bj * 16u;
-                    for (uint r = 0u; r < 8u; r += 2u) {
-                        const uint lr = r + (lane >> 4);
-                        const uint lc = lane & 15u;
-                        if ((t_base + lr) < tok_cnt) {
-                            const uint idx = lr * 16u + lc;
-                            out[ulong(tok_off + t_base + lr) * ulong(OUT_DIM) + ulong(mb + lc)] = myC[idx] + peerC[idx];
-                        }
+            #pragma unroll
+            for (uint bj = 0u; bj < 4u; ++bj) {
+                simdgroup_store(C[bi][bj], myC + bj * 8u, 32ul);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_m == 0u) {
+                const threadgroup float* peerC = sC + (sg + 2u) * 256u;
+                for (uint r = 0u; r < 8u; ++r) {
+                    if ((t_base + r) < tok_cnt) {
+                        const uint idx = r * 32u + lane;
+                        out[ulong(tok_off + t_base + r) * ulong(OUT_DIM) + ulong(m_base + lane)] = myC[idx] + peerC[idx];
                     }
                 }
+            }
+            if (bi == 0u) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
@@ -1846,6 +1934,70 @@ kernel void pup_moe_prefill_mma_dn(
     const ulong x_row_base = x_v ? (ulong(tok_off + x_tok) * ulong(IN_DIM) + ulong(x_qtr) * 8ul) : 0ul;
     threadgroup uint4* sx_dst = reinterpret_cast<threadgroup uint4*>(sX + x_tok * 36u + x_qtr * 8u);
 
+    if (tok_cnt <= 8u) {
+        simdgroup_float8x8 C0[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            C0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        if (!x_v && x_tok < 8u) {
+            *sx_dst = uint4(0u);
+        }
+        const uint k_off = sg_m * 16u;
+
+        for (uint g = 0u; g < 8u; ++g) {
+            const uint4 qv  = lo_kb[g * 32u];
+            const uint hi_w = (g < 4u) ? ((g < 2u) ? hi.x : hi.y) : ((g < 6u) ? hi.z : hi.w);
+            const uint hw   = hi_w >> ((g & 1u) * 16u);
+            const half s_h  = (g < 4u) ? sc.x : sc.y;
+            const ulong k_g = ulong(g * 64u);
+
+            for (uint half_i = 0u; half_i < 2u; ++half_i) {
+                if (x_v) {
+                    *sx_dst = *(reinterpret_cast<const device uint4*>(mid_f16 + x_row_base + k_g + ulong(half_i * 32u)));
+                }
+                const uint lw = (half_i == 0u) ? ((w_half == 0u) ? qv.x : qv.y) : ((w_half == 0u) ? qv.z : qv.w);
+                const uchar4 lb = as_type<uchar4>(lw);
+                const uint hb = hw >> (half_i * 8u + w_half * 4u);
+                sw_dst[0] = d_lut[PUP_LUT_IDX0(lb, hb)] * s_h;
+                sw_dst[1] = d_lut[PUP_LUT_IDX1(lb, hb)] * s_h;
+                sw_dst[2] = d_lut[PUP_LUT_IDX2(lb, hb)] * s_h;
+                sw_dst[3] = d_lut[PUP_LUT_IDX3(lb, hb)] * s_h;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                #pragma unroll
+                for (uint ks = 0u; ks < 16u; ks += 8u) {
+                    simdgroup_half8x8 A0, Bmat[4];
+                    simdgroup_load(A0, sX + 0u * 36u + k_off + ks, 36ul);
+                    #pragma unroll
+                    for (uint j = 0u; j < 4u; ++j)
+                        simdgroup_load(Bmat[j], sW + (sg_n * 32u + j * 8u) * 36u + k_off + ks, 36ul, ulong2(0, 0), true);
+                    #pragma unroll
+                    for (uint j = 0u; j < 4u; ++j) {
+                        simdgroup_multiply_accumulate(C0[j], A0, Bmat[j], C0[j]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        threadgroup float* sC = reinterpret_cast<threadgroup float*>(sW4);
+        threadgroup float* myC = sC + sg * 256u;
+        const uint m_base = n_blk * 64u + sg_n * 32u;
+        #pragma unroll
+        for (uint bj = 0u; bj < 4u; ++bj) {
+            simdgroup_store(C0[bj], myC + bj * 8u, 32ul);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_m == 0u) {
+            const threadgroup float* peerC = sC + (sg + 2u) * 256u;
+            for (uint r = 0u; r < tok_cnt; ++r) {
+                const uint idx = r * 32u + lane;
+                out[ulong(tok_off + r) * ulong(OUT_DIM) + ulong(m_base + lane)] = myC[idx] + peerC[idx];
+            }
+        }
+        return;
+    }
+
     if (tok_cnt <= 16u) {
         simdgroup_float8x8 C[2][4];
         #pragma unroll
@@ -1897,26 +2049,25 @@ kernel void pup_moe_prefill_mma_dn(
         }
 
         threadgroup float* sC = reinterpret_cast<threadgroup float*>(sW4);
-        threadgroup float* myC = sC + sg * 128u;
+        threadgroup float* myC = sC + sg * 256u;
         const uint m_base = n_blk * 64u + sg_n * 32u;
         for (uint bi = 0u; bi < 2u; ++bi) {
             const uint t_base = bi * 8u;
-            for (uint bj = 0u; bj < 2u; ++bj) {
-                simdgroup_store(C[bi][bj * 2u + 0u], myC + 0u, 16ul);
-                simdgroup_store(C[bi][bj * 2u + 1u], myC + 8u, 16ul);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sg_m == 0u) {
-                    const threadgroup float* peerC = sC + (sg + 2u) * 128u;
-                    const uint mb = m_base + bj * 16u;
-                    for (uint r = 0u; r < 8u; r += 2u) {
-                        const uint lr = r + (lane >> 4);
-                        const uint lc = lane & 15u;
-                        if ((t_base + lr) < tok_cnt) {
-                            const uint idx = lr * 16u + lc;
-                            out[ulong(tok_off + t_base + lr) * ulong(OUT_DIM) + ulong(mb + lc)] = myC[idx] + peerC[idx];
-                        }
+            #pragma unroll
+            for (uint bj = 0u; bj < 4u; ++bj) {
+                simdgroup_store(C[bi][bj], myC + bj * 8u, 32ul);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_m == 0u) {
+                const threadgroup float* peerC = sC + (sg + 2u) * 256u;
+                for (uint r = 0u; r < 8u; ++r) {
+                    if ((t_base + r) < tok_cnt) {
+                        const uint idx = r * 32u + lane;
+                        out[ulong(tok_off + t_base + r) * ulong(OUT_DIM) + ulong(m_base + lane)] = myC[idx] + peerC[idx];
                     }
                 }
+            }
+            if (bi == 0u) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }

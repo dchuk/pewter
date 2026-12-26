@@ -1,6 +1,8 @@
 #[allow(dead_code)]
 mod dflash;
 #[allow(dead_code)]
+mod embed_stream;
+#[allow(dead_code)]
 mod engram;
 #[allow(dead_code)]
 mod expert_cache;
@@ -29,9 +31,11 @@ use clap::{Parser, Subcommand};
 use objc2_metal::MTLCommandBuffer;
 
 use crate::dflash::{DFlashDrafter, DFlashRingState, DFlashShortlist, verify_greedy, verify_greedy_k};
+use crate::embed_stream::EmbedMode;
 use crate::engram::EngramMode;
 use crate::metal::MtlBuffer;
 use crate::model::{LogitsMode, PupEngine};
+use crate::pack::PackOptions;
 use crate::server::{GenChunk, GenRequest, InferenceBackend};
 use crate::state::{DEFAULT_MAX_SEQ, ModelState};
 use crate::tokenizer::PupTokenizer;
@@ -84,6 +88,24 @@ enum Command {
         /// Optional path to HuggingFace snapshot directory for RadixArk/Qwen4-35B-A3B-Dflash2 (auto-discovered if omitted)
         #[arg(long)]
         dflash_dir: Option<PathBuf>,
+        /// Dense projection precision in bits: 8 (lossless), 6 (Q6_0), or 4 (Hadamard-rotated Q4_0)
+        #[arg(long, default_value_t = 8)]
+        dense_bits: u8,
+        /// LM head precision in bits: 8 or 6 (defaults to 6 when --dense-bits 4 or 6, else 8)
+        #[arg(long)]
+        lm_head_bits: Option<u8>,
+        /// Embedding precision in bits: 8 or 6 (defaults to 6 when --dense-bits 4 or 6, else 8)
+        #[arg(long)]
+        embed_bits: Option<u8>,
+        /// DFlash2 drafter precision in bits: 4 (default, lossless on target!) or 8
+        #[arg(long, default_value_t = 4)]
+        dflash_bits: u8,
+        /// Disable H_128 Hadamard rotation when --dense-bits 4
+        #[arg(long)]
+        no_hadamard_q4: bool,
+        /// Store embeddings inline inside shared_buf instead of a separate SSD-streamable section
+        #[arg(long)]
+        inline_embed: bool,
         #[arg(long)]
         max_layers: Option<usize>,
     },
@@ -100,6 +122,8 @@ enum Command {
         ref_json: PathBuf,
         #[arg(long, default_value = "ssd")]
         engram: String,
+        #[arg(long, default_value = "ssd")]
+        embed: String,
         #[arg(long)]
         expert_cache_mib: Option<usize>,
         #[arg(long)]
@@ -119,6 +143,8 @@ enum Command {
         max_tokens: usize,
         #[arg(long, default_value = "ssd")]
         engram: String,
+        #[arg(long, default_value = "ssd")]
+        embed: String,
         #[arg(long)]
         expert_cache_mib: Option<usize>,
         #[arg(long)]
@@ -140,6 +166,8 @@ enum Command {
         max_tokens: usize,
         #[arg(long, default_value = "ssd")]
         engram: String,
+        #[arg(long, default_value = "ssd")]
+        embed: String,
         #[arg(long)]
         expert_cache_mib: Option<usize>,
         #[arg(long)]
@@ -161,6 +189,8 @@ enum Command {
         tg_len: usize,
         #[arg(long, default_value = "ssd")]
         engram: String,
+        #[arg(long, default_value = "ssd")]
+        embed: String,
         #[arg(long)]
         expert_cache_mib: Option<usize>,
         #[arg(long)]
@@ -185,6 +215,8 @@ enum Command {
         addr: String,
         #[arg(long, default_value = "ssd")]
         engram: String,
+        #[arg(long, default_value = "ssd")]
+        embed: String,
         #[arg(long)]
         expert_cache_mib: Option<usize>,
         #[arg(long)]
@@ -275,25 +307,30 @@ struct RuntimeBundle {
     df_shortlist: Option<DFlashShortlist>,
     prefill_taps_buf: Option<MtlBuffer>,
     adaptive_draft: bool,
-    embed_q_off: usize,
-    embed_s_off: usize,
-    lm_q_off: usize,
+    lm_head_bits: u8,
+    lm_q_or_ql_off: usize,
+    lm_qh_off: usize,
     lm_s_off: usize,
+    /// Exact sequence of token IDs currently committed in `self.state` (and `self.df_ring`)
+    /// for zero-copy multi-turn prefix reuse in `pups serve`.
+    fed_tokens: Vec<u32>,
 }
 
 impl RuntimeBundle {
     fn load(
         pupbin: &Path,
         engram_mode: EngramMode,
+        embed_mode: EmbedMode,
         expert_cache_mib: Option<usize>,
         enable_dflash: bool,
         adaptive_draft: bool,
         max_seq: usize,
     ) -> Result<Self> {
         let t0 = Instant::now();
-        let engine = PupEngine::new_with_options(
+        let engine = PupEngine::new_full(
             pupbin,
             engram_mode,
+            embed_mode,
             expert_cache_mib,
             max_seq,
             enable_dflash,
@@ -311,10 +348,7 @@ impl RuntimeBundle {
                 .with_context(|| format!("Failed to load tokenizer from {}", tok_dir.display()))?,
         );
 
-        let embed_q_off = engine.manifest.tensors["embed.q"].offset as usize;
-        let embed_s_off = engine.manifest.tensors["embed.s"].offset as usize;
-        let lm_q_off = engine.manifest.tensors["lm_head.q"].offset as usize;
-        let lm_s_off = engine.manifest.tensors["lm_head.s"].offset as usize;
+        let (lm_head_bits, lm_q_or_ql_off, lm_qh_off, lm_s_off) = engine.lm_head_offsets();
 
         let (drafter, df_ring, df_shortlist, prefill_taps_buf) = if enable_dflash {
             let df_buf = engine
@@ -334,8 +368,17 @@ impl RuntimeBundle {
         let active_gb = engine.active_ram_bytes(&state) as f64 / 1e9;
         let (phys_gb, rss_gb) = macos_memory_gb();
         eprintln!(
-            "[pups-metal] Loaded in {:.1} ms | engram={:?} | experts={} | dflash={} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
+            "[pups-metal] Loaded in {:.1} ms | quant=d{}/lm{}/df{}{} | embed={:?} | engram={:?} | experts={} | dflash={} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
             load_ms,
+            engine.manifest.dense_bits,
+            engine.manifest.lm_head_bits,
+            engine.manifest.dflash_bits,
+            if engine.manifest.dense_bits == 4 && engine.manifest.hadamard_q4 {
+                "+H128"
+            } else {
+                ""
+            },
+            engine.embed.mode,
             engram_mode,
             if let Some(mib) = expert_cache_mib {
                 format!("slru({mib}MiB)")
@@ -366,15 +409,17 @@ impl RuntimeBundle {
             df_shortlist,
             prefill_taps_buf,
             adaptive_draft,
-            embed_q_off,
-            embed_s_off,
-            lm_q_off,
+            lm_head_bits,
+            lm_q_or_ql_off,
+            lm_qh_off,
             lm_s_off,
+            fed_tokens: Vec::new(),
         })
     }
 
     fn reset(&mut self) {
         self.state.reset();
+        self.fed_tokens.clear();
         if let Some(ref mut r) = self.df_ring {
             r.reset();
         }
@@ -383,25 +428,41 @@ impl RuntimeBundle {
         }
     }
 
-    /// Run prefill (auto-chunked in 512-token chunks) and return `(first_token_id, prefill_sec)`.
-    fn prefill(&mut self, prompt_ids: &[u32], use_dflash: bool) -> Result<(u32, f64)> {
-        self.reset();
+    /// Run prefill with exact-prefix state reuse when `reuse_prefix == true`:
+    /// if `prompt_ids` strictly extends `self.fed_tokens`, skips re-prefilling the matched prefix!
+    fn prefill_impl(
+        &mut self,
+        prompt_ids: &[u32],
+        use_dflash: bool,
+        reuse_prefix: bool,
+    ) -> Result<(u32, f64, usize)> {
+        let reused = if reuse_prefix
+            && !self.fed_tokens.is_empty()
+            && prompt_ids.len() > self.fed_tokens.len()
+            && prompt_ids.starts_with(&self.fed_tokens)
+        {
+            self.fed_tokens.len()
+        } else {
+            self.reset();
+            0
+        };
+        let suffix = &prompt_ids[reused..];
         let t0 = Instant::now();
         let chunk_sz = 512usize;
         let mut first_tok = 0u32;
 
         if use_dflash {
             if let Some(ref mut sl) = self.df_shortlist {
-                sl.observe_tokens(prompt_ids);
+                sl.observe_tokens(suffix);
             }
         }
 
-        let n = prompt_ids.len();
+        let n = suffix.len();
         let mut pos = 0usize;
         while pos < n {
             let end = (pos + chunk_sz).min(n);
             let is_last = end == n;
-            let chunk = &prompt_ids[pos..end];
+            let chunk = &suffix[pos..end];
             let lmode = if is_last {
                 LogitsMode::LastTokenOnly
             } else {
@@ -416,6 +477,7 @@ impl RuntimeBundle {
             let out = self
                 .engine
                 .forward_step(&mut self.state, chunk, lmode, tap_arg, false)?;
+            self.fed_tokens.extend_from_slice(chunk);
             if use_dflash {
                 if let (Some(dr), Some(ring), Some(taps)) = (
                     self.drafter.as_ref(),
@@ -433,7 +495,18 @@ impl RuntimeBundle {
             }
             pos = end;
         }
-        Ok((first_tok, t0.elapsed().as_secs_f64()))
+        Ok((first_tok, t0.elapsed().as_secs_f64(), reused))
+    }
+
+    /// Run fresh prefill (auto-chunked in 512-token chunks) and return `(first_token_id, prefill_sec)`.
+    fn prefill(&mut self, prompt_ids: &[u32], use_dflash: bool) -> Result<(u32, f64)> {
+        let (tok, sec, _) = self.prefill_impl(prompt_ids, use_dflash, false)?;
+        Ok((tok, sec))
+    }
+
+    /// Run multi-turn prefix-cached prefill and return `(first_token_id, prefill_sec, reused_tokens)`.
+    fn prefill_cached(&mut self, prompt_ids: &[u32], use_dflash: bool) -> Result<(u32, f64, usize)> {
+        self.prefill_impl(prompt_ids, use_dflash, true)
     }
 
     /// Run greedy decode (`max_tokens`, optionally streaming via callback `on_token`).
@@ -483,7 +556,7 @@ impl RuntimeBundle {
             }
 
             // Initial block proposal before the loop; subsequent proposals are fused with
-            // `append_context_hidden` in ONE single command buffer via `append_and_propose`.
+            // `append_context_hidden` in ONE single command buffer on `aux_queue` via `append_and_propose`.
             let mut drafts = {
                 let dr = self.drafter.as_ref().unwrap();
                 let ring = self.df_ring.as_mut().unwrap();
@@ -491,9 +564,10 @@ impl RuntimeBundle {
                 dr.propose_block(
                     &self.engine.ctx,
                     &self.engine.shared_buf,
-                    self.embed_q_off,
-                    self.embed_s_off,
-                    self.lm_q_off,
+                    &self.engine.embed,
+                    self.lm_head_bits,
+                    self.lm_q_or_ql_off,
+                    self.lm_qh_off,
                     self.lm_s_off,
                     ring,
                     sl,
@@ -562,9 +636,10 @@ impl RuntimeBundle {
                     }
                 }
 
-                // Enqueue GPU rollback asynchronously so it runs back-to-back with disjoint
-                // DFlash2 `append_and_propose` (only 2 CPU-GPU syncs per DFlash2 cycle!).
+                // Enqueue GPU rollback asynchronously on primary `queue` so it overlaps concurrently
+                // with disjoint DFlash2 `append_and_propose` on `aux_queue` (only 2 syncs/cycle!).
                 let rb_cb = self.engine.rollback_async(&mut self.state, verify_len, keep)?;
+                self.fed_tokens.extend_from_slice(&verify_toks[..keep]);
                 cur_tok = next_tok;
 
                 if hit_eos || generated.len() >= max_tokens {
@@ -583,9 +658,10 @@ impl RuntimeBundle {
                     dr.append_and_propose(
                         &self.engine.ctx,
                         &self.engine.shared_buf,
-                        self.embed_q_off,
-                        self.embed_s_off,
-                        self.lm_q_off,
+                        &self.engine.embed,
+                        self.lm_head_bits,
+                        self.lm_q_or_ql_off,
+                        self.lm_qh_off,
                         self.lm_s_off,
                         ring,
                         sl,
@@ -606,6 +682,7 @@ impl RuntimeBundle {
                     None,
                     false,
                 )?;
+                self.fed_tokens.push(cur_tok);
                 let nxt = out.argmax_ids[0];
                 generated.push(nxt);
                 on_token(nxt);
@@ -646,14 +723,24 @@ impl InferenceBackend for PupsServerBackend {
             .bundle
             .lock()
             .map_err(|_| anyhow!("Runtime mutex poisoned"))?;
-        let prompt_str = guard
-            .tokenizer
-            .apply_chat_template(&req.messages, req.enable_thinking)?;
+        let prompt_str = if !req.raw_messages.is_empty() {
+            guard.tokenizer.apply_chat_template_json(
+                &req.raw_messages,
+                req.tools.as_deref(),
+                req.enable_thinking,
+            )?
+        } else {
+            guard
+                .tokenizer
+                .apply_chat_template(&req.messages, req.enable_thinking)?
+        };
         let prompt_ids = guard.tokenizer.encode(&prompt_str, false)?;
         let prompt_len = prompt_ids.len();
         let use_df = req.use_dflash && guard.drafter.is_some();
 
-        let (first_tok, _pp_sec) = guard.prefill(&prompt_ids, use_df)?;
+        let (first_tok, pp_sec, reused_toks) = guard.prefill_cached(&prompt_ids, use_df)?;
+        let preserve_special =
+            req.tools.as_ref().is_some_and(|t| !t.is_empty()) || req.enable_thinking;
         let mut all_ids = Vec::with_capacity(req.max_tokens);
         let mut prev_text = String::new();
         let t_dec = Instant::now();
@@ -663,7 +750,7 @@ impl InferenceBackend for PupsServerBackend {
             guard.decode_greedy(first_tok, req.max_tokens, use_df, true, |tid| {
                 if !tok_ref.is_eos(tid) {
                     all_ids.push(tid);
-                    if let Ok(full) = tok_ref.decode(&all_ids, true) {
+                    if let Ok(full) = tok_ref.decode(&all_ids, !preserve_special) {
                         if full.len() > prev_text.len() && full.starts_with(&prev_text) {
                             let delta = full[prev_text.len()..].to_string();
                             prev_text = full;
@@ -692,6 +779,13 @@ impl InferenceBackend for PupsServerBackend {
         } else {
             0.0
         };
+        eprintln!(
+            "[pups-serve] prompt={prompt_len} (cached={reused_toks}, new={} in {:.0}ms) | gen={} ({:.1} tok/s) | finish={finish}",
+            prompt_len - reused_toks,
+            pp_sec * 1000.0,
+            gen_ids.len(),
+            tps,
+        );
         let _ = tx.send(Ok(GenChunk {
             text: String::new(),
             finish_reason: Some(finish.to_string()),
@@ -717,6 +811,7 @@ fn run_parity(
     pupbin: &Path,
     ref_json: &Path,
     engram: EngramMode,
+    embed: EmbedMode,
     expert_cache_mib: Option<usize>,
     use_dflash: bool,
     adaptive_draft: bool,
@@ -729,6 +824,7 @@ fn run_parity(
     let mut bundle = RuntimeBundle::load(
         pupbin,
         engram,
+        embed,
         expert_cache_mib,
         use_dflash,
         adaptive_draft,
@@ -795,6 +891,7 @@ fn run_bench(
     pp_len: usize,
     tg_len: usize,
     engram: EngramMode,
+    embed: EmbedMode,
     expert_cache_mib: Option<usize>,
     use_dflash: bool,
     adaptive_draft: bool,
@@ -803,6 +900,7 @@ fn run_bench(
     let mut bundle = RuntimeBundle::load(
         pupbin,
         engram,
+        embed,
         expert_cache_mib,
         use_dflash,
         adaptive_draft,
@@ -891,7 +989,12 @@ fn run_bench(
     let (phys_gb, rss_gb) = macos_memory_gb();
     println!("  3-Domain Mean (tg{tg_len})     : {:8.2} tok/s", tps_sum / 3.0);
     if let crate::expert_cache::ExpertStore::BoundedSlru(ref c) = bundle.engine.expert_store {
-        println!("  SLRU Expert Cache Hit Rate: {:7.1}%", c.hit_rate() * 100.0);
+        println!(
+            "  SLRU Expert Cache Hit Rate: {:7.1}%  (prefetch_hits={}, {:.1}% of misses)",
+            c.hit_rate() * 100.0,
+            c.prefetch_hits(),
+            c.prefetch_hit_rate() * 100.0,
+        );
     }
     println!(
         "  RAM (Metal / Phys / RSS)  : {:.2} / {:.2} / {:.2} GB",
@@ -908,6 +1011,12 @@ fn main() -> Result<()> {
             hf_dir,
             out,
             dflash_dir,
+            dense_bits,
+            lm_head_bits,
+            embed_bits,
+            dflash_bits,
+            no_hadamard_q4,
+            inline_embed,
             max_layers,
         } => {
             let resolved_hf = hf_dir
@@ -922,7 +1031,17 @@ fn main() -> Result<()> {
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            pack::pack_pupbin(&resolved_hf, &out, resolved_df.as_deref(), max_layers)?;
+            let default_lm_embed = if dense_bits == 8 { 8 } else { 6 };
+            let opts = PackOptions {
+                dense_bits,
+                lm_head_bits: lm_head_bits.unwrap_or(default_lm_embed),
+                embed_bits: embed_bits.unwrap_or(default_lm_embed),
+                dflash_bits,
+                hadamard_q4: dense_bits == 4 && !no_hadamard_q4,
+                separate_embed: !inline_embed,
+                max_layers,
+            };
+            pack::pack_pupbin_with_options(&resolved_hf, &out, resolved_df.as_deref(), opts)?;
         }
         Command::Info { pupbin } => {
             let t0 = Instant::now();
@@ -936,12 +1055,23 @@ fn main() -> Result<()> {
             let df = file.dflash_metal_buf(&ctx.device)?;
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
             println!(
-                "Loaded {} in {:.2} ms | device={} | layers={} | shared={:.2} GB | experts={:.2} GB | dflash={:.2} GB | tensors={}",
+                "Loaded {} in {:.2} ms | device={} | v{} quant=d{}/lm{}/emb{}/df{}{} | layers={} | shared={:.2} GB | embed={:.2} GB | experts={:.2} GB | dflash={:.2} GB | tensors={}",
                 pupbin.display(),
                 dt,
                 ctx.device_name(),
+                file.manifest.version,
+                file.manifest.dense_bits,
+                file.manifest.lm_head_bits,
+                file.manifest.embed_bits,
+                file.manifest.dflash_bits,
+                if file.manifest.dense_bits == 4 && file.manifest.hadamard_q4 {
+                    "+H128"
+                } else {
+                    ""
+                },
                 file.manifest.num_layers,
                 shared.len() as f64 / 1e9,
+                file.manifest.embed_size as f64 / 1e9,
                 exp_bytes as f64 / 1e9,
                 df.as_ref().map(|b| b.len()).unwrap_or(0) as f64 / 1e9,
                 file.manifest.tensors.len(),
@@ -951,6 +1081,7 @@ fn main() -> Result<()> {
             pupbin,
             ref_json,
             engram,
+            embed,
             expert_cache_mib,
             dflash,
             no_adaptive_draft,
@@ -960,6 +1091,7 @@ fn main() -> Result<()> {
                 &pupbin,
                 &ref_json,
                 parse_engram_mode(&engram)?,
+                EmbedMode::resolve(&embed)?,
                 expert_cache_mib,
                 dflash,
                 !no_adaptive_draft,
@@ -971,6 +1103,7 @@ fn main() -> Result<()> {
             prompt,
             max_tokens,
             engram,
+            embed,
             expert_cache_mib,
             dflash,
             no_adaptive_draft,
@@ -981,6 +1114,7 @@ fn main() -> Result<()> {
             let mut bundle = RuntimeBundle::load(
                 &pupbin,
                 parse_engram_mode(&engram)?,
+                EmbedMode::resolve(&embed)?,
                 expert_cache_mib,
                 dflash,
                 !no_adaptive_draft,
@@ -1025,6 +1159,7 @@ fn main() -> Result<()> {
             pupbin,
             max_tokens,
             engram,
+            embed,
             expert_cache_mib,
             dflash,
             no_adaptive_draft,
@@ -1034,6 +1169,7 @@ fn main() -> Result<()> {
             let mut bundle = RuntimeBundle::load(
                 &pupbin,
                 parse_engram_mode(&engram)?,
+                EmbedMode::resolve(&embed)?,
                 expert_cache_mib,
                 dflash,
                 !no_adaptive_draft,
@@ -1057,13 +1193,14 @@ fn main() -> Result<()> {
                 }
                 if line == "/clear" {
                     history.clear();
+                    bundle.reset();
                     println!("[cleared]");
                     continue;
                 }
                 history.push(("user".to_string(), line));
                 let prompt = bundle.tokenizer.apply_chat_template(&history, thinking)?;
                 let ids = bundle.tokenizer.encode(&prompt, false)?;
-                let (first_tok, _) = bundle.prefill(&ids, dflash)?;
+                let (first_tok, _, _) = bundle.prefill_cached(&ids, dflash)?;
                 print!("Pup> ");
                 io::stdout().flush()?;
                 let mut printed = String::new();
@@ -1095,6 +1232,7 @@ fn main() -> Result<()> {
             pp_len,
             tg_len,
             engram,
+            embed,
             expert_cache_mib,
             dflash,
             no_adaptive_draft,
@@ -1105,6 +1243,7 @@ fn main() -> Result<()> {
                 pp_len,
                 tg_len,
                 parse_engram_mode(&engram)?,
+                EmbedMode::resolve(&embed)?,
                 expert_cache_mib,
                 dflash,
                 !no_adaptive_draft,
@@ -1112,8 +1251,15 @@ fn main() -> Result<()> {
             )?;
         }
         Command::Profile { pupbin, max_seq } => {
-            let mut bundle =
-                RuntimeBundle::load(&pupbin, EngramMode::SsdStream, None, true, true, max_seq)?;
+            let mut bundle = RuntimeBundle::load(
+                &pupbin,
+                EngramMode::SsdStream,
+                EmbedMode::SsdStream,
+                None,
+                true,
+                true,
+                max_seq,
+            )?;
             let _ = bundle.prefill(&[760, 6511, 314, 9338, 369], true)?;
             for &t in &[1usize, 8, 512] {
                 bundle.engine.profile_breakdown(&mut bundle.state, t)?;
@@ -1136,9 +1282,10 @@ fn main() -> Result<()> {
                     dr.propose_block(
                         &bundle.engine.ctx,
                         &bundle.engine.shared_buf,
-                        bundle.embed_q_off,
-                        bundle.embed_s_off,
-                        bundle.lm_q_off,
+                        &bundle.engine.embed,
+                        bundle.lm_head_bits,
+                        bundle.lm_q_or_ql_off,
+                        bundle.lm_qh_off,
                         bundle.lm_s_off,
                         ring,
                         sl,
@@ -1182,6 +1329,7 @@ fn main() -> Result<()> {
             pupbin,
             addr,
             engram,
+            embed,
             expert_cache_mib,
             dflash,
             no_adaptive_draft,
@@ -1190,6 +1338,7 @@ fn main() -> Result<()> {
             let bundle = RuntimeBundle::load(
                 &pupbin,
                 parse_engram_mode(&engram)?,
+                EmbedMode::resolve(&embed)?,
                 expert_cache_mib,
                 dflash,
                 !no_adaptive_draft,

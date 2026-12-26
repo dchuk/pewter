@@ -12,6 +12,7 @@ use bytemuck::{Pod, Zeroable};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLDevice};
 
+use crate::embed_stream::EmbedTable;
 use crate::format::PupBinManifest;
 use crate::metal::{MetalContext, MtlBuffer};
 
@@ -499,8 +500,11 @@ struct DFlashLayerOffsets {
 }
 
 /// Pure Rust + Metal `RadixArk/Qwen4-35B-A3B-Dflash2` drafter referencing zero-copy `.pupbin` weights.
+/// Supports both Q8 (`dflash_bits == 8`) and lossless-target Q4_0 (`dflash_bits == 4`) drafter weights,
+/// plus both Q8 and Q6_0 target shortlist LM heads and on-demand SSD/Metal embeddings.
 pub struct DFlashDrafter {
     dflash_buf: MtlBuffer,
+    dflash_bits: u8,
     vocab_size: usize,
     valid_vocab: usize,
     fc_in_dim: usize,
@@ -525,6 +529,12 @@ pub struct DFlashDrafter {
 impl DFlashDrafter {
     /// Load all `dflash.*` tensor offsets from `PupBinManifest` referencing `dflash_buf`.
     pub fn from_manifest(manifest: &PupBinManifest, dflash_buf: MtlBuffer) -> Result<Self> {
+        let dflash_bits = manifest.dflash_bits;
+        if dflash_bits != 4 && dflash_bits != 8 {
+            bail!("Unsupported dflash_bits={dflash_bits} (expected 4 or 8)");
+        }
+        let col_div = if dflash_bits == 4 { 2usize } else { 1usize };
+
         let req = |name: &str| -> Result<(usize, Vec<usize>)> {
             let loc = manifest
                 .tensors
@@ -535,9 +545,9 @@ impl DFlashDrafter {
 
         let (fc_q_off, fc_shape) = req("dflash.fc.q")?;
         if fc_shape.len() != 2 || fc_shape[0] != DFLASH_HIDDEN {
-            bail!("Unexpected dflash.fc.q shape {fc_shape:?}, expected [{DFLASH_HIDDEN}, 10240]");
+            bail!("Unexpected dflash.fc.q shape {fc_shape:?}, expected [{DFLASH_HIDDEN}, 10240/5120]");
         }
-        let fc_in_dim = fc_shape[1];
+        let fc_in_dim = fc_shape[1] * col_div;
         let (fc_s_off, _) = req("dflash.fc.s")?;
         let (hidden_norm_off, _) = req("dflash.hidden_norm")?;
         let (norm_off, _) = req("dflash.norm")?;
@@ -578,6 +588,7 @@ impl DFlashDrafter {
             }
         };
 
+        let expected_qkv_cols = DFLASH_HIDDEN / col_div;
         for i in 0..DFLASH_LAYERS {
             let p = format!("dflash.l{i}");
             let (input_norm_off, _) = req(&format!("{p}.input_norm"))?;
@@ -588,13 +599,12 @@ impl DFlashDrafter {
             let mlp_conv = load_conv(&format!("{p}.mlp_conv"))?;
 
             let (qkv_q_off, qkv_shape) = req(&format!("{p}.qkv.q"))?;
-            if qkv_shape != [DFLASH_QKV_DIM, DFLASH_HIDDEN] {
-                bail!("Unexpected {p}.qkv.q shape {qkv_shape:?}");
+            if qkv_shape != [DFLASH_QKV_DIM, expected_qkv_cols] {
+                bail!("Unexpected {p}.qkv.q shape {qkv_shape:?}, expected [{DFLASH_QKV_DIM}, {expected_qkv_cols}]");
             }
             let (qkv_s_off, _) = req(&format!("{p}.qkv.s"))?;
-            // KV projection occupies rows 2048..2560 of fused QKV (`qkv.q`: [2560, 2048] u8,
-            // `qkv.s`: [2560, 16] f16).
-            let kv_q_off = qkv_q_off + DFLASH_Q_DIM * DFLASH_HIDDEN;
+            // KV projection occupies rows 2048..2560 of fused QKV.
+            let kv_q_off = qkv_q_off + DFLASH_Q_DIM * expected_qkv_cols;
             let kv_s_off = qkv_s_off + DFLASH_Q_DIM * (DFLASH_HIDDEN / 128) * 2;
 
             let (o_q_off, _) = req(&format!("{p}.o.q"))?;
@@ -604,7 +614,7 @@ impl DFlashDrafter {
             let (down_q_off, dn_shape) = req(&format!("{p}.down.q"))?;
             let (down_s_off, _) = req(&format!("{p}.down.s"))?;
             if i == 0 && dn_shape.len() == 2 {
-                inter_dim = dn_shape[1];
+                inter_dim = dn_shape[1] * col_div;
             }
 
             layer_vec.push(DFlashLayerOffsets {
@@ -635,6 +645,7 @@ impl DFlashDrafter {
 
         Ok(Self {
             dflash_buf,
+            dflash_bits,
             vocab_size: manifest.vocab_size,
             valid_vocab: manifest.valid_vocab,
             fc_in_dim,
@@ -654,10 +665,10 @@ impl DFlashDrafter {
         })
     }
 
-    /// Encode a Q8 matrix-vector / small-batch / prefill projection automatically picking
-    /// the fastest kernel (`q8_gemv_t1`, `q8_gemv_smallb`, or `q8_gemm_prefill`).
+    /// Encode a Q8 or Q4_0 drafter matrix-vector / small-batch / prefill projection.
     #[allow(clippy::too_many_arguments)]
-    fn encode_q8_proj(
+    fn encode_dflash_proj(
+        &self,
         ctx: &MetalContext,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         x_buf: &MtlBuffer,
@@ -683,8 +694,9 @@ impl DFlashDrafter {
             (w_buf.raw(), s_off),
             (y_buf.raw(), y_off),
         ];
+        let is_q4 = self.dflash_bits == 4;
         if b == 1 {
-            let pso = ctx.pipeline("q8_gemv_t1")?;
+            let pso = ctx.pipeline(if is_q4 { "q4_gemv_t1" } else { "q8_gemv_t1" })?;
             MetalContext::dispatch_1d(
                 enc,
                 pso,
@@ -694,7 +706,7 @@ impl DFlashDrafter {
                 (128, 1, 1),
             );
         } else if b <= 8 {
-            let pso = ctx.pipeline("q8_gemv_smallb")?;
+            let pso = ctx.pipeline(if is_q4 { "q4_gemv_smallb" } else { "q8_gemv_smallb" })?;
             MetalContext::dispatch_1d(
                 enc,
                 pso,
@@ -704,7 +716,7 @@ impl DFlashDrafter {
                 (128, 1, 1),
             );
         } else {
-            let pso = ctx.pipeline("q8_gemm_prefill")?;
+            let pso = ctx.pipeline(if is_q4 { "q4_gemm_prefill" } else { "q8_gemm_prefill" })?;
             MetalContext::dispatch_2d(
                 enc,
                 pso,
@@ -758,7 +770,7 @@ impl DFlashDrafter {
             let tap_off = taps_byte_offset + (start_tok + offset_tok) * tap_row_bytes;
 
             // 1. fc: [chunk, 10240] -> ctx_h [chunk, 2048]
-            Self::encode_q8_proj(
+            self.encode_dflash_proj(
                 ctx,
                 enc,
                 taps_buf,
@@ -806,7 +818,7 @@ impl DFlashDrafter {
                 pad1: 0,
             };
             for (layer_idx, layer) in self.layers.iter().enumerate() {
-                Self::encode_q8_proj(
+                self.encode_dflash_proj(
                     ctx,
                     enc,
                     &ring.ctx_h_norm,
@@ -928,9 +940,10 @@ impl DFlashDrafter {
         ctx: &MetalContext,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         shared_buf: &MtlBuffer,
-        embed_q_off: usize,
-        embed_s_off: usize,
-        lm_q_off: usize,
+        embed: &EmbedTable,
+        lm_head_bits: u8,
+        lm_q_or_ql_off: usize,
+        lm_qh_off: usize,
         lm_s_off: usize,
         ring: &mut DFlashRingState,
         shortlist: &mut DFlashShortlist,
@@ -947,15 +960,17 @@ impl DFlashDrafter {
         } else {
             0
         };
-        {
-            let toks = ring.block_tokens.as_mut_slice::<u32>(DFLASH_BLOCK_SIZE);
-            toks[0] = safe_anchor;
-            for slot in &mut toks[1..] {
-                *slot = DFLASH_MASK_TOKEN_ID;
-            }
-        }
+        let blk_toks = [
+            safe_anchor,
+            DFLASH_MASK_TOKEN_ID,
+            DFLASH_MASK_TOKEN_ID,
+            DFLASH_MASK_TOKEN_ID,
+            DFLASH_MASK_TOKEN_ID,
+            DFLASH_MASK_TOKEN_ID,
+            DFLASH_MASK_TOKEN_ID,
+            DFLASH_MASK_TOKEN_ID,
+        ];
 
-        let pso_embed = ctx.pipeline("embed_q8_tile4")?;
         let pso_norm = ctx.pipeline("rmsnorm_f32w")?;
         let pso_add = ctx.pipeline("vec_add_bf16")?;
         let pso_bf16 = ctx.pipeline("bf16_gemv_small")?;
@@ -964,30 +979,64 @@ impl DFlashDrafter {
         let pso_attn = ctx.pipeline("dflash_ring_gqa_attn")?;
         let pso_attn_p2 = ctx.pipeline("dflash_ring_gqa_attn_p2")?;
         let pso_swiglu = ctx.pipeline("pup_swiglu_split")?;
-        let pso_lm_short = ctx.pipeline("q8_lm_head_shortlist")?;
         let pso_topk16 = ctx.pipeline("dflash_topk16_shortlist")?;
         let pso_lattice = ctx.pipeline("dflash_bilinear_lattice")?;
 
         // 1. Embed [anchor, MASK x 7] -> ring.hidden [8, 2048] bf16 (tile4 = 0)
-        let emb_p = EmbedQ8Params {
-            t: DFLASH_BLOCK_SIZE as u32,
-            d: DFLASH_HIDDEN as u32,
-            tile4: 0,
-            vocab_size: self.vocab_size as u32,
-        };
-        MetalContext::dispatch_2d(
-            enc,
-            pso_embed,
-            &[
-                (ring.block_tokens.raw(), 0),
-                (shared_buf.raw(), embed_q_off),
-                (shared_buf.raw(), embed_s_off),
-                (ring.hidden.raw(), 0),
-            ],
-            &[(4, bytemuck::bytes_of(&emb_p))],
-            (DFLASH_HIDDEN.div_ceil(256), DFLASH_BLOCK_SIZE, 1),
-            (256, 1, 1),
-        );
+        if let Some(emb_buf) = embed.metal_buf() {
+            ring.block_tokens
+                .as_mut_slice::<u32>(DFLASH_BLOCK_SIZE)
+                .copy_from_slice(&blk_toks);
+            let emb_p = EmbedQ8Params {
+                t: DFLASH_BLOCK_SIZE as u32,
+                d: DFLASH_HIDDEN as u32,
+                tile4: 0,
+                vocab_size: self.vocab_size as u32,
+            };
+            if embed.embed_bits == 6 {
+                let pso_embed = ctx.pipeline("embed_q6_tile4")?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_embed,
+                    &[
+                        (ring.block_tokens.raw(), 0),
+                        (emb_buf.raw(), embed.q_or_ql_offset()),
+                        (emb_buf.raw(), embed.qh_offset()),
+                        (emb_buf.raw(), embed.s_offset()),
+                        (ring.hidden.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&emb_p))],
+                    (DFLASH_HIDDEN.div_ceil(256), DFLASH_BLOCK_SIZE, 1),
+                    (256, 1, 1),
+                );
+            } else {
+                let pso_embed = ctx.pipeline("embed_q8_tile4")?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_embed,
+                    &[
+                        (ring.block_tokens.raw(), 0),
+                        (emb_buf.raw(), embed.q_or_ql_offset()),
+                        (emb_buf.raw(), embed.s_offset()),
+                        (ring.hidden.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&emb_p))],
+                    (DFLASH_HIDDEN.div_ceil(256), DFLASH_BLOCK_SIZE, 1),
+                    (256, 1, 1),
+                );
+            }
+        } else {
+            // On-demand SSD stream: 2 tiny preads (<0.03 ms total) directly into unified memory!
+            let dst = ring
+                .hidden
+                .as_mut_slice::<u16>(DFLASH_BLOCK_SIZE * DFLASH_HIDDEN);
+            embed.gather_1stream_bf16(&blk_toks[..2], &mut dst[..2 * DFLASH_HIDDEN])?;
+            let (head, tail) = dst.split_at_mut(2 * DFLASH_HIDDEN);
+            let mask_row = &head[DFLASH_HIDDEN..2 * DFLASH_HIDDEN];
+            for slot in tail.chunks_exact_mut(DFLASH_HIDDEN) {
+                slot.copy_from_slice(mask_row);
+            }
+        }
 
         let norm_blk_p = RmsNormParams {
             t: DFLASH_BLOCK_SIZE as u32,
@@ -1096,7 +1145,7 @@ impl DFlashDrafter {
             };
 
             // 2c. Fused QKV projection: [8, 2048] -> [8, 2560]
-            Self::encode_q8_proj(
+            self.encode_dflash_proj(
                 ctx,
                 enc,
                 qkv_in,
@@ -1164,7 +1213,7 @@ impl DFlashDrafter {
             }
 
             // 2f. o_proj: attn_out -> conv_out
-            Self::encode_q8_proj(
+            self.encode_dflash_proj(
                 ctx,
                 enc,
                 &ring.attn_out,
@@ -1258,7 +1307,7 @@ impl DFlashDrafter {
             };
 
             // 2j. gate_up -> SwiGLU -> down
-            Self::encode_q8_proj(
+            self.encode_dflash_proj(
                 ctx,
                 enc,
                 mlp_in,
@@ -1282,7 +1331,7 @@ impl DFlashDrafter {
                 (256, 1, 1),
             );
 
-            Self::encode_q8_proj(
+            self.encode_dflash_proj(
                 ctx,
                 enc,
                 &ring.mlp_mid,
@@ -1346,27 +1395,47 @@ impl DFlashDrafter {
         // Proposal hidden states = normed[1..8] (byte offset = 1 * 2048 * 2 = 4096)
         let proposal_hs_off = DFLASH_HIDDEN * 2;
 
-        // 4. Shortlist Q8 LM head: proposal_hs [7, 2048] -> shortlist_logits [7, m_active * 16] f32
+        // 4. Shortlist Q8/Q6 LM head: proposal_hs [7, 2048] -> shortlist_logits [7, m_active * 16] f32
         let sl_p = Q8ShortlistParams {
             b: DFLASH_NUM_PROPOSALS as u32,
             n: DFLASH_HIDDEN as u32,
             m_active: m_active as u32,
             valid_vocab: self.valid_vocab as u32,
         };
-        MetalContext::dispatch_1d(
-            enc,
-            pso_lm_short,
-            &[
-                (ring.x_norm.raw(), proposal_hs_off),
-                (shared_buf.raw(), lm_q_off),
-                (shared_buf.raw(), lm_s_off),
-                (shortlist.buffer().raw(), 0),
-                (ring.shortlist_logits.raw(), 0),
-            ],
-            &[(5, bytemuck::bytes_of(&sl_p))],
-            ((m_active * 16).div_ceil(32), 1, 1),
-            (128, 1, 1),
-        );
+        if lm_head_bits == 6 {
+            let pso_lm_short = ctx.pipeline("q6_lm_head_shortlist")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso_lm_short,
+                &[
+                    (ring.x_norm.raw(), proposal_hs_off),
+                    (shared_buf.raw(), lm_q_or_ql_off),
+                    (shared_buf.raw(), lm_qh_off),
+                    (shared_buf.raw(), lm_s_off),
+                    (shortlist.buffer().raw(), 0),
+                    (ring.shortlist_logits.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&sl_p))],
+                ((m_active * 16).div_ceil(32), 1, 1),
+                (128, 1, 1),
+            );
+        } else {
+            let pso_lm_short = ctx.pipeline("q8_lm_head_shortlist")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso_lm_short,
+                &[
+                    (ring.x_norm.raw(), proposal_hs_off),
+                    (shared_buf.raw(), lm_q_or_ql_off),
+                    (shared_buf.raw(), lm_s_off),
+                    (shortlist.buffer().raw(), 0),
+                    (ring.shortlist_logits.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&sl_p))],
+                ((m_active * 16).div_ceil(32), 1, 1),
+                (128, 1, 1),
+            );
+        }
 
         // 5. Exact single-pass Top-16 per proposal slot with tile_ids -> real vocab ID remapping
         let topk_p = DFlashTopk16Params {
@@ -1449,9 +1518,10 @@ impl DFlashDrafter {
         ctx: &MetalContext,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         shared_buf: &MtlBuffer,
-        embed_q_off: usize,
-        embed_s_off: usize,
-        lm_q_off: usize,
+        embed: &EmbedTable,
+        lm_head_bits: u8,
+        lm_q_or_ql_off: usize,
+        lm_qh_off: usize,
         lm_s_off: usize,
         ring: &mut DFlashRingState,
         shortlist: &mut DFlashShortlist,
@@ -1462,9 +1532,10 @@ impl DFlashDrafter {
             ctx,
             &enc,
             shared_buf,
-            embed_q_off,
-            embed_s_off,
-            lm_q_off,
+            embed,
+            lm_head_bits,
+            lm_q_or_ql_off,
+            lm_qh_off,
             lm_s_off,
             ring,
             shortlist,
@@ -1481,22 +1552,24 @@ impl DFlashDrafter {
         &self,
         ctx: &MetalContext,
         shared_buf: &MtlBuffer,
-        embed_q_off: usize,
-        embed_s_off: usize,
-        lm_q_off: usize,
+        embed: &EmbedTable,
+        lm_head_bits: u8,
+        lm_q_or_ql_off: usize,
+        lm_qh_off: usize,
         lm_s_off: usize,
         ring: &mut DFlashRingState,
         shortlist: &mut DFlashShortlist,
         anchor_tok: u32,
     ) -> Result<[u32; DFLASH_NUM_PROPOSALS]> {
-        let cb = ctx.new_command_buffer();
+        let cb = ctx.new_aux_command_buffer();
         self.encode_propose_block_into(
             ctx,
             &cb,
             shared_buf,
-            embed_q_off,
-            embed_s_off,
-            lm_q_off,
+            embed,
+            lm_head_bits,
+            lm_q_or_ql_off,
+            lm_qh_off,
             lm_s_off,
             ring,
             shortlist,
@@ -1517,16 +1590,17 @@ impl DFlashDrafter {
     }
 
     /// Chain BOTH `append_context_hidden(keep)` AND the next cycle's `propose_block(anchor_tok)`
-    /// inside ONE SINGLE `MTLCommandBuffer` (and one serial compute encoder), eliminating one
-    /// CPU-GPU sync and host bubble per speculative cycle.
+    /// inside ONE SINGLE `MTLCommandBuffer` on `ctx.aux_queue` (overlapping concurrently with
+    /// target `rollback_async` on `ctx.queue`!).
     #[allow(clippy::too_many_arguments)]
     pub fn append_and_propose(
         &self,
         ctx: &MetalContext,
         shared_buf: &MtlBuffer,
-        embed_q_off: usize,
-        embed_s_off: usize,
-        lm_q_off: usize,
+        embed: &EmbedTable,
+        lm_head_bits: u8,
+        lm_q_or_ql_off: usize,
+        lm_qh_off: usize,
         lm_s_off: usize,
         ring: &mut DFlashRingState,
         shortlist: &mut DFlashShortlist,
@@ -1534,7 +1608,7 @@ impl DFlashDrafter {
         keep: usize,
         anchor_tok: u32,
     ) -> Result<[u32; DFLASH_NUM_PROPOSALS]> {
-        let cb = ctx.new_command_buffer();
+        let cb = ctx.new_aux_command_buffer();
         let enc = MetalContext::new_serial_encoder(&cb);
         let res = (|| -> Result<()> {
             self.encode_append_context_hidden_enc(ctx, &enc, ring, taps_buf, 0, keep)?;
@@ -1542,9 +1616,10 @@ impl DFlashDrafter {
                 ctx,
                 &enc,
                 shared_buf,
-                embed_q_off,
-                embed_s_off,
-                lm_q_off,
+                embed,
+                lm_head_bits,
+                lm_q_or_ql_off,
+                lm_qh_off,
                 lm_s_off,
                 ring,
                 shortlist,
