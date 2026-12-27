@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::sysmon::SysMonitor;
+use crate::telemetry::TelemetryStore;
 use anyhow::{Context, Result};
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -1252,6 +1254,296 @@ impl SseState {
 }
 
 // =============================================================================
+// Agent-Loop Stuck Detector (Repeat / A-B-A-B / Repeated Tool Errors)
+// =============================================================================
+
+/// Server-side agent stuck-loop detection mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StuckDetectorMode {
+    /// Disable stuck-loop analysis completely.
+    Off,
+    /// Log & count trips without modifying requests.
+    Observe,
+    /// On trip, strip tools for one turn and inject a diagnosis prompt to break the loop.
+    Enforce,
+}
+
+impl StuckDetectorMode {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "enforce" => Ok(Self::Enforce),
+            "observe" => Ok(Self::Observe),
+            "off" => Ok(Self::Off),
+            other => anyhow::bail!(
+                "Unsupported --stuck-detector mode '{other}' (expected: enforce, observe, off)"
+            ),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Observe => "observe",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
+/// Configuration for the server-side agent stuck-loop detector.
+#[derive(Debug, Clone)]
+pub struct StuckDetectorConfig {
+    pub mode: StuckDetectorMode,
+    /// Trip after this many argument-identical calls to the same tool in one conversation (default 3).
+    pub repeat_limit: usize,
+    /// Trip when the last N tool calls strictly alternate A-B-A-B (even, >= 4, default 6).
+    pub alt_window: usize,
+    /// Trip after this many consecutive identical error returns from the same tool (default 2).
+    pub error_limit: usize,
+    /// Extra tool names explicitly allowed to repeat without tripping.
+    pub whitelist: Vec<String>,
+}
+
+impl Default for StuckDetectorConfig {
+    fn default() -> Self {
+        Self {
+            mode: StuckDetectorMode::Enforce,
+            repeat_limit: 3,
+            alt_window: 6,
+            error_limit: 2,
+            whitelist: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StuckTripKind {
+    Repeat,
+    Alternating,
+    RepeatedError,
+}
+
+impl StuckTripKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Repeat => "repeat_identical_call",
+            Self::Alternating => "alternating_pair",
+            Self::RepeatedError => "repeated_tool_error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StuckTrip {
+    pub kind: StuckTripKind,
+    pub tool: String,
+    pub count: usize,
+    pub summary: String,
+}
+
+#[derive(Default)]
+struct StuckStats {
+    total_trips: AtomicU64,
+    repeat_trips: AtomicU64,
+    alt_trips: AtomicU64,
+    error_trips: AtomicU64,
+}
+
+impl StuckStats {
+    fn record(&self, kind: StuckTripKind) {
+        self.total_trips.fetch_add(1, Ordering::Relaxed);
+        match kind {
+            StuckTripKind::Repeat => {
+                self.repeat_trips.fetch_add(1, Ordering::Relaxed);
+            }
+            StuckTripKind::Alternating => {
+                self.alt_trips.fetch_add(1, Ordering::Relaxed);
+            }
+            StuckTripKind::RepeatedError => {
+                self.error_trips.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn is_whitelisted_tool(name: &str, cfg: &StuckDetectorConfig) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if cfg
+        .whitelist
+        .iter()
+        .any(|w| w.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    // Auto-whitelist polling/waiting/status tools.
+    ["poll", "wait", "status", "sleep", "watch"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+fn normalize_tool_args_sig(raw_args: &Value) -> String {
+    match raw_args {
+        Value::String(s) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(s.trim()) {
+                serde_json::to_string(&parsed).unwrap_or_else(|_| s.trim().to_string())
+            } else {
+                s.trim().to_string()
+            }
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn looks_like_tool_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "error",
+        "failed",
+        "traceback",
+        "exception",
+        "not found",
+        "no such file",
+        "permission denied",
+        "exit code",
+        "command exited with",
+        "syntaxerror",
+        "typeerror",
+        "valueerror",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Inspect a conversation's message history for runaway tool-call loops.
+pub fn detect_stuck_loop(raw_messages: &[Value], cfg: &StuckDetectorConfig) -> Option<StuckTrip> {
+    if cfg.mode == StuckDetectorMode::Off {
+        return None;
+    }
+
+    let mut calls: Vec<(String, String)> = Vec::new();
+    let mut call_id_to_name: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut tool_results: Vec<(String, String)> = Vec::new();
+
+    for msg in raw_messages {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if role == "assistant"
+            && let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array())
+        {
+            for tc in tcs {
+                let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let fn_obj = tc.get("function").unwrap_or(tc);
+                let name = fn_obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                if !id.is_empty() {
+                    call_id_to_name.insert(id.to_string(), name.clone());
+                }
+                let args = fn_obj.get("arguments").unwrap_or(&Value::Null);
+                let sig = normalize_tool_args_sig(args);
+                calls.push((name, sig));
+            }
+        } else if role == "tool" {
+            let tool_name = msg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    msg.get("tool_call_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|id| call_id_to_name.get(id).cloned())
+                })
+                .unwrap_or_else(|| "tool".to_string());
+            let content = match msg.get("content") {
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(other) => other.to_string(),
+                None => String::new(),
+            };
+            tool_results.push((tool_name, content));
+        }
+    }
+
+    // 1. Consecutive identical tool errors from the same tool.
+    if cfg.error_limit >= 2 && tool_results.len() >= cfg.error_limit {
+        let (last_tool, last_err) = tool_results.last().unwrap();
+        if !last_err.is_empty()
+            && !is_whitelisted_tool(last_tool, cfg)
+            && looks_like_tool_error(last_err)
+        {
+            let mut run = 0usize;
+            for (t, c) in tool_results.iter().rev() {
+                if t == last_tool && c == last_err {
+                    run += 1;
+                } else {
+                    break;
+                }
+            }
+            if run >= cfg.error_limit {
+                return Some(StuckTrip {
+                    kind: StuckTripKind::RepeatedError,
+                    tool: last_tool.clone(),
+                    count: run,
+                    summary: format!(
+                        "Tool '{last_tool}' returned the exact same error {run} consecutive times."
+                    ),
+                });
+            }
+        }
+    }
+
+    // 2. Identical (tool, arguments) repeated >= repeat_limit times (triggered on latest call).
+    if cfg.repeat_limit >= 2
+        && let Some(last_call) = calls.last()
+        && !is_whitelisted_tool(&last_call.0, cfg)
+    {
+        let count = calls.iter().filter(|c| *c == last_call).count();
+        if count >= cfg.repeat_limit {
+            return Some(StuckTrip {
+                kind: StuckTripKind::Repeat,
+                tool: last_call.0.clone(),
+                count,
+                summary: format!(
+                    "Identical call to tool '{}' with the same arguments was repeated {} times.",
+                    last_call.0, count
+                ),
+            });
+        }
+    }
+
+    // 3. Strict A-B-A-B alternating pair over the last `alt_window` calls.
+    let alt_w = cfg.alt_window.max(4);
+    if calls.len() >= alt_w {
+        let tail = &calls[calls.len() - alt_w..];
+        let a = &tail[0];
+        let b = &tail[1];
+        if a != b
+            && (!is_whitelisted_tool(&a.0, cfg) || !is_whitelisted_tool(&b.0, cfg))
+            && tail
+                .iter()
+                .enumerate()
+                .all(|(i, c)| if i % 2 == 0 { c == a } else { c == b })
+        {
+            return Some(StuckTrip {
+                kind: StuckTripKind::Alternating,
+                tool: format!("{}<->{}", a.0, b.0),
+                count: alt_w,
+                summary: format!(
+                    "Detected strict alternating tool-call loop ({} <-> {}) for {} consecutive calls.",
+                    a.0, b.0, alt_w
+                ),
+            });
+        }
+    }
+
+    None
+}
+
+// =============================================================================
 // Router & Handlers
 // =============================================================================
 
@@ -1259,6 +1551,11 @@ impl SseState {
 struct ServerState {
     backend: Arc<dyn InferenceBackend>,
     started_unix: u64,
+    stuck_cfg: StuckDetectorConfig,
+    stuck_stats: Arc<StuckStats>,
+    telemetry: Option<TelemetryStore>,
+    sysmon: Arc<std::sync::Mutex<SysMonitor>>,
+    quiet_stderr: bool,
 }
 
 fn unix_timestamp() -> u64 {
@@ -1288,33 +1585,118 @@ fn error_response(status: StatusCode, err_type: &str, message: impl Into<String>
     (status, Json(body)).into_response()
 }
 
-/// Build the OpenAI-compatible `axum::Router` (useful for tests or custom listeners).
+/// Build the OpenAI-compatible `axum::Router` with default stuck-loop protection.
 pub fn build_router(backend: Arc<dyn InferenceBackend>) -> Router {
+    build_router_with_config(backend, StuckDetectorConfig::default())
+}
+
+/// Build the OpenAI-compatible `axum::Router` with explicit [`StuckDetectorConfig`].
+pub fn build_router_with_config(
+    backend: Arc<dyn InferenceBackend>,
+    stuck_cfg: StuckDetectorConfig,
+) -> Router {
+    build_router_with_telemetry(backend, stuck_cfg, None, false)
+}
+
+/// Build the OpenAI-compatible `axum::Router` with stuck-loop protection and live `/v1/metrics` telemetry.
+pub fn build_router_with_telemetry(
+    backend: Arc<dyn InferenceBackend>,
+    stuck_cfg: StuckDetectorConfig,
+    telemetry: Option<TelemetryStore>,
+    quiet_stderr: bool,
+) -> Router {
     let state = ServerState {
         backend,
         started_unix: unix_timestamp(),
+        stuck_cfg,
+        stuck_stats: Arc::new(StuckStats::default()),
+        telemetry,
+        sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+        quiet_stderr,
     };
     Router::new()
         .route("/health", get(handle_health))
         .route("/v1/models", get(handle_models))
+        .route("/v1/metrics", get(handle_metrics))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .with_state(state)
 }
 
 /// Bind `addr` (e.g. `"127.0.0.1:8080"` or `"0.0.0.0:8000"`) and serve the OpenAI-compatible API.
 pub async fn serve_openai(addr: &str, backend: Arc<dyn InferenceBackend>) -> Result<()> {
-    let app = build_router(backend);
+    serve_openai_with_config(addr, backend, StuckDetectorConfig::default()).await
+}
+
+/// Bind `addr` and serve the OpenAI-compatible API with explicit [`StuckDetectorConfig`].
+pub async fn serve_openai_with_config(
+    addr: &str,
+    backend: Arc<dyn InferenceBackend>,
+    stuck_cfg: StuckDetectorConfig,
+) -> Result<()> {
+    serve_openai_with_telemetry(addr, backend, stuck_cfg, None, false, None).await
+}
+
+/// Bind `addr` and serve the OpenAI-compatible API with optional live telemetry store and graceful shutdown.
+pub async fn serve_openai_with_telemetry(
+    addr: &str,
+    backend: Arc<dyn InferenceBackend>,
+    stuck_cfg: StuckDetectorConfig,
+    telemetry: Option<TelemetryStore>,
+    quiet_stderr: bool,
+    shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<()> {
+    let app = build_router_with_telemetry(backend, stuck_cfg, telemetry, quiet_stderr);
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("Failed to bind OpenAI HTTP server on '{addr}'"))?;
-    axum::serve(listener, app)
-        .await
-        .context("OpenAI HTTP server exited with error")?;
+    if let Some(rx) = shutdown {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await
+            .context("OpenAI HTTP server exited with error")?;
+    } else {
+        axum::serve(listener, app)
+            .await
+            .context("OpenAI HTTP server exited with error")?;
+    }
     Ok(())
 }
 
-async fn handle_health() -> Json<Value> {
-    Json(json!({ "status": "ok" }))
+async fn handle_metrics(State(state): State<ServerState>) -> Response {
+    let Some(ref store) = state.telemetry else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "telemetry store is not enabled",
+        );
+    };
+    if let Ok(mut mon) = state.sysmon.lock() {
+        let hw = mon.sample();
+        store.update_hw(hw, None);
+    }
+    store.update_stuck(
+        state.stuck_cfg.mode.as_str(),
+        state.stuck_stats.total_trips.load(Ordering::Relaxed),
+        state.stuck_stats.repeat_trips.load(Ordering::Relaxed),
+        state.stuck_stats.alt_trips.load(Ordering::Relaxed),
+        state.stuck_stats.error_trips.load(Ordering::Relaxed),
+    );
+    Json(store.snapshot()).into_response()
+}
+
+async fn handle_health(State(state): State<ServerState>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "stuck_detector": {
+            "mode": state.stuck_cfg.mode.as_str(),
+            "trips": state.stuck_stats.total_trips.load(Ordering::Relaxed),
+            "repeat_trips": state.stuck_stats.repeat_trips.load(Ordering::Relaxed),
+            "alt_trips": state.stuck_stats.alt_trips.load(Ordering::Relaxed),
+            "error_trips": state.stuck_stats.error_trips.load(Ordering::Relaxed),
+        }
+    }))
 }
 
 async fn handle_models(State(state): State<ServerState>) -> Json<Value> {
@@ -1364,13 +1746,13 @@ async fn handle_chat_completions(
         .unwrap_or(DEFAULT_MAX_TOKENS)
         .max(1);
 
-    let tools_active = req
+    let mut tools_active = req
         .tools
         .as_ref()
         .is_some_and(|t| !t.is_empty())
         && !is_tool_choice_none(req.tool_choice.as_ref());
 
-    let effective_tools = if tools_active {
+    let mut effective_tools = if tools_active {
         req.tools.clone()
     } else {
         None
@@ -1378,13 +1760,13 @@ async fn handle_chat_completions(
 
     let stop = parse_stop_sequences(req.stop.as_ref());
 
-    let raw_messages: Vec<Value> = req
+    let mut raw_messages: Vec<Value> = req
         .messages
         .iter()
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
 
-    let messages: Vec<(String, String)> = req
+    let mut messages: Vec<(String, String)> = req
         .messages
         .into_iter()
         .map(|m| {
@@ -1392,6 +1774,47 @@ async fn handle_chat_completions(
             (m.role, text)
         })
         .collect();
+
+    if tools_active && let Some(trip) = detect_stuck_loop(&raw_messages, &state.stuck_cfg) {
+        state.stuck_stats.record(trip.kind);
+        if let Some(ref store) = state.telemetry {
+            store.update_stuck(
+                state.stuck_cfg.mode.as_str(),
+                state.stuck_stats.total_trips.load(Ordering::Relaxed),
+                state.stuck_stats.repeat_trips.load(Ordering::Relaxed),
+                state.stuck_stats.alt_trips.load(Ordering::Relaxed),
+                state.stuck_stats.error_trips.load(Ordering::Relaxed),
+            );
+            store.log_event(
+                "STUCK",
+                format!("[{}] {} ({}): {}", state.stuck_cfg.mode.as_str(), trip.kind.as_str(), trip.tool, trip.summary),
+                "warn",
+            );
+        }
+        if !state.quiet_stderr {
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "stuck_detector_trip",
+                    "mode": state.stuck_cfg.mode.as_str(),
+                    "kind": trip.kind.as_str(),
+                    "tool": trip.tool,
+                    "count": trip.count,
+                    "summary": trip.summary,
+                })
+            );
+        }
+        if state.stuck_cfg.mode == StuckDetectorMode::Enforce {
+            tools_active = false;
+            effective_tools = None;
+            let note = format!(
+                "[System notice: {} Tools are temporarily disabled for this turn. Do NOT repeat the same tool call; concisely diagnose the root cause and provide your final answer or concrete next step.]",
+                trip.summary
+            );
+            raw_messages.push(json!({ "role": "user", "content": note }));
+            messages.push(("user".to_string(), note));
+        }
+    }
 
     let gen_req = GenRequest {
         messages,
@@ -1749,6 +2172,11 @@ mod tests {
         let state = ServerState {
             backend,
             started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
         };
 
         let req_json = json!({
@@ -1862,6 +2290,11 @@ mod tests {
         let state = ServerState {
             backend,
             started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
         };
         let req: ChatCompletionsRequest = serde_json::from_value(json!({
             "stream": false,
@@ -1949,6 +2382,11 @@ mod tests {
         let state = ServerState {
             backend,
             started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
         };
 
         let req: ChatCompletionsRequest = serde_json::from_value(json!({
@@ -2037,6 +2475,11 @@ mod tests {
         let state = ServerState {
             backend,
             started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
         };
         let req: ChatCompletionsRequest = serde_json::from_value(json!({
             "stream": true,
@@ -2072,5 +2515,136 @@ mod tests {
         }
         assert_eq!(deltas, vec!["Hello ", "<tool_call>", " world"]);
         assert_eq!(finish.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn parse_qwen4_tool_calls_preserves_parameter_key_order() {
+        let raw = "<tool_call>\n<function=edit>\n<parameter=path>\nlimiter.py\n</parameter>\n<parameter=oldText>\nfoo\n</parameter>\n<parameter=newText>\nbar\n</parameter>\n</function>\n</tool_call>";
+        let (_content, calls) = parse_qwen4_tool_calls(raw);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].arguments,
+            r#"{"path":"limiter.py","oldText":"foo","newText":"bar"}"#,
+            "JSON argument keys must preserve exact emission order for 100% multi-turn prefix cache reuse"
+        );
+    }
+
+    #[tokio::test]
+    async fn stuck_detector_trips_on_repeat_alternating_and_errors_and_enforces() {
+        let cfg = StuckDetectorConfig::default();
+
+        // 1. Repeat identical call (3x)
+        let repeat_msgs = vec![
+            json!({"role": "user", "content": "fix bug"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.py\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.py\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "ok"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.py\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c3", "content": "ok"}),
+        ];
+        let trip = detect_stuck_loop(&repeat_msgs, &cfg).expect("expected repeat trip");
+        assert_eq!(trip.kind, StuckTripKind::Repeat);
+        assert_eq!(trip.tool, "read");
+        assert_eq!(trip.count, 3);
+
+        // 2. Auto-whitelisted poll/status tool must NOT trip
+        let poll_msgs = vec![
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "p1", "type": "function", "function": {"name": "poll_job_status", "arguments": "{\"id\":1}"}}]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "p2", "type": "function", "function": {"name": "poll_job_status", "arguments": "{\"id\":1}"}}]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "p3", "type": "function", "function": {"name": "poll_job_status", "arguments": "{\"id\":1}"}}]}),
+        ];
+        assert!(detect_stuck_loop(&poll_msgs, &cfg).is_none());
+
+        // 3. Alternating A-B-A-B-A-B (6 calls)
+        let alt_msgs = vec![
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"id": "1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}},
+                {"id": "2", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\":\"ls\"}"}},
+                {"id": "3", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}},
+                {"id": "4", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\":\"ls\"}"}},
+                {"id": "5", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}},
+                {"id": "6", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\":\"ls\"}"}}
+            ]}),
+        ];
+        let alt_cfg = StuckDetectorConfig { repeat_limit: 99, ..StuckDetectorConfig::default() };
+        let trip_alt = detect_stuck_loop(&alt_msgs, &alt_cfg).expect("expected alternating trip");
+        assert_eq!(trip_alt.kind, StuckTripKind::Alternating);
+
+        // 4. Consecutive identical tool errors (2x) + Enforce mode strips tools & increments /health
+        let err_msgs = vec![
+            json!({"role": "user", "content": "edit"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "e1", "type": "function", "function": {"name": "edit", "arguments": "{\"path\":\"x.py\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "e1", "content": "Error: oldText not found in x.py"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "e2", "type": "function", "function": {"name": "edit", "arguments": "{\"path\":\"x.py\",\"oldText\":\"b\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "e2", "content": "Error: oldText not found in x.py"}),
+        ];
+        let trip_err = detect_stuck_loop(&err_msgs, &cfg).expect("expected repeated error trip");
+        assert_eq!(trip_err.kind, StuckTripKind::RepeatedError);
+        assert_eq!(trip_err.tool, "edit");
+
+        struct StuckCaptureBackend {
+            chunks: Vec<String>,
+            captured: Arc<std::sync::Mutex<Option<GenRequest>>>,
+        }
+        impl InferenceBackend for StuckCaptureBackend {
+            fn model_id(&self) -> &str {
+                "LoyalAI/Pack-of-Pups"
+            }
+            fn generate_stream(
+                &self,
+                req: GenRequest,
+                tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                *self.captured.lock().unwrap() = Some(req);
+                for (i, text) in self.chunks.iter().enumerate() {
+                    let _ = tx.send(Ok(GenChunk {
+                        text: text.clone(),
+                        finish_reason: None,
+                        prompt_tokens: 10,
+                        completion_tokens: i + 1,
+                        tok_per_sec: 50.0,
+                    }));
+                }
+                let _ = tx.send(Ok(GenChunk {
+                    text: String::new(),
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: 10,
+                    completion_tokens: self.chunks.len(),
+                    tok_per_sec: 50.0,
+                }));
+                Ok(())
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let backend = Arc::new(StuckCaptureBackend {
+            chunks: vec!["Diagnosed: oldText did not match.".to_string()],
+            captured: Arc::clone(&captured),
+        });
+        let state = ServerState {
+            backend,
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+        let req: ChatCompletionsRequest = serde_json::from_value(json!({
+            "stream": false,
+            "tools": [{"type": "function", "function": {"name": "edit", "parameters": {"type": "object"}}}],
+            "messages": err_msgs
+        }))
+        .unwrap();
+        let resp = handle_chat_completions(State(state.clone()), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let seen_req = captured.lock().unwrap().take().unwrap();
+        assert!(seen_req.tools.is_none(), "Enforce mode must disable tools on stuck trip");
+        assert!(seen_req.messages.last().unwrap().1.contains("Tools are temporarily disabled"));
+
+        let Json(health) = handle_health(State(state)).await;
+        assert_eq!(health["stuck_detector"]["trips"], 1);
+        assert_eq!(health["stuck_detector"]["error_trips"], 1);
     }
 }

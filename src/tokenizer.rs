@@ -284,6 +284,45 @@ impl PupTokenizer {
             .collect()
     }
 
+    fn to_python_json(v: &JsonValue) -> String {
+        fn write_py(v: &JsonValue, out: &mut String) {
+            match v {
+                JsonValue::Array(arr) => {
+                    out.push('[');
+                    for (i, item) in arr.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        write_py(item, out);
+                    }
+                    out.push(']');
+                }
+                JsonValue::Object(map) => {
+                    out.push('{');
+                    for (i, (k, val)) in map.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        if let Ok(ks) = serde_json::to_string(k) {
+                            out.push_str(&ks);
+                        }
+                        out.push_str(": ");
+                        write_py(val, out);
+                    }
+                    out.push('}');
+                }
+                other => {
+                    if let Ok(s) = serde_json::to_string(other) {
+                        out.push_str(&s);
+                    }
+                }
+            }
+        }
+        let mut out = String::new();
+        write_py(v, &mut out);
+        out
+    }
+
     fn build_jinja_env(tmpl_src: &str) -> Result<Environment<'_>> {
         let mut env = Environment::new();
         env.set_unknown_method_callback(pycompat_unknown_method);
@@ -291,6 +330,14 @@ impl PupTokenizer {
         env.add_filter("lstrip", |s: String| s.trim_start().to_string());
         env.add_filter("rstrip", |s: String| s.trim_end().to_string());
         env.add_filter("string", |v: Value| v.to_string());
+        // Match Python `json.dumps` default separators (`", "`, `": "`) and preserve key order
+        // so structured tool arguments (e.g. `edits: [{"oldText": ..., "newText": ...}]`) match
+        // Qwen4's native token emission byte-for-byte for 100% multi-turn prefix cache hits.
+        env.add_filter("tojson", |v: Value| -> std::result::Result<String, Error> {
+            let jv = serde_json::to_value(&v)
+                .map_err(|e| Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
+            Ok(Self::to_python_json(&jv))
+        });
         env.add_function(
             "raise_exception",
             |msg: String| -> std::result::Result<String, Error> {
@@ -460,19 +507,13 @@ impl PupTokenizer {
                 if map.get("type").and_then(|v| v.as_str()) == Some("function")
                     && map.contains_key("function")
                 {
-                    if let Ok(s) = serde_json::to_string(tool) {
-                        out.push_str(&s);
-                    }
+                    out.push_str(&Self::to_python_json(tool));
                 } else if let Some(func) = map.get("function") {
                     let wrapped = serde_json::json!({ "type": "function", "function": func });
-                    if let Ok(s) = serde_json::to_string(&wrapped) {
-                        out.push_str(&s);
-                    }
+                    out.push_str(&Self::to_python_json(&wrapped));
                 } else {
                     let wrapped = serde_json::json!({ "type": "function", "function": tool });
-                    if let Ok(s) = serde_json::to_string(&wrapped) {
-                        out.push_str(&s);
-                    }
+                    out.push_str(&Self::to_python_json(&wrapped));
                 }
                 out.push('\n');
             }
@@ -512,8 +553,8 @@ impl PupTokenizer {
                     out.push_str(">\n");
                     if let Some(s) = v.as_str() {
                         out.push_str(s);
-                    } else if let Ok(js) = serde_json::to_string(v) {
-                        out.push_str(&js);
+                    } else {
+                        out.push_str(&Self::to_python_json(v));
                     }
                     out.push_str("\n</parameter>\n");
                 }
@@ -856,7 +897,7 @@ mod tests {
 
         let fallback = PupTokenizer::fallback_chat_template_json(&messages, Some(&tools), false);
         assert!(fallback.contains("<tools>\n"));
-        assert!(fallback.contains("\"name\":\"read_file\""));
+        assert!(fallback.contains("\"name\": \"read_file\""));
         assert!(fallback.contains("<tool_call>\n<function=read_file>\n"));
         assert!(fallback.contains("<parameter=path>\nsrc/lib.rs\n</parameter>\n"));
         assert!(fallback.contains("<parameter=limit>\n50\n</parameter>\n"));
@@ -928,6 +969,46 @@ mod tests {
                 assert!(rendered_bad.contains("<tool_call>\n<function=noop>\n</function>\n</tool_call>"));
                 assert!(rendered_bad.contains("<tool_call>\n<function=noop2>\n</function>\n</tool_call>"));
                 assert!(rendered_bad.ends_with("<|im_start|>assistant\n<think>"));
+
+                // Verify non-alphabetical tool argument key order (`path`, `oldText`, `newText`)
+                // is preserved end-to-end by both real chat_template.jinja and fallback renderer!
+                let ordered_msgs = vec![
+                    serde_json::json!({"role": "user", "content": "edit file"}),
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_ord",
+                            "type": "function",
+                            "function": {
+                                "name": "edit",
+                                "arguments": "{\"path\":\"limiter.py\",\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"}]}"
+                            }
+                        }]
+                    }),
+                    serde_json::json!({"role": "tool", "tool_call_id": "call_ord", "content": "ok"}),
+                ];
+                let rendered_ord = PupTokenizer::render_jinja_json_src(
+                    &tmpl,
+                    &ordered_msgs,
+                    Some(&tools),
+                    false,
+                    "",
+                    "<|im_end|>",
+                )
+                .unwrap();
+                let fallback_ord = PupTokenizer::fallback_chat_template_json(&ordered_msgs, Some(&tools), false);
+                let p_path = rendered_ord.find("<parameter=path>").unwrap();
+                let p_edits = rendered_ord.find("<parameter=edits>").unwrap();
+                assert!(
+                    p_path < p_edits,
+                    "Expected path < edits order in rendered template:\n{rendered_ord}"
+                );
+                assert!(
+                    rendered_ord.contains("[{\"oldText\": \"a\", \"newText\": \"b\"}]"),
+                    "Expected Python json.dumps spacing in rendered template:\n{rendered_ord}"
+                );
+                assert_eq!(fallback_ord, rendered_ord);
             }
         }
     }

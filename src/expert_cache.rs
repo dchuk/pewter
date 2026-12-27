@@ -738,6 +738,15 @@ impl BoundedExpertCache {
         self.prefetch_hits.load(Ordering::Relaxed)
     }
 
+    /// Raw `(hits, misses, prefetch_hits)` counters for live telemetry.
+    pub fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+            self.prefetch_hits.load(Ordering::Relaxed),
+        )
+    }
+
     /// Fraction of SLRU misses satisfied by speculative Layer-`L+1` prefetch (`prefetch_hits / misses`).
     pub fn prefetch_hit_rate(&self) -> f64 {
         let m = self.misses.load(Ordering::Relaxed);

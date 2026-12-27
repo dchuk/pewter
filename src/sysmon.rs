@@ -1,0 +1,739 @@
+//! Zero-sudo Apple Silicon hardware telemetry for the realtime TUI dashboard and `/v1/metrics`.
+//!
+//! Combines three native macOS user-space sources (zero `sudo` required):
+//! 1. **IOKit `IOAccelerator` `PerformanceStatistics`** — GPU device/renderer/tiler utilization %,
+//!    system GPU memory in-use/allocated, chip model name, and GPU core count.
+//! 2. **`libIOReport.dylib` (`Energy Model` channels via `dlopen`/`dlsym`)** — optional sudoless
+//!    GPU, CPU, and ANE power draw in Watts (adapted from `vladkens/macmon`, MIT).
+//! 3. **Mach `task_vm_info` + `host_statistics64` + `sysctl` + `NSProcessInfo`** — process dirty
+//!    `phys_footprint`, RSS, system Unified RAM used/total, swap usage, and macOS thermal state.
+
+use serde::{Deserialize, Serialize};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ptr;
+use std::time::Instant;
+
+// =============================================================================
+// Public Snapshot Types
+// =============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HwMetrics {
+    pub chip_model: String,
+    pub gpu_cores: u32,
+    pub gpu_device_util_pct: u32,
+    pub gpu_renderer_util_pct: u32,
+    pub gpu_tiler_util_pct: u32,
+    pub gpu_in_use_mem_gb: f64,
+    pub gpu_alloc_mem_gb: f64,
+    pub gpu_power_w: Option<f64>,
+    pub cpu_power_w: Option<f64>,
+    pub ane_power_w: Option<f64>,
+    pub proc_phys_gb: f64,
+    pub proc_rss_gb: f64,
+    pub sys_ram_used_gb: f64,
+    pub sys_ram_total_gb: f64,
+    pub swap_used_gb: f64,
+    pub swap_total_gb: f64,
+    pub thermal_state: String,
+}
+
+// =============================================================================
+// CoreFoundation & IOKit Minimal FFI (Zero External Crate Overhead)
+// =============================================================================
+
+type CFTypeRef = *const c_void;
+type CFAllocatorRef = *const c_void;
+type CFDictionaryRef = *const c_void;
+type CFMutableDictionaryRef = *mut c_void;
+type CFStringRef = *const c_void;
+type CFArrayRef = *const c_void;
+type CFNumberRef = *const c_void;
+type CFIndex = isize;
+
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_SINT64_TYPE: c_int = 4;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: CFTypeRef);
+    fn CFStringCreateWithCString(
+        alloc: CFAllocatorRef,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> CFStringRef;
+    fn CFStringGetCString(
+        the_string: CFStringRef,
+        buffer: *mut c_char,
+        buffer_size: CFIndex,
+        encoding: u32,
+    ) -> bool;
+    fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+    fn CFNumberGetValue(
+        number: CFNumberRef,
+        the_type: c_int,
+        value_ptr: *mut c_void,
+    ) -> bool;
+    fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+    fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> *const c_void;
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+}
+
+type MachPort = u32;
+type IoObject = MachPort;
+type IoIterator = IoObject;
+type KernReturn = i32;
+const K_IORETURN_SUCCESS: KernReturn = 0;
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOServiceMatching(name: *const c_char) -> CFMutableDictionaryRef;
+    fn IOServiceGetMatchingServices(
+        main_port: MachPort,
+        matching: CFMutableDictionaryRef,
+        existing: *mut IoIterator,
+    ) -> KernReturn;
+    fn IOIteratorNext(iterator: IoIterator) -> IoObject;
+    fn IORegistryEntryCreateCFProperties(
+        entry: IoObject,
+        properties: *mut CFMutableDictionaryRef,
+        allocator: CFAllocatorRef,
+        options: u32,
+    ) -> KernReturn;
+    fn IOObjectRelease(object: IoObject) -> KernReturn;
+}
+
+struct CfOwned(CFTypeRef);
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+unsafe fn cf_str_new(s: &str) -> Option<CfOwned> {
+    let c = CString::new(s).ok()?;
+    let ptr = unsafe { CFStringCreateWithCString(ptr::null(), c.as_ptr(), K_CF_STRING_ENCODING_UTF8) };
+    if ptr.is_null() {
+        None
+    } else {
+        Some(CfOwned(ptr))
+    }
+}
+
+unsafe fn cf_str_to_rust(cf: CFTypeRef) -> Option<String> {
+    if cf.is_null() || unsafe { CFGetTypeID(cf) != CFStringGetTypeID() } {
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    let ok = unsafe {
+        CFStringGetCString(
+            cf,
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len() as CFIndex,
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    };
+    if ok {
+        let cstr = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) };
+        cstr.to_str().ok().map(|s| s.to_string())
+    } else {
+        None
+    }
+}
+
+unsafe fn cf_num_to_i64(cf: CFTypeRef) -> Option<i64> {
+    if cf.is_null() || unsafe { CFGetTypeID(cf) != CFNumberGetTypeID() } {
+        return None;
+    }
+    let mut val: i64 = 0;
+    let ok = unsafe {
+        CFNumberGetValue(
+            cf,
+            K_CF_NUMBER_SINT64_TYPE,
+            (&mut val as *mut i64) as *mut c_void,
+        )
+    };
+    if ok { Some(val) } else { None }
+}
+
+unsafe fn dict_get_i64(dict: CFDictionaryRef, key: &str) -> Option<i64> {
+    let k = unsafe { cf_str_new(key)? };
+    let v = unsafe { CFDictionaryGetValue(dict, k.0) };
+    unsafe { cf_num_to_i64(v) }
+}
+
+unsafe fn dict_get_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
+    let k = unsafe { cf_str_new(key)? };
+    let v = unsafe { CFDictionaryGetValue(dict, k.0) };
+    unsafe { cf_str_to_rust(v) }
+}
+
+// =============================================================================
+// Optional libIOReport.dylib Power Sampler (Sudoless, vladkens/macmon pattern)
+// =============================================================================
+
+type IoReportSubscriptionRef = *const c_void;
+type FnCopyChannelsInGroup = unsafe extern "C" fn(
+    group: CFStringRef,
+    subgroup: CFStringRef,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> CFMutableDictionaryRef;
+type FnCreateSubscription = unsafe extern "C" fn(
+    a: *const c_void,
+    desired_channels: CFMutableDictionaryRef,
+    subbed_channels: *mut CFMutableDictionaryRef,
+    channel_id: u64,
+    b: CFTypeRef,
+) -> IoReportSubscriptionRef;
+type FnCreateSamples = unsafe extern "C" fn(
+    sub: IoReportSubscriptionRef,
+    subbed_channels: CFMutableDictionaryRef,
+    a: CFTypeRef,
+) -> CFDictionaryRef;
+type FnCreateSamplesDelta = unsafe extern "C" fn(
+    prev: CFDictionaryRef,
+    curr: CFDictionaryRef,
+    a: CFTypeRef,
+) -> CFDictionaryRef;
+type FnChannelGetChannelName = unsafe extern "C" fn(item: CFDictionaryRef) -> CFStringRef;
+type FnChannelGetUnitLabel = unsafe extern "C" fn(item: CFDictionaryRef) -> CFStringRef;
+type FnSimpleGetIntegerValue = unsafe extern "C" fn(item: CFDictionaryRef, idx: i32) -> i64;
+
+struct IoReportPower {
+    _lib: *mut c_void,
+    sub: IoReportSubscriptionRef,
+    subbed_channels: CFMutableDictionaryRef,
+    create_samples: FnCreateSamples,
+    create_samples_delta: FnCreateSamplesDelta,
+    channel_get_name: FnChannelGetChannelName,
+    channel_get_unit: FnChannelGetUnitLabel,
+    simple_get_int: FnSimpleGetIntegerValue,
+    prev_sample: CFDictionaryRef,
+    prev_ts: Instant,
+}
+
+// SAFETY: `IoReportPower` is only accessed through `&mut self` on a single polling thread.
+unsafe impl Send for IoReportPower {}
+
+impl Drop for IoReportPower {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.prev_sample.is_null() {
+                CFRelease(self.prev_sample);
+            }
+            if !self.subbed_channels.is_null() {
+                CFRelease(self.subbed_channels as CFTypeRef);
+            }
+            if !self.sub.is_null() {
+                CFRelease(self.sub);
+            }
+            if !self._lib.is_null() {
+                libc::dlclose(self._lib);
+            }
+        }
+    }
+}
+
+impl IoReportPower {
+    fn try_init() -> Option<Self> {
+        unsafe {
+            let path = CString::new("/usr/lib/libIOReport.dylib").ok()?;
+            let lib = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
+            if lib.is_null() {
+                return None;
+            }
+
+            macro_rules! load_sym {
+                ($name:literal, $ty:ty) => {{
+                    let cname = CString::new($name).ok()?;
+                    let sym = libc::dlsym(lib, cname.as_ptr());
+                    if sym.is_null() {
+                        libc::dlclose(lib);
+                        return None;
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(sym)
+                }};
+            }
+
+            let copy_channels =
+                load_sym!("IOReportCopyChannelsInGroup", FnCopyChannelsInGroup);
+            let create_sub = load_sym!("IOReportCreateSubscription", FnCreateSubscription);
+            let create_samples = load_sym!("IOReportCreateSamples", FnCreateSamples);
+            let create_samples_delta =
+                load_sym!("IOReportCreateSamplesDelta", FnCreateSamplesDelta);
+            let channel_get_name =
+                load_sym!("IOReportChannelGetChannelName", FnChannelGetChannelName);
+            let channel_get_unit =
+                load_sym!("IOReportChannelGetUnitLabel", FnChannelGetUnitLabel);
+            let simple_get_int =
+                load_sym!("IOReportSimpleGetIntegerValue", FnSimpleGetIntegerValue);
+
+            let group_key = cf_str_new("Energy Model")?;
+            let channels = copy_channels(group_key.0, ptr::null(), 0, 0, 0);
+            if channels.is_null() {
+                libc::dlclose(lib);
+                return None;
+            }
+            let _channels_guard = CfOwned(channels as CFTypeRef);
+
+            let mut subbed_channels: CFMutableDictionaryRef = ptr::null_mut();
+            let sub = create_sub(ptr::null(), channels, &mut subbed_channels, 0, ptr::null());
+            if sub.is_null() || subbed_channels.is_null() {
+                if !sub.is_null() {
+                    CFRelease(sub);
+                }
+                if !subbed_channels.is_null() {
+                    CFRelease(subbed_channels as CFTypeRef);
+                }
+                libc::dlclose(lib);
+                return None;
+            }
+
+            let prev_sample = create_samples(sub, subbed_channels, ptr::null());
+            if prev_sample.is_null() {
+                CFRelease(subbed_channels as CFTypeRef);
+                CFRelease(sub);
+                libc::dlclose(lib);
+                return None;
+            }
+
+            Some(Self {
+                _lib: lib,
+                sub,
+                subbed_channels,
+                create_samples,
+                create_samples_delta,
+                channel_get_name,
+                channel_get_unit,
+                simple_get_int,
+                prev_sample,
+                prev_ts: Instant::now(),
+            })
+        }
+    }
+
+    /// Sample `(gpu_watts, cpu_watts, ane_watts)` over the interval since the previous sample.
+    fn sample_watts(&mut self) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let dt = self.prev_ts.elapsed().as_secs_f64();
+        if dt < 0.05 {
+            return (None, None, None);
+        }
+        unsafe {
+            let curr = (self.create_samples)(self.sub, self.subbed_channels, ptr::null());
+            if curr.is_null() {
+                return (None, None, None);
+            }
+            let delta = (self.create_samples_delta)(self.prev_sample, curr, ptr::null());
+            CFRelease(self.prev_sample);
+            self.prev_sample = curr;
+            self.prev_ts = Instant::now();
+            if delta.is_null() {
+                return (None, None, None);
+            }
+            let _delta_guard = CfOwned(delta as CFTypeRef);
+
+            let Some(arr_key) = cf_str_new("IOReportChannels") else {
+                return (None, None, None);
+            };
+            let arr_raw = CFDictionaryGetValue(delta, arr_key.0);
+            if arr_raw.is_null() || CFGetTypeID(arr_raw) != CFArrayGetTypeID() {
+                return (None, None, None);
+            }
+
+            let count = CFArrayGetCount(arr_raw);
+            let mut gpu_j = 0.0f64;
+            let mut cpu_j = 0.0f64;
+            let mut ane_j = 0.0f64;
+            let mut seen_gpu = false;
+            let mut seen_cpu = false;
+            let mut seen_ane = false;
+
+            for i in 0..count {
+                let item = CFArrayGetValueAtIndex(arr_raw, i);
+                if item.is_null() || CFGetTypeID(item) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                let Some(name) = cf_str_to_rust((self.channel_get_name)(item)) else {
+                    continue;
+                };
+                let unit = cf_str_to_rust((self.channel_get_unit)(item)).unwrap_or_default();
+                let raw_val = (self.simple_get_int)(item, 0);
+                if raw_val < 0 {
+                    continue;
+                }
+                let joules = match unit.trim() {
+                    "nJ" => raw_val as f64 * 1e-9,
+                    "uJ" => raw_val as f64 * 1e-6,
+                    "mJ" => raw_val as f64 * 1e-3,
+                    "J" => raw_val as f64,
+                    _ => continue,
+                };
+                if name == "GPU Energy" {
+                    gpu_j += joules;
+                    seen_gpu = true;
+                } else if name == "CPU Energy" {
+                    cpu_j += joules;
+                    seen_cpu = true;
+                } else if name.starts_with("ANE") && name.contains("Energy") {
+                    ane_j += joules;
+                    seen_ane = true;
+                }
+            }
+
+            (
+                seen_gpu.then_some(gpu_j / dt),
+                seen_cpu.then_some(cpu_j / dt),
+                seen_ane.then_some(ane_j / dt),
+            )
+        }
+    }
+}
+
+// =============================================================================
+// Mach / Sysctl / NSProcessInfo Samplers
+// =============================================================================
+
+/// Current process `(phys_footprint_gb, resident_rss_gb)` via Mach `task_info(TASK_VM_INFO)`.
+pub fn process_memory_gb() -> (f64, f64) {
+    #[repr(C)]
+    struct TaskVmInfoRev1 {
+        virtual_size: u64,
+        region_count: i32,
+        page_size: i32,
+        resident_size: u64,
+        resident_size_peak: u64,
+        device: u64,
+        device_peak: u64,
+        internal: u64,
+        internal_peak: u64,
+        external: u64,
+        external_peak: u64,
+        reusable: u64,
+        reusable_peak: u64,
+        purgeable_volatile_pmap: u64,
+        purgeable_volatile_resident: u64,
+        purgeable_volatile_virtual: u64,
+        compressed: u64,
+        compressed_peak: u64,
+        compressed_lifetime: u64,
+        phys_footprint: u64,
+        min_address: u64,
+        max_address: u64,
+    }
+    const TASK_VM_INFO: u32 = 22;
+    let mut info: TaskVmInfoRev1 = unsafe { std::mem::zeroed() };
+    let mut count = (std::mem::size_of::<TaskVmInfoRev1>() / std::mem::size_of::<u32>()) as u32;
+    #[allow(deprecated)]
+    let task = unsafe { libc::mach_task_self() };
+    let kr = unsafe {
+        libc::task_info(
+            task,
+            TASK_VM_INFO,
+            (&mut info as *mut TaskVmInfoRev1) as *mut i32,
+            &mut count,
+        )
+    };
+    if kr == 0 {
+        (
+            info.phys_footprint as f64 / 1e9,
+            info.resident_size as f64 / 1e9,
+        )
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// System unified memory `(used_gb, total_gb)` via `sysctl hw.memsize` + Mach `host_statistics64`.
+fn system_ram_gb() -> (f64, f64) {
+    let mut total_bytes: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let name = CString::new("hw.memsize").unwrap();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut total_bytes as *mut u64) as *mut c_void,
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || total_bytes == 0 {
+        return (0.0, 0.0);
+    }
+
+    let mut page_size: u64 = 16384;
+    let mut ps_len = std::mem::size_of::<u64>();
+    let ps_name = CString::new("hw.pagesize").unwrap();
+    unsafe {
+        libc::sysctlbyname(
+            ps_name.as_ptr(),
+            (&mut page_size as *mut u64) as *mut c_void,
+            &mut ps_len,
+            ptr::null_mut(),
+            0,
+        );
+    }
+
+    // `vm_statistics64` layout from `<mach/vm_statistics.h>`
+    #[repr(C)]
+    #[derive(Default)]
+    struct VmStat64 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+    const HOST_VM_INFO64: i32 = 4;
+    let mut stat = VmStat64::default();
+    let mut count = (std::mem::size_of::<VmStat64>() / std::mem::size_of::<u32>()) as u32;
+    #[allow(deprecated)]
+    let host = unsafe { libc::mach_host_self() };
+    let kr = unsafe {
+        libc::host_statistics64(
+            host,
+            HOST_VM_INFO64,
+            (&mut stat as *mut VmStat64) as *mut i32,
+            &mut count,
+        )
+    };
+    let total_gb = total_bytes as f64 / 1_073_741_824.0;
+    if kr == 0 {
+        // Matches macOS Activity Monitor "Memory Used" = App (internal - purgeable) + Wired + Compressed
+        let app_pages = (stat.internal_page_count as u64).saturating_sub(stat.purgeable_count as u64);
+        let used_pages = app_pages + stat.wire_count as u64 + stat.compressor_page_count as u64;
+        let used_gb = (used_pages * page_size) as f64 / 1_073_741_824.0;
+        (used_gb.min(total_gb), total_gb)
+    } else {
+        (0.0, total_gb)
+    }
+}
+
+/// System swap `(used_gb, total_gb)` via `sysctl vm.swapusage`.
+fn system_swap_gb() -> (f64, f64) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct XswUsage {
+        xsu_total: u64,
+        xsu_avail: u64,
+        xsu_used: u64,
+        xsu_pagesize: u32,
+        xsu_encrypted: bool,
+    }
+    let mut xsw = XswUsage::default();
+    let mut len = std::mem::size_of::<XswUsage>();
+    let name = CString::new("vm.swapusage").unwrap();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut xsw as *mut XswUsage) as *mut c_void,
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 {
+        (
+            xsw.xsu_used as f64 / 1_073_741_824.0,
+            xsw.xsu_total as f64 / 1_073_741_824.0,
+        )
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// macOS thermal pressure state via `NSProcessInfo.processInfo.thermalState`.
+fn thermal_state_label() -> String {
+    use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
+    let info = NSProcessInfo::processInfo();
+    match info.thermalState() {
+        NSProcessInfoThermalState::Nominal => "Nominal".to_string(),
+        NSProcessInfoThermalState::Fair => "Fair".to_string(),
+        NSProcessInfoThermalState::Serious => "Serious".to_string(),
+        NSProcessInfoThermalState::Critical => "Critical".to_string(),
+        _ => "Unknown".to_string(),
+    }
+}
+
+/// Query IOKit `IOAccelerator` `PerformanceStatistics` (zero sudo).
+fn sample_io_accelerator() -> (String, u32, u32, u32, u32, f64, f64) {
+    let mut model = String::new();
+    let mut cores = 0u32;
+    let mut dev_util = 0u32;
+    let mut ren_util = 0u32;
+    let mut til_util = 0u32;
+    let mut in_use_gb = 0.0f64;
+    let mut alloc_gb = 0.0f64;
+
+    unsafe {
+        let Ok(svc_name) = CString::new("IOAccelerator") else {
+            return (model, cores, dev_util, ren_util, til_util, in_use_gb, alloc_gb);
+        };
+        let matching = IOServiceMatching(svc_name.as_ptr());
+        if matching.is_null() {
+            return (model, cores, dev_util, ren_util, til_util, in_use_gb, alloc_gb);
+        }
+        let mut iter: IoIterator = 0;
+        if IOServiceGetMatchingServices(0, matching, &mut iter) != K_IORETURN_SUCCESS {
+            return (model, cores, dev_util, ren_util, til_util, in_use_gb, alloc_gb);
+        }
+
+        let mut serv = IOIteratorNext(iter);
+        while serv != 0 {
+            let mut props_raw: CFMutableDictionaryRef = ptr::null_mut();
+            if IORegistryEntryCreateCFProperties(serv, &mut props_raw, ptr::null(), 0)
+                == K_IORETURN_SUCCESS
+                && !props_raw.is_null()
+            {
+                let _props_guard = CfOwned(props_raw as CFTypeRef);
+                let props = props_raw as CFDictionaryRef;
+
+                if model.is_empty()
+                    && let Some(m) = dict_get_string(props, "model")
+                {
+                    model = m;
+                }
+                if cores == 0
+                    && let Some(c) = dict_get_i64(props, "gpu-core-count")
+                {
+                    cores = c.max(0) as u32;
+                }
+
+                if let Some(ps_key) = cf_str_new("PerformanceStatistics") {
+                    let ps_raw = CFDictionaryGetValue(props, ps_key.0);
+                    if !ps_raw.is_null() && CFGetTypeID(ps_raw) == CFDictionaryGetTypeID() {
+                        let ps = ps_raw as CFDictionaryRef;
+                        if let Some(v) = dict_get_i64(ps, "Device Utilization %") {
+                            dev_util = v.clamp(0, 100) as u32;
+                        }
+                        if let Some(v) = dict_get_i64(ps, "Renderer Utilization %") {
+                            ren_util = v.clamp(0, 100) as u32;
+                        }
+                        if let Some(v) = dict_get_i64(ps, "Tiler Utilization %") {
+                            til_util = v.clamp(0, 100) as u32;
+                        }
+                        if let Some(v) = dict_get_i64(ps, "In use system memory") {
+                            in_use_gb = v.max(0) as f64 / 1e9;
+                        }
+                        if let Some(v) = dict_get_i64(ps, "Alloc system memory") {
+                            alloc_gb = v.max(0) as f64 / 1e9;
+                        }
+                        IOObjectRelease(serv);
+                        break;
+                    }
+                }
+            }
+            IOObjectRelease(serv);
+            serv = IOIteratorNext(iter);
+        }
+        IOObjectRelease(iter);
+    }
+
+    (model, cores, dev_util, ren_util, til_util, in_use_gb, alloc_gb)
+}
+
+// =============================================================================
+// Stateful Monitor
+// =============================================================================
+
+pub struct SysMonitor {
+    ioreport: Option<IoReportPower>,
+    last_gpu_w: Option<f64>,
+    last_cpu_w: Option<f64>,
+    last_ane_w: Option<f64>,
+}
+
+impl SysMonitor {
+    pub fn new() -> Self {
+        Self {
+            ioreport: IoReportPower::try_init(),
+            last_gpu_w: None,
+            last_cpu_w: None,
+            last_ane_w: None,
+        }
+    }
+
+    pub fn sample(&mut self) -> HwMetrics {
+        let (chip_model, gpu_cores, gpu_device_util_pct, gpu_renderer_util_pct, gpu_tiler_util_pct, gpu_in_use_mem_gb, gpu_alloc_mem_gb) =
+            sample_io_accelerator();
+        let (proc_phys_gb, proc_rss_gb) = process_memory_gb();
+        let (sys_ram_used_gb, sys_ram_total_gb) = system_ram_gb();
+        let (swap_used_gb, swap_total_gb) = system_swap_gb();
+        let thermal_state = thermal_state_label();
+
+        if let Some(ref mut ior) = self.ioreport {
+            let (gw, cw, aw) = ior.sample_watts();
+            if gw.is_some() {
+                self.last_gpu_w = gw;
+            }
+            if cw.is_some() {
+                self.last_cpu_w = cw;
+            }
+            if aw.is_some() {
+                self.last_ane_w = aw;
+            }
+        }
+
+        HwMetrics {
+            chip_model,
+            gpu_cores,
+            gpu_device_util_pct,
+            gpu_renderer_util_pct,
+            gpu_tiler_util_pct,
+            gpu_in_use_mem_gb,
+            gpu_alloc_mem_gb,
+            gpu_power_w: self.last_gpu_w,
+            cpu_power_w: self.last_cpu_w,
+            ane_power_w: self.last_ane_w,
+            proc_phys_gb,
+            proc_rss_gb,
+            sys_ram_used_gb,
+            sys_ram_total_gb,
+            swap_used_gb,
+            swap_total_gb,
+            thermal_state,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sys_monitor_samples_memory_and_thermal_safely() {
+        let mut mon = SysMonitor::new();
+        let m = mon.sample();
+        assert!(m.sys_ram_total_gb >= 0.0);
+        assert!(m.proc_rss_gb >= 0.0);
+        assert!(!m.thermal_state.is_empty());
+        assert!(m.gpu_device_util_pct <= 100);
+    }
+}

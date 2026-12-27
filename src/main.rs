@@ -19,7 +19,13 @@ mod server;
 #[allow(dead_code)]
 mod state;
 #[allow(dead_code)]
+mod sysmon;
+#[allow(dead_code)]
+mod telemetry;
+#[allow(dead_code)]
 mod tokenizer;
+#[allow(dead_code)]
+mod tui;
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -36,8 +42,11 @@ use crate::engram::EngramMode;
 use crate::metal::MtlBuffer;
 use crate::model::{LogitsMode, PupEngine};
 use crate::pack::PackOptions;
-use crate::server::{GenChunk, GenRequest, InferenceBackend};
+use crate::server::{
+    GenChunk, GenRequest, InferenceBackend, StuckDetectorConfig, StuckDetectorMode,
+};
 use crate::state::{DEFAULT_MAX_SEQ, ModelState};
+use crate::telemetry::{EngineConfigInfo, TelemetryStore};
 use crate::tokenizer::PupTokenizer;
 
 fn default_pupbin_path() -> PathBuf {
@@ -199,6 +208,12 @@ enum Command {
         no_adaptive_draft: bool,
         #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
         max_seq: usize,
+        /// Launch the realtime Ratatui dashboard TUI during the benchmark
+        #[arg(long, alias = "dashboard")]
+        tui: bool,
+        /// Dashboard refresh interval in milliseconds (default 250)
+        #[arg(long, default_value_t = 250)]
+        tui_interval_ms: u64,
     },
     /// Profile cold-DRAM per-component GPU breakdown (T=1, T=8, T=512) + DFlash2 diagnostics
     Profile {
@@ -225,6 +240,36 @@ enum Command {
         no_adaptive_draft: bool,
         #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
         max_seq: usize,
+        /// Launch the realtime Ratatui dashboard TUI alongside the HTTP server
+        #[arg(long, alias = "dashboard")]
+        tui: bool,
+        /// Dashboard refresh interval in milliseconds (default 250)
+        #[arg(long, default_value_t = 250)]
+        tui_interval_ms: u64,
+        /// Server-side agent stuck-loop detector: enforce (default), observe, or off
+        #[arg(long, default_value = "enforce")]
+        stuck_detector: String,
+        /// Trip after this many argument-identical calls to the same tool (default 3)
+        #[arg(long, default_value_t = 3)]
+        stuck_repeat: usize,
+        /// Trip after this many consecutive alternating A-B-A-B tool calls (default 6)
+        #[arg(long, default_value_t = 6)]
+        stuck_alt: usize,
+        /// Trip after this many consecutive identical error returns from the same tool (default 2)
+        #[arg(long, default_value_t = 2)]
+        stuck_error: usize,
+        /// Comma-separated extra tool names exempt from stuck-loop detection
+        #[arg(long, default_value = "")]
+        stuck_whitelist: String,
+    },
+    /// Attach the realtime dashboard TUI to a running `pups serve` instance via /v1/metrics
+    Monitor {
+        /// Base URL of a running `pups serve` instance (default http://127.0.0.1:8080)
+        #[arg(default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Poll / refresh interval in milliseconds (default 250)
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
     },
 }
 
@@ -242,52 +287,7 @@ fn parse_engram_mode(s: &str) -> Result<EngramMode> {
 
 /// Read current macOS physical memory footprint (`phys_footprint`) + resident size via `task_info`.
 fn macos_memory_gb() -> (f64, f64) {
-    #[repr(C)]
-    struct TaskVmInfoRev1 {
-        virtual_size: u64,
-        region_count: i32,
-        page_size: i32,
-        resident_size: u64,
-        resident_size_peak: u64,
-        device: u64,
-        device_peak: u64,
-        internal: u64,
-        internal_peak: u64,
-        external: u64,
-        external_peak: u64,
-        reusable: u64,
-        reusable_peak: u64,
-        purgeable_volatile_pmap: u64,
-        purgeable_volatile_resident: u64,
-        purgeable_volatile_virtual: u64,
-        compressed: u64,
-        compressed_peak: u64,
-        compressed_lifetime: u64,
-        phys_footprint: u64,
-        min_address: u64,
-        max_address: u64,
-    }
-    const TASK_VM_INFO: u32 = 22;
-    let mut info: TaskVmInfoRev1 = unsafe { std::mem::zeroed() };
-    let mut count = (std::mem::size_of::<TaskVmInfoRev1>() / std::mem::size_of::<u32>()) as u32;
-    #[allow(deprecated)]
-    let task = unsafe { libc::mach_task_self() };
-    let kr = unsafe {
-        libc::task_info(
-            task,
-            TASK_VM_INFO,
-            (&mut info as *mut TaskVmInfoRev1) as *mut i32,
-            &mut count,
-        )
-    };
-    if kr == 0 {
-        (
-            info.phys_footprint as f64 / 1e9,
-            info.resident_size as f64 / 1e9,
-        )
-    } else {
-        (0.0, 0.0)
-    }
+    sysmon::process_memory_gb()
 }
 
 struct DecodeStats {
@@ -314,6 +314,11 @@ struct RuntimeBundle {
     /// Exact sequence of token IDs currently committed in `self.state` (and `self.df_ring`)
     /// for zero-copy multi-turn prefix reuse in `pups serve`.
     fed_tokens: Vec<u32>,
+    engram_mode: EngramMode,
+    expert_cache_mib: Option<usize>,
+    load_ms: f64,
+    telemetry: Option<TelemetryStore>,
+    quiet_stderr: bool,
 }
 
 impl RuntimeBundle {
@@ -325,6 +330,29 @@ impl RuntimeBundle {
         enable_dflash: bool,
         adaptive_draft: bool,
         max_seq: usize,
+    ) -> Result<Self> {
+        Self::load_with_quiet(
+            pupbin,
+            engram_mode,
+            embed_mode,
+            expert_cache_mib,
+            enable_dflash,
+            adaptive_draft,
+            max_seq,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_with_quiet(
+        pupbin: &Path,
+        engram_mode: EngramMode,
+        embed_mode: EmbedMode,
+        expert_cache_mib: Option<usize>,
+        enable_dflash: bool,
+        adaptive_draft: bool,
+        max_seq: usize,
+        quiet_stderr: bool,
     ) -> Result<Self> {
         let t0 = Instant::now();
         let engine = PupEngine::new_full(
@@ -367,38 +395,40 @@ impl RuntimeBundle {
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let active_gb = engine.active_ram_bytes(&state) as f64 / 1e9;
         let (phys_gb, rss_gb) = macos_memory_gb();
-        eprintln!(
-            "[pups-metal] Loaded in {:.1} ms | quant=d{}/lm{}/df{}{} | embed={:?} | engram={:?} | experts={} | dflash={} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
-            load_ms,
-            engine.manifest.dense_bits,
-            engine.manifest.lm_head_bits,
-            engine.manifest.dflash_bits,
-            if engine.manifest.dense_bits == 4 && engine.manifest.hadamard_q4 {
-                "+H128"
-            } else {
-                ""
-            },
-            engine.embed.mode,
-            engram_mode,
-            if let Some(mib) = expert_cache_mib {
-                format!("slru({mib}MiB)")
-            } else {
-                "resident".to_string()
-            },
-            if drafter.is_some() {
-                if adaptive_draft {
-                    "on(L=4..8)"
+        if !quiet_stderr {
+            eprintln!(
+                "[pups-metal] Loaded in {:.1} ms | quant=d{}/lm{}/df{}{} | embed={:?} | engram={:?} | experts={} | dflash={} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
+                load_ms,
+                engine.manifest.dense_bits,
+                engine.manifest.lm_head_bits,
+                engine.manifest.dflash_bits,
+                if engine.manifest.dense_bits == 4 && engine.manifest.hadamard_q4 {
+                    "+H128"
                 } else {
-                    "on(L=8)"
-                }
-            } else {
-                "off"
-            },
-            max_seq,
-            active_gb,
-            phys_gb,
-            rss_gb,
-        );
+                    ""
+                },
+                engine.embed.mode,
+                engram_mode,
+                if let Some(mib) = expert_cache_mib {
+                    format!("slru({mib}MiB)")
+                } else {
+                    "resident".to_string()
+                },
+                if drafter.is_some() {
+                    if adaptive_draft {
+                        "on(L=4..8)"
+                    } else {
+                        "on(L=8)"
+                    }
+                } else {
+                    "off"
+                },
+                max_seq,
+                active_gb,
+                phys_gb,
+                rss_gb,
+            );
+        }
 
         Ok(Self {
             engine,
@@ -414,7 +444,57 @@ impl RuntimeBundle {
             lm_qh_off,
             lm_s_off,
             fed_tokens: Vec::new(),
+            engram_mode,
+            expert_cache_mib,
+            load_ms,
+            telemetry: None,
+            quiet_stderr,
         })
+    }
+
+    fn build_config_info(&self, bind_addr: &str, stuck_mode: &str) -> EngineConfigInfo {
+        let quant_label = format!(
+            "d{}/lm{}/df{}{}",
+            self.engine.manifest.dense_bits,
+            self.engine.manifest.lm_head_bits,
+            self.engine.manifest.dflash_bits,
+            if self.engine.manifest.dense_bits == 4 && self.engine.manifest.hadamard_q4 {
+                "+H128"
+            } else {
+                ""
+            }
+        );
+        let experts_mode = match self.expert_cache_mib {
+            Some(mib) => format!("slru({mib}MiB)"),
+            None => "resident".to_string(),
+        };
+        // TQ4 Hadamard KV: ~6.08 KB/tok across all 10 QSA layers (26.2 MB at 4096)
+        let kv_cache_mb = (self.state.scratch.max_seq as f64) * 6.08 / 1024.0;
+        EngineConfigInfo {
+            model_id: "LoyalAI/Pack-of-Pups".to_string(),
+            quant_label,
+            embed_mode: format!("{:?}", self.engine.embed.mode),
+            engram_mode: format!("{:?}", self.engram_mode),
+            experts_mode,
+            dflash_enabled: self.drafter.is_some(),
+            adaptive_draft: self.adaptive_draft,
+            max_seq: self.state.scratch.max_seq,
+            kv_cache_mb,
+            load_ms: self.load_ms,
+            metal_active_gb: self.engine.active_ram_bytes(&self.state) as f64 / 1e9,
+            metal_max_working_set_gb: self.engine.ctx.max_working_set_bytes() as f64 / 1e9,
+            bind_addr: bind_addr.to_string(),
+            stuck_mode: stuck_mode.to_string(),
+        }
+    }
+
+    fn sync_slru_telemetry(&self) {
+        if let Some(ref store) = self.telemetry
+            && let crate::expert_cache::ExpertStore::BoundedSlru(ref c) = self.engine.expert_store
+        {
+            let (h, m, pf) = c.stats();
+            store.update_slru(true, h, m, pf);
+        }
     }
 
     fn reset(&mut self) {
@@ -446,6 +526,9 @@ impl RuntimeBundle {
             self.reset();
             0
         };
+        if let Some(ref store) = self.telemetry {
+            store.begin_prefill(prompt_ids.len(), reused);
+        }
         let suffix = &prompt_ids[reused..];
         let t0 = Instant::now();
         let chunk_sz = 512usize;
@@ -495,7 +578,12 @@ impl RuntimeBundle {
             }
             pos = end;
         }
-        Ok((first_tok, t0.elapsed().as_secs_f64(), reused))
+        let pp_sec = t0.elapsed().as_secs_f64();
+        if let Some(ref store) = self.telemetry {
+            store.finish_prefill(prompt_ids.len(), reused, pp_sec);
+        }
+        self.sync_slru_telemetry();
+        Ok((first_tok, pp_sec, reused))
     }
 
     /// Run fresh prefill (auto-chunked in 512-token chunks) and return `(first_token_id, prefill_sec)`.
@@ -642,6 +730,17 @@ impl RuntimeBundle {
                 self.fed_tokens.extend_from_slice(&verify_toks[..keep]);
                 cur_tok = next_tok;
 
+                if let Some(ref store) = self.telemetry {
+                    let dt = t0.elapsed().as_secs_f64().max(1e-6);
+                    let live_tps = generated.len().saturating_sub(1) as f64 / dt;
+                    store.record_decode_tick(
+                        live_tps,
+                        self.fed_tokens.len(),
+                        Some((n_acc, k_draft, verify_len, ema_acc)),
+                    );
+                }
+                self.sync_slru_telemetry();
+
                 if hit_eos || generated.len() >= max_tokens {
                     let dr = self.drafter.as_ref().unwrap();
                     let ring = self.df_ring.as_mut().unwrap();
@@ -686,6 +785,13 @@ impl RuntimeBundle {
                 let nxt = out.argmax_ids[0];
                 generated.push(nxt);
                 on_token(nxt);
+                if let Some(ref store) = self.telemetry
+                    && cycles % 4 == 0
+                {
+                    let dt = t0.elapsed().as_secs_f64().max(1e-6);
+                    let live_tps = generated.len().saturating_sub(1) as f64 / dt;
+                    store.record_decode_tick(live_tps, self.fed_tokens.len(), None);
+                }
                 if stop_on_eos && self.tokenizer.is_eos(nxt) {
                     break;
                 }
@@ -779,13 +885,33 @@ impl InferenceBackend for PupsServerBackend {
         } else {
             0.0
         };
-        eprintln!(
-            "[pups-serve] prompt={prompt_len} (cached={reused_toks}, new={} in {:.0}ms) | gen={} ({:.1} tok/s) | finish={finish}",
-            prompt_len - reused_toks,
-            pp_sec * 1000.0,
-            gen_ids.len(),
-            tps,
-        );
+        if let Some(ref store) = guard.telemetry {
+            let df_summary = if use_df {
+                Some((stats.cycles, stats.total_accepted, stats.total_drafted))
+            } else {
+                None
+            };
+            store.finish_request(
+                prompt_len,
+                reused_toks,
+                pp_sec * 1000.0,
+                gen_ids.len(),
+                dec_sec,
+                tps,
+                guard.fed_tokens.len(),
+                finish,
+                df_summary,
+            );
+        }
+        if !guard.quiet_stderr {
+            eprintln!(
+                "[pups-serve] prompt={prompt_len} (cached={reused_toks}, new={} in {:.0}ms) | gen={} ({:.1} tok/s) | finish={finish}",
+                prompt_len - reused_toks,
+                pp_sec * 1000.0,
+                gen_ids.len(),
+                tps,
+            );
+        }
         let _ = tx.send(Ok(GenChunk {
             text: String::new(),
             finish_reason: Some(finish.to_string()),
@@ -886,31 +1012,29 @@ fn run_parity(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_bench(
-    pupbin: &Path,
+fn run_bench_inner(
+    bundle: &mut RuntimeBundle,
     pp_len: usize,
     tg_len: usize,
     engram: EngramMode,
-    embed: EmbedMode,
     expert_cache_mib: Option<usize>,
     use_dflash: bool,
     adaptive_draft: bool,
     max_seq: usize,
+    quiet: bool,
 ) -> Result<()> {
-    let mut bundle = RuntimeBundle::load(
-        pupbin,
-        engram,
-        embed,
-        expert_cache_mib,
-        use_dflash,
-        adaptive_draft,
-        max_seq,
-    )?;
-
     // Warmup GPU pipelines
-    eprintln!("[Bench] Warming up Apple Silicon Metal pipelines...");
+    if !quiet {
+        eprintln!("[Bench] Warming up Apple Silicon Metal pipelines...");
+    }
+    if let Some(ref store) = bundle.telemetry {
+        store.log_event("BENCH", "Warming up Apple Silicon Metal pipelines...".into(), "info");
+    }
     let (w_tok, _) = bundle.prefill(&[785, 6722, 315, 9625, 374], use_dflash)?;
     let _ = bundle.decode_greedy(w_tok, 8, use_dflash, false, |_| {})?;
+    if let Some(ref store) = bundle.telemetry {
+        store.reset_session_stats();
+    }
 
     // 1. Prompt processing benchmark (pp_len tokens)
     let base_prompt = "Explain the architecture of modern Mixture-of-Experts transformers, including rotary positional embeddings, linear gated delta recurrence, hyper-connections, sparse attention indexers, and ternary weight quantization on Apple Silicon unified memory. ";
@@ -922,6 +1046,14 @@ fn run_bench(
     pp_ids.truncate(pp_len);
     let (_, pp_sec) = bundle.prefill(&pp_ids, use_dflash)?;
     let pp_tps = pp_len as f64 / pp_sec;
+    if let Some(ref store) = bundle.telemetry {
+        store.set_idle();
+        store.log_event(
+            "PP512",
+            format!("pp{pp_len}: {pp_tps:.1} tok/s ({:.0}ms)", pp_sec * 1000.0),
+            "ok",
+        );
+    }
 
     // 2. 3-Domain decode benchmark (exact same prompts as `coastline bench`: code, math, prose)
     let domains: [(&str, &str); 3] = [
@@ -939,27 +1071,29 @@ fn run_bench(
         ),
     ];
 
-    println!("========================================================================");
-    println!(
-        "pups-metal Benchmark — {} (engram={:?}, experts={}, max_seq={})",
-        if use_dflash {
-            if adaptive_draft {
-                "DFlash2(L=4..8 adaptive, kv=tq4)"
+    if !quiet {
+        println!("========================================================================");
+        println!(
+            "pups-metal Benchmark — {} (engram={:?}, experts={}, max_seq={})",
+            if use_dflash {
+                if adaptive_draft {
+                    "DFlash2(L=4..8 adaptive, kv=tq4)"
+                } else {
+                    "DFlash2(L=8 fixed, kv=tq4)"
+                }
             } else {
-                "DFlash2(L=8 fixed, kv=tq4)"
-            }
-        } else {
-            "Standalone (kv=tq4)"
-        },
-        engram,
-        if let Some(mib) = expert_cache_mib {
-            format!("slru({mib}MiB)")
-        } else {
-            "resident".to_string()
-        },
-        max_seq,
-    );
-    println!("  Prompt Processing (pp{pp_len}): {:8.2} tok/s  ({pp_sec:.3}s)", pp_tps);
+                "Standalone (kv=tq4)"
+            },
+            engram,
+            if let Some(mib) = expert_cache_mib {
+                format!("slru({mib}MiB)")
+            } else {
+                "resident".to_string()
+            },
+            max_seq,
+        );
+        println!("  Prompt Processing (pp{pp_len}): {:8.2} tok/s  ({pp_sec:.3}s)", pp_tps);
+    }
 
     let mut tps_sum = 0.0f64;
     for (label, prompt) in domains {
@@ -967,41 +1101,138 @@ fn run_bench(
             .tokenizer
             .apply_chat_template(&[("user".to_string(), prompt.to_string())], true)?;
         let ids = bundle.tokenizer.encode(&chat, false)?;
-        let (first_tok, _) = bundle.prefill(&ids, use_dflash)?;
+        let (first_tok, d_pp_sec) = bundle.prefill(&ids, use_dflash)?;
         let stats = bundle.decode_greedy(first_tok, tg_len, use_dflash, false, |_| {})?;
         let n_dec = stats.tokens.len().saturating_sub(1);
         let tps = n_dec as f64 / stats.elapsed_sec.max(1e-9);
         tps_sum += tps;
-        if use_dflash {
-            let emit = (n_dec as f64) / (stats.cycles.max(1) as f64);
-            let acc_pct =
-                100.0 * (stats.total_accepted as f64) / (stats.total_drafted.max(1) as f64);
-            let avg_k = (stats.total_drafted as f64) / (stats.cycles.max(1) as f64);
-            println!(
-                "  Decode tg{tg_len} [{label}]       : {:8.2} tok/s  (emit={emit:.2}/cyc, acc={acc_pct:.1}%, k={avg_k:.1})",
-                tps
+        if let Some(ref store) = bundle.telemetry {
+            let df_summary = if use_dflash {
+                Some((stats.cycles, stats.total_accepted, stats.total_drafted))
+            } else {
+                None
+            };
+            store.finish_request(
+                ids.len(),
+                0,
+                d_pp_sec * 1000.0,
+                stats.tokens.len(),
+                stats.elapsed_sec,
+                tps,
+                bundle.fed_tokens.len(),
+                label.trim(),
+                df_summary,
             );
-        } else {
-            println!("  Decode tg{tg_len} [{label}]       : {:8.2} tok/s", tps);
+        }
+        if !quiet {
+            if use_dflash {
+                let emit = (n_dec as f64) / (stats.cycles.max(1) as f64);
+                let acc_pct =
+                    100.0 * (stats.total_accepted as f64) / (stats.total_drafted.max(1) as f64);
+                let avg_k = (stats.total_drafted as f64) / (stats.cycles.max(1) as f64);
+                println!(
+                    "  Decode tg{tg_len} [{label}]       : {:8.2} tok/s  (emit={emit:.2}/cyc, acc={acc_pct:.1}%, k={avg_k:.1})",
+                    tps
+                );
+            } else {
+                println!("  Decode tg{tg_len} [{label}]       : {:8.2} tok/s", tps);
+            }
         }
     }
     let active_gb = bundle.engine.active_ram_bytes(&bundle.state) as f64 / 1e9;
     let (phys_gb, rss_gb) = macos_memory_gb();
-    println!("  3-Domain Mean (tg{tg_len})     : {:8.2} tok/s", tps_sum / 3.0);
-    if let crate::expert_cache::ExpertStore::BoundedSlru(ref c) = bundle.engine.expert_store {
-        println!(
-            "  SLRU Expert Cache Hit Rate: {:7.1}%  (prefetch_hits={}, {:.1}% of misses)",
-            c.hit_rate() * 100.0,
-            c.prefetch_hits(),
-            c.prefetch_hit_rate() * 100.0,
+    if let Some(ref store) = bundle.telemetry {
+        store.set_idle();
+        store.log_event(
+            "DONE",
+            format!(
+                "3-Domain Mean: {:.2} tok/s | pp{pp_len}: {:.1} tok/s | Metal {:.2} GB (press q to exit)",
+                tps_sum / 3.0,
+                pp_tps,
+                active_gb
+            ),
+            "ok",
         );
     }
-    println!(
-        "  RAM (Metal / Phys / RSS)  : {:.2} / {:.2} / {:.2} GB",
-        active_gb, phys_gb, rss_gb
-    );
-    println!("========================================================================");
+    if !quiet {
+        println!("  3-Domain Mean (tg{tg_len})     : {:8.2} tok/s", tps_sum / 3.0);
+        if let crate::expert_cache::ExpertStore::BoundedSlru(ref c) = bundle.engine.expert_store {
+            println!(
+                "  SLRU Expert Cache Hit Rate: {:7.1}%  (prefetch_hits={}, {:.1}% of misses)",
+                c.hit_rate() * 100.0,
+                c.prefetch_hits(),
+                c.prefetch_hit_rate() * 100.0,
+            );
+        }
+        println!(
+            "  RAM (Metal / Phys / RSS)  : {:.2} / {:.2} / {:.2} GB",
+            active_gb, phys_gb, rss_gb
+        );
+        println!("========================================================================");
+    }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bench(
+    pupbin: &Path,
+    pp_len: usize,
+    tg_len: usize,
+    engram: EngramMode,
+    embed: EmbedMode,
+    expert_cache_mib: Option<usize>,
+    use_dflash: bool,
+    adaptive_draft: bool,
+    max_seq: usize,
+    enable_tui: bool,
+    tui_interval_ms: u64,
+) -> Result<()> {
+    let mut bundle = RuntimeBundle::load_with_quiet(
+        pupbin,
+        engram,
+        embed,
+        expert_cache_mib,
+        use_dflash,
+        adaptive_draft,
+        max_seq,
+        enable_tui,
+    )?;
+
+    if enable_tui {
+        let store = TelemetryStore::new(bundle.build_config_info("benchmark", "off"));
+        bundle.telemetry = Some(store.clone());
+        let bench_store = store.clone();
+        let handle = std::thread::spawn(move || {
+            if let Err(e) = run_bench_inner(
+                &mut bundle,
+                pp_len,
+                tg_len,
+                engram,
+                expert_cache_mib,
+                use_dflash,
+                adaptive_draft,
+                max_seq,
+                true,
+            ) {
+                bench_store.log_event("ERR", format!("Bench failed: {e:#}"), "warn");
+            }
+        });
+        let tui_res = tui::run_local_tui(store, None, tui_interval_ms, Some("Benchmark Mode"));
+        let _ = handle.join();
+        tui_res
+    } else {
+        run_bench_inner(
+            &mut bundle,
+            pp_len,
+            tg_len,
+            engram,
+            expert_cache_mib,
+            use_dflash,
+            adaptive_draft,
+            max_seq,
+            false,
+        )
+    }
 }
 
 fn main() -> Result<()> {
@@ -1237,6 +1468,8 @@ fn main() -> Result<()> {
             dflash,
             no_adaptive_draft,
             max_seq,
+            tui,
+            tui_interval_ms,
         } => {
             run_bench(
                 &pupbin,
@@ -1248,6 +1481,8 @@ fn main() -> Result<()> {
                 dflash,
                 !no_adaptive_draft,
                 max_seq,
+                tui,
+                tui_interval_ms,
             )?;
         }
         Command::Profile { pupbin, max_seq } => {
@@ -1334,8 +1569,26 @@ fn main() -> Result<()> {
             dflash,
             no_adaptive_draft,
             max_seq,
+            tui,
+            tui_interval_ms,
+            stuck_detector,
+            stuck_repeat,
+            stuck_alt,
+            stuck_error,
+            stuck_whitelist,
         } => {
-            let bundle = RuntimeBundle::load(
+            let stuck_cfg = StuckDetectorConfig {
+                mode: StuckDetectorMode::parse(&stuck_detector)?,
+                repeat_limit: stuck_repeat,
+                alt_window: stuck_alt,
+                error_limit: stuck_error,
+                whitelist: stuck_whitelist
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            };
+            let mut bundle = RuntimeBundle::load_with_quiet(
                 &pupbin,
                 parse_engram_mode(&engram)?,
                 EmbedMode::resolve(&embed)?,
@@ -1343,13 +1596,55 @@ fn main() -> Result<()> {
                 dflash,
                 !no_adaptive_draft,
                 max_seq,
+                tui,
             )?;
+            let store = TelemetryStore::new(
+                bundle.build_config_info(&addr, stuck_cfg.mode.as_str()),
+            );
+            bundle.telemetry = Some(store.clone());
+
             let backend = Arc::new(PupsServerBackend {
                 model_id: "LoyalAI/Pack-of-Pups".to_string(),
                 bundle: Mutex::new(bundle),
             });
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(server::serve_openai(&addr, backend))?;
+
+            if tui {
+                let (tx_stop, rx_stop) = tokio::sync::oneshot::channel::<()>();
+                let srv_store = store.clone();
+                let srv_addr = addr.clone();
+                let srv_handle = std::thread::spawn(move || {
+                    let Ok(rt) = tokio::runtime::Runtime::new() else {
+                        return;
+                    };
+                    if let Err(e) = rt.block_on(server::serve_openai_with_telemetry(
+                        &srv_addr,
+                        backend,
+                        stuck_cfg,
+                        Some(srv_store.clone()),
+                        true,
+                        Some(rx_stop),
+                    )) {
+                        srv_store.log_event("ERR", format!("HTTP server error: {e:#}"), "warn");
+                    }
+                });
+                let tui_res = tui::run_local_tui(store, None, tui_interval_ms, None);
+                let _ = tx_stop.send(());
+                let _ = srv_handle.join();
+                tui_res?;
+            } else {
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(server::serve_openai_with_telemetry(
+                    &addr,
+                    backend,
+                    stuck_cfg,
+                    Some(store),
+                    false,
+                    None,
+                ))?;
+            }
+        }
+        Command::Monitor { url, interval_ms } => {
+            tui::run_remote_monitor(&url, interval_ms)?;
         }
     }
     Ok(())

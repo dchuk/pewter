@@ -3,8 +3,9 @@
 A standalone, zero-Python, zero-MLX **Rust + direct Apple Metal 3.1** inference engine purpose-built for **[LoyalAI/Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups)** (40-layer Qwen4-35B-A3B ternary MoE + dense projections + ternary Engram) with native **[DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** speculative decoding and an OpenAI-compatible HTTP/SSE server with native tool calling and multi-turn prefix caching.
 
 Designed to maximize **decode throughput**, **prompt processing speed**, and **cold-start latency** while minimizing **Apple Silicon unified memory usage**:
-- **Lossless target (`Q8` + `Q4` DFlash2 + SSD Embed/Engram):** **`67.1 tok/s`** 3-domain mean (**`101.1 tok/s`** on math), **`404 tok/s`** prefill, **`11.87–12.17 GB`** active Metal RAM (`0.35 GB` dirty phys), **`0.33 s`** cold load, and **3/3 pass** on live [`pi`](https://github.com/badlogic/pi-mono) agentic coding tasks.
+- **Lossless target (`Q8` + `Q4` DFlash2 + SSD Embed/Engram):** **`67.1 tok/s`** 3-domain mean (**`101.1 tok/s`** on math), **`404 tok/s`** prefill, **`11.87–12.17 GB`** active Metal RAM (`0.35 GB` dirty phys), **`0.33 s`** cold load, and **3/3 pass in `84.2 s`** (**100% multi-turn prefix-cache hit rate**) on live [`pi`](https://github.com/badlogic/pi-mono) agentic coding tasks.
 - **Ultra-low RAM mode (`Hadamard-Q4` + `SLRU 4 GB`):** **`45.2 tok/s`** DFlash2 in **`6.15 GB`** active Metal RAM.
+- **Realtime TUI Dashboard (`--tui` / `pups monitor`):** Zero-`sudo` Apple Silicon GPU utilization & `IOReport` power (W), Metal/Unified RAM gauges, live `tok/s` sparklines, DFlash2 acceptance, TQ4 KV context fill, SLRU hit rates, and stuck-loop telemetry.
 
 ---
 
@@ -31,7 +32,7 @@ Tested end-to-end by hooking the [`pi`](https://github.com/badlogic/pi-mono) cod
 
 | Quantization Pack | Active Metal RAM (`max_seq=8192`) | Tasks Passed | Total Wall Time (3 Tasks) | Prefix-Cached Turn TTFT | Peak Agent Decode |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Q8` target + `Q4` DFlash2** *(Recommended)* | **12.20 GB** | **3 / 3 (100%)** | **106.3 s** *(31.5 / 38.0 / 36.7 s)* | **209–423 ms** | **55.8 tok/s** |
+| **`Q8` target + `Q4` DFlash2** *(Recommended)* | **12.20 GB** | **3 / 3 (100%)** | **84.2 s** *(22.2 / 30.4 / 31.6 s)* | **191–453 ms** *(16/16 hits)* | **62.2 tok/s** *(80.6 peak)* |
 | **`Q6_0` dense + `Q6` LM + `Q4` DFlash2** | **11.63 GB** | **2 / 3 (67%)** | 121.7 s | **179–430 ms** | **79.0 tok/s** |
 | **`Hadamard-Q4` + `Q6` LM + `Q4` DFlash2** | **11.19 GB** | **1 / 3 (33%)** | 102.5 s | **172–456 ms** | **57.9 tok/s** |
 
@@ -67,7 +68,8 @@ Tested end-to-end by hooking the [`pi`](https://github.com/badlogic/pi-mono) cod
 
 5. **Native DFlash2 Speculative Decoding (`--dflash`) & Agent-Ready OpenAI Server**
    - **Lossless Q4_0 DFlash2 Drafter + Dual-Queue Overlap:** Quantizes the 5-layer drafter to Q4_0 (`~210 MB`, 100% lossless on target output) and executes single-CB `append_and_propose` on a dedicated auxiliary `MTLCommandQueue` overlapped concurrently with target `rollback_async` on the primary queue, with lossless adaptive draft length (`L=4..8`, disable via `--no-adaptive-draft`).
-   - **Native OpenAI Tool Calling & Exact-Prefix State Reuse (`pups serve`):** Supports `tools`, `tool_calls`, `role: "tool"`, streaming/non-streaming Qwen4 `<tool_call><function=...><parameter=...>` XML parsing with schema-aware JSON coercion, `<think>` reasoning extraction, and zero-copy exact-prefix continuation (`209–423 ms` TTFT on multi-turn agent loops).
+   - **Native OpenAI Tool Calling, 100% Multi-Turn Prefix Cache Reuse & Stuck-Loop Guard (`pups serve`):** Supports `tools`, `tool_calls`, `role: "tool"`, streaming/non-streaming Qwen4 `<tool_call><function=...><parameter=...>` XML parsing with schema-aware JSON coercion, `<think>` reasoning extraction, order-preserving + Python-spaced `tojson` rendering for **100% multi-turn prefix-cache hits** across multi-parameter tool calls (`191–453 ms` TTFT), and a built-in server-side stuck-loop detector (`--stuck-detector enforce|observe|off`) catching repeated calls, alternating A-B-A-B loops, and repeated tool errors.
+   - **Realtime TUI Dashboard & Live `/v1/metrics` (`--tui` / `pups monitor`):** Lightweight Ratatui dashboard displaying live decode `tok/s` & GPU utilization sparklines, zero-`sudo` Apple Silicon GPU load (`IOKit` `IOAccelerator`) and GPU/CPU/ANE power draw (`libIOReport.dylib`), Metal active vs. system Unified RAM gauges, TQ4 KV fill, prefix-cache savings, DFlash2 acceptance, SLRU cache hit rates, stuck-loop trips, and scrolling activity logs.
 
 ---
 
@@ -112,14 +114,17 @@ cargo build --release
 ./target/release/pups chat ~/.cache/pups-metal/pack-of-pups-q4h.pupbin \
   --engram ssd --embed ssd --expert-cache-mib 4096 --dflash
 
-# Benchmark pp512 + 3-domain tg128 + RAM footprint
-./target/release/pups bench --engram ssd --embed ssd --dflash
+# Benchmark pp512 + 3-domain tg128 + RAM footprint (add --tui for live dashboard!)
+./target/release/pups bench --engram ssd --embed ssd --dflash --tui
 
 # Cold-DRAM per-component GPU profiler (T=1, T=8, T=512)
 ./target/release/pups profile
 
-# OpenAI-compatible HTTP + SSE server with native tool calling & prefix caching
-./target/release/pups serve --engram ssd --embed ssd --dflash --max-seq 8192 --addr 127.0.0.1:8080
+# OpenAI-compatible HTTP + SSE server with realtime TUI dashboard, prefix caching & stuck-loop guard
+./target/release/pups serve --engram ssd --embed ssd --dflash --max-seq 8192 --addr 127.0.0.1:8080 --tui
+
+# Or attach the realtime dashboard to an already-running `pups serve` instance from another terminal:
+./target/release/pups monitor http://127.0.0.1:8080
 ```
 
 #### Example: Using `pups serve` with the `pi` Coding Agent
@@ -154,8 +159,9 @@ pi --provider pups-local --model LoyalAI/Pack-of-Pups --thinking off
 | `pups info` | Verify `.pupbin` manifest and measure zero-copy Metal `mmap` load latency |
 | `pups generate` | Single-shot streaming generation (`--prompt`, `--max-tokens`, `--thinking`, `--raw`) |
 | `pups chat` | Interactive multi-turn streaming chat CLI (with prefix reuse) |
-| `pups serve` | OpenAI-compatible server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` + `tools`/`tool_calls`) |
-| `pups bench` | Benchmark prompt processing (`--pp-len`) and 3-domain decode (`--tg-len`) + RAM |
+| `pups serve` | OpenAI-compatible server (`GET /health`, `GET /v1/models`, `GET /v1/metrics`, `POST /v1/chat/completions` + `tools`/`tool_calls` + `--tui` + `--stuck-detector`) |
+| `pups monitor` | Attach the realtime Ratatui dashboard TUI to a running `pups serve` instance (`pups monitor [URL]`) |
+| `pups bench` | Benchmark prompt processing (`--pp-len`) and 3-domain decode (`--tg-len`) + RAM (supports `--tui`) |
 | `pups profile` | Cold-DRAM GPU component breakdown across `T=1`, `T=8`, `T=512` + DFlash2 diagnostics |
 | `pups parity` | Compare prefill top-5 logits & greedy tokens against a reference JSON dump |
 
@@ -166,6 +172,8 @@ Common flags across inference commands:
 - `--no-adaptive-draft` — Force fixed `L=8` (`k=7`) DFlash2 verification blocks
 - `--expert-cache-mib <MiB>` — Cap routed expert memory using the 2-segment SLRU slab cache + Layer-`L+1` prefetcher
 - `--max-seq <N>` — Pre-allocated QSA KV cache capacity in tokens (default `4096`)
+- `--tui` *(alias `--dashboard`)* — Launch the realtime Ratatui performance, GPU, and Unified Memory dashboard (`pups serve --tui`, `pups bench --tui`; tune refresh via `--tui-interval-ms`)
+- `--stuck-detector <enforce|observe|off>` — Server-side agent stuck-loop guard on `pups serve` (`enforce` default; configure thresholds via `--stuck-repeat`, `--stuck-alt`, `--stuck-error`, `--stuck-whitelist`)
 
 ---
 
@@ -182,10 +190,11 @@ Common flags across inference commands:
   - **[Apple MLX / mlx-lm](https://github.com/ml-explore/mlx)** (MIT, Apple) — Apple Silicon Metal shader conventions and zero-copy unified memory buffer patterns.
   - **QuIP# & SpinQuant** (Tseng et al., Liu et al.) — Randomized Rademacher signs + orthonormal Fast Walsh-Hadamard Transform (`H_512` / `H_128` / `H_64`) for outlier-suppressed low-bit quantization and Hadamard-domain KV compression.
   - **TurboQuant (TQ4)** — 16-level Lloyd-Max scalar quantization directly in Hadamard transform space.
-  - **[HKV](https://github.com/ashhart/HKV)** (Ash Hart) & **[oxil](https://github.com/zach0028/oxil)** (Zach) — Inspiration around Apple Silicon unified-memory KV management, multi-turn prefix reuse, and local agentic server ergonomics.
+  - **[HKV](https://github.com/ashhart/HKV)** (Ash Hart), **[oxil](https://github.com/zach0028/oxil)** (Zach), & **[Fermion Research](https://github.com/fermionresearch/collider)** — Inspiration around Apple Silicon unified-memory KV management, multi-turn prefix reuse, server-side agent stuck-loop detection, and local agentic server ergonomics.
+  - **[macmon](https://github.com/vladkens/macmon)** (MIT, Vladislav K.), **[llm-visuals](https://github.com/DingoOz/llm-visuals)** (MIT), & **[llamamon](https://llamamon.com)** (Apache 2.0) — Inspiration for zero-`sudo` Apple Silicon GPU/power telemetry (`IOKit` `IOAccelerator` + `libIOReport.dylib`) and realtime LLM terminal dashboard layout.
   - **Community Apple Silicon Field Notes** (including [pratikgx/local-ai-field-notes](https://github.com/pratikgx/local-ai-field-notes)) — Analysis of Apple Silicon GPU vs. ANE tradeoffs and `F_NOCACHE` NVMe streaming for cold tables.
 - **Rust & Agent Ecosystem:**
-  - Built with [`objc2-metal`](https://crates.io/crates/objc2-metal), [`rayon`](https://crates.io/crates/rayon), [`memmap2`](https://crates.io/crates/memmap2), [`safetensors`](https://crates.io/crates/safetensors), [`tokenizers`](https://crates.io/crates/tokenizers), [`minijinja`](https://crates.io/crates/minijinja), [`axum`](https://crates.io/crates/axum), [`tokio`](https://crates.io/crates/tokio), [`half`](https://crates.io/crates/half), and [`bytemuck`](https://crates.io/crates/bytemuck). Evaluated end-to-end with [`pi`](https://github.com/badlogic/pi-mono).
+  - Built with [`objc2-metal`](https://crates.io/crates/objc2-metal), [`ratatui`](https://crates.io/crates/ratatui), [`crossterm`](https://crates.io/crates/crossterm), [`rayon`](https://crates.io/crates/rayon), [`memmap2`](https://crates.io/crates/memmap2), [`safetensors`](https://crates.io/crates/safetensors), [`tokenizers`](https://crates.io/crates/tokenizers), [`minijinja`](https://crates.io/crates/minijinja), [`axum`](https://crates.io/crates/axum), [`tokio`](https://crates.io/crates/tokio), [`half`](https://crates.io/crates/half), and [`bytemuck`](https://crates.io/crates/bytemuck). Evaluated end-to-end with [`pi`](https://github.com/badlogic/pi-mono).
 
 ---
 
