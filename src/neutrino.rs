@@ -3549,7 +3549,10 @@ impl NeutrinoEngine {
             && tokens[tokens.len() - 2] == TOK_MESSAGE_MODEL
             && tokens[tokens.len() - 1] == TOK_CONTENT_TEXT;
 
-        if self.has_snapshots() && has_opener {
+        // Only split before the 2-token assistant opener on longer prompts (>= 128 tokens)
+        // where saving a turn snapshot amortizes the extra prefill dispatch; short prompts
+        // run faster in a single shot and avoid mid-block KV seal shifts.
+        if self.has_snapshots() && has_opener && tokens.len() >= 128 {
             let cut = tokens.len() - 2;
             let _ = self.prefill_tokens(&tokens[..cut], false)?;
             self.cached_ids.extend_from_slice(&tokens[..cut]);
@@ -3766,7 +3769,10 @@ impl NeutrinoEngine {
                         skip_left = 0;
                     }
                     defer_cnt = 0;
-                    let allow_branch = (skip_n < 4) && (k_cap >= 3) && need_logits;
+                    let greedy_branch = std::env::var("NEUTRINO_GREEDY_BRANCH")
+                        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+                        .unwrap_or(false);
+                    let allow_branch = (skip_n < 4) && (k_cap >= 3) && (need_logits || greedy_branch);
                     if let Some(dres) = self.draft_eagle3_tree(
                         anchor_tok,
                         k_cap,
@@ -4445,7 +4451,7 @@ pub fn run_bench(cfg: NeutrinoConfig, pp_len: usize, tg_len: usize) -> Result<()
 
     println!("========================================================================");
     println!(
-        "pups-metal Neutrino-2 Benchmark — {NEUTRINO_ATTRIBUTION}\n  kv={} ({:.1} MB, blk_skip={}) | max_seq={} | mpp={} | spec_loaded={}",
+        "pewter Neutrino-2 Benchmark — {NEUTRINO_ATTRIBUTION}\n  kv={} ({:.1} MB, blk_skip={}) | max_seq={} | mpp={} | spec_loaded={}",
         engine.kv_mode,
         engine.kv_bytes as f64 / (1024.0 * 1024.0),
         engine.kv_blk_skip,

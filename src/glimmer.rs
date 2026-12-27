@@ -183,7 +183,7 @@ fn hf_hub_roots() -> Vec<PathBuf> {
 }
 
 fn default_glimmer_shader_cache_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/pups-metal/glimmer"))
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/pewter/glimmer"))
 }
 
 /// Auto-discover `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` inside `$GLIMMER_GGUF` or the local
@@ -380,6 +380,11 @@ struct GlimmerQkRopeKvParams {
     rope_mode: u32, // 0 = NoPE, 1 = NORM, 2 = NeoX
     eps: f32,
     neg_log2_step: f32,
+    tree_depths: [u32; 4], // 16 packed u8 depths (used when is_tree != 0)
+    is_tree: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 #[repr(C)]
@@ -394,9 +399,67 @@ struct GlimmerGqaAttnParams {
     splits: u32,
     has_gate: u32,
     scale: f32,
+    is_tree: u32,
+    pad1: u32,
+    pad2: u32,
+    tree_depths: [u32; 4],
+    tree_anc_mask: [u32; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GlimmerCompactKvTreeParams {
+    pos0: u32,
+    k_cap: u32,
+    window: u32,
+    num_kv_heads: u32,
+    keep: u32,
     pad0: u32,
     pad1: u32,
     pad2: u32,
+    win_nodes: [u32; 4],
+}
+
+/// Packed GPU tree geometry for speculative draft-tree verification (`T <= 16`).
+#[derive(Debug, Clone, Copy)]
+pub struct GlimmerTreeSpec {
+    pub tree_depths: [u32; 4],
+    pub tree_anc_mask: [u32; 8],
+}
+
+impl GlimmerTreeSpec {
+    pub fn from_parents_and_depths(parents: &[i32], depths: &[u8]) -> Self {
+        let m = parents.len().min(depths.len()).min(GLIMMER_MAX_VERIFY_T);
+        let mut packed_depths = [0u32; 4];
+        let mut anc_u16 = [0u16; GLIMMER_MAX_VERIFY_T];
+        for i in 0..m {
+            packed_depths[i >> 2] |= (depths[i] as u32) << ((i & 3) * 8);
+            let par = parents[i];
+            let base = if par >= 0 && (par as usize) < i {
+                anc_u16[par as usize]
+            } else {
+                0u16
+            };
+            anc_u16[i] = base | (1u16 << i);
+        }
+        let mut packed_anc = [0u32; 8];
+        for i in 0..m {
+            packed_anc[i >> 1] |= (anc_u16[i] as u32) << ((i & 1) * 16);
+        }
+        Self {
+            tree_depths: packed_depths,
+            tree_anc_mask: packed_anc,
+        }
+    }
+}
+
+#[inline]
+fn pack_u8_16(vals: &[u8]) -> [u32; 4] {
+    let mut out = [0u32; 4];
+    for (i, &v) in vals.iter().take(GLIMMER_MAX_VERIFY_T).enumerate() {
+        out[i >> 2] |= (v as u32) << ((i & 3) * 8);
+    }
+    out
 }
 
 #[repr(C)]
@@ -724,6 +787,142 @@ pub fn glimmer_verify_greedy(drafts: &[u32], target_argmax: &[u32]) -> (usize, u
     (k, target_argmax[k])
 }
 
+/// Best-first DFlash-2 speculative draft tree (`m <= 16` nodes, node 0 = anchor token).
+/// Nodes are topologically ordered (`parents[i] < i`) in decreasing cumulative probability order
+/// so any prefix `0..m` is a valid, expected-acceptance-optimal speculative draft tree.
+#[derive(Debug, Clone)]
+pub struct GlimmerDraftTree {
+    pub tokens: Vec<u32>,
+    pub parents: Vec<i32>,
+    pub depths: Vec<u8>,
+    pub cum_probs: Vec<f32>,
+    pub step_probs: Vec<f32>,
+}
+
+impl GlimmerDraftTree {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    #[inline]
+    pub fn is_linear(&self) -> bool {
+        self.parents
+            .iter()
+            .enumerate()
+            .all(|(i, &p)| p == (i as i32) - 1)
+    }
+
+    pub fn truncate(&mut self, m: usize) {
+        self.tokens.truncate(m);
+        self.parents.truncate(m);
+        self.depths.truncate(m);
+        self.cum_probs.truncate(m);
+        self.step_probs.truncate(m);
+    }
+
+    pub fn spec(&self) -> GlimmerTreeSpec {
+        GlimmerTreeSpec::from_parents_and_depths(&self.parents, &self.depths)
+    }
+}
+
+/// Exact lossless greedy verification over an arbitrary topologically-ordered draft tree (`parents[i] < i`).
+///
+/// Returns `(emitted_tokens, win_path_nodes)` where `win_path_nodes` lists the accepted path
+/// indices starting at root `0` (strictly ascending, `win_path[d] >= d`, length `keep = n_acc + 1`),
+/// and `emitted_tokens` has length `keep` (`emitted[..n_acc]` = accepted drafts, `emitted[n_acc]` = bonus/correction).
+pub fn glimmer_verify_tree_greedy(
+    tree_tokens: &[u32],
+    tree_parents: &[i32],
+    target_argmax: &[u32],
+) -> (Vec<u32>, Vec<u8>) {
+    let m = tree_tokens
+        .len()
+        .min(tree_parents.len())
+        .min(target_argmax.len());
+    if m == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut emitted = Vec::with_capacity(m);
+    let mut win_path = Vec::with_capacity(m);
+    let mut cur = 0usize;
+    win_path.push(0u8);
+    loop {
+        let target_tok = target_argmax[cur];
+        emitted.push(target_tok);
+        let mut next_child = None;
+        for c in (cur + 1)..m {
+            if tree_parents[c] == (cur as i32) && tree_tokens[c] == target_tok {
+                next_child = Some(c);
+                break;
+            }
+        }
+        if let Some(child) = next_child {
+            win_path.push(child as u8);
+            cur = child;
+        } else {
+            break;
+        }
+    }
+    (emitted, win_path)
+}
+
+/// Choose optimal speculative tree size `m* in 1..=tree.len()` maximizing expected tok/s using
+/// exact linearity of expectation over mutually exclusive sibling branches:
+/// `E[emit(m)] = 1 + sum_{i=1}^{m-1} prod_{edge on path 0->i} clamp(p_edge * cal, 0.01, 0.99)`.
+pub fn choose_optimal_glimmer_tree_m(
+    tree: &GlimmerDraftTree,
+    max_nodes: usize,
+    model: &GlimmerTimingModel,
+) -> usize {
+    let cap = max_nodes.min(tree.len()).min(GLIMMER_MAX_VERIFY_T);
+    if cap <= 1 {
+        return 1;
+    }
+    if model.is_streamed {
+        return cap;
+    }
+
+    let cal = model.cal_factor();
+    let mut cal_cum = vec![1.0f64; cap];
+    let mut best_m = 2usize;
+    let mut best_tps = f64::NEG_INFINITY;
+    let mut best_emit = 1.0f64;
+    let mut exp_emit = 1.0f64;
+
+    for m in 2..=cap {
+        let i = m - 1;
+        let par = tree.parents[i].max(0) as usize;
+        let p_edge = (tree.step_probs[i] as f64 * cal).clamp(0.01, 0.99);
+        cal_cum[i] = cal_cum[par] * p_edge;
+        exp_emit += cal_cum[i];
+        let cyc_ms = model.t_prop_ms + model.t_ver_ms(m) + model.t_app_ms;
+        let tps = exp_emit / cyc_ms.max(1e-6);
+        if tps > best_tps {
+            best_tps = tps;
+            best_m = m;
+            best_emit = exp_emit;
+        }
+    }
+
+    if !model.is_streamed {
+        let mut depth1_sum = 0.0f64;
+        for i in 1..best_m {
+            if tree.depths[i] == 1 {
+                depth1_sum += cal_cum[i];
+            }
+        }
+        let marginal_spec_tps = best_emit / model.t_ver_ms(best_m).max(1e-6);
+        let standalone_tps = 1.0 / model.t1_ms.max(1e-6);
+        let margin = if best_m <= 4 { 1.18 } else { 1.0 };
+        if depth1_sum < 0.35 || marginal_spec_tps < standalone_tps * margin {
+            return 1;
+        }
+    }
+
+    best_m
+}
+
 /// Compute calibrated per-slot acceptance probabilities `p[0..n]` over `[S, 16]` candidate
 /// logits/scores by applying Muse Glimmer's target `logit_scale` (`0.196116`) and `softcap`
 /// (`20.0`) before softmax so raw unscaled DFlash logits do not saturate to `0.9999`.
@@ -794,15 +993,19 @@ pub fn glimmer_slot_probs_from_logits(
 
 /// Online EMA latency & acceptance-calibration model for Muse Glimmer 1.5-30B + DFlash-2.
 ///
-/// Captures Apple Silicon Metal's exact kernel step regimes (`q4k_gemv_t1` for `m == 1`,
-/// `q4k_gemv_smallb` 8-row MMA path for `2 <= m <= 8`, and 16-row MMA path for `9 <= m <= 16`),
+/// Captures Apple Silicon Metal's exact kernel regimes:
+/// - `m == 1`: `q4k_gemv_t1` / `q4k_swiglu_pair_t1` (`~92 ms`)
+/// - `m in 2..=4`: zero-barrier register-unrolled `q4k_gemv_t24` / `q4k_swiglu_pair_t24` (`~124 / 158 / 199 ms`)
+/// - `m in 5..=8`: dedicated 1-SG `BN=16` `q4k_gemv_smallb_b8` (`~224 ms`)
+/// - `m in 9..=16`: 16-row `q4k_gemv_smallb` (`~329 ms`)
 /// as well as flat NVMe-dominated latency in Low-RAM streaming mode where `k = 15` dominates.
 #[derive(Debug, Clone)]
 pub struct GlimmerTimingModel {
     pub is_streamed: bool,
     pub t1_ms: f64,
     pub t_prop_ms: f64,
-    pub t_ver_lo_ms: f64, // anchor at m = 8 (`2 <= m <= 8`)
+    pub t24_ms: [f64; 3], // measured/prior anchors for m = 2, 3, 4
+    pub t_ver_lo_ms: f64, // anchor at m = 8 (`5 <= m <= 8`)
     pub t_ver_hi_ms: f64, // anchor at m = 16 (`9 <= m <= 16`)
     pub t_app_ms: f64,
     pub pred_acc_ema: f64,
@@ -819,6 +1022,7 @@ impl GlimmerTimingModel {
                 is_streamed: true,
                 t1_ms: 1200.0,
                 t_prop_ms: 75.0,
+                t24_ms: [1205.0, 1210.0, 1215.0],
                 t_ver_lo_ms: 1220.0,
                 t_ver_hi_ms: 1260.0,
                 t_app_ms: 4.0,
@@ -831,10 +1035,11 @@ impl GlimmerTimingModel {
         } else {
             Self {
                 is_streamed: false,
-                t1_ms: 97.0,
+                t1_ms: 92.0,
                 t_prop_ms: 75.0,
-                t_ver_lo_ms: 233.0,
-                t_ver_hi_ms: 336.0,
+                t24_ms: [124.0, 158.0, 199.0],
+                t_ver_lo_ms: 224.0,
+                t_ver_hi_ms: 329.0,
                 t_app_ms: 4.0,
                 pred_acc_ema: 3.0,
                 obs_acc_ema: 2.85,
@@ -863,8 +1068,10 @@ impl GlimmerTimingModel {
     pub fn t_ver_ms(&self, m: usize) -> f64 {
         if m <= 1 {
             self.t1_ms
+        } else if m <= 4 {
+            self.t24_ms[m - 2].max(self.t1_ms)
         } else if m <= 8 {
-            (self.t_ver_lo_ms + 0.6 * (m as f64 - 8.0)).max(self.t1_ms)
+            (self.t_ver_lo_ms + 0.6 * (m as f64 - 8.0)).max(self.t24_ms[2])
         } else {
             (self.t_ver_hi_ms + 0.8 * (m as f64 - 16.0)).max(self.t_ver_lo_ms)
         }
@@ -892,6 +1099,8 @@ impl GlimmerTimingModel {
         }
         if m <= 1 {
             self.t1_ms = 0.75 * self.t1_ms + 0.25 * ms;
+        } else if m <= 4 {
+            self.t24_ms[m - 2] = 0.75 * self.t24_ms[m - 2] + 0.25 * ms;
         } else if m <= 8 {
             let norm8 = ms + 0.6 * (8.0 - m as f64);
             self.t_ver_lo_ms = 0.75 * self.t_ver_lo_ms + 0.25 * norm8;
@@ -956,6 +1165,11 @@ pub fn choose_optimal_glimmer_k(
     if cap == 0 {
         return 0;
     }
+    // In Low-RAM NVMe streaming mode, 23+ layers stream from SSD (~400-1200 ms regardless of M),
+    // so full-width M = cap + 1 always maximizes tokens emitted per NVMe layer sweep!
+    if model.is_streamed {
+        return cap;
+    }
 
     let cal = model.cal_factor();
     let mut best_k = 1usize;
@@ -981,7 +1195,11 @@ pub fn choose_optimal_glimmer_k(
         let p0 = (slot_probs[0] as f64 * cal).clamp(0.0, 1.0);
         let marginal_spec_tps = best_emit / model.t_ver_ms(best_k + 1).max(1e-6);
         let standalone_tps = 1.0 / model.t1_ms.max(1e-6);
-        if p0 < 0.25 || marginal_spec_tps < standalone_tps {
+        // With fast T=2..4 kernels (`124-199 ms`), require a clear marginal gain (`1.18x`)
+        // on short blocks (`k <= 3`) so borderline `p0 ~ 0.35-0.45` steps abort cleanly to
+        // `T=1` (`92 ms`) instead of paying `75 ms` draft cost for ~1.4 tokens and tripping cooldown.
+        let margin = if best_k <= 3 { 1.18 } else { 1.0 };
+        if p0 < 0.35 || marginal_spec_tps < standalone_tps * margin {
             return 0;
         }
     }
@@ -2028,6 +2246,26 @@ impl GlimmerEngine {
                 (m.div_ceil(16), 1, 1),
                 (64, 1, 1),
             );
+        } else if b <= 4 {
+            let pso = self.ctx.pipeline("q4k_gemv_t24")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso,
+                &bufs,
+                &[(3, bytemuck::bytes_of(&p))],
+                (m.div_ceil(16), 1, 1),
+                (64, 1, 1),
+            );
+        } else if b <= 8 {
+            let pso = self.ctx.pipeline("q4k_gemv_smallb_b8")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso,
+                &bufs,
+                &[(3, bytemuck::bytes_of(&p))],
+                (m.div_ceil(16), 1, 1),
+                (32, 1, 1),
+            );
         } else if b <= 16 {
             let pso = self.ctx.pipeline("q4k_gemv_smallb")?;
             MetalContext::dispatch_1d(
@@ -2094,6 +2332,7 @@ impl GlimmerEngine {
         t_len: usize,
         pos0: usize,
         tap_out: Option<(&MtlBuffer, usize)>,
+        tree: Option<&GlimmerTreeSpec>,
     ) -> Result<()> {
         let offs = &self.layer_layouts[layer_idx].offsets;
         let kv = &state.kv_layers[layer_idx];
@@ -2191,6 +2430,10 @@ impl GlimmerEngine {
 
         // 3. Fused QK-RMSNorm + Conditional NORM RoPE (local) / NoPE (global) + Q8_0 KV Write
         let rope_mode = if kv.is_local { 1u32 } else { 0u32 };
+        let (is_tree_u32, tree_depths, tree_anc_mask) = match tree {
+            Some(spec) => (1u32, spec.tree_depths, spec.tree_anc_mask),
+            None => (0u32, [0u32; 4], [0u32; 8]),
+        };
         let qk_p = GlimmerQkRopeKvParams {
             t: t_len as u32,
             pos0: pos0 as u32,
@@ -2204,6 +2447,11 @@ impl GlimmerEngine {
             rope_mode,
             eps: hp.rms_eps,
             neg_log2_step: hp.neg_log2_step,
+            tree_depths,
+            is_tree: is_tree_u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
         };
         MetalContext::dispatch_2d(
             enc,
@@ -2249,9 +2497,11 @@ impl GlimmerEngine {
             splits,
             has_gate: 1,
             scale: hp.attn_scale,
-            pad0: 0,
+            is_tree: is_tree_u32,
             pad1: 0,
             pad2: 0,
+            tree_depths,
+            tree_anc_mask,
         };
         MetalContext::dispatch_3d(
             enc,
@@ -2341,13 +2591,18 @@ impl GlimmerEngine {
         );
         MetalContext::barrier_all(enc);
 
-        // 7. FFN SwiGLU: fused `q4k_swiglu_pair_t1` for T=1; concurrent gate+up -> glimmer_swiglu for T>=2
-        if t_len == 1 {
-            let pso_pair = self.ctx.pipeline("q4k_swiglu_pair_t1")?;
+        // 7. FFN SwiGLU: fused `q4k_swiglu_pair_t1` (T=1), fused `q4k_swiglu_pair_t24` (T=2..4),
+        //    concurrent gate+up -> glimmer_swiglu for T>=5
+        if t_len == 1 || (2..=4).contains(&t_len) {
+            let pso_pair = self.ctx.pipeline(if t_len == 1 {
+                "q4k_swiglu_pair_t1"
+            } else {
+                "q4k_swiglu_pair_t24"
+            })?;
             let gp = Q4kGemvParams {
                 m: hp.inter as u32,
                 n: hp.hidden as u32,
-                b: 1,
+                b: t_len as u32,
                 out_f32: 0,
                 logit_scale: 0.0,
                 softcap: 0.0,
@@ -2529,6 +2784,26 @@ impl GlimmerEngine {
                 (hp.vocab_size.div_ceil(16), 1, 1),
                 (64, 1, 1),
             );
+        } else if logit_rows <= 3 {
+            let pso_lm = self.ctx.pipeline("q4k_lm_head_t24")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso_lm,
+                &lm_bufs,
+                &[(3, bytemuck::bytes_of(&lm_p))],
+                (hp.vocab_size.div_ceil(16), 1, 1),
+                (64, 1, 1),
+            );
+        } else if logit_rows <= 8 {
+            let pso_lm = self.ctx.pipeline("q4k_lm_head_batch_b8")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso_lm,
+                &lm_bufs,
+                &[(3, bytemuck::bytes_of(&lm_p))],
+                (hp.vocab_size.div_ceil(32), 1, 1),
+                (32, 1, 1),
+            );
         } else {
             let pso_lm = self.ctx.pipeline("q4k_lm_head_batch")?;
             MetalContext::dispatch_1d(
@@ -2591,6 +2866,17 @@ impl GlimmerEngine {
         tokens: &[u32],
         logits_mode: LogitsMode,
         tap_out: Option<(&MtlBuffer, usize)>,
+    ) -> Result<GlimmerForwardOutput> {
+        self.forward_step_tree(state, tokens, logits_mode, tap_out, None)
+    }
+
+    pub fn forward_step_tree(
+        &self,
+        state: &mut GlimmerState,
+        tokens: &[u32],
+        logits_mode: LogitsMode,
+        tap_out: Option<(&MtlBuffer, usize)>,
+        tree: Option<&GlimmerTreeSpec>,
     ) -> Result<GlimmerForwardOutput> {
         let t_len = tokens.len();
         if t_len == 0 {
@@ -2663,6 +2949,7 @@ impl GlimmerEngine {
                         t_len,
                         pos0,
                         tap_out,
+                        tree,
                     )?;
                 }
 
@@ -2714,6 +3001,7 @@ impl GlimmerEngine {
                         t_len,
                         pos0,
                         tap_out,
+                        tree,
                     )?;
                 }
                 enc_init.endEncoding();
@@ -2746,6 +3034,7 @@ impl GlimmerEngine {
                         t_len,
                         pos0,
                         tap_out,
+                        tree,
                     )?;
                     if l + 1 == n_layers {
                         final_logit_rows =
@@ -2809,6 +3098,89 @@ impl GlimmerEngine {
             argmax_ids,
             logit_rows,
         })
+    }
+
+    /// Compact non-sequential winning tree KV slots `[pos0 + win_path[d]] -> [pos0 + d]` across
+    /// all 52 layers concurrently (plus `taps_verify` rows via blit) in one GPU command buffer.
+    /// Zero-cost no-op when `win_path == [0, 1, ..., keep - 1]`.
+    pub fn compact_kv_tree(
+        &self,
+        state: &GlimmerState,
+        pos0: usize,
+        win_path: &[u8],
+        taps_buf: Option<&MtlBuffer>,
+    ) -> Result<()> {
+        if win_path
+            .iter()
+            .enumerate()
+            .all(|(d, &node)| (node as usize) == d)
+        {
+            return Ok(());
+        }
+        let keep = win_path.len();
+        let win_nodes = pack_u8_16(win_path);
+        let pso = self.ctx.pipeline("glimmer_compact_kv_tree")?;
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_concurrent_encoder(&cb);
+        for kv in &state.kv_layers {
+            let cp = GlimmerCompactKvTreeParams {
+                pos0: pos0 as u32,
+                k_cap: kv.k_cap as u32,
+                window: kv.window,
+                num_kv_heads: self.hp.n_kv_heads as u32,
+                keep: keep as u32,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+                win_nodes,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                pso,
+                &[
+                    (kv.k_q.raw(), 0),
+                    (kv.k_s.raw(), 0),
+                    (kv.v_q.raw(), 0),
+                    (kv.v_s.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&cp))],
+                (self.hp.n_kv_heads, 1, 1),
+                (32, 1, 1),
+            );
+        }
+        enc.endEncoding();
+
+        if let Some(tbuf) = taps_buf {
+            let tap_row_bytes = 5 * self.hp.hidden * 2;
+            let blit = cb
+                .blitCommandEncoder()
+                .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+            for (d, &src_node) in win_path.iter().enumerate() {
+                let s = src_node as usize;
+                if s != d {
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            tbuf.raw(),
+                            s * tap_row_bytes,
+                            tbuf.raw(),
+                            d * tap_row_bytes,
+                            tap_row_bytes,
+                        );
+                    }
+                }
+            }
+            blit.endEncoding();
+        }
+
+        cb.commit();
+        cb.waitUntilCompleted();
+        if let Some(err) = cb.error() {
+            bail!(
+                "Metal command buffer failed in GlimmerEngine::compact_kv_tree: {}",
+                err.localizedDescription()
+            );
+        }
+        Ok(())
     }
 
     /// Profile per-component cold-DRAM timing for `t_len` tokens (`1`, `8`, `16`, `512`).
@@ -3206,6 +3578,225 @@ impl GlimmerSsdSelector {
         Ok((out, slot_scores))
     }
 
+    /// Build a best-first `nanoattention`-style DFlash-2 speculative draft tree (`<= max_nodes`,
+    /// `<= max_depth`) directly from the `[15, 16]` candidate lattice and bilinear selector tables.
+    ///
+    /// Every node expansion computes the exact bilinear selector score conditioned on its parent
+    /// token (using our already-warm `pred_cache`/`succ_cache`, `< 25 us` on CPU), converts to
+    /// calibrated probabilities via `prob_scale`, and expands the highest cumulative-probability
+    /// candidate next. Any prefix `0..m` is topologically valid (`parents[i] < i`) and maximizes
+    /// expected accepted tokens under a fixed verify budget `m`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_draft_tree_cpu(
+        &mut self,
+        cand_ids: &[u32],
+        cand_logits: &[f32],
+        h_proj_bf16: &[u16],
+        anchor_id: u32,
+        prob_scale: f32,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<GlimmerDraftTree> {
+        let max_nodes = max_nodes.clamp(1, GLIMMER_MAX_VERIFY_T);
+        let max_depth = max_depth.min(GLIMMER_DFLASH_NUM_PROPOSALS);
+        let mut tree = GlimmerDraftTree {
+            tokens: Vec::with_capacity(max_nodes),
+            parents: Vec::with_capacity(max_nodes),
+            depths: Vec::with_capacity(max_nodes),
+            cum_probs: Vec::with_capacity(max_nodes),
+            step_probs: Vec::with_capacity(max_nodes),
+        };
+        tree.tokens.push(anchor_id);
+        tree.parents.push(-1);
+        tree.depths.push(0);
+        tree.cum_probs.push(1.0);
+        tree.step_probs.push(1.0);
+        if max_nodes <= 1 || max_depth == 0 {
+            return Ok(tree);
+        }
+
+        let rank = self.rank;
+        let vocab_size = self.vocab_size;
+        let ssd = &self.ssd;
+        let pred_tensor = &self.pred_tensor;
+        let succ_tensor = &self.succ_tensor;
+        let pred_cache = &mut self.pred_cache;
+        let succ_cache = &mut self.succ_cache;
+
+        #[inline]
+        fn bf16_to_f32_local(bits: u16) -> f32 {
+            f32::from_bits((bits as u32) << 16)
+        }
+
+        let mut pred_row = vec![0u16; rank];
+        let mut succ_row = vec![0u16; rank];
+        let mut ph = vec![0.0f32; rank];
+
+        struct FrontierItem {
+            cum_p: f32,
+            step_p: f32,
+            parent: u8,
+            depth: u8,
+            tok: u32,
+            on_spine: bool,
+        }
+        let mut frontier: Vec<FrontierItem> = Vec::with_capacity(max_nodes * 3);
+
+        let mut expand_node = |node_idx: usize,
+                               node_tok: u32,
+                               node_depth: usize,
+                               node_cum_p: f32,
+                               node_on_spine: bool,
+                               frontier: &mut Vec<FrontierItem>|
+         -> Result<()> {
+            if !node_on_spine || node_depth >= max_depth {
+                return Ok(());
+            }
+            let s = node_depth;
+            let pid = if (node_tok as usize) < vocab_size {
+                node_tok
+            } else {
+                0
+            };
+            if let Some(hit) = pred_cache.get(pid) {
+                pred_row.copy_from_slice(hit);
+            } else {
+                let row_bytes = rank * 2;
+                let off =
+                    ssd.data_start() + pred_tensor.offset + (pid as u64) * (row_bytes as u64);
+                ssd.pread_exact_at(off, bytemuck::cast_slice_mut(&mut pred_row))?;
+                pred_cache.insert(pid, &pred_row);
+            }
+
+            let h_off = s * rank;
+            for r in 0..rank {
+                ph[r] = bf16_to_f32_local(pred_row[r]) * bf16_to_f32_local(h_proj_bf16[h_off + r]);
+            }
+
+            let c_base = s * GLIMMER_DFLASH_TOPK;
+            let mut scores = [f32::NEG_INFINITY; GLIMMER_DFLASH_TOPK];
+            let mut max_sc = f32::NEG_INFINITY;
+            for c in 0..GLIMMER_DFLASH_TOPK {
+                let cid = cand_ids[c_base + c];
+                let sid = if (cid as usize) < vocab_size { cid } else { 0 };
+                if let Some(hit) = succ_cache.get(sid) {
+                    succ_row.copy_from_slice(hit);
+                } else {
+                    let row_bytes = rank * 2;
+                    let off = ssd.data_start()
+                        + succ_tensor.offset
+                        + (sid as u64) * (row_bytes as u64);
+                    ssd.pread_exact_at(off, bytemuck::cast_slice_mut(&mut succ_row))?;
+                    succ_cache.insert(sid, &succ_row);
+                }
+                let mut dot = 0.0f32;
+                for r in 0..rank {
+                    dot = ph[r].mul_add(bf16_to_f32_local(succ_row[r]), dot);
+                }
+                let raw = cand_logits[c_base + c] + dot;
+                let scaled = if raw.is_finite() {
+                    raw * prob_scale
+                } else {
+                    f32::NEG_INFINITY
+                };
+                scores[c] = scaled;
+                if scaled > max_sc {
+                    max_sc = scaled;
+                }
+            }
+            if !max_sc.is_finite() {
+                return Ok(());
+            }
+
+            let mut probs = [0.0f32; GLIMMER_DFLASH_TOPK];
+            let mut sum = 0.0f64;
+            for c in 0..GLIMMER_DFLASH_TOPK {
+                if scores[c].is_finite() {
+                    let e = ((scores[c] - max_sc) as f64).exp();
+                    probs[c] = e as f32;
+                    sum += e;
+                }
+            }
+            if sum <= 0.0 || !sum.is_finite() {
+                return Ok(());
+            }
+            let inv = (1.0 / sum) as f32;
+            for p in &mut probs {
+                *p *= inv;
+            }
+
+            // Spine-first hybrid branching (`nanoattention`):
+            // - Always push top-1 (preserves the full primary lattice chain on confident math/code!).
+            // - Only branch a rank-2 alternative at shallow uncertain slots (`depth <= 1`, `p_top1 < 0.68`,
+            //   `p_rank2 >= 0.22`) so we never steal depth budget from high-acceptance 10-15 token runs.
+            let mut order: [usize; GLIMMER_DFLASH_TOPK] = core::array::from_fn(|i| i);
+            order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+            let p_top1 = probs[order[0]];
+            let allow_second = max_nodes >= 8 && node_depth <= 1 && p_top1 < 0.68;
+            let mut added = 0usize;
+            for &c in &order {
+                let p = probs[c];
+                if added > 0 && (!allow_second || p < 0.22) {
+                    break;
+                }
+                let tok = cand_ids[c_base + c];
+                if frontier
+                    .iter()
+                    .any(|it| it.parent == node_idx as u8 && it.tok == tok)
+                {
+                    continue;
+                }
+                frontier.push(FrontierItem {
+                    cum_p: node_cum_p * p,
+                    step_p: p,
+                    parent: node_idx as u8,
+                    depth: (node_depth + 1) as u8,
+                    tok,
+                    on_spine: added == 0,
+                });
+                added += 1;
+                if added >= 2 {
+                    break;
+                }
+            }
+            Ok(())
+        };
+
+        expand_node(0, anchor_id, 0, 1.0, true, &mut frontier)?;
+
+        while tree.len() < max_nodes && !frontier.is_empty() {
+            let mut best_idx = 0usize;
+            for i in 1..frontier.len() {
+                // Prioritize continuing the primary spine whenever `cum_p` is comparable so
+                // off-spine leaf hedges never truncate deep 10-15 token chains!
+                let key = |it: &FrontierItem| if it.on_spine { it.cum_p * 1.15 } else { it.cum_p };
+                if key(&frontier[i]) > key(&frontier[best_idx]) {
+                    best_idx = i;
+                }
+            }
+            let item = frontier.swap_remove(best_idx);
+            let new_idx = tree.len();
+            tree.tokens.push(item.tok);
+            tree.parents.push(item.parent as i32);
+            tree.depths.push(item.depth);
+            tree.cum_probs.push(item.cum_p);
+            tree.step_probs.push(item.step_p);
+
+            if tree.len() < max_nodes && item.on_spine && (item.depth as usize) < max_depth {
+                expand_node(
+                    new_idx,
+                    item.tok,
+                    item.depth as usize,
+                    item.cum_p,
+                    true,
+                    &mut frontier,
+                )?;
+            }
+        }
+
+        Ok(tree)
+    }
+
     fn cache_bytes(&self) -> usize {
         self.pred_cache.byte_size() + self.succ_cache.byte_size()
     }
@@ -3367,6 +3958,27 @@ impl GlimmerDFlashRingState {
         self.ctx_len = 0;
         self.write_head = 0;
         self.seq_pos = 0;
+    }
+
+    /// Advance sequence position for prefill chunks strictly before the final `ring_cap`
+    /// (`2,032`) tokens, eliding target hidden taps and drafter K/V projections that would be
+    /// overwritten in the circular ring before prefill completes (`nanoattention` optimization).
+    pub fn advance_skipped_prefix(&mut self, n_toks: usize) {
+        self.seq_pos += n_toks;
+    }
+
+    /// O(1) rollback of the DFlash-2 circular context ring when the sequence has not wrapped
+    /// (`self.seq_pos <= self.ring_cap` and `new_pos <= self.seq_pos`), enabling instant
+    /// partial-prefix reuse under `--dflash` without re-prefilling the shared prompt!
+    pub fn rollback(&mut self, new_pos: usize) -> bool {
+        if self.seq_pos <= self.ring_cap && new_pos <= self.seq_pos {
+            self.seq_pos = new_pos;
+            self.ctx_len = new_pos;
+            self.write_head = new_pos % self.ring_cap;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn resident_bytes(&self) -> usize {
@@ -3699,6 +4311,26 @@ impl GlimmerDFlashDrafter {
                 &[(3, bytemuck::bytes_of(&p))],
                 (m.div_ceil(16), 1, 1),
                 (64, 1, 1),
+            );
+        } else if b <= 4 {
+            let pso = ctx.pipeline("q4k_gemv_t24")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso,
+                &bufs,
+                &[(3, bytemuck::bytes_of(&p))],
+                (m.div_ceil(16), 1, 1),
+                (64, 1, 1),
+            );
+        } else if b <= 8 {
+            let pso = ctx.pipeline("q4k_gemv_smallb_b8")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso,
+                &bufs,
+                &[(3, bytemuck::bytes_of(&p))],
+                (m.div_ceil(16), 1, 1),
+                (32, 1, 1),
             );
         } else if b <= 16 {
             let pso = ctx.pipeline("q4k_gemv_smallb")?;
@@ -4488,6 +5120,40 @@ impl GlimmerDFlashDrafter {
         Ok(drafts)
     }
 
+    /// Build a best-first DFlash-2 speculative draft tree (`<= max_nodes`, `<= max_depth`) from
+    /// the last `propose_block`'s GPU outputs (`cand_ids`, `cand_logits`, `h_proj`) on CPU.
+    pub fn build_draft_tree(
+        &self,
+        ring: &GlimmerDFlashRingState,
+        anchor_id: u32,
+        prob_scale: f32,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<GlimmerDraftTree> {
+        let cand_ids = ring
+            .cand_ids
+            .as_slice::<u32>(GLIMMER_DFLASH_NUM_PROPOSALS * GLIMMER_DFLASH_TOPK);
+        let cand_logits = ring
+            .cand_logits
+            .as_slice::<f32>(GLIMMER_DFLASH_NUM_PROPOSALS * GLIMMER_DFLASH_TOPK);
+        let h_proj = ring
+            .h_proj
+            .as_slice::<u16>(GLIMMER_DFLASH_NUM_PROPOSALS * self.selector_rank);
+        let mut sel = self
+            .ssd_selector
+            .lock()
+            .map_err(|_| anyhow!("GlimmerSsdSelector mutex poisoned"))?;
+        sel.build_draft_tree_cpu(
+            cand_ids,
+            cand_logits,
+            h_proj,
+            anchor_id,
+            prob_scale,
+            max_depth,
+            max_nodes,
+        )
+    }
+
     /// Read the last `propose_block`'s `[15, 16]` candidate IDs and logits for confidence
     /// truncation or Leviathan-Chen probabilistic verification.
     pub fn read_last_candidates(
@@ -4642,6 +5308,31 @@ impl GlimmerRuntime {
             drafter.is_some(),
         )?;
 
+        // Pre-wire active Metal scratch buffers once on load (`warpgrid`) to eliminate cold
+        // first-request macOS StorageModeShared page-fault stalls (~100-140 ms cold TTFT).
+        {
+            let sc = &state.scratch;
+            let mut to_wire: Vec<&MtlBuffer> = vec![
+                &sc.h,
+                &sc.x_norm,
+                &sc.q_buf,
+                &sc.k_buf,
+                &sc.v_buf,
+                &sc.gate_buf,
+                &sc.attn_out,
+                &sc.o_out,
+                &sc.ffn_gate,
+                &sc.ffn_up,
+                &sc.mlp_mid,
+                &sc.down_out,
+                &sc.logits,
+            ];
+            if let Some(ref tv) = sc.taps_verify {
+                to_wire.push(tv);
+            }
+            engine.ctx.prewire_buffers(&to_wire);
+        }
+
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let prefill_chunk = cfg
             .prefill_chunk
@@ -4774,14 +5465,24 @@ impl GlimmerRuntime {
             // keep at least 1 trailing token to compute logits for `first_token`.
             if lcp == self.fed_tokens.len() && lcp < prompt_ids.len() {
                 cached = lcp;
-            } else if !df_active
-                && lcp > 0
+            } else if lcp > 0
                 && lcp < prompt_ids.len()
                 && self.fed_tokens.len() <= self.engine.hp.sliding_window
             {
-                self.state.rollback(lcp);
-                self.fed_tokens.truncate(lcp);
-                cached = lcp;
+                let can_ring_rollback = if !df_active {
+                    true
+                } else if let Some(ref mut ring) = self.df_ring {
+                    ring.rollback(lcp)
+                } else {
+                    true
+                };
+                if can_ring_rollback {
+                    self.state.rollback(lcp);
+                    self.fed_tokens.truncate(lcp);
+                    cached = lcp;
+                } else {
+                    self.reset();
+                }
             } else {
                 self.reset();
             }
@@ -4808,6 +5509,7 @@ impl GlimmerRuntime {
             None
         };
 
+        let ring_cap = self.df_ring.as_ref().map_or(0, |r| r.ring_cap);
         let mut pos = 0usize;
         let mut first_tok = 0u32;
         while pos < slice.len() {
@@ -4819,20 +5521,32 @@ impl GlimmerRuntime {
             } else {
                 LogitsMode::None
             };
-            let tap_arg = ephemeral_taps.as_ref().map(|b| (b, 0usize));
+            // Long-context DFlash-2 prefill elision (`nanoattention`): any chunk strictly before
+            // the final `ring_cap` (2,032) tokens will be completely overwritten in the circular
+            // ring before prefill ends, so skip target tap blits and drafter K/V projections!
+            let elide_dflash_chunk = df_active && ring_cap > 0 && (slice.len() - end) >= ring_cap;
+            let tap_arg = if elide_dflash_chunk {
+                None
+            } else {
+                ephemeral_taps.as_ref().map(|b| (b, 0usize))
+            };
             let out = self
                 .engine
                 .forward_step(&mut self.state, chunk, lmode, tap_arg)?;
             self.fed_tokens.extend_from_slice(chunk);
 
-            if df_active
-                && let (Some(dr), Some(ring), Some(taps)) = (
+            if df_active {
+                if elide_dflash_chunk {
+                    if let Some(ring) = self.df_ring.as_mut() {
+                        ring.advance_skipped_prefix(chunk.len());
+                    }
+                } else if let (Some(dr), Some(ring), Some(taps)) = (
                     self.drafter.as_ref(),
                     self.df_ring.as_mut(),
                     ephemeral_taps.as_ref(),
-                )
-            {
-                dr.append_context_hidden(&self.engine.ctx, ring, taps, 0, chunk.len())?;
+                ) {
+                    dr.append_context_hidden(&self.engine.ctx, ring, taps, 0, chunk.len())?;
+                }
             }
 
             if is_last {
@@ -4921,6 +5635,10 @@ impl GlimmerRuntime {
 
         let df_active = use_dflash && self.drafter.is_some();
         let greedy = sampling.is_greedy();
+        let use_tree = greedy
+            && std::env::var("GLIMMER_DFLASH_TREE")
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+                .unwrap_or(!self.engine.is_streamed());
         let auto_adaptive = self.dflash_p_min.is_none();
         let p_min = self.effective_p_min();
         let vocab = self.engine.hp.vocab_size;
@@ -5060,10 +5778,11 @@ impl GlimmerRuntime {
                 pending_taps = 0;
             }
 
-            // Speculative step (greedy: Hybrid Prompt-Lookup -> DFlash-2; sampled: DFlash-2 exact Leviathan-Chen)
+            // Speculative step (greedy: Hybrid Prompt-Lookup -> DFlash-2 Tree/Linear; sampled: DFlash-2 exact Leviathan-Chen)
             let pre_pos = self.state.seq_pos;
             let mut verify_toks = Vec::with_capacity(1 + max_k);
             verify_toks.push(cur_tok);
+            let mut active_tree: Option<GlimmerDraftTree> = None;
 
             let mut sampled_meta: Option<(
                 [[u32; GLIMMER_DFLASH_TOPK]; GLIMMER_DFLASH_NUM_PROPOSALS],
@@ -5087,9 +5806,7 @@ impl GlimmerRuntime {
                     let d = dr.propose_block(&self.engine, ring, sl, cur_tok)?;
                     (d, dr.apply_target_scale)
                 };
-                let prop_ms = tp0.elapsed().as_secs_f64() * 1000.0;
-                self.timing.observe_prop(prop_ms);
-                dflash_prop_ms = Some(prop_ms);
+                let mut prop_ms = tp0.elapsed().as_secs_f64() * 1000.0;
 
                 let ring_ref = self.df_ring.as_ref().unwrap();
                 let (cand_ids, cand_logits) = GlimmerDFlashDrafter::read_last_candidates(ring_ref);
@@ -5115,7 +5832,51 @@ impl GlimmerRuntime {
                     0.0,
                 );
 
-                let k_eff = if auto_adaptive {
+                // In greedy mode (`GLIMMER_DFLASH_TREE=1`, default), build a best-first speculative
+                // draft tree (`nanoattention`) from the `[15, 16]` bilinear selector lattice so
+                // uncertain slots branch top-2/top-3 candidates inside the SAME verify pass!
+                let k_eff = if use_tree && max_k >= 2 {
+                    let max_nodes = (1 + max_k).min(GLIMMER_MAX_VERIFY_T);
+                    let dr = self.drafter.as_ref().unwrap();
+                    let mut tree = dr.build_draft_tree(
+                        ring_ref,
+                        cur_tok,
+                        prob_scale,
+                        max_k,
+                        max_nodes,
+                    )?;
+                    prop_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+
+                    let m_opt = if auto_adaptive {
+                        choose_optimal_glimmer_tree_m(&tree, max_nodes, &self.timing)
+                    } else if p_min <= 0.0 {
+                        tree.len()
+                    } else {
+                        let k_lin = {
+                            let mut k = 0usize;
+                            for &conf in &slot_probs {
+                                if conf >= p_min {
+                                    k += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            k.max(1).min(max_k)
+                        };
+                        (1 + k_lin).min(tree.len())
+                    };
+                    if m_opt <= 1 {
+                        0usize
+                    } else {
+                        tree.truncate(m_opt);
+                        verify_toks = tree.tokens.clone();
+                        let k_out = tree.len() - 1;
+                        if !tree.is_linear() {
+                            active_tree = Some(tree);
+                        }
+                        k_out
+                    }
+                } else if auto_adaptive {
                     choose_optimal_glimmer_k(&slot_probs, max_k, &self.timing)
                 } else if p_min <= 0.0 {
                     max_k
@@ -5131,8 +5892,11 @@ impl GlimmerRuntime {
                     k.max(1).min(max_k)
                 };
 
+                self.timing.observe_prop(prop_ms);
+                dflash_prop_ms = Some(prop_ms);
+
                 if k_eff == 0 {
-                    // Abort speculative verify in favor of T=1 standalone (`~97 ms` vs `~233 ms`!)
+                    // Abort speculative verify in favor of T=1 standalone (`~91.7 ms` vs `~233 ms`!)
                     let tv0 = Instant::now();
                     let out = self.engine.forward_step(
                         &mut self.state,
@@ -5177,7 +5941,9 @@ impl GlimmerRuntime {
 
                 dflash_slot_probs = Some(slot_probs);
                 if greedy {
-                    verify_toks.extend_from_slice(&drafts_15[..k_eff]);
+                    if verify_toks.len() == 1 {
+                        verify_toks.extend_from_slice(&drafts_15[..k_eff]);
+                    }
                 } else {
                     let mut scaled_cand = cand_logits;
                     if !apply_target_scale {
@@ -5204,19 +5970,27 @@ impl GlimmerRuntime {
             let k_draft = verify_toks.len() - 1;
             total_drafted += k_draft;
 
+            let tree_spec_opt = active_tree.as_ref().map(|t| t.spec());
             let tv0 = Instant::now();
-            let out = self.engine.forward_step(
+            let out = self.engine.forward_step_tree(
                 &mut self.state,
                 &verify_toks,
                 LogitsMode::AllTokens,
                 Some((taps_buf, 0)),
+                tree_spec_opt.as_ref(),
             )?;
             let ver_ms = tv0.elapsed().as_secs_f64() * 1000.0;
             self.timing.observe_verify(verify_toks.len(), ver_ms);
 
-            let (n_acc, next_tok) = if let Some((ref cand_ids, ref q_probs)) = sampled_meta {
+            let (emitted_toks, win_path, n_acc, next_tok) = if let Some(ref tree) = active_tree {
+                let (emitted, wpath) =
+                    glimmer_verify_tree_greedy(&tree.tokens, &tree.parents, &out.argmax_ids);
+                let n_a = wpath.len().saturating_sub(1);
+                let nxt = *emitted.last().unwrap_or(&out.argmax_ids[0]);
+                (emitted, Some(wpath), n_a, nxt)
+            } else if let Some((ref cand_ids, ref q_probs)) = sampled_meta {
                 let logits = out.logits_slice(&self.state, vocab);
-                glimmer_verify_speculative_exact(
+                let (n_a, nxt) = glimmer_verify_speculative_exact(
                     &verify_toks[1..],
                     cand_ids,
                     q_probs,
@@ -5225,15 +5999,33 @@ impl GlimmerRuntime {
                     vocab,
                     sampling,
                     rng,
-                )
+                );
+                let mut em = Vec::with_capacity(n_a + 1);
+                em.extend_from_slice(&verify_toks[1..=n_a]);
+                em.push(nxt);
+                (em, None, n_a, nxt)
             } else {
-                glimmer_verify_greedy(&verify_toks[1..], &out.argmax_ids)
+                let (n_a, nxt) = glimmer_verify_greedy(&verify_toks[1..], &out.argmax_ids);
+                let mut em = Vec::with_capacity(n_a + 1);
+                em.extend_from_slice(&verify_toks[1..=n_a]);
+                em.push(nxt);
+                (em, None, n_a, nxt)
             };
 
             let keep = n_acc + 1;
-            // O(1) rollback of target KV cache!
-            self.state.rollback(pre_pos + keep);
-            self.fed_tokens.extend_from_slice(&verify_toks[..keep]);
+            if let Some(ref wpath) = win_path {
+                // Compact KV slots and target hidden taps if a secondary tree branch won (`0.00 ms` no-op on primary path!)
+                self.engine
+                    .compact_kv_tree(&self.state, pre_pos, wpath, Some(taps_buf))?;
+                self.state.rollback(pre_pos + keep);
+                for &node in wpath {
+                    self.fed_tokens.push(verify_toks[node as usize]);
+                }
+            } else {
+                // O(1) rollback of target KV cache!
+                self.state.rollback(pre_pos + keep);
+                self.fed_tokens.extend_from_slice(&verify_toks[..keep]);
+            }
 
             let ta0 = Instant::now();
             if let (Some(dr), Some(ring)) = (self.drafter.as_ref(), self.df_ring.as_mut()) {
@@ -5251,8 +6043,7 @@ impl GlimmerRuntime {
             }
 
             if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
-                sl.observe_tokens(&verify_toks[1..keep]);
-                sl.observe_tokens(&[next_tok]);
+                sl.observe_tokens(&emitted_toks);
             }
 
             cycles += 1;
@@ -5260,7 +6051,7 @@ impl GlimmerRuntime {
 
             // Emit accepted draft tokens + bonus/corrected token
             let mut stopped = false;
-            for &tok in verify_toks[1..keep].iter().chain(std::iter::once(&next_tok)) {
+            for &tok in &emitted_toks {
                 if tokens.len() >= max_tokens {
                     stopped = true;
                     break;
@@ -5852,7 +6643,7 @@ pub fn run_bench(cfg: GlimmerConfig, pp_len: usize, tg_len: usize) -> Result<()>
     };
     println!("========================================================================");
     println!(
-        "pups-metal Muse Glimmer 1.5-30B Benchmark — {}\n  layers={}/{} pinned{} | kv={:.1} MB | max_seq={} | dflash={}",
+        "pewter Muse Glimmer 1.5-30B Benchmark — {}\n  layers={}/{} pinned{} | kv={:.1} MB | max_seq={} | dflash={}",
         rt.engine.ctx.device_name(),
         rt.engine.num_pinned_layers(),
         rt.engine.hp.num_layers,
@@ -6346,9 +7137,19 @@ mod tests {
         p_mid[7..].fill(0.15);
         assert_eq!(choose_optimal_glimmer_k(&p_mid, 15, &res_model), 7);
 
-        // 3. Hard prose / low slot-0 confidence -> Resident aborts to k = 0 (T = 1, saves ~136 ms!)
-        let p_low = [0.35f32; GLIMMER_DFLASH_NUM_PROPOSALS];
+        // 3. Hard prose / very low slot-0 confidence -> Resident aborts to k = 0 (T = 1, saves verify overhead!)
+        let p_low = [0.20f32; GLIMMER_DFLASH_NUM_PROPOSALS];
         assert_eq!(choose_optimal_glimmer_k(&p_low, 15, &res_model), 0);
+
+        // 3b. Short confident burst with new fast T=2..4 `q4k_gemv_t24` -> picks k = 1..3 (T = 2..4)!
+        let mut p_short = [0.15f32; GLIMMER_DFLASH_NUM_PROPOSALS];
+        p_short[0] = 0.75;
+        p_short[1] = 0.55;
+        let k_short = choose_optimal_glimmer_k(&p_short, 15, &res_model);
+        assert!(
+            (1..=3).contains(&k_short),
+            "expected fast T=2..4 regime (k in 1..=3), got {k_short}"
+        );
 
         // 4. Low-RAM SSD streaming: flat t_ver(m) -> ALWAYS selects k = 15 even at moderate probs!
         let mut ssd_model = GlimmerTimingModel::new(true);
@@ -6365,5 +7166,41 @@ mod tests {
         res_model.observe_dflash_cycle(6, 400.0); // 15.0 tok/s >= 10.3 tok/s
         assert_eq!(res_model.skip_draft_remaining, 0);
         assert_eq!(res_model.low_acc_streak, 0);
+    }
+
+    #[test]
+    fn dflash_tree_spec_verify_and_budget() {
+        // Tree: 0(root=10) -> 1(20, d=1), 2(30, d=1); 1 -> 3(40, d=2); 2 -> 4(50, d=2)
+        let tree = GlimmerDraftTree {
+            tokens: vec![10, 20, 30, 40, 50],
+            parents: vec![-1, 0, 0, 1, 2],
+            depths: vec![0, 1, 1, 2, 2],
+            cum_probs: vec![1.0, 0.55, 0.40, 0.50, 0.36],
+            step_probs: vec![1.0, 0.55, 0.40, 0.91, 0.90],
+        };
+        assert!(!tree.is_linear());
+
+        // Check packed depths & ancestor masks
+        let spec = tree.spec();
+        assert_eq!(spec.tree_depths[0], 0 | (1 << 8) | (1 << 16) | (2 << 24));
+        assert_eq!(spec.tree_depths[1], 2);
+        // anc[0] = 0b00001, anc[1] = 0b00011, anc[2] = 0b00101, anc[3] = 0b01011, anc[4] = 0b10101
+        assert_eq!(spec.tree_anc_mask[0], 0b00001u32 | (0b00011u32 << 16));
+        assert_eq!(spec.tree_anc_mask[1], 0b00101u32 | (0b01011u32 << 16));
+        assert_eq!(spec.tree_anc_mask[2], 0b10101u32);
+
+        // Secondary branch wins! Target argmax[0]=30 (matches node 2), argmax[2]=50 (matches node 4), argmax[4]=99
+        let target_argmax = [30, 777, 50, 888, 99];
+        let (emitted, win_path) =
+            glimmer_verify_tree_greedy(&tree.tokens, &tree.parents, &target_argmax);
+        assert_eq!(emitted, vec![30, 50, 99]);
+        assert_eq!(win_path, vec![0, 2, 4]);
+
+        // Verify optimal tree size selector picks > 1 when combined branch expectation beats standalone
+        let mut model = GlimmerTimingModel::new(false);
+        model.pred_acc_ema = 1.0;
+        model.obs_acc_ema = 1.0;
+        let m_opt = choose_optimal_glimmer_tree_m(&tree, 5, &model);
+        assert_eq!(m_opt, 5);
     }
 }

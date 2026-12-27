@@ -1,11 +1,11 @@
 [package]
-name = "pups-metal"
+name = "pewter"
 version = "0.1.0"
 edition = "2024"
-description = "Native Apple Silicon Rust + Metal inference engine for LoyalAI/Pack-of-Pups"
+description = "Native Apple Silicon Rust + Metal 3.1 inference engine for Pack-of-Pups, Muse Glimmer 1.5-30B, and Neutrino-2"
 
 [[bin]]
-name = "pups"
+name = "pewter"
 path = "src/main.rs"
 
 [dependencies]

@@ -7,13 +7,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use bytemuck::Pod;
 use objc2::rc::Retained;
 use objc2::runtime::{ProtocolObject, ProtocolObject as Proto};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSRange, NSString, NSURL};
 use objc2_metal::{
-    MTLBarrierScope, MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLBuffer, MTLCommandBuffer,
-    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder,
-    MTLComputePipelineDescriptor, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLDispatchType, MTLFunction, MTLFunctionType, MTLLanguageVersion, MTLLibrary,
-    MTLPipelineOption, MTLResource, MTLResourceOptions, MTLSize,
+    MTLBarrierScope, MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLBlitCommandEncoder,
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
+    MTLComputeCommandEncoder, MTLComputePipelineDescriptor, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLFunction, MTLFunctionType,
+    MTLLanguageVersion, MTLLibrary, MTLPipelineOption, MTLResource, MTLResourceOptions, MTLSize,
 };
 
 const PAGE_SIZE: usize = 4096;
@@ -494,6 +494,27 @@ impl MetalContext {
     ) -> Retained<ProtocolObject<dyn MTLComputeCommandEncoder>> {
         cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Serial)
             .expect("computeCommandEncoderWithDispatchType(Serial) returned nil")
+    }
+
+    /// Pre-wire `StorageModeShared` scratch buffers on GPU at load time via a single
+    /// `MTLBlitCommandEncoder` fill pass, eliminating the ~100-140 ms macOS page-fault stall on
+    /// the first inference request (`warpgrid` startup pre-wiring optimization).
+    pub fn prewire_buffers(&self, bufs: &[&MtlBuffer]) {
+        if bufs.is_empty() {
+            return;
+        }
+        let cb = self.new_command_buffer();
+        if let Some(blit) = cb.blitCommandEncoder() {
+            for buf in bufs {
+                let len = buf.len();
+                if len > 0 {
+                    blit.fillBuffer_range_value(buf.raw(), NSRange::new(0, len), 0);
+                }
+            }
+            blit.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
     }
 
     /// Encode a 3D threadgroup dispatch with sequential `(buffer, byte_offset)` bindings

@@ -44,10 +44,44 @@ const TRANSIENT_BANK_SLOTS: usize = 48;
 const TRANSIENT_TOTAL_SLOTS: usize = 2 * TRANSIENT_BANK_SLOTS;
 
 /// Maximum uncached experts queued per speculative Layer-`L+1` lookahead prefetch.
-const PREFETCH_MAX_EXPERTS: usize = 16;
+const PREFETCH_MAX_EXPERTS: usize = 32;
 
-/// Parallel NVMe queue depth (`QD=4`) for background speculative prefetch and async prefill streaming.
+/// Default uncached experts queued per speculative Layer-`L+1` lookahead prefetch (overridable via `PUPS_EXPERT_PREFETCH_MAX`).
+const DEFAULT_PREFETCH_MAX: usize = 16;
+
+/// Default parallel NVMe queue depth (`QD=4`) for background speculative prefetch and async prefill streaming
+/// (overridable via `PUPS_EXPERT_QD`).
 const PREFETCH_QD: usize = 4;
+
+fn effective_prefetch_qd() -> usize {
+    std::env::var("PUPS_EXPERT_QD")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|q| q.clamp(1, 16))
+        .unwrap_or(PREFETCH_QD)
+}
+
+fn effective_prefetch_max() -> usize {
+    std::env::var("PUPS_EXPERT_PREFETCH_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, PREFETCH_MAX_EXPERTS))
+        .unwrap_or(DEFAULT_PREFETCH_MAX)
+}
+
+fn effective_tinylfu_decay() -> u64 {
+    std::env::var("PUPS_EXPERT_DECAY")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|d| d.max(512))
+        .unwrap_or(TINYLFU_DECAY_INTERVAL)
+}
+
+fn tight_stale_admit_enabled() -> bool {
+    std::env::var("PUPS_EXPERT_STALE_ADMIT")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true)
+}
 
 /// Maximum token rows evaluated in parallel during all-`T` router lookahead (`1..=8`).
 const LOOKAHEAD_MAX_T: usize = 8;
@@ -399,7 +433,7 @@ impl PartitionPolicy {
         self.freq[idx] = self.freq[idx].saturating_add(1);
         let val = self.freq[idx];
         self.freq_ops += 1;
-        if self.freq_ops.is_multiple_of(TINYLFU_DECAY_INTERVAL) {
+        if self.freq_ops.is_multiple_of(effective_tinylfu_decay()) {
             for c in &mut self.freq {
                 *c >>= 1;
             }
@@ -531,8 +565,12 @@ impl PartitionPolicy {
             let cap_l = self.layer_slots[l].len();
             let admit = if let Some((victim_idx, f_victim, v_epoch)) = best_victim {
                 let stale_age = (cap_l as u64) * 16;
+                let tight_stale_age = (self.num_layers as u64) * (cap_l as u64) * 6;
                 let allow = if cap_l >= 64 {
                     f_new >= f_victim || self.epoch.saturating_sub(v_epoch) > stale_age
+                } else if tight_stale_admit_enabled() {
+                    f_new > f_victim
+                        || (f_new >= 2 && self.epoch.saturating_sub(v_epoch) > tight_stale_age)
                 } else {
                     f_new > f_victim
                 };
@@ -797,7 +835,7 @@ fn score_router_lookahead_batch(
     ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
 
     let mut out = [0u16; PREFETCH_MAX_EXPERTS];
-    let count = ranked.len().min(PREFETCH_MAX_EXPERTS);
+    let count = ranked.len().min(effective_prefetch_max());
     for (dst, &(_, _, e)) in out.iter_mut().zip(ranked.iter().take(count)) {
         *dst = e;
     }
@@ -1237,7 +1275,7 @@ impl BoundedExpertCache {
 
         let io_pool = Arc::new(
             rayon::ThreadPoolBuilder::new()
-                .num_threads(PREFETCH_QD)
+                .num_threads(effective_prefetch_qd())
                 .thread_name(|i| format!("pup-nvme-io-{i}"))
                 .build()
                 .map_err(|e| anyhow!("Failed to create NVMe I/O thread pool: {e}"))?,

@@ -447,7 +447,7 @@ pub struct PupEngine {
 }
 
 impl PupEngine {
-    /// Open a `.pupbin` archive, compile all Metal shaders (cached in `~/.cache/pups-metal/`),
+    /// Open a `.pupbin` archive, compile all Metal shaders (cached in `~/.cache/pewter/`),
     /// bind zero-copy Metal buffers, and open the Layer-2 Engram table.
     pub fn new(
         pupbin_path: &Path,
@@ -4131,7 +4131,7 @@ impl PupEngine {
 // =============================================================================
 
 fn default_shader_cache_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/pups-metal"))
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/pewter"))
 }
 
 fn resolve_engram_dir(pupbin_path: &Path, manifest_dir: &str) -> PathBuf {

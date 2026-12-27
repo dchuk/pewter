@@ -532,7 +532,17 @@ struct GlimmerQkRopeKvParams {
     uint  rope_mode;     // 0 = NoPE, 1 = NORM (interleaved 2i,2i+1), 2 = NeoX (i,i+64)
     float eps;           // 1e-5f
     float neg_log2_step; // -log2(500000.0) / 64.0f = -0.295805759f
+    uint4 tree_depths;   // 16 packed u8 tree depths (used when is_tree != 0)
+    uint  is_tree;       // 0 = linear (rope_pos = pos0 + t), 1 = tree (rope_pos = pos0 + depth[t])
+    uint  pad0;
+    uint  pad1;
+    uint  pad2;
 };
+
+static inline uint glimmer_unpack_u8_16(uint4 packed, uint idx) {
+    const uint w = packed[idx >> 2];
+    return (w >> ((idx & 3u) * 8u)) & 0xFFu;
+}
 
 kernel void glimmer_qk_norm_rope_kv_write(
     const device bfloat* q_in          [[buffer(0)]], // [T, q_row_stride]
@@ -556,10 +566,11 @@ kernel void glimmer_qk_norm_rope_kv_write(
         return;
     }
 
-    const uint pos = p.pos0 + t;
+    const uint slot_pos = p.pos0 + t;
+    const uint pos = (p.is_tree != 0u) ? (p.pos0 + glimmer_unpack_u8_16(p.tree_depths, t)) : slot_pos;
     // Circular local layers wrap modulo k_cap (k_cap >= window + max_batch prevents
     // batch writes from overwriting older tokens still inside token 0's sliding window).
-    const uint kv_slot = (p.window > 0u) ? (pos % p.k_cap) : pos;
+    const uint kv_slot = (p.window > 0u) ? (slot_pos % p.k_cap) : slot_pos;
 
     if (kind < p.num_q_heads) {
         // Q head: vectorized 4-wide RMSNorm (F32 w) -> conditional RoPE -> BF16 [T, num_q_heads, 128]
@@ -656,9 +667,11 @@ struct GlimmerGqaAttnParams {
     uint  splits;       // 1 (direct output to out_direct) or >1 (write part_o/m/l -> run p2)
     uint  has_gate;     // 1 -> multiply output by sigmoid(gate[t, h, d]); 0 -> ungated
     float scale;        // 1.0f / sqrt(128.0f) = 0.0883883476f
-    uint  pad0;
+    uint  is_tree;      // 0 = linear causal, 1 = speculative tree verify (T <= 16)
     uint  pad1;
     uint  pad2;
+    uint4 tree_depths;      // 16 packed u8 tree depths (for exact sliding window start)
+    uint  tree_anc_mask[8]; // 16 packed u16 ancestor masks (bit j == 1 iff node j is ancestor of q_idx, incl. self)
 };
 
 kernel void glimmer_gqa_attn_gated_p1(
@@ -736,9 +749,14 @@ kernel void glimmer_gqa_attn_gated_p1(
         o_mat[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
-    const uint q_pos   = p.pos0 + q_idx;
-    const uint j_start = (p.window > 0u && q_pos >= p.window) ? (q_pos + 1u - p.window) : 0u;
-    const uint j_end   = q_pos + 1u;
+    const uint q_eff_pos = (p.is_tree != 0u)
+        ? (p.pos0 + glimmer_unpack_u8_16(p.tree_depths, q_idx))
+        : (p.pos0 + q_idx);
+    const uint j_start = (p.window > 0u && q_eff_pos >= p.window) ? (q_eff_pos + 1u - p.window) : 0u;
+    const uint j_end   = p.pos0 + q_idx + 1u;
+    const uint q_anc_mask = (p.is_tree != 0u)
+        ? ((p.tree_anc_mask[q_idx >> 1] >> ((q_idx & 1u) * 16u)) & 0xFFFFu)
+        : 0xFFFFu;
     const uint n_keys  = j_end - j_start;
     const uint k_lo    = j_start + (sp * n_keys) / p.splits;
     const uint k_hi    = j_start + ((sp + 1u) * n_keys) / p.splits;
@@ -801,7 +819,14 @@ kernel void glimmer_gqa_attn_gated_p1(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Online base-2 softmax in FP32 across all 16 Q heads (single-instruction hardware exp2!)
-        const bool sm_valid = (sm_t < n_valid);
+        bool sm_valid = (sm_t < n_valid);
+        if (sm_valid && p.is_tree != 0u) {
+            const uint k_abs = k0 + sm_t;
+            if (k_abs >= p.pos0) {
+                const uint node_j = k_abs - p.pos0;
+                sm_valid = ((q_anc_mask >> node_j) & 1u) != 0u;
+            }
+        }
         #pragma unroll
         for (uint rq = 0u; rq < 2u; ++rq) {
             const uint r = rq * 8u + sm_rl;
@@ -2463,6 +2488,63 @@ kernel void glimmer_dflash_topk16_shortlist(
         if (bi == tg_win_idx && bi != 0xFFFFFFFFu) {
             tv[bp] = -3.402823466e+38f;
             ti[bp] = 0xFFFFFFFFu;
+        }
+    }
+}
+
+// =============================================================================
+// 11. glimmer_compact_kv_tree:
+//     Compact winning speculative tree KV slots [pos0 + win_nodes[d]] -> [pos0 + d]
+//     in ascending d order (win_nodes[d] >= d guarantees zero source clobber!).
+// =============================================================================
+// Grid:  threadgroups = (num_kv_heads, 1, 1), threadsPerThreadgroup = (32, 1, 1)
+
+struct GlimmerCompactKvTreeParams {
+    uint  pos0;
+    uint  k_cap;
+    uint  window;
+    uint  num_kv_heads;
+    uint  keep;
+    uint  pad0;
+    uint  pad1;
+    uint  pad2;
+    uint4 win_nodes; // 16 packed u8 winning tree node indices (strictly ascending, win_nodes[d] >= d)
+};
+
+kernel void glimmer_compact_kv_tree(
+    device char*                          k_q [[buffer(0)]], // [num_kv_heads, k_cap, 128]
+    device half*                          k_s [[buffer(1)]], // [num_kv_heads, k_cap, 4]
+    device char*                          v_q [[buffer(2)]], // [num_kv_heads, k_cap, 128]
+    device half*                          v_s [[buffer(3)]], // [num_kv_heads, k_cap, 4]
+    constant GlimmerCompactKvTreeParams&  p   [[buffer(4)]],
+    uint kv_h [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (kv_h >= p.num_kv_heads) {
+        return;
+    }
+    const bool circular = (p.window > 0u);
+    const ulong head_q_base = ulong(kv_h) * ulong(p.k_cap) * 128ul;
+    const ulong head_s_base = ulong(kv_h) * ulong(p.k_cap) * 4ul;
+
+    for (uint d = 0u; d < p.keep; ++d) {
+        const uint src_node = glimmer_unpack_u8_16(p.win_nodes, d);
+        if (src_node == d) {
+            continue;
+        }
+        const uint src_abs = p.pos0 + src_node;
+        const uint dst_abs = p.pos0 + d;
+        const ulong src_slot = ulong(circular ? (src_abs % p.k_cap) : src_abs);
+        const ulong dst_slot = ulong(circular ? (dst_abs % p.k_cap) : dst_abs);
+
+        const ulong sq_off = head_q_base + src_slot * 128ul + ulong(lane) * 4ul;
+        const ulong dq_off = head_q_base + dst_slot * 128ul + ulong(lane) * 4ul;
+        *reinterpret_cast<device char4*>(k_q + dq_off) = *reinterpret_cast<const device char4*>(k_q + sq_off);
+        *reinterpret_cast<device char4*>(v_q + dq_off) = *reinterpret_cast<const device char4*>(v_q + sq_off);
+
+        if (lane < 4u) {
+            k_s[head_s_base + dst_slot * 4ul + ulong(lane)] = k_s[head_s_base + src_slot * 4ul + ulong(lane)];
+            v_s[head_s_base + dst_slot * 4ul + ulong(lane)] = v_s[head_s_base + src_slot * 4ul + ulong(lane)];
         }
     }
 }

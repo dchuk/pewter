@@ -2,7 +2,7 @@
 //! hardware-specific tuning workflow.
 //!
 //! Benchmarks key runtime knobs on the user's actual Apple Silicon chip (`M1 / M2 / M3 / M4 / M5`)
-//! and saves the fastest configuration to `~/.cache/pups-metal/tune_<chip_slug>.json`.
+//! and saves the fastest configuration to `~/.cache/pewter/tune_<chip_slug>.json`.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -42,7 +42,7 @@ pub fn chip_slug(chip_name: &str) -> String {
 
 pub fn default_tune_profile_path(chip_name: &str) -> PathBuf {
     let base = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".cache").join("pups-metal"))
+        .map(|h| PathBuf::from(h).join(".cache").join("pewter"))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join(format!("tune_{}.json", chip_slug(chip_name)))
 }

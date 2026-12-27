@@ -1144,6 +1144,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "pewter"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytemuck",
+ "clap",
+ "crossterm",
+ "futures",
+ "half",
+ "libc",
+ "memmap2",
+ "minijinja",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "ratatui",
+ "rayon",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tokenizers",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1171,33 +1198,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "pups-metal"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bytemuck",
- "clap",
- "crossterm",
- "futures",
- "half",
- "libc",
- "memmap2",
- "minijinja",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "ratatui",
- "rayon",
- "safetensors",
- "serde",
- "serde_json",
- "tokenizers",
- "tokio",
- "tokio-stream",
 ]
 
 [[package]]

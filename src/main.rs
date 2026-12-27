@@ -80,7 +80,7 @@ fn default_session_cache_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
         PathBuf::from(home)
             .join(".cache")
-            .join("pups-metal")
+            .join("pewter")
             .join("sessions")
     } else {
         PathBuf::from("sessions")
@@ -89,10 +89,21 @@ fn default_session_cache_dir() -> PathBuf {
 
 fn default_pupbin_path() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home)
+        let primary = PathBuf::from(&home)
+            .join(".cache")
+            .join("pewter")
+            .join("pack-of-pups.pupbin");
+        if primary.is_file() {
+            return primary;
+        }
+        let legacy = PathBuf::from(home)
             .join(".cache")
             .join("pups-metal")
-            .join("pack-of-pups.pupbin")
+            .join("pack-of-pups.pupbin");
+        if legacy.is_file() {
+            return legacy;
+        }
+        primary
     } else {
         PathBuf::from("pack-of-pups.pupbin")
     }
@@ -115,8 +126,8 @@ fn discover_hf_snapshot(repo_folder: &str) -> Option<PathBuf> {
 
 #[derive(Parser)]
 #[command(
-    name = "pups",
-    about = "Native Apple Silicon Rust + Metal inference engine for LoyalAI/Pack-of-Pups"
+    name = "pewter",
+    about = "Native Apple Silicon Rust + Metal 3.1 inference engine (Pack-of-Pups, Muse Glimmer 1.5-30B, Neutrino-2)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -644,7 +655,7 @@ impl RuntimeBundle {
         let (phys_gb, rss_gb) = macos_memory_gb();
         if !quiet_stderr {
             eprintln!(
-                "[pups-metal] Loaded in {:.1} ms | quant=d{}/lm{}/df{}{} | embed={:?} | engram={:?} | experts={} | dflash={} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
+                "[pewter] Loaded in {:.1} ms | quant=d{}/lm{}/df{}{} | embed={:?} | engram={:?} | experts={} | dflash={} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
                 load_ms,
                 engine.manifest.dense_bits,
                 engine.manifest.lm_head_bits,
@@ -800,6 +811,10 @@ impl RuntimeBundle {
         };
         let chunk_sz = self.prefill_chunk_size.clamp(128, max_chunk_cap);
         let n = slice.len();
+        // Long-context DFlash-2 prefill elision (inspired by nanoattention): tokens strictly
+        // before the final `DFLASH_RING_CAP` (2040) tokens of `slice` are completely overwritten
+        // in the circular draft ring, so skip tap capture & draft `fc`/KV projection on eclipsed chunks!
+        let dflash_tail_start = n.saturating_sub(crate::dflash::DFLASH_RING_CAP);
         // Ephemeral DFlash2 prefill taps buffer (allocated only for the duration of prefill,
         // freeing 10.5–21.0 MB immediately upon returning to decode!).
         let ephemeral_taps = if use_dflash && n > 0 {
@@ -819,19 +834,36 @@ impl RuntimeBundle {
             } else {
                 LogitsMode::None
             };
-            let tap_arg = ephemeral_taps.as_ref().map(|b| (b, 0usize));
+            let need_taps_this_chunk = use_dflash && end > dflash_tail_start;
+            let tap_arg = if need_taps_this_chunk {
+                ephemeral_taps.as_ref().map(|b| (b, 0usize))
+            } else {
+                None
+            };
             let out = self
                 .engine
                 .forward_step(&mut self.state, chunk, lmode, tap_arg, false)?;
             self.fed_tokens.extend_from_slice(chunk);
             if use_dflash
-                && let (Some(dr), Some(ring), Some(taps)) = (
-                    self.drafter.as_ref(),
-                    self.df_ring.as_mut(),
-                    ephemeral_taps.as_ref(),
-                )
+                && let (Some(dr), Some(ring)) = (self.drafter.as_ref(), self.df_ring.as_mut())
             {
-                dr.append_context_hidden(&self.engine.ctx, ring, taps, chunk.len())?;
+                if !need_taps_this_chunk {
+                    ring.advance_skipped_prefix(chunk.len());
+                } else if let Some(taps) = ephemeral_taps.as_ref() {
+                    let skip_in_chunk = dflash_tail_start.saturating_sub(pos);
+                    if skip_in_chunk > 0 {
+                        ring.advance_skipped_prefix(skip_in_chunk);
+                    }
+                    let keep_in_chunk = chunk.len() - skip_in_chunk;
+                    let taps_byte_off = skip_in_chunk * 10240 * 2;
+                    dr.append_context_hidden_at(
+                        &self.engine.ctx,
+                        ring,
+                        taps,
+                        taps_byte_off,
+                        keep_in_chunk,
+                    )?;
+                }
             }
             if is_last && emit_last {
                 let vocab = self.engine.manifest.vocab_size;
@@ -1759,7 +1791,7 @@ fn run_bench_inner(
     if !quiet {
         println!("========================================================================");
         println!(
-            "pups-metal Benchmark — {} (engram={:?}, experts={}, max_seq={})",
+            "pewter Pack-of-Pups Benchmark — {} (engram={:?}, experts={}, max_seq={})",
             if use_dflash {
                 if adaptive_draft {
                     "DFlash2(L=4..8 adaptive, kv=tq4)"
@@ -2117,7 +2149,7 @@ fn main() -> Result<()> {
             println!();
             let n_dec = stats.tokens.len().saturating_sub(1);
             eprintln!(
-                "[pups-metal] pp={} ({:.1} tok/s) | tg={} ({:.2} tok/s)",
+                "[pewter] pp={} ({:.1} tok/s) | tg={} ({:.2} tok/s)",
                 ids.len(),
                 ids.len() as f64 / pp_sec.max(1e-6),
                 stats.tokens.len(),
@@ -2582,7 +2614,7 @@ fn main() -> Result<()> {
             let chip_name = bundle.engine.ctx.device_name();
             println!("========================================================================");
             println!(
-                "pups-metal Auto-Tuner — {} ({} GPU cores)",
+                "pewter Auto-Tuner — {} ({} GPU cores)",
                 chip_name, hw.gpu_cores
             );
             // Warmup

@@ -1,4 +1,4 @@
-//! Lightweight realtime terminal dashboard (`--tui` / `pups monitor`) built with Ratatui.
+//! Lightweight realtime terminal dashboard (`--tui` / `pewter monitor`) built with Ratatui.
 //!
 //! Layout and telemetry cues adapted from open-source Ratatui / Apple Silicon monitors
 //! (`ratatui`, `vladkens/macmon`, `DingoOz/llm-visuals`, `llamamon`).
@@ -187,7 +187,7 @@ fn render_header(f: &mut Frame<'_>, area: Rect, snap: &TelemetrySnapshot) {
 
     let line = Line::from(vec![
         Span::styled(
-            " PUPS-METAL ",
+            " PEWTER ",
             Style::default()
                 .fg(Color::Black)
                 .bg(C_CYAN)
@@ -670,7 +670,7 @@ fn render_footer(
 }
 
 // =============================================================================
-// Local Embedded TUI Loop (`pups serve --tui`, `pups bench --tui`)
+// Local Embedded TUI Loop (`pewter serve --tui`, `pewter bench --tui`)
 // =============================================================================
 
 /// Run the realtime TUI attached directly to an in-process [`TelemetryStore`].
@@ -725,7 +725,7 @@ pub fn run_local_tui(
 }
 
 // =============================================================================
-// Remote Attach Mode (`pups monitor http://127.0.0.1:8080`)
+// Remote Attach Mode (`pewter monitor http://127.0.0.1:8080`)
 // =============================================================================
 
 fn parse_http_host_port_path(raw: &str) -> Result<(String, u16, String)> {
@@ -785,7 +785,7 @@ fn fetch_remote_metrics(host: &str, port: u16, path: &str) -> Result<TelemetrySn
         .with_context(|| format!("Failed to parse /v1/metrics JSON from {addr}{path}"))
 }
 
-/// Attach the realtime TUI to a running `pups serve` instance via `GET /v1/metrics`.
+/// Attach the realtime TUI to a running `pewter serve` instance via `GET /v1/metrics`.
 pub fn run_remote_monitor(url: &str, refresh_ms: u64) -> Result<()> {
     let (host, port, path) = parse_http_host_port_path(url)?;
     let mut guard = TerminalGuard::enter()?;
@@ -933,7 +933,7 @@ mod tests {
             }
             rendered.push('\n');
         }
-        assert!(rendered.contains("PUPS-METAL"));
+        assert!(rendered.contains("PEWTER"));
         assert!(rendered.contains("Throughput & Latency"));
         assert!(rendered.contains("Apple Silicon GPU & Power"));
         assert!(rendered.contains("Unified Memory & Metal Footprint"));

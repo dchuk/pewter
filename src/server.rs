@@ -2226,7 +2226,7 @@ async fn handle_models(State(state): State<ServerState>) -> Json<Value> {
                 "id": model_id,
                 "object": "model",
                 "created": state.started_unix,
-                "owned_by": "pups-metal"
+                "owned_by": "pewter"
             }
         ]
     }))
