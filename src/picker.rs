@@ -17,7 +17,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
-use crate::presets::{ALL_PRESETS, PresetId, PresetSpec, resolve_preset_model};
+use crate::presets::{
+    ALL_PRESETS, PresetId, PresetSpec, estimate_apple_chip_bw_gbs, estimate_preset_tps,
+    resolve_preset_model,
+};
 use crate::sysmon::SysMonitor;
 
 const C_CYAN: Color = Color::Rgb(86, 212, 221);
@@ -365,8 +368,11 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, state: &PickerState) {
         ),
         Span::styled(
             format!(
-                "|  {} ({} GPU cores · {:.0} GB Unified RAM)",
-                state.chip_model, state.gpu_cores, state.sys_ram_gb
+                "|  {} ({} GPU · {:.0} GB RAM · ~{:.0} GB/s)",
+                state.chip_model,
+                state.gpu_cores,
+                state.sys_ram_gb,
+                estimate_apple_chip_bw_gbs(&state.chip_model, state.gpu_cores)
             ),
             Style::default().fg(C_MUTED),
         ),
@@ -491,6 +497,7 @@ fn draw_details(f: &mut Frame<'_>, area: Rect, state: &PickerState) {
     let entry = state.selected_entry();
     let action = state.selected_action();
     let cli_cmd = action.cli_example(entry.spec.flag);
+    let mac_est = estimate_preset_tps(entry.spec, &state.chip_model, state.gpu_cores);
     let mut lines = vec![
         Line::from(vec![
             Span::styled(" Preset: ", Style::default().fg(C_MUTED)),
@@ -499,8 +506,8 @@ fn draw_details(f: &mut Frame<'_>, area: Rect, state: &PickerState) {
                 Style::default().fg(C_TEXT).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("   |   M1 Pro: {}", entry.spec.speed_summary),
-                Style::default().fg(C_GREEN),
+                format!("   |   This Mac Est: {mac_est}"),
+                Style::default().fg(C_GREEN).add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![

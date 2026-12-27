@@ -60,6 +60,7 @@ pub struct GenRequest {
     pub top_p: f32,
     pub enable_thinking: bool,
     pub reasoning_effort: Option<String>,
+    pub think_leash: bool,
     pub is_aux_request: bool,
     pub use_dflash: bool,
     pub response_format: Option<ResponseFormatSpec>,
@@ -660,6 +661,8 @@ struct ChatCompletionsRequest {
     chat_template_kwargs: Option<ChatTemplateKwargs>,
     #[serde(default)]
     use_dflash: Option<bool>,
+    #[serde(default)]
+    think_leash: Option<bool>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
     #[serde(default)]
@@ -2356,6 +2359,7 @@ struct ServerState {
     stuck_cfg: StuckDetectorConfig,
     stuck_stats: Arc<StuckStats>,
     result_cache: Arc<ResultCache>,
+    think_leash_default: bool,
     telemetry: Option<TelemetryStore>,
     sysmon: Arc<std::sync::Mutex<SysMonitor>>,
     quiet_stderr: bool,
@@ -2478,16 +2482,18 @@ pub fn build_router_with_telemetry(
         telemetry,
         quiet_stderr,
         ResultCacheConfig::from_env(),
+        crate::think_leash::ThinkLeashConfig::from_env().enabled,
     )
 }
 
-/// Build the OpenAI-compatible `axum::Router` with explicit [`ResultCacheConfig`].
+/// Build the OpenAI-compatible `axum::Router` with explicit [`ResultCacheConfig`] and think-leash default.
 pub fn build_router_with_options(
     backend: Arc<dyn InferenceBackend>,
     stuck_cfg: StuckDetectorConfig,
     telemetry: Option<TelemetryStore>,
     quiet_stderr: bool,
     result_cache_cfg: ResultCacheConfig,
+    think_leash_default: bool,
 ) -> Router {
     let state = ServerState {
         backend,
@@ -2495,6 +2501,7 @@ pub fn build_router_with_options(
         stuck_cfg,
         stuck_stats: Arc::new(StuckStats::default()),
         result_cache: Arc::new(ResultCache::new(result_cache_cfg)),
+        think_leash_default,
         telemetry,
         sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
         quiet_stderr,
@@ -2546,6 +2553,7 @@ pub async fn serve_openai_with_telemetry(
         quiet_stderr,
         shutdown,
         ResultCacheConfig::from_env(),
+        crate::think_leash::ThinkLeashConfig::from_env().enabled,
     )
     .await
 }
@@ -2560,6 +2568,7 @@ pub async fn serve_openai_with_options(
     quiet_stderr: bool,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
     result_cache_cfg: ResultCacheConfig,
+    think_leash_default: bool,
 ) -> Result<()> {
     let listener = TcpListener::bind(addr)
         .await
@@ -2572,6 +2581,7 @@ pub async fn serve_openai_with_options(
         quiet_stderr,
         shutdown,
         result_cache_cfg,
+        think_leash_default,
     )
     .await
 }
@@ -2586,6 +2596,7 @@ pub async fn serve_on_listener(
     quiet_stderr: bool,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
     result_cache_cfg: ResultCacheConfig,
+    think_leash_default: bool,
 ) -> Result<()> {
     let app = build_router_with_options(
         backend,
@@ -2593,6 +2604,7 @@ pub async fn serve_on_listener(
         telemetry,
         quiet_stderr,
         result_cache_cfg,
+        think_leash_default,
     );
     if let Some(rx) = shutdown {
         axum::serve(listener, app)
@@ -2803,6 +2815,7 @@ async fn handle_chat_completions(
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
         enable_thinking,
         reasoning_effort,
+        think_leash: req.think_leash.unwrap_or(state.think_leash_default),
         is_aux_request,
         use_dflash: req.use_dflash.unwrap_or(true),
         response_format: ResponseFormatSpec::from_openai_value(raw_response_format.as_ref()),
@@ -3527,6 +3540,7 @@ async fn handle_anthropic_messages(
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
         enable_thinking,
         reasoning_effort,
+        think_leash: state.think_leash_default,
         is_aux_request,
         use_dflash: true,
         response_format: None,
@@ -4340,6 +4354,7 @@ async fn handle_ollama_chat(
         top_p,
         enable_thinking,
         reasoning_effort: None,
+        think_leash: state.think_leash_default,
         is_aux_request,
         use_dflash: true,
         response_format: ollama_response_format(req.format.as_ref()),
@@ -4789,6 +4804,7 @@ async fn handle_ollama_generate(
         top_p,
         enable_thinking,
         reasoning_effort: None,
+        think_leash: state.think_leash_default,
         is_aux_request,
         use_dflash: true,
         response_format: ollama_response_format(req.format.as_ref()),
@@ -5169,6 +5185,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -5288,6 +5305,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -5381,6 +5399,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -5475,6 +5494,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -5626,6 +5646,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -5661,6 +5682,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -6082,6 +6104,7 @@ mod tests {
                 max_bytes: 1024 * 1024,
                 max_value_bytes: 256 * 1024,
             })),
+            think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -6266,6 +6289,7 @@ mod tests {
                 max_bytes: 1024 * 1024,
                 max_value_bytes: 256 * 1024,
             })),
+            think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -6349,6 +6373,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -6510,6 +6535,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -6743,6 +6769,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -6816,6 +6843,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,

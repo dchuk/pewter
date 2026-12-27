@@ -41,6 +41,8 @@ mod sysmon;
 #[allow(dead_code)]
 mod telemetry;
 #[allow(dead_code)]
+mod think_leash;
+#[allow(dead_code)]
 mod tokenizer;
 #[allow(dead_code)]
 mod tui;
@@ -245,6 +247,9 @@ enum Command {
         max_seq: Option<usize>,
         #[arg(long)]
         thinking: bool,
+        /// Opt-in reasoning-spiral early-stop leash: cleanly closes runaway `<think>` loops and resumes the answer (also via `PEWTER_THINK_LEASH=1`)
+        #[arg(long)]
+        think_leash: bool,
         #[arg(long)]
         raw: bool,
         /// Sampling temperature (0.0 = exact greedy; > 0.0 uses lossless Leviathan-Chen rejection sampling under DFlash2)
@@ -297,6 +302,9 @@ enum Command {
         max_seq: Option<usize>,
         #[arg(long)]
         thinking: bool,
+        /// Opt-in reasoning-spiral early-stop leash: cleanly closes runaway `<think>` loops and resumes the answer (also via `PEWTER_THINK_LEASH=1`)
+        #[arg(long)]
+        think_leash: bool,
         /// Sampling temperature (0.0 = greedy; > 0.0 uses lossless Leviathan-Chen rejection sampling under DFlash2)
         #[arg(long, default_value_t = 0.0)]
         temperature: f32,
@@ -447,6 +455,9 @@ enum Command {
         /// Max memory budget in MiB for --result-cache (default 32)
         #[arg(long, default_value_t = 32)]
         result_cache_max_mib: usize,
+        /// Opt-in reasoning-spiral early-stop leash: cleanly closes runaway `<think>` loops and resumes the answer (also via `PEWTER_THINK_LEASH=1`)
+        #[arg(long)]
+        think_leash: bool,
         /// KV cache compression mode for Neutrino-2 (k4v2, k3v2, k2qjl, fp16, auto)
         #[arg(long)]
         kv_mode: Option<String>,
@@ -1217,11 +1228,180 @@ impl RuntimeBundle {
         stop_on_eos: bool,
         sampling: SamplingParams,
         rng: &mut Rng64,
-        mut grammar: Option<&mut JsonGrammarState>,
+        grammar: Option<&mut JsonGrammarState>,
         mut on_token: F,
     ) -> Result<DecodeStats>
     where
         F: FnMut(u32),
+    {
+        self.decode_with_sampling_stoppable(
+            first_tok,
+            max_tokens,
+            use_dflash,
+            stop_on_eos,
+            sampling,
+            rng,
+            grammar,
+            |tid| {
+                on_token(tid);
+                true
+            },
+        )
+    }
+
+    /// Run decode with an optional `--think-leash` reasoning-spiral early-stop guard:
+    /// when `think_leash` trips inside `<think>`, cleanly injects `\n</think>\n` into the KV/GDN
+    /// state and resumes generating the final answer within the remaining token budget.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_with_sampling_leashed<F>(
+        &mut self,
+        first_tok: u32,
+        max_tokens: usize,
+        use_dflash: bool,
+        stop_on_eos: bool,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+        grammar: Option<&mut JsonGrammarState>,
+        think_leash: bool,
+        prompt_starts_in_think: bool,
+        mut on_token: F,
+    ) -> Result<DecodeStats>
+    where
+        F: FnMut(u32),
+    {
+        let leash_cfg = crate::think_leash::ThinkLeashConfig::from_env().with_enabled(think_leash);
+        if !leash_cfg.enabled || grammar.is_some() {
+            return self.decode_with_sampling(
+                first_tok,
+                max_tokens,
+                use_dflash,
+                stop_on_eos,
+                sampling,
+                rng,
+                grammar,
+                on_token,
+            );
+        }
+
+        let tok_ref = self.tokenizer.clone();
+        let mut leash = crate::think_leash::ThinkLeashDetector::new(leash_cfg, prompt_starts_in_think);
+        let mut seen_ids = Vec::with_capacity(max_tokens.min(1024));
+        let mut seen_text = String::new();
+        let mut tripped: Option<crate::think_leash::ThinkLeashTrip> = None;
+
+        let mut phase1 = self.decode_with_sampling_stoppable(
+            first_tok,
+            max_tokens,
+            use_dflash,
+            stop_on_eos,
+            sampling,
+            rng,
+            None,
+            |tid| {
+                on_token(tid);
+                if !tok_ref.is_eos(tid) {
+                    seen_ids.push(tid);
+                    if leash.is_active()
+                        && let Ok(full) = tok_ref.decode(&seen_ids, false)
+                        && full.len() > seen_text.len()
+                        && full.starts_with(&seen_text)
+                    {
+                        let delta = &full[seen_text.len()..];
+                        let trip = leash.feed_delta(delta);
+                        seen_text = full;
+                        if let Some(t) = trip {
+                            tripped = Some(t);
+                            return false;
+                        }
+                    }
+                }
+                true
+            },
+        )?;
+
+        let Some(trip) = tripped else {
+            return Ok(phase1);
+        };
+
+        if let Some(ref store) = self.telemetry {
+            store.log_event(
+                "LEASH",
+                format!("Closed runaway <think> ({}) — resuming answer", trip.reason),
+                "warn",
+            );
+        }
+        if !self.quiet_stderr {
+            eprintln!(
+                "[pewter] think-leash closed runaway <think> ({}) — resuming final answer",
+                trip.reason
+            );
+        }
+
+        let remaining = max_tokens.saturating_sub(phase1.tokens.len());
+        if remaining == 0 {
+            return Ok(phase1);
+        }
+
+        // Inject `\n</think>\n` into model state and continue generating the visible answer.
+        let close_ids = tok_ref.encode("\n</think>\n", false)?;
+        if close_ids.is_empty() {
+            return Ok(phase1);
+        }
+        let mut inject_slice = Vec::with_capacity(close_ids.len());
+        for &cid in &close_ids {
+            if phase1.tokens.len() >= max_tokens {
+                break;
+            }
+            phase1.tokens.push(cid);
+            on_token(cid);
+            inject_slice.push(cid);
+        }
+        let rem_after_close = max_tokens.saturating_sub(phase1.tokens.len());
+        if rem_after_close == 0 || inject_slice.is_empty() {
+            return Ok(phase1);
+        }
+
+        let t_resume = Instant::now();
+        let resume_tok = self.prefill_slice(
+            &inject_slice,
+            use_dflash && self.drafter.is_some(),
+            true,
+            sampling,
+            rng,
+            None,
+        )?;
+        let phase2 = self.decode_with_sampling(
+            resume_tok,
+            rem_after_close,
+            use_dflash,
+            stop_on_eos,
+            sampling,
+            rng,
+            None,
+            on_token,
+        )?;
+        phase1.tokens.extend_from_slice(&phase2.tokens);
+        phase1.elapsed_sec += t_resume.elapsed().as_secs_f64();
+        phase1.cycles += phase2.cycles;
+        phase1.total_accepted += phase2.total_accepted;
+        phase1.total_drafted += phase2.total_drafted;
+        Ok(phase1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_with_sampling_stoppable<F>(
+        &mut self,
+        first_tok: u32,
+        max_tokens: usize,
+        use_dflash: bool,
+        stop_on_eos: bool,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+        mut grammar: Option<&mut JsonGrammarState>,
+        mut on_token: F,
+    ) -> Result<DecodeStats>
+    where
+        F: FnMut(u32) -> bool,
     {
         let mut generated = Vec::with_capacity(max_tokens);
         if max_tokens == 0 {
@@ -1235,8 +1415,11 @@ impl RuntimeBundle {
         }
 
         generated.push(first_tok);
-        on_token(first_tok);
-        if (stop_on_eos && self.tokenizer.is_eos(first_tok)) || generated.len() >= max_tokens {
+        let keep_going = on_token(first_tok);
+        if !keep_going
+            || (stop_on_eos && self.tokenizer.is_eos(first_tok))
+            || generated.len() >= max_tokens
+        {
             return Ok(DecodeStats {
                 tokens: generated,
                 elapsed_sec: 0.0,
@@ -1488,22 +1671,25 @@ impl RuntimeBundle {
                 }
 
                 let mut hit_eos = false;
+                let mut emitted_kept = 0usize;
                 for tok in emitted {
                     if generated.len() >= max_tokens {
                         break;
                     }
                     generated.push(tok);
-                    on_token(tok);
-                    if stop_on_eos && self.tokenizer.is_eos(tok) {
+                    emitted_kept += 1;
+                    let keep_going = on_token(tok);
+                    if !keep_going || (stop_on_eos && self.tokenizer.is_eos(tok)) {
                         hit_eos = true;
                         break;
                     }
                 }
+                let final_keep = if hit_eos { emitted_kept.min(keep) } else { keep };
 
                 // Enqueue GPU rollback asynchronously on primary `queue` so it overlaps concurrently
                 // with disjoint DFlash2 `append_context_hidden` / `append_and_propose` on `aux_queue`.
-                let rb_cb = self.engine.rollback_async(&mut self.state, verify_len, keep)?;
-                self.fed_tokens.extend_from_slice(&verify_toks[..keep]);
+                let rb_cb = self.engine.rollback_async(&mut self.state, verify_len, final_keep)?;
+                self.fed_tokens.extend_from_slice(&verify_toks[..final_keep]);
                 cur_tok = next_tok;
 
                 if let Some(ref store) = self.telemetry {
@@ -1520,7 +1706,7 @@ impl RuntimeBundle {
                 if hit_eos || generated.len() >= max_tokens {
                     let dr = self.drafter.as_ref().unwrap();
                     let ring = self.df_ring.as_mut().unwrap();
-                    dr.append_context_hidden(&self.engine.ctx, ring, &taps_buf, keep)?;
+                    dr.append_context_hidden(&self.engine.ctx, ring, &taps_buf, final_keep)?;
                     rb_cb.waitUntilCompleted();
                     break;
                 }
@@ -1604,7 +1790,7 @@ impl RuntimeBundle {
                     sample_from_logits(&logits[..valid_vocab], sampling, rng)
                 };
                 generated.push(nxt);
-                on_token(nxt);
+                let keep_going = on_token(nxt);
                 if let Some(ref store) = self.telemetry
                     && cycles % 4 == 0
                 {
@@ -1612,7 +1798,7 @@ impl RuntimeBundle {
                     let live_tps = generated.len().saturating_sub(1) as f64 / dt;
                     store.record_decode_tick(live_tps, self.fed_tokens.len(), None);
                 }
-                if stop_on_eos && self.tokenizer.is_eos(nxt) {
+                if !keep_going || (stop_on_eos && self.tokenizer.is_eos(nxt)) {
                     break;
                 }
                 cur_tok = nxt;
@@ -1703,7 +1889,7 @@ impl InferenceBackend for PupsServerBackend {
         let t_dec = Instant::now();
         let tok_ref = guard.tokenizer.clone();
 
-        let stats = guard.decode_with_sampling(
+        let stats = guard.decode_with_sampling_leashed(
             first_tok,
             req.max_tokens,
             use_df,
@@ -1711,6 +1897,8 @@ impl InferenceBackend for PupsServerBackend {
             sampling,
             &mut rng,
             grammar_st.as_mut(),
+            req.think_leash,
+            effective_thinking,
             |tid| {
                 if !tok_ref.is_eos(tid) {
                     all_ids.push(tid);
@@ -2171,6 +2359,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             dflash_p_min: None,
             max_seq: None,
             thinking: false,
+            think_leash: false,
             temperature: 0.0,
             top_p: 0.95,
             kv_mode: None,
@@ -2204,6 +2393,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             result_cache: false,
             result_cache_max_entries: crate::server::DEFAULT_RESULT_CACHE_MAX_ENTRIES,
             result_cache_max_mib: 32,
+            think_leash: false,
             kv_mode: None,
             kv_blk_skip: false,
             prefill_chunk: None,
@@ -2390,6 +2580,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             dflash_p_min,
             max_seq,
             thinking,
+            think_leash,
             raw,
             temperature,
             top_p,
@@ -2478,7 +2669,9 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let mut printed = String::new();
             let mut acc_ids = Vec::new();
             let tok = bundle.tokenizer.clone();
-            let stats = bundle.decode_with_sampling(
+            let effective_leash =
+                think_leash || crate::think_leash::ThinkLeashConfig::from_env().enabled;
+            let stats = bundle.decode_with_sampling_leashed(
                 first_tok,
                 max_tokens,
                 dflash,
@@ -2486,6 +2679,8 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 sampling,
                 &mut rng,
                 None,
+                effective_leash,
+                thinking && !raw,
                 |tid| {
                     if !tok.is_eos(tid) {
                         acc_ids.push(tid);
@@ -2521,6 +2716,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             dflash_p_min,
             max_seq,
             thinking,
+            think_leash,
             temperature,
             top_p,
             kv_mode,
@@ -2633,7 +2829,9 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 let mut printed = String::new();
                 let mut acc_ids = Vec::new();
                 let tok = bundle.tokenizer.clone();
-                let stats = bundle.decode_with_sampling(
+                let effective_leash =
+                    think_leash || crate::think_leash::ThinkLeashConfig::from_env().enabled;
+                let stats = bundle.decode_with_sampling_leashed(
                     first_tok,
                     max_tokens,
                     dflash,
@@ -2641,6 +2839,8 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                     sampling,
                     &mut rng,
                     None,
+                    effective_leash,
+                    thinking,
                     |tid| {
                         if !tok.is_eos(tid) {
                             acc_ids.push(tid);
@@ -2870,6 +3070,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             result_cache,
             result_cache_max_entries,
             result_cache_max_mib,
+            think_leash,
             kv_mode,
             kv_blk_skip,
             prefill_chunk,
@@ -2924,6 +3125,8 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             }
             result_cache_cfg.max_entries = result_cache_max_entries;
             result_cache_cfg.max_bytes = result_cache_max_mib.saturating_mul(1024 * 1024);
+            let think_leash_default =
+                think_leash || crate::think_leash::ThinkLeashConfig::from_env().enabled;
 
             let (backend, store): (Arc<dyn InferenceBackend>, TelemetryStore) =
                 if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
@@ -3011,6 +3214,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                         true,
                         Some(rx_stop),
                         result_cache_cfg,
+                        think_leash_default,
                     )) {
                         srv_store.log_event("ERR", format!("HTTP server error: {e:#}"), "warn");
                     }
@@ -3029,6 +3233,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                     false,
                     None,
                     result_cache_cfg,
+                    think_leash_default,
                 ))?;
             }
         }
@@ -3295,6 +3500,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             );
 
             let (tx_stop, rx_stop) = tokio::sync::oneshot::channel::<()>();
+            let think_leash_default = crate::think_leash::ThinkLeashConfig::from_env().enabled;
             let srv_handle = std::thread::spawn(move || {
                 let _ = rt.block_on(server::serve_on_listener(
                     listener,
@@ -3304,6 +3510,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                     true,
                     Some(rx_stop),
                     result_cache_cfg,
+                    think_leash_default,
                 ));
             });
 

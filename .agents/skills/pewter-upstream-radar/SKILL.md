@@ -50,7 +50,7 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
   `KarpelesLab/oxinfer`, `justrach/nanoattention`, `cglab-public/warpgrid`,
   `Kryzern/ember-engine`, `KyaniteLabs/SandRunes`
 - Low-RAM / MoE / KV / Cache engines: `kvmem/kvmem`, `Niko1221/Strata`,
-  `RustingStudio/RustingStrata`, `ashhart/HKV`, `zach0028/oxil`
+  `RustingStudio/RustingStrata`, `LocalMaxxer/LocalMaxxer`, `ashhart/HKV`, `zach0028/oxil`
 - Speculative / Serving / CLI / Telemetry: `recursive-oss/rec`, `rayanht/alloy`,
   `incoai/splash`, `youssofal/MTPLX`, `fermionresearch/collider`,
   `vladkens/macmon`, `pratikgx/local-ai-field-notes`
@@ -63,7 +63,7 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
    batches** (~4–6 repos per subagent), e.g.:
    - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `oxinfer`, `nanoattention`
    - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `splash`, `MTPLX`
-   - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `HKV`, `oxil`
+   - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `oxil`
    - *Batch D (Serving, Launchers & Telemetry):* `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`
 2. Spawn one subagent per batch **in parallel** (using `invoke_subagent` with a
    network-capable agent type such as `self`, or `run_workflow` for large repo
@@ -91,13 +91,17 @@ Cross-check candidate techniques against `pewter`'s current codebase (`src/`,
 - Check `shaders/*.metal` for existing Metal 3.1 kernels (`q4k_gemv.metal`,
   `glimmer.metal`, `pups.metal`, etc.).
 - Check `src/expert_cache.rs` (dual-decay SLRU, 40 KB warm-start profile,
-  stale-victim admission, QD=4 lookahead prefetch, ping-pong bypass bank).
+  640 B embedded cold-start prior, HUSH demand-priority NVMe yielding, 50 µs
+  SpinPool router lookahead, stale-victim admission, QD=4 lookahead prefetch,
+  ping-pong bypass bank).
 - Check `src/glimmer.rs` (Spine-First DFlash-2 draft tree, Q4_K T=2..4 & B<=8
   kernels, NVMe double-buffered layer streaming, long-context prefill elision).
 - Check `src/neutrino.rs` (Fermion-KV `k4v2`/`k3v2`, EAGLE-3 Tree16, live chip
   calibration, strict suffix lookup).
-- Check `src/server.rs` & `src/main.rs` (OpenAI + Anthropic + Ollama endpoints,
-  `pewter launch`, presets, TUI picker, stuck-loop detector, SV-10 result cache).
+- Check `src/server.rs`, `src/think_leash.rs`, & `src/main.rs` (OpenAI +
+  Anthropic + Ollama endpoints, `pewter launch`, presets + analytical chip
+  speed estimator, TUI picker, stuck-loop detector, `--think-leash`, SV-10
+  result cache).
 
 ### 5. Produce a Prioritized Action Report
 

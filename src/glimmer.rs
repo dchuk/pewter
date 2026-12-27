@@ -7033,6 +7033,10 @@ impl InferenceBackend for GlimmerBundle {
         let mut full_emitted = String::new();
         let mut emitted_len = 0usize;
         let mut hit_custom_stop = false;
+        let mut leash = crate::think_leash::ThinkLeashDetector::new(
+            crate::think_leash::ThinkLeashConfig::from_env().with_enabled(req.think_leash),
+            false,
+        );
         let t_dec = Instant::now();
         let mut token_count = 0usize;
         let mut last_tick_count = 0usize;
@@ -7052,6 +7056,28 @@ impl InferenceBackend for GlimmerBundle {
                 let piece = stream_dec.push_token(&tok_ref, tid);
                 if !piece.is_empty() {
                     full_emitted.push_str(&piece);
+
+                    if let Some(trip) = leash.feed_delta(&piece) {
+                        let tail = format!("{}\n</think>\n", &full_emitted[emitted_len..]);
+                        emitted_len = full_emitted.len();
+                        let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
+                        let _ = tx.send(Ok(GenChunk {
+                            text: tail,
+                            finish_reason: None,
+                            prompt_tokens: prompt_len,
+                            completion_tokens: token_count,
+                            tok_per_sec: token_count as f64 / elapsed,
+                        }));
+                        if let Some(ref store) = tele_ref {
+                            store.log_event(
+                                "LEASH",
+                                format!("Closed runaway <think> ({})", trip.reason),
+                                "warn",
+                            );
+                        }
+                        hit_custom_stop = true;
+                        return false;
+                    }
 
                     if !stop_seqs.is_empty() {
                         for stop in &stop_seqs {

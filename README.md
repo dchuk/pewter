@@ -237,11 +237,11 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local claude --mod
 Key flags:
 - `--engram <ssd|mmap|metal|auto>` / `--embed <ssd|metal|auto>` — Zero-bloat `F_NOCACHE` NVMe streaming for Pack-of-Pups Layer-2 Engram & token embeddings (`ssd` default)
 - `--dflash` / `--dflash-p-min <P>` / `--no-adaptive-draft` — Speculative decoding controls (Pack-of-Pups & Muse Glimmer; `GLIMMER_DFLASH_TREE=0|1` toggles Spine-First Draft Tree)
-- `--expert-cache-mib <MiB>` — Bounded per-layer dual-decay W-TinyLFU MoE expert cache for Pack-of-Pups (`768..4096 MiB`; auto-persists a `40 KB` warm-start profile to `~/.cache/pewter/expert_freq_*.bin`, disable with `PEWTER_EXPERT_PROFILE=0`)
+- `--expert-cache-mib <MiB>` — Bounded per-layer dual-decay W-TinyLFU MoE expert cache for Pack-of-Pups (`768..4096 MiB`) with `HUSH` demand-priority NVMe yielding, `50 µs` hybrid `SpinPool` router lookahead, embedded `640 B` cold-start prior, and `40 KB` persistent warm-start profile (`~/.cache/pewter/expert_freq_*.bin`, disable with `PEWTER_EXPERT_PROFILE=0`)
 - `--layer-cache-mib <MiB>` — Bounded double-buffered NVMe layer streaming for Muse Glimmer (`8192 MiB`)
-- `--max-seq <N>` — Pre-allocated KV cache capacity in tokens (`4096` default; `32768` recommended for Neutrino-2)
+- `--max-seq <N>` — Pre-allocated KV cache capacity in tokens (`4096` default; `32768` recommended for Neutrino-2; supports `32k` / `128k` suffixes)
 - `--tui` *(alias `--dashboard`)* — Realtime Ratatui performance, GPU, and Unified Memory dashboard
-- `--stuck-detector <enforce|observe|off>` / `--result-cache` / `--prefix-cache-slots <N>` — Server-side agent guardrails & caching
+- `--stuck-detector <enforce|observe|off>` / `--think-leash` / `--result-cache` / `--prefix-cache-slots <N>` — Server-side & CLI agent guardrails (`--think-leash` / `PEWTER_THINK_LEASH=1` cleanly closes runaway `<think>` self-doubt spirals and resumes the final answer)
 
 ---
 
@@ -280,6 +280,7 @@ Key flags:
 | Project | License | Techniques / Inspiration Adopted (Clean-Room in Rust / Metal) |
 | :--- | :--- | :--- |
 | **[enigma-labz](https://github.com/jarojarojaro-jaro/enigma-labz/tree/main/muse-glimmer-1.5-30b)** & **[Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx)** | MIT | Likeliest-first greedy-reach DFlash-2 draft-tree ordering, calibrated temperature / lazy depth-7+8 scoring, and active-prompt-bounded attention split insights |
+| **[LocalMaxxer/LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer)** | MIT | `HUSH` demand-priority NVMe yielding for background warm-start & speculative prefetchers, `50 µs` hybrid spin-wait worker pool (`SpinPool`) for router lookahead, opt-in `--think-leash` thinking-spiral detector, embedded `640 B` cold-start hot-expert prior, and analytical chip-bandwidth / Zipfian SLRU speed estimator in `pewter presets` & TUI picker |
 | **[llama.cpp / ggml-metal](https://github.com/ggml-org/llama.cpp)** | MIT | GGUF v3 format, `Q4_K`/`Q6_0`/`Q8_0`/`Q4_0` block math, Apple Silicon `simdgroup_matrix` MMA tiling, GDN single-reduction fusion, MoE shared-expert/cache-fill overlap, and zero-alloc sparse Top-K sampling |
 | **[Apple MLX / mlx-lm](https://github.com/ml-explore/mlx)** | MIT | Apple Silicon Metal shader conventions, balanced `BK=16` Split-K tile distribution, and zero-copy unified memory buffer patterns |
 | **[KarpelesLab/oxinfer](https://github.com/KarpelesLab/oxinfer)** | MIT | Pure-Rust Muse Glimmer 1.5-30B & DFlash-2 math reference, fused `post_norm_add_prenorm`, 3-stage MoE overlap, long-context Split-K scaling, and DFlash-2 no-win probe suppression |

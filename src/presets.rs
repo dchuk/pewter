@@ -8,6 +8,7 @@ use clap::{Args, ValueEnum};
 
 use crate::glimmer;
 use crate::neutrino;
+use crate::sysmon::SysMonitor;
 
 /// Supported model families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,24 +473,160 @@ pub fn apply_preset_overrides(
     }
 }
 
-/// Print a human-readable summary of all named presets and their local install status.
+/// Estimate peak unified-memory DRAM bandwidth (GB/s) for an Apple Silicon Mac.
+/// Inspired by `LocalMaxxer/engine/src/tuner.rs`.
+pub fn estimate_apple_chip_bw_gbs(chip_model: &str, gpu_cores: u32) -> f64 {
+    let lower = chip_model.to_ascii_lowercase();
+    let chip_gen = if lower.contains("m5") {
+        5
+    } else if lower.contains("m4") {
+        4
+    } else if lower.contains("m3") {
+        3
+    } else if lower.contains("m2") {
+        2
+    } else if lower.contains("m1") {
+        1
+    } else {
+        0
+    };
+
+    if lower.contains("ultra") {
+        return match chip_gen {
+            5 => 1024.0,
+            4 | 3 => 819.0,
+            2 | 1 => 800.0,
+            _ => 800.0,
+        };
+    }
+    if lower.contains("max") {
+        return match chip_gen {
+            5 => 614.0,
+            4 => {
+                if gpu_cores >= 36 {
+                    546.0
+                } else {
+                    410.0
+                }
+            }
+            3 => {
+                if gpu_cores >= 36 {
+                    400.0
+                } else {
+                    300.0
+                }
+            }
+            2 | 1 => 400.0,
+            _ => 400.0,
+        };
+    }
+    if lower.contains("pro") {
+        return match chip_gen {
+            5 => 307.0,
+            4 => 273.0,
+            3 => 150.0,
+            2 | 1 => 200.0,
+            _ => 200.0,
+        };
+    }
+    match chip_gen {
+        5 => 153.0,
+        4 => 120.0,
+        3 | 2 => 100.0,
+        1 => 68.25,
+        _ => {
+            if gpu_cores >= 60 {
+                800.0
+            } else if gpu_cores >= 30 {
+                400.0
+            } else if gpu_cores >= 14 {
+                200.0
+            } else {
+                100.0
+            }
+        }
+    }
+}
+
+/// Analytical Zipfian SLRU cache hit-rate law from `LocalMaxxer/engine/src/tuner.rs`:
+/// `hit(r) = min(1 - (1 - r)^3.9 + 0.03, 0.97)` where `r` is the fraction of MoE experts resident.
+pub fn predict_slru_hit_rate(residency_ratio: f64) -> f64 {
+    let r = residency_ratio.clamp(0.0, 1.0);
+    if r <= 0.0 {
+        return 0.0;
+    }
+    (1.0 - (1.0 - r).powf(3.9) + 0.03).clamp(0.0, 0.97)
+}
+
+/// Predict decode speed (`tok/s`) for `spec` on the user's detected Apple Silicon chip,
+/// combining DRAM-bandwidth scaling (with a 15% dispatch-latency floor) and NVMe miss cost.
+pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) -> String {
+    let bw = estimate_apple_chip_bw_gbs(chip_model, gpu_cores);
+    let bw_scale = (bw / 200.0).clamp(0.30, 5.5);
+    // Amdahl damping: 85% DRAM-bandwidth bound, 15% fixed Metal dispatch/sync overhead.
+    let eff_scale = 1.0 / (0.85 / bw_scale + 0.15);
+
+    match spec.id {
+        PresetId::PupsFast => format!("~{:.0} tok/s", 67.0 * eff_scale),
+        PresetId::PupsBalanced | PresetId::PupsLowRam | PresetId::PupsUltraLow => {
+            let mib = spec.expert_cache_mib.unwrap_or(1536);
+            let total_slots = (mib * 1024 * 1024) / crate::format::EXPERT_STRIDE_BYTES;
+            let persist_slots = total_slots.saturating_sub(96);
+            let residency = (persist_slots as f64) / 10_240.0;
+            let hit = predict_slru_hit_rate(residency);
+            // Calibrated to M1 Pro (200 GB/s DRAM + ~5.5 GB/s NVMe): DRAM scales with chip BW,
+            // while NVMe miss latency stays anchored to SSD I/O.
+            let t_dram_ms = 16.0 / eff_scale;
+            let t_nvme_ms = 34.0 * (1.0 - hit);
+            let tps = 1000.0 / (t_dram_ms + t_nvme_ms);
+            format!("~{:.0} tok/s ({:.0}% hit)", tps, hit * 100.0)
+        }
+        PresetId::GlimmerFast => format!("~{:.1} tok/s", 14.7 * eff_scale),
+        PresetId::GlimmerLowRam => {
+            // 29/52 layers pinned in unified RAM + 23/52 streamed from NVMe.
+            let t_ms = (48.0 / eff_scale) + 49.0;
+            format!("~{:.1} tok/s", 1000.0 / t_ms)
+        }
+        PresetId::NeutrinoFast | PresetId::NeutrinoCompact => {
+            format!("~{:.0} tok/s", 30.0 * eff_scale)
+        }
+    }
+}
+
+/// Print a human-readable summary of all named presets, local install status, and live chip estimate.
 pub fn print_presets_table() {
+    let mut mon = SysMonitor::new();
+    let hw = mon.sample();
+    let chip = if hw.chip_model.is_empty() {
+        "Apple Silicon".to_string()
+    } else {
+        hw.chip_model.clone()
+    };
+    let bw = estimate_apple_chip_bw_gbs(&chip, hw.gpu_cores);
     println!("pewter Named Config Presets (pass as `--<name>`, `--<name_with_underscores>`, or `--preset <name>`)");
-    println!("========================================================================================================");
     println!(
-        "{:<18} {:<10} {:<26} {:<28} {}",
-        "FLAG", "STATUS", "RAM FOOTPRINT", "M1 PRO REFERENCE", "MODE"
+        "Detected Hardware: {} ({} GPU cores · {:.0} GB Unified RAM · ~{:.0} GB/s DRAM)",
+        chip,
+        hw.gpu_cores,
+        hw.sys_ram_total_gb.max(8.0),
+        bw
     );
-    println!("--------------------------------------------------------------------------------------------------------");
+    println!("========================================================================================================================");
+    println!(
+        "{:<18} {:<10} {:<26} {:<22} {}",
+        "FLAG", "STATUS", "RAM FOOTPRINT", "THIS MAC EST.", "MODE"
+    );
+    println!("------------------------------------------------------------------------------------------------------------------------");
     for spec in ALL_PRESETS {
         let (_, installed) = resolve_preset_model(spec);
         let status = if installed { "[READY]" } else { "[MISSING]" };
+        let est = estimate_preset_tps(spec, &chip, hw.gpu_cores);
         println!(
-            "{:<18} {:<10} {:<26} {:<28} {} — {}",
-            spec.flag, status, spec.ram_summary, spec.speed_summary, spec.title, spec.mode_tag
+            "{:<18} {:<10} {:<26} {:<22} {} — {}",
+            spec.flag, status, spec.ram_summary, est, spec.title, spec.mode_tag
         );
     }
-    println!("========================================================================================================");
+    println!("========================================================================================================================");
     println!("Examples:");
     println!("  pewter serve --pups-low-ram --tui         # or --pups_low_ram");
     println!("  pewter chat --glimmer-low-ram");
@@ -589,5 +726,24 @@ mod tests {
         assert_eq!(resolved.max_seq, 32768);
         assert_eq!(resolved.kv_mode.as_deref(), Some("k3v2"));
         assert!(resolved.kv_blk_skip);
+    }
+
+    #[test]
+    fn analytical_chip_bw_and_slru_hit_rate_scale_monotonically() {
+        assert!((estimate_apple_chip_bw_gbs("Apple M1", 8) - 68.25).abs() < 1e-6);
+        assert!((estimate_apple_chip_bw_gbs("Apple M1 Pro", 14) - 200.0).abs() < 1e-6);
+        assert!((estimate_apple_chip_bw_gbs("Apple M4 Pro", 20) - 273.0).abs() < 1e-6);
+        assert!((estimate_apple_chip_bw_gbs("Apple M4 Max", 40) - 546.0).abs() < 1e-6);
+        assert!((estimate_apple_chip_bw_gbs("Apple M3 Ultra", 80) - 819.0).abs() < 1e-6);
+
+        let h10 = predict_slru_hit_rate(0.10);
+        let h20 = predict_slru_hit_rate(0.20);
+        let h50 = predict_slru_hit_rate(0.50);
+        assert!(h10 > 0.30 && h10 < h20 && h20 < h50 && h50 <= 0.97);
+
+        let est_m1_pro = estimate_preset_tps(PresetId::PupsLowRam.spec(), "Apple M1 Pro", 14);
+        assert!(est_m1_pro.contains("tok/s") && est_m1_pro.contains("hit"));
+        let est_m4_max = estimate_preset_tps(PresetId::PupsFast.spec(), "Apple M4 Max", 40);
+        assert!(est_m4_max.contains("tok/s"));
     }
 }

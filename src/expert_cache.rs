@@ -21,10 +21,10 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use objc2::runtime::ProtocolObject;
@@ -167,6 +167,287 @@ const PROFILE_MIN_ACCESSES_TO_SAVE: u64 = 1024;
 const PROFILE_MAGIC: &[u8; 8] = b"PWEF0001";
 const PROFILE_VERSION: u32 = 1;
 const PROFILE_HEADER_BYTES: usize = 36;
+
+/// Empirical `40 × 16` (`640 B`) cold-start hot-expert prior for Apache-2.0 `LoyalAI/Pack-of-Pups`.
+/// Used ONLY on a fresh install when no user `~/.cache/pewter/expert_freq_*.bin` exists yet,
+/// eliminating the cold-cache penalty on Run #1 while smoothly yielding to real session EMA scores.
+const DEFAULT_PUPS_COLD_PRIOR: [[u8; 16]; 40] = [
+    [111, 96, 157, 103, 205, 88, 167, 222, 198, 254, 210, 109, 132, 245, 226, 46],
+    [162, 113, 133, 25, 66, 228, 82, 161, 102, 246, 146, 225, 127, 99, 209, 28],
+    [38, 146, 125, 112, 200, 135, 3, 99, 158, 48, 110, 229, 181, 11, 189, 76],
+    [60, 251, 134, 131, 234, 227, 33, 31, 205, 7, 111, 90, 98, 225, 196, 208],
+    [186, 81, 78, 253, 108, 241, 72, 189, 105, 159, 56, 19, 132, 58, 115, 66],
+    [244, 146, 130, 235, 159, 84, 184, 249, 180, 38, 86, 3, 34, 160, 77, 181],
+    [61, 141, 175, 57, 38, 169, 192, 115, 46, 139, 156, 32, 148, 55, 104, 160],
+    [153, 21, 220, 252, 215, 168, 227, 106, 53, 212, 158, 103, 135, 82, 84, 218],
+    [95, 206, 237, 144, 131, 86, 255, 210, 102, 253, 70, 61, 96, 0, 22, 192],
+    [177, 60, 181, 249, 240, 180, 218, 204, 82, 126, 145, 120, 108, 243, 214, 221],
+    [165, 97, 160, 91, 180, 239, 69, 25, 75, 96, 185, 89, 46, 115, 188, 186],
+    [127, 10, 23, 202, 254, 119, 174, 116, 33, 12, 203, 39, 133, 128, 215, 167],
+    [52, 182, 24, 123, 107, 142, 132, 91, 192, 116, 223, 59, 172, 155, 60, 89],
+    [50, 220, 229, 71, 198, 183, 101, 219, 213, 190, 175, 73, 112, 96, 58, 236],
+    [43, 70, 62, 231, 196, 215, 157, 36, 180, 69, 214, 109, 149, 167, 24, 127],
+    [215, 74, 59, 122, 62, 233, 49, 16, 102, 250, 234, 156, 177, 183, 221, 143],
+    [25, 145, 127, 141, 112, 76, 182, 212, 211, 230, 130, 84, 188, 93, 128, 149],
+    [88, 212, 51, 156, 127, 165, 180, 64, 164, 171, 35, 119, 251, 95, 161, 206],
+    [126, 253, 206, 129, 88, 3, 218, 20, 10, 9, 132, 40, 165, 29, 13, 155],
+    [84, 138, 99, 110, 252, 45, 30, 216, 6, 119, 11, 213, 113, 187, 202, 249],
+    [84, 99, 204, 226, 5, 187, 11, 155, 213, 248, 159, 18, 202, 74, 80, 129],
+    [234, 48, 107, 194, 223, 185, 125, 27, 25, 20, 156, 40, 174, 114, 131, 116],
+    [20, 15, 44, 110, 160, 229, 38, 170, 89, 114, 79, 156, 22, 66, 136, 7],
+    [79, 213, 103, 23, 141, 95, 93, 42, 142, 242, 134, 214, 27, 64, 200, 193],
+    [125, 166, 64, 247, 228, 229, 36, 179, 34, 221, 112, 0, 109, 200, 181, 130],
+    [125, 149, 211, 113, 214, 42, 132, 43, 63, 251, 238, 46, 107, 197, 7, 31],
+    [69, 45, 137, 26, 120, 82, 150, 92, 40, 242, 107, 160, 251, 14, 98, 58],
+    [36, 134, 70, 96, 184, 120, 214, 239, 129, 33, 138, 147, 61, 182, 106, 7],
+    [75, 127, 64, 2, 141, 58, 142, 132, 145, 237, 71, 225, 78, 59, 101, 169],
+    [91, 172, 77, 25, 185, 193, 219, 49, 8, 121, 227, 89, 132, 15, 174, 76],
+    [205, 52, 193, 229, 175, 79, 12, 142, 17, 68, 217, 89, 126, 72, 32, 202],
+    [246, 146, 200, 26, 65, 179, 107, 177, 225, 60, 3, 110, 228, 178, 66, 115],
+    [150, 11, 188, 14, 3, 146, 196, 230, 193, 180, 165, 95, 192, 26, 85, 37],
+    [89, 16, 180, 168, 206, 142, 249, 162, 132, 105, 1, 113, 125, 130, 82, 70],
+    [125, 237, 183, 156, 112, 220, 199, 191, 13, 33, 135, 233, 137, 7, 113, 154],
+    [9, 41, 158, 213, 138, 73, 83, 113, 198, 123, 100, 163, 5, 12, 10, 232],
+    [157, 11, 119, 214, 192, 129, 176, 135, 242, 117, 6, 210, 55, 21, 207, 45],
+    [62, 91, 177, 166, 184, 245, 13, 234, 74, 227, 176, 34, 161, 165, 47, 94],
+    [223, 237, 220, 243, 154, 172, 192, 206, 184, 23, 56, 163, 203, 49, 170, 145],
+    [37, 66, 67, 164, 60, 208, 74, 3, 51, 100, 129, 122, 249, 47, 203, 186],
+];
+
+/// Build a `num_layers * 256` `slow_ema` vector from the embedded 640-byte Pack-of-Pups prior.
+/// Returns `None` for non-40-layer models so custom layer counts are never mis-seeded.
+fn default_pups_cold_start_slow_ema(num_layers: usize) -> Option<Vec<f32>> {
+    if num_layers != DEFAULT_PUPS_COLD_PRIOR.len() {
+        return None;
+    }
+    let mut slow = vec![0.0f32; num_layers * 256];
+    for (l, top16) in DEFAULT_PUPS_COLD_PRIOR.iter().enumerate() {
+        let base = l * 256;
+        for (rank, &e) in top16.iter().enumerate() {
+            // Descending scores 8.0 .. 0.5 (within PROFILE_LOAD_LAYER_CAP) so top experts
+            // land in prefill-surviving `>= 512` slots while yielding smoothly to live EMA.
+            slow[base + (e as usize)] = ((16 - rank) as f32) * 0.5;
+        }
+    }
+    Some(slow)
+}
+
+/// Spin duration before parking a `SpinPool` worker on its `Condvar` (`50 µs`, inspired by
+/// `LocalMaxxer/engine/src/pool.rs`). Eliminates macOS thread-wake latency jitter during tight
+/// per-layer router lookahead bursts while dropping to ~0% CPU when idle.
+const SPIN_POOL_SPIN_US: u64 = 50;
+
+/// Yield step (`100 µs`) used by background NVMe prefetch & warm-start workers while foreground
+/// demand I/O is active (`HUSH` demand-priority NVMe yielding, inspired by `LocalMaxxer`).
+const HUSH_YIELD_US: u64 = 100;
+
+/// RAII guard marking active foreground demand NVMe reads so background speculative prefetchers
+/// and warm-start threads yield immediately and never contend with the critical decode path.
+struct DemandIoGuard {
+    active: Arc<AtomicU32>,
+}
+
+impl DemandIoGuard {
+    #[inline]
+    fn enter(active: &Arc<AtomicU32>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self {
+            active: Arc::clone(active),
+        }
+    }
+}
+
+impl Drop for DemandIoGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Yield in `100 µs` slices whenever foreground demand I/O is in flight.
+/// Returns `true` if `should_abort()` became true (caller should stop immediately).
+#[inline]
+fn yield_while_demand_active(demand: &AtomicU32, should_abort: impl Fn() -> bool) -> bool {
+    while demand.load(Ordering::Acquire) > 0 {
+        if should_abort() {
+            return true;
+        }
+        thread::sleep(Duration::from_micros(HUSH_YIELD_US));
+    }
+    should_abort()
+}
+
+// =============================================================================
+// 50 µs Hybrid Spin-Wait Worker Pool for Low-Jitter Router Lookahead Scoring
+// =============================================================================
+
+type SpinTaskFn = fn(usize, usize, usize);
+
+struct SpinDispatch {
+    generation: u64,
+    shutdown: bool,
+    func: Option<SpinTaskFn>,
+    ctx_ptr: usize,
+    total_chunks: usize,
+}
+
+struct SpinPoolShared {
+    mu: Mutex<SpinDispatch>,
+    wake_cv: Condvar,
+    done_mu: Mutex<usize>,
+    done_cv: Condvar,
+    gen_atomic: AtomicU64,
+    next_chunk: AtomicUsize,
+}
+
+/// Dedicated 4-thread hybrid spin-wait pool (`50 µs` spin -> `Condvar` park) for CPU router
+/// lookahead scoring, decoupling lookahead math from blocking `F_NOCACHE` NVMe `io_pool` threads.
+struct SpinPool {
+    shared: Arc<SpinPoolShared>,
+    num_threads: usize,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl SpinPool {
+    fn new(num_threads: usize) -> Self {
+        let num_threads = num_threads.clamp(1, 8);
+        let shared = Arc::new(SpinPoolShared {
+            mu: Mutex::new(SpinDispatch {
+                generation: 0,
+                shutdown: false,
+                func: None,
+                ctx_ptr: 0,
+                total_chunks: 0,
+            }),
+            wake_cv: Condvar::new(),
+            done_mu: Mutex::new(0),
+            done_cv: Condvar::new(),
+            gen_atomic: AtomicU64::new(0),
+            next_chunk: AtomicUsize::new(0),
+        });
+
+        let mut handles = Vec::with_capacity(num_threads);
+        for tid in 0..num_threads {
+            let s = Arc::clone(&shared);
+            let h = thread::Builder::new()
+                .name(format!("pup-spin-{tid}"))
+                .spawn(move || {
+                    let mut seen_gen = 0u64;
+                    loop {
+                        // Fast path: spin up to 50 µs waiting for the next layer's lookahead burst.
+                        let mut cur_gen = s.gen_atomic.load(Ordering::Acquire);
+                        if cur_gen == seen_gen {
+                            let spin_start = Instant::now();
+                            while cur_gen == seen_gen
+                                && spin_start.elapsed() < Duration::from_micros(SPIN_POOL_SPIN_US)
+                            {
+                                std::hint::spin_loop();
+                                cur_gen = s.gen_atomic.load(Ordering::Acquire);
+                            }
+                        }
+
+                        let (func, ctx_ptr, total_chunks, new_gen) = {
+                            let mut st = s.mu.lock().unwrap();
+                            while st.generation == seen_gen && !st.shutdown {
+                                st = s.wake_cv.wait(st).unwrap();
+                            }
+                            if st.shutdown {
+                                return;
+                            }
+                            (st.func, st.ctx_ptr, st.total_chunks, st.generation)
+                        };
+                        seen_gen = new_gen;
+
+                        if let Some(f) = func {
+                            loop {
+                                let idx = s.next_chunk.fetch_add(1, Ordering::Relaxed);
+                                if idx >= total_chunks {
+                                    break;
+                                }
+                                f(ctx_ptr, idx, total_chunks);
+                            }
+                        }
+
+                        let mut remaining = s.done_mu.lock().unwrap();
+                        *remaining = remaining.saturating_sub(1);
+                        if *remaining == 0 {
+                            s.done_cv.notify_one();
+                        }
+                    }
+                })
+                .expect("Failed to spawn pup-spin worker");
+            handles.push(h);
+        }
+
+        Self {
+            shared,
+            num_threads,
+            handles,
+        }
+    }
+
+    /// Execute `f(chunk_idx)` across `0..total_chunks` in parallel and block until all chunks finish.
+    fn parallel_for<F>(&self, total_chunks: usize, f: F)
+    where
+        F: Fn(usize) + Sync,
+    {
+        if total_chunks == 0 {
+            return;
+        }
+        if total_chunks == 1 || self.num_threads <= 1 {
+            for idx in 0..total_chunks {
+                f(idx);
+            }
+            return;
+        }
+
+        fn trampoline<F: Fn(usize) + Sync>(ctx_ptr: usize, idx: usize, _total: usize) {
+            let f_ref = unsafe { &*(ctx_ptr as *const F) };
+            f_ref(idx);
+        }
+
+        let ctx_ptr = (&f as *const F) as usize;
+        {
+            let mut rem = self.shared.done_mu.lock().unwrap();
+            *rem = self.num_threads;
+        }
+        self.shared.next_chunk.store(0, Ordering::Release);
+
+        let next_gen = {
+            let mut st = self.shared.mu.lock().unwrap();
+            st.func = Some(trampoline::<F>);
+            st.ctx_ptr = ctx_ptr;
+            st.total_chunks = total_chunks;
+            st.generation = st.generation.wrapping_add(1);
+            st.generation
+        };
+        self.shared.gen_atomic.store(next_gen, Ordering::Release);
+        self.shared.wake_cv.notify_all();
+
+        let mut rem = self.shared.done_mu.lock().unwrap();
+        while *rem > 0 {
+            rem = self.shared.done_cv.wait(rem).unwrap();
+        }
+    }
+}
+
+impl Drop for SpinPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.mu.lock().unwrap();
+            st.shutdown = true;
+            st.func = None;
+            st.generation = st.generation.wrapping_add(1);
+            self.shared
+                .gen_atomic
+                .store(st.generation, Ordering::Release);
+            self.shared.wake_cv.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
 
 /// Hidden dimension of the MoE router projection `[256, 2048]` BF16.
 const ROUTER_HIDDEN_DIM: usize = 2048;
@@ -1191,14 +1472,15 @@ struct PrefetchRequest {
 }
 
 /// Fast CPU BF16 weight-stationary `router_w [256, 2048] @ x [rows, 2048]` lookahead scorer.
-/// Scores `1 <= rows <= 8` tokens in parallel, takes top-8 experts per token, filters out
-/// cached Layer-`L+1` experts, and ranks up to 16 uncached experts by `(token_hit_count, max_logit)`.
+/// Scores `1 <= rows <= 8` tokens in parallel on the `50 µs` hybrid [`SpinPool`], takes top-8
+/// experts per token, filters out cached Layer-`L+1` experts, and ranks up to 16 uncached experts
+/// by `(token_hit_count, max_logit)`.
 fn score_router_lookahead_batch(
     x_bf16: &[u16],
     rows: usize,
     router_w: &[u16],
     cached_mask: &[u64; 4],
-    pool: &rayon::ThreadPool,
+    spin_pool: &SpinPool,
 ) -> ([u16; PREFETCH_MAX_EXPERTS], usize) {
     let rows = rows.clamp(1, LOOKAHEAD_MAX_T);
     debug_assert!(x_bf16.len() >= rows * ROUTER_HIDDEN_DIM);
@@ -1209,55 +1491,59 @@ fn score_router_lookahead_batch(
         *dst = f32::from_bits((b as u32) << 16);
     }
 
-    // Weight-stationary pass: read `router_w` (1 MB) ONCE across all `rows` tokens on 4 threads.
+    // Weight-stationary pass: read `router_w` (1 MB) ONCE across all `rows` tokens on 4 spin threads.
     let mut exp_logits = [[0.0f32; LOOKAHEAD_MAX_T]; 256];
-    pool.install(|| {
-        exp_logits
-            .par_chunks_mut(64)
-            .enumerate()
-            .for_each(|(chunk_idx, chunk)| {
-                let base_e = chunk_idx * 64;
-                if rows == 1 {
-                    let x0 = &x_f32[..ROUTER_HIDDEN_DIM];
-                    for (local_e, out_row) in chunk.iter_mut().enumerate() {
-                        let e = base_e + local_e;
-                        let w = &router_w[e * ROUTER_HIDDEN_DIM..(e + 1) * ROUTER_HIDDEN_DIM];
-                        let mut s0 = 0.0f32;
-                        let mut s1 = 0.0f32;
-                        let mut s2 = 0.0f32;
-                        let mut s3 = 0.0f32;
-                        let mut k = 0usize;
-                        while k < ROUTER_HIDDEN_DIM {
-                            s0 += f32::from_bits((w[k] as u32) << 16) * x0[k];
-                            s1 += f32::from_bits((w[k + 1] as u32) << 16) * x0[k + 1];
-                            s2 += f32::from_bits((w[k + 2] as u32) << 16) * x0[k + 2];
-                            s3 += f32::from_bits((w[k + 3] as u32) << 16) * x0[k + 3];
-                            k += 4;
-                        }
-                        out_row[0] = (s0 + s1) + (s2 + s3);
-                    }
-                } else {
-                    for (local_e, out_row) in chunk.iter_mut().enumerate() {
-                        let e = base_e + local_e;
-                        let w = &router_w[e * ROUTER_HIDDEN_DIM..(e + 1) * ROUTER_HIDDEN_DIM];
-                        let mut acc = [0.0f32; LOOKAHEAD_MAX_T];
-                        let mut k = 0usize;
-                        while k < ROUTER_HIDDEN_DIM {
-                            let w0 = f32::from_bits((w[k] as u32) << 16);
-                            let w1 = f32::from_bits((w[k + 1] as u32) << 16);
-                            let w2 = f32::from_bits((w[k + 2] as u32) << 16);
-                            let w3 = f32::from_bits((w[k + 3] as u32) << 16);
-                            for t in 0..rows {
-                                let xr = &x_f32[t * ROUTER_HIDDEN_DIM..];
-                                acc[t] += (w0 * xr[k] + w1 * xr[k + 1])
-                                    + (w2 * xr[k + 2] + w3 * xr[k + 3]);
-                            }
-                            k += 4;
-                        }
-                        *out_row = acc;
-                    }
+    let exp_logits_addr = exp_logits.as_mut_ptr() as usize;
+    let x_f32_slice: &[f32] = &x_f32;
+    spin_pool.parallel_for(4, |chunk_idx| {
+        let base_e = chunk_idx * 64;
+        // Safety: chunks `0..4` own strictly disjoint `[base_e..base_e+64]` rows of `exp_logits`.
+        let chunk = unsafe {
+            std::slice::from_raw_parts_mut(
+                (exp_logits_addr as *mut [f32; LOOKAHEAD_MAX_T]).add(base_e),
+                64,
+            )
+        };
+        if rows == 1 {
+            let x0 = &x_f32_slice[..ROUTER_HIDDEN_DIM];
+            for (local_e, out_row) in chunk.iter_mut().enumerate() {
+                let e = base_e + local_e;
+                let w = &router_w[e * ROUTER_HIDDEN_DIM..(e + 1) * ROUTER_HIDDEN_DIM];
+                let mut s0 = 0.0f32;
+                let mut s1 = 0.0f32;
+                let mut s2 = 0.0f32;
+                let mut s3 = 0.0f32;
+                let mut k = 0usize;
+                while k < ROUTER_HIDDEN_DIM {
+                    s0 += f32::from_bits((w[k] as u32) << 16) * x0[k];
+                    s1 += f32::from_bits((w[k + 1] as u32) << 16) * x0[k + 1];
+                    s2 += f32::from_bits((w[k + 2] as u32) << 16) * x0[k + 2];
+                    s3 += f32::from_bits((w[k + 3] as u32) << 16) * x0[k + 3];
+                    k += 4;
                 }
-            });
+                out_row[0] = (s0 + s1) + (s2 + s3);
+            }
+        } else {
+            for (local_e, out_row) in chunk.iter_mut().enumerate() {
+                let e = base_e + local_e;
+                let w = &router_w[e * ROUTER_HIDDEN_DIM..(e + 1) * ROUTER_HIDDEN_DIM];
+                let mut acc = [0.0f32; LOOKAHEAD_MAX_T];
+                let mut k = 0usize;
+                while k < ROUTER_HIDDEN_DIM {
+                    let w0 = f32::from_bits((w[k] as u32) << 16);
+                    let w1 = f32::from_bits((w[k + 1] as u32) << 16);
+                    let w2 = f32::from_bits((w[k + 2] as u32) << 16);
+                    let w3 = f32::from_bits((w[k + 3] as u32) << 16);
+                    for t in 0..rows {
+                        let xr = &x_f32_slice[t * ROUTER_HIDDEN_DIM..];
+                        acc[t] += (w0 * xr[k] + w1 * xr[k + 1])
+                            + (w2 * xr[k + 2] + w3 * xr[k + 3]);
+                    }
+                    k += 4;
+                }
+                *out_row = acc;
+            }
+        }
     });
 
     // Top-8 per token, aggregate `(token_hit_count, max_logit)` across all uncached experts.
@@ -1309,6 +1595,7 @@ struct PrefetchShared {
     bank_bases: [usize; 2],
     banks: [TransientBank; 2],
     latest_gen: AtomicU64,
+    demand_io_active: Arc<AtomicU32>,
     job_mu: Mutex<PrefetchJobState>,
     job_cv: Condvar,
 }
@@ -1325,6 +1612,7 @@ impl PrefetchEngine {
         slab: Arc<SlabBacking>,
         bank_bases: [usize; 2],
         io_pool: Arc<rayon::ThreadPool>,
+        demand_io_active: Arc<AtomicU32>,
     ) -> Self {
         assert!(
             (bank_bases[1] + TRANSIENT_BANK_SLOTS) * EXPERT_STRIDE_BYTES <= slab.len(),
@@ -1335,6 +1623,7 @@ impl PrefetchEngine {
             bank_bases,
             banks: [TransientBank::new(), TransientBank::new()],
             latest_gen: AtomicU64::new(0),
+            demand_io_active,
             job_mu: Mutex::new(PrefetchJobState {
                 pending: None,
                 busy: false,
@@ -1347,6 +1636,7 @@ impl PrefetchEngine {
         let handle = thread::Builder::new()
             .name("pup-expert-prefetch".to_string())
             .spawn(move || {
+                let spin_pool = SpinPool::new(4);
                 loop {
                     let req = {
                         let mut st = worker_shared.job_mu.lock().unwrap();
@@ -1396,7 +1686,7 @@ impl PrefetchEngine {
                                 rows,
                                 router_w,
                                 &cached_mask,
-                                &io_pool,
+                                &spin_pool,
                             );
                             advise_reusable_vec(&mut x_bf16);
                             res
@@ -1462,7 +1752,11 @@ impl PrefetchEngine {
                     io_pool.install(|| {
                         (0..n_workers).into_par_iter().for_each(|_| {
                             loop {
-                                if worker_shared.latest_gen.load(Ordering::Acquire) != gen_id {
+                                // HUSH demand-priority NVMe yielding: never compete with foreground reads.
+                                if yield_while_demand_active(
+                                    &worker_shared.demand_io_active,
+                                    || worker_shared.latest_gen.load(Ordering::Acquire) != gen_id,
+                                ) {
                                     break;
                                 }
                                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -1665,6 +1959,7 @@ impl BackgroundWarmStart {
         experts_base_offset: u64,
         slab: Arc<SlabBacking>,
         io_pool: Arc<rayon::ThreadPool>,
+        demand_io_active: Arc<AtomicU32>,
         mut bg_tail: Vec<(u16, u16, u32)>,
     ) -> Self {
         bg_tail.sort_unstable_by_key(|&(l, e, _)| (l, e));
@@ -1681,7 +1976,11 @@ impl BackgroundWarmStart {
                 let base_addr = slab.base_ptr() as usize;
                 io_pool.install(|| {
                     bg_tail.par_iter().for_each(|&(layer, expert, p_slot)| {
-                        if w_cancel.load(Ordering::Acquire) {
+                        // HUSH demand-priority NVMe yielding: pause background warm-start while
+                        // foreground demand I/O is active, aborting immediately if cancelled.
+                        if yield_while_demand_active(&demand_io_active, || {
+                            w_cancel.load(Ordering::Acquire)
+                        }) {
                             return;
                         }
                         let dst = unsafe {
@@ -1739,6 +2038,7 @@ pub struct BoundedExpertCache {
     last_top1: Option<u16>,
     has_router_lookahead: AtomicBool,
     io_pool: Arc<rayon::ThreadPool>,
+    demand_io_active: Arc<AtomicU32>,
     prefetch: Option<PrefetchEngine>,
     bg_warm: Option<BackgroundWarmStart>,
     prefill_stream_active: bool,
@@ -1820,14 +2120,30 @@ impl BoundedExpertCache {
             None
         };
 
+        let demand_io_active = Arc::new(AtomicU32::new(0));
         let mut warm_started_slots = 0usize;
         let mut bg_warm: Option<BackgroundWarmStart> = None;
-        if let Some(ref ppath) = profile_path
-            && let Some(prof) =
+        let warm_source: Option<(Vec<f32>, String)> = if let Some(ref ppath) = profile_path {
+            if let Some(prof) =
                 ExpertFreqProfile::load_from_path(ppath, num_layers.max(1), model_fingerprint)
-        {
+            {
+                let label = ppath
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("profile")
+                    .to_string();
+                Some((prof.slow_ema, label))
+            } else {
+                default_pups_cold_start_slow_ema(num_layers.max(1))
+                    .map(|slow| (slow, "built-in 640B cold-start prior".to_string()))
+            }
+        } else {
+            None
+        };
+
+        if let Some((warm_slow_ema, warm_label)) = warm_source {
             let t0 = Instant::now();
-            let (mut sync_core, bg_tail) = policy.seed_from_profile_split(&prof.slow_ema);
+            let (mut sync_core, bg_tail) = policy.seed_from_profile_split(&warm_slow_ema);
             let mut sync_ok = true;
             if !sync_core.is_empty() {
                 // Sort by `(layer, expert)` so NVMe sequential locality is maximized across QD=4 workers.
@@ -1855,10 +2171,7 @@ impl BoundedExpertCache {
                         warm_started_slots,
                         policy.persist_cap,
                         bg_tail.len(),
-                        ppath
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("profile"),
+                        warm_label,
                         ms
                     );
                 } else {
@@ -1873,6 +2186,7 @@ impl BoundedExpertCache {
                     experts_base_offset,
                     Arc::clone(&slab_backing),
                     Arc::clone(&io_pool),
+                    Arc::clone(&demand_io_active),
                     bg_tail,
                 ));
             }
@@ -1884,6 +2198,7 @@ impl BoundedExpertCache {
             Arc::clone(&slab_backing),
             bank_bases,
             Arc::clone(&io_pool),
+            Arc::clone(&demand_io_active),
         ));
 
         Ok(Self {
@@ -1900,6 +2215,7 @@ impl BoundedExpertCache {
             last_top1: None,
             has_router_lookahead: AtomicBool::new(false),
             io_pool,
+            demand_io_active,
             prefetch,
             bg_warm,
             prefill_stream_active: false,
@@ -2270,6 +2586,7 @@ impl BoundedExpertCache {
         // 5. Sort remaining cold `to_load` by ascending expert ID, coalesce adjacent `(e, slot)`
         //    runs into multi-expert `pread`s, and run single-run directly on calling thread.
         if !to_load.is_empty() {
+            let _demand_guard = DemandIoGuard::enter(&self.demand_io_active);
             to_load.sort_unstable_by_key(|&(e, _)| e);
             let mut runs: Vec<(u16, u32, usize)> = Vec::with_capacity(to_load.len());
             for &(e, slot) in &to_load {
@@ -2364,14 +2681,17 @@ impl BoundedExpertCache {
                 }
             }
 
-            for (e, dst_slot) in fallback_loads {
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        base_ptr.add((dst_slot as usize) * EXPERT_STRIDE_BYTES),
-                        EXPERT_STRIDE_BYTES,
-                    )
-                };
-                pread_expert(self.fd, self.experts_base_offset, layer, e, dst)?;
+            if !fallback_loads.is_empty() {
+                let _demand_guard = DemandIoGuard::enter(&self.demand_io_active);
+                for (e, dst_slot) in fallback_loads {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            base_ptr.add((dst_slot as usize) * EXPERT_STRIDE_BYTES),
+                            EXPERT_STRIDE_BYTES,
+                        )
+                    };
+                    pread_expert(self.fd, self.experts_base_offset, layer, e, dst)?;
+                }
             }
         }
 
@@ -2472,6 +2792,7 @@ impl BoundedExpertCache {
         let experts_base = self.experts_base_offset;
         let slab = Arc::clone(&self.slab_backing);
         let io_pool = Arc::clone(&self.io_pool);
+        let demand_io = Arc::clone(&self.demand_io_active);
 
         let handle = thread::Builder::new()
             .name(format!("pup-prefill-l{layer}"))
@@ -2479,6 +2800,7 @@ impl BoundedExpertCache {
                 if runs.is_empty() {
                     return Ok(());
                 }
+                let _demand_guard = DemandIoGuard::enter(&demand_io);
                 let base_addr = slab.base_ptr() as usize;
                 io_pool.install(|| {
                     runs.par_iter()
@@ -2762,7 +3084,14 @@ mod tests {
                     .build()
                     .unwrap(),
             );
-            let engine = PrefetchEngine::start(fd, 0, Arc::clone(&slab), bank_bases, pool);
+            let engine = PrefetchEngine::start(
+                fd,
+                0,
+                Arc::clone(&slab),
+                bank_bases,
+                pool,
+                Arc::new(AtomicU32::new(0)),
+            );
             engine.submit(1, [3, 5, 0, 0], 2);
             engine.wait_idle();
 
@@ -3101,7 +3430,14 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let bg = BackgroundWarmStart::spawn(fd, 0, Arc::clone(&slab), pool, sample_bg.clone());
+        let bg = BackgroundWarmStart::spawn(
+            fd,
+            0,
+            Arc::clone(&slab),
+            pool,
+            Arc::new(AtomicU32::new(0)),
+            sample_bg.clone(),
+        );
         let loaded = bg.finish();
         assert_eq!(loaded.len(), sample_bg.len());
 
@@ -3146,5 +3482,80 @@ mod tests {
         assert!(ok, "MADV_FREE_REUSABLE should succeed on 64 KiB host buffer on macOS");
         #[cfg(not(target_os = "macos"))]
         let _ = ok;
+    }
+
+    #[test]
+    fn spin_pool_executes_parallel_chunks_and_drops_cleanly() {
+        let pool = SpinPool::new(4);
+        for round in 1..=32usize {
+            let results = [
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            ];
+            pool.parallel_for(4, |idx| {
+                results[idx].store((idx + 1) * round * 17, Ordering::Relaxed);
+            });
+            for (idx, slot) in results.iter().enumerate() {
+                assert_eq!(slot.load(Ordering::Relaxed), (idx + 1) * round * 17);
+            }
+        }
+    }
+
+    #[test]
+    fn hush_demand_io_guard_yields_and_resumes_cleanly() {
+        let demand = Arc::new(AtomicU32::new(0));
+        assert!(!yield_while_demand_active(&demand, || false));
+
+        // While a foreground guard is active, abort flag must short-circuit immediately.
+        {
+            let _guard = DemandIoGuard::enter(&demand);
+            assert_eq!(demand.load(Ordering::Acquire), 1);
+            assert!(yield_while_demand_active(&demand, || true));
+        }
+        assert_eq!(demand.load(Ordering::Acquire), 0);
+
+        // Background thread must wait until foreground DemandIoGuard drops.
+        let guard = DemandIoGuard::enter(&demand);
+        let d_bg = Arc::clone(&demand);
+        let resumed = Arc::new(AtomicBool::new(false));
+        let r_bg = Arc::clone(&resumed);
+        let h = thread::spawn(move || {
+            let aborted = yield_while_demand_active(&d_bg, || false);
+            assert!(!aborted);
+            r_bg.store(true, Ordering::Release);
+        });
+        thread::sleep(Duration::from_millis(2));
+        assert!(
+            !resumed.load(Ordering::Acquire),
+            "background worker should remain yielded while foreground DemandIoGuard is held"
+        );
+        drop(guard);
+        h.join().unwrap();
+        assert!(resumed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cold_start_prior_seeds_40_layers_without_disk_profile() {
+        assert!(default_pups_cold_start_slow_ema(12).is_none());
+        let slow = default_pups_cold_start_slow_ema(40).expect("40-layer prior");
+        assert_eq!(slow.len(), 40 * 256);
+
+        let max_slots = (1536 * 1024 * 1024) / EXPERT_STRIDE_BYTES; // 1.5 GiB SLRU
+        let mut policy = PartitionPolicy::new(40, max_slots);
+        let (sync_core, bg_tail) = policy.seed_from_profile_split(&slow);
+        // All 40 × 16 = 640 prior entries fit cleanly inside 1.5 GiB's ~1,674 persistent slots,
+        // and because they are placed highest-slot-first, 100% land in `>= 512` sync_core!
+        assert_eq!(sync_core.len() + bg_tail.len(), 40 * 16);
+        assert_eq!(sync_core.len(), 40 * 16);
+        for (l, top16) in DEFAULT_PUPS_COLD_PRIOR.iter().enumerate() {
+            for &e in top16 {
+                assert!(
+                    policy.is_cached(l as u16, e as u16),
+                    "prior expert ({l}, {e}) should be immediately cached"
+                );
+            }
+        }
     }
 }
