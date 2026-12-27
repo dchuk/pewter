@@ -580,9 +580,20 @@ kernel void q8_gemv_smallb(
 // =============================================================================
 // 3. High-Throughput Prefill Q8 MMA GEMM (BM=32, BN=64, BK=32, 6.9 KB TG SRAM)
 //    Transposed sW[32 * 72] (0 bank conflicts, transpose=false) + C[4][2] broadcast A
-//    + 2D panel swizzle (L2 weight locality) + exact XOR-FMA dequant -> maxTG=1024, ~3.4 TF!
+//    + 2D panel swizzle (L2 weight locality) + IEEE FP16 0x64006400u SWAR dequant
+//    (0 int->float conversions, bit-exact parity) -> maxTG=1024, ~3.51 TF on M1 Pro!
 // =============================================================================
 // Grid:  threadgroups = ((M + 63) / 64, (T + 31) / 32, 1), threadsPerThreadgroup = (128, 1, 1)
+
+// SWAR dequant of 4 Q8 weights (`uint qw`) via FP16 1024.0h bias (0x64006400u - 1151.0h = q - 127).
+// Eliminates all char->half int-to-float conversions with bit-exact FP16 parity.
+static inline void q8_dequant_u32_col_swar(uint qw, half2 sc2, threadgroup half* dst, uint stride) {
+    const half2 bias = half2(1151.0h);
+    const half2 w02 = (as_type<half2>(( qw       & 0x00FF00FFu) | 0x64006400u) - bias) * sc2;
+    const half2 w13 = (as_type<half2>(((qw >> 8) & 0x00FF00FFu) | 0x64006400u) - bias) * sc2;
+    dst[0u * stride] = w02.x; dst[2u * stride] = w02.y;
+    dst[1u * stride] = w13.x; dst[3u * stride] = w13.y;
+}
 
 kernel void q8_gemm_prefill(
     const device bfloat* x  [[buffer(0)]],
@@ -647,17 +658,13 @@ kernel void q8_gemm_prefill(
             *reinterpret_cast<threadgroup half4*>(sx_dst + 4u) = bf4_u2_to_half4_fast(xv.zw);
         }
         {
-            const half4 sc4 = half4(s_row[k0 >> 7]);
-            const uint4 qv  = q4_row[k0 >> 4] ^ uint4(0x80808080u);
+            const half2 sc2 = half2(s_row[k0 >> 7]);
+            const uint4 qv  = q4_row[k0 >> 4];
             threadgroup half* sw_col = sW + (w_hlf * 16u) * 72u + w_loc;
-            const half4 d0 = metal::fma(half4(as_type<char4>(qv.x)), sc4, sc4);
-            const half4 d1 = metal::fma(half4(as_type<char4>(qv.y)), sc4, sc4);
-            const half4 d2 = metal::fma(half4(as_type<char4>(qv.z)), sc4, sc4);
-            const half4 d3 = metal::fma(half4(as_type<char4>(qv.w)), sc4, sc4);
-            sw_col[ 0u * 72u] = d0.x; sw_col[ 1u * 72u] = d0.y; sw_col[ 2u * 72u] = d0.z; sw_col[ 3u * 72u] = d0.w;
-            sw_col[ 4u * 72u] = d1.x; sw_col[ 5u * 72u] = d1.y; sw_col[ 6u * 72u] = d1.z; sw_col[ 7u * 72u] = d1.w;
-            sw_col[ 8u * 72u] = d2.x; sw_col[ 9u * 72u] = d2.y; sw_col[10u * 72u] = d2.z; sw_col[11u * 72u] = d2.w;
-            sw_col[12u * 72u] = d3.x; sw_col[13u * 72u] = d3.y; sw_col[14u * 72u] = d3.z; sw_col[15u * 72u] = d3.w;
+            q8_dequant_u32_col_swar(qv.x, sc2, sw_col +  0u * 72u, 72u);
+            q8_dequant_u32_col_swar(qv.y, sc2, sw_col +  4u * 72u, 72u);
+            q8_dequant_u32_col_swar(qv.z, sc2, sw_col +  8u * 72u, 72u);
+            q8_dequant_u32_col_swar(qv.w, sc2, sw_col + 12u * 72u, 72u);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

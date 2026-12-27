@@ -26,7 +26,7 @@ use objc2_metal::{
 use crate::embed_stream::{EmbedMode, EmbedTable};
 use crate::engram::{AsyncEngramPrefetch, EngramMode, EngramTable};
 use crate::expert_cache::ExpertStore;
-use crate::format::{PupBinFile, PupBinManifest};
+use crate::format::{DFlashSplitBufs, PupBinFile, PupBinManifest};
 use crate::metal::{MetalContext, MtlBuffer};
 use crate::state::{MAX_VERIFY_LEN, ModelState, QSA_K_SEL};
 
@@ -438,6 +438,7 @@ pub struct PupEngine {
     pub engram: Arc<EngramTable>,
     engram_prefetch: Option<AsyncEngramPrefetch>,
     pub dflash_buf: Option<MtlBuffer>,
+    pub dflash_split: Option<DFlashSplitBufs>,
     pub default_max_seq: usize,
     shared: SharedWeights,
     layers: Vec<LayerWeights>,
@@ -506,10 +507,20 @@ impl PupEngine {
             embed_mode
         };
         let embed = EmbedTable::open(&file, &shared_buf, effective_embed_mode, &ctx.device)?;
-        let dflash_buf = if enable_dflash {
-            file.dflash_metal_buf(&ctx.device)?
+        let force_gpu_selector = std::env::var("PUPS_DFLASH_SELECTOR_GPU")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let (dflash_buf, dflash_split) = if enable_dflash {
+            if force_gpu_selector {
+                (file.dflash_metal_buf(&ctx.device)?, None)
+            } else {
+                match file.dflash_split_metal_bufs(&ctx.device)? {
+                    Some(split) => (None, Some(split)),
+                    None => (None, None),
+                }
+            }
         } else {
-            None
+            (None, None)
         };
 
         let expert_store = match expert_cache_mib {
@@ -547,6 +558,7 @@ impl PupEngine {
             engram,
             engram_prefetch,
             dflash_buf,
+            dflash_split,
             default_max_seq: max_seq,
             shared,
             layers,
@@ -578,7 +590,12 @@ impl PupEngine {
         } else {
             0
         };
-        let dflash_bytes = self.dflash_buf.as_ref().map(|b| b.len()).unwrap_or(0);
+        let dflash_bytes = self
+            .dflash_split
+            .as_ref()
+            .map(|s| s.resident_bytes())
+            .unwrap_or(0)
+            + self.dflash_buf.as_ref().map(|b| b.len()).unwrap_or(0);
         self.shared_buf.len()
             + embed_bytes
             + self.expert_store.resident_bytes()
@@ -918,8 +935,21 @@ impl PupEngine {
             state.snap_seq_pos = state.seq_pos;
         }
 
-        let max_chunk = state.scratch.max_chunk;
+        let base_max_chunk = state.scratch.max_chunk;
         let total_len = tokens.len();
+        // In Low-RAM SLRU mode, allow up to 1024-token prefill chunks so long prompts stream
+        // the 40 layers of NVMe experts half as many times, then immediately reclaim prefill scratch!
+        let max_chunk = if !self.expert_store.is_resident() && total_len > base_max_chunk {
+            crate::state::MAX_PREFILL_CHUNK.max(base_max_chunk)
+        } else {
+            base_max_chunk
+        };
+        let prefill_cap = total_len.min(max_chunk);
+        if prefill_cap > MAX_VERIFY_LEN {
+            state
+                .scratch
+                .ensure_prefill_capacity(&self.ctx.device, prefill_cap)?;
+        }
         let mut last_out = ForwardOut {
             argmax_ids: Vec::new(),
             logits_rows: 0,
@@ -945,6 +975,12 @@ impl PupEngine {
                 capture_snapshots,
             )?;
             offset += chunk_len;
+        }
+
+        // Ephemeral `two_scratch_` reclamation: immediately shrink prefill buffers back to
+        // decode-only (`T <= 8`) capacity after prefill completes (frees ~71-144 MB!).
+        if prefill_cap > MAX_VERIFY_LEN {
+            state.scratch.reclaim_prefill_scratch(&self.ctx.device)?;
         }
 
         Ok(last_out)
@@ -1415,6 +1451,11 @@ impl PupEngine {
 
     /// Cold-DRAM per-component GPU breakdown across all 40 layers for `t_len` in {1, 8, 512}.
     pub fn profile_breakdown(&mut self, state: &mut ModelState, t_len: usize) -> Result<()> {
+        if t_len > MAX_VERIFY_LEN {
+            state
+                .scratch
+                .ensure_prefill_capacity(&self.ctx.device, t_len)?;
+        }
         let is_prefill = t_len > MAX_VERIFY_LEN;
         let use_t1 = t_len == 1;
 

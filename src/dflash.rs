@@ -7,14 +7,24 @@
 //! - Zero-copy Q8 group-128 shortlist LM head + exact top-16 + Q8 low-rank bilinear lattice walk
 //! - Entire `append_context_hidden` or `propose_block` pass executes in ONE `MTLCommandBuffer`
 
-use anyhow::{Result, anyhow, bail};
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, anyhow, bail};
 use bytemuck::{Pod, Zeroable};
+use half::f16;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLDevice};
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLDevice,
+};
+use rayon::prelude::*;
 
 use crate::embed_stream::EmbedTable;
-use crate::format::PupBinManifest;
+use crate::format::{DFlashSplitBufs, PupBinManifest};
 use crate::metal::{MetalContext, MtlBuffer};
+use crate::pack::{bf16_to_f32, f32_to_bf16_rne};
 
 /// Number of DFlash2 decoder layers.
 pub const DFLASH_LAYERS: usize = 5;
@@ -530,8 +540,599 @@ impl DFlashRingState {
 }
 
 // =============================================================================
+// SSD-Streamed Q8 Selector Table & CPU Bilinear Lattice Walk
+// =============================================================================
+
+#[cfg(target_os = "macos")]
+const F_NOCACHE: libc::c_int = 48;
+#[cfg(target_os = "macos")]
+const F_RDAHEAD: libc::c_int = 45;
+
+const SELECTOR_CACHE_SETS: usize = 2048; // 2-way set-associative -> 4,096 rows per table
+const SELECTOR_CACHE_WAYS: usize = 2;
+const SELECTOR_MAX_RANK: usize = 256;
+const EMPTY_CACHE_TAG: u32 = u32::MAX;
+
+struct SsdSelectorFd {
+    fd: libc::c_int,
+}
+
+impl Drop for SsdSelectorFd {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+fn pread_exact(fd: libc::c_int, mut buf: &mut [u8], mut offset: libc::off_t) -> Result<()> {
+    while !buf.is_empty() {
+        let n = unsafe {
+            libc::pread(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                offset,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            bail!("pread failed on selector fd {fd} at offset {offset}: {err}");
+        }
+        if n == 0 {
+            bail!("Unexpected EOF on selector pread fd {fd} at offset {offset}");
+        }
+        let nu = n as usize;
+        buf = &mut buf[nu..];
+        offset += n as libc::off_t;
+    }
+    Ok(())
+}
+
+/// Bounded 2-way set-associative CPU cache for Q8 selector rows (`4,096` rows ≈ 1.05 MB at R=256).
+///
+/// Using `set = tok & 2047` with 2 ways means all high-frequency BPE token IDs `0..4096` map
+/// with zero conflict misses.
+struct SelectorRowCache {
+    rank: usize,
+    tags: Vec<u32>,
+    victim: Vec<u8>,
+    data: Vec<u8>,
+    hits: u64,
+    misses: u64,
+}
+
+impl SelectorRowCache {
+    fn new(rank: usize) -> Self {
+        let slots = SELECTOR_CACHE_SETS * SELECTOR_CACHE_WAYS;
+        Self {
+            rank,
+            tags: vec![EMPTY_CACHE_TAG; slots],
+            victim: vec![0u8; SELECTOR_CACHE_SETS],
+            data: vec![0u8; slots * rank],
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, tok: u32) -> bool {
+        let set = (tok as usize) & (SELECTOR_CACHE_SETS - 1);
+        let base = set * SELECTOR_CACHE_WAYS;
+        self.tags[base] == tok || self.tags[base + 1] == tok
+    }
+
+    #[inline]
+    fn get(&mut self, tok: u32) -> Option<&[u8]> {
+        let set = (tok as usize) & (SELECTOR_CACHE_SETS - 1);
+        let base = set * SELECTOR_CACHE_WAYS;
+        if self.tags[base] == tok {
+            self.victim[set] = 1;
+            self.hits += 1;
+            let off = base * self.rank;
+            return Some(&self.data[off..off + self.rank]);
+        }
+        if self.tags[base + 1] == tok {
+            self.victim[set] = 0;
+            self.hits += 1;
+            let off = (base + 1) * self.rank;
+            return Some(&self.data[off..off + self.rank]);
+        }
+        self.misses += 1;
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, tok: u32, row: &[u8]) {
+        let set = (tok as usize) & (SELECTOR_CACHE_SETS - 1);
+        let base = set * SELECTOR_CACHE_WAYS;
+        let slot = if self.tags[base] == tok {
+            self.victim[set] = 1;
+            base
+        } else if self.tags[base + 1] == tok {
+            self.victim[set] = 0;
+            base + 1
+        } else if self.tags[base] == EMPTY_CACHE_TAG {
+            self.victim[set] = 1;
+            base
+        } else if self.tags[base + 1] == EMPTY_CACHE_TAG {
+            self.victim[set] = 0;
+            base + 1
+        } else {
+            let w = self.victim[set] as usize;
+            self.victim[set] = (w ^ 1) as u8;
+            base + w
+        };
+        self.tags[slot] = tok;
+        let off = slot * self.rank;
+        self.data[off..off + self.rank].copy_from_slice(&row[..self.rank]);
+    }
+
+    fn clear(&mut self) {
+        self.tags.fill(EMPTY_CACHE_TAG);
+        self.victim.fill(0);
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    fn byte_size(&self) -> usize {
+        self.tags.len() * std::mem::size_of::<u32>() + self.victim.len() + self.data.len()
+    }
+}
+
+/// Uncached (`O_RDONLY` + `F_NOCACHE` + `F_RDAHEAD=0`) SSD-streamed reader and CPU bilinear
+/// lattice walker for DFlash2's Q8 group-128 `selector.pred` and `selector.succ` tables.
+///
+/// Replaces the `~129.13 MB` Metal-resident selector tables with a bounded CPU cache (`~4.1 MB`
+/// total including preloaded FP16 scales so every cold token needs only 1 `pread`) while
+/// matching the GPU `dflash_bilinear_lattice` kernel token-for-token.
+pub struct SsdSelectorTable {
+    fd: SsdSelectorFd,
+    vocab_size: usize,
+    selector_rank: usize,
+    pred_q_file_off: u64,
+    pred_s_file_off: u64,
+    succ_q_file_off: u64,
+    succ_s_file_off: u64,
+    pred_s: Vec<u16>,
+    succ_s: Vec<u16>,
+    pred_cache: SelectorRowCache,
+    succ_cache: SelectorRowCache,
+}
+
+impl SsdSelectorTable {
+    /// Open `SsdSelectorTable` from a `.pupbin` file path and its deserialized manifest.
+    pub fn open(path: &Path, manifest: &PupBinManifest) -> Result<Self> {
+        let req = |name: &str| -> Result<(u64, Vec<usize>)> {
+            let loc = manifest
+                .tensors
+                .get(name)
+                .ok_or_else(|| anyhow!("DFlash2 tensor '{name}' missing from .pupbin manifest"))?;
+            Ok((loc.offset, loc.shape.clone()))
+        };
+        let (pred_q_rel, pred_q_shape) = req("dflash.selector.pred.q")?;
+        if pred_q_shape.len() != 2 {
+            bail!("Unexpected dflash.selector.pred.q shape {pred_q_shape:?}");
+        }
+        let vocab_size = pred_q_shape[0];
+        let selector_rank = pred_q_shape[1];
+        let (pred_s_rel, _) = req("dflash.selector.pred.s")?;
+        let (succ_q_rel, _) = req("dflash.selector.succ.q")?;
+        let (succ_s_rel, _) = req("dflash.selector.succ.s")?;
+        let base = manifest.dflash_section_offset;
+        Self::open_from_parts(
+            path,
+            vocab_size,
+            selector_rank,
+            base + pred_q_rel,
+            base + pred_s_rel,
+            base + succ_q_rel,
+            base + succ_s_rel,
+        )
+    }
+
+    /// Low-level constructor opening `path` directly with `O_RDONLY` + `F_NOCACHE` + `F_RDAHEAD=0`.
+    pub fn open_from_parts(
+        path: &Path,
+        vocab_size: usize,
+        selector_rank: usize,
+        pred_q_file_off: u64,
+        pred_s_file_off: u64,
+        succ_q_file_off: u64,
+        succ_s_file_off: u64,
+    ) -> Result<Self> {
+        if selector_rank == 0
+            || !selector_rank.is_multiple_of(128)
+            || selector_rank > SELECTOR_MAX_RANK
+        {
+            bail!(
+                "Unsupported DFlash2 selector_rank={selector_rank} (expected 128 or 256)"
+            );
+        }
+        if vocab_size == 0 {
+            bail!("SsdSelectorTable requires vocab_size > 0");
+        }
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .with_context(|| format!("Invalid selector path '{}'", path.display()))?;
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
+        if fd < 0 {
+            bail!(
+                "Failed to open '{}' for F_NOCACHE selector streaming: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let _ = libc::fcntl(fd, F_NOCACHE, 1);
+            let _ = libc::fcntl(fd, F_RDAHEAD, 0);
+        }
+        let ssd_fd = SsdSelectorFd { fd };
+
+        let n_groups = selector_rank / 128;
+        let s_elems = vocab_size * n_groups;
+        let mut pred_s = vec![0u16; s_elems];
+        let mut succ_s = vec![0u16; s_elems];
+        pread_exact(
+            ssd_fd.fd,
+            bytemuck::cast_slice_mut(&mut pred_s),
+            pred_s_file_off as libc::off_t,
+        )?;
+        pread_exact(
+            ssd_fd.fd,
+            bytemuck::cast_slice_mut(&mut succ_s),
+            succ_s_file_off as libc::off_t,
+        )?;
+        #[cfg(target_endian = "big")]
+        {
+            for v in &mut pred_s {
+                *v = u16::from_le(*v);
+            }
+            for v in &mut succ_s {
+                *v = u16::from_le(*v);
+            }
+        }
+
+        Ok(Self {
+            fd: ssd_fd,
+            vocab_size,
+            selector_rank,
+            pred_q_file_off,
+            pred_s_file_off,
+            succ_q_file_off,
+            succ_s_file_off,
+            pred_s,
+            succ_s,
+            pred_cache: SelectorRowCache::new(selector_rank),
+            succ_cache: SelectorRowCache::new(selector_rank),
+        })
+    }
+
+    /// Configured selector rank (`128` or `256`).
+    #[inline]
+    pub fn selector_rank(&self) -> usize {
+        self.selector_rank
+    }
+
+    /// Configured vocabulary size.
+    #[inline]
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    /// Absolute file offsets `(pred_q, pred_s, succ_q, succ_s)` inside `.pupbin`.
+    #[inline]
+    pub fn file_offsets(&self) -> (u64, u64, u64, u64) {
+        (
+            self.pred_q_file_off,
+            self.pred_s_file_off,
+            self.succ_q_file_off,
+            self.succ_s_file_off,
+        )
+    }
+
+    /// Total CPU heap bytes held by the row caches and preloaded FP16 scale arrays.
+    pub fn cache_bytes(&self) -> usize {
+        self.pred_cache.byte_size()
+            + self.succ_cache.byte_size()
+            + (self.pred_s.len() + self.succ_s.len()) * std::mem::size_of::<u16>()
+    }
+
+    /// Cache statistics `(pred_hits, pred_misses, succ_hits, succ_misses)`.
+    pub fn cache_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.pred_cache.hits,
+            self.pred_cache.misses,
+            self.succ_cache.hits,
+            self.succ_cache.misses,
+        )
+    }
+
+    /// Clear both row caches (useful for cold-vs-warm benchmarking).
+    pub fn clear_cache(&mut self) {
+        self.pred_cache.clear();
+        self.succ_cache.clear();
+    }
+
+    #[inline]
+    fn clamp_tok(&self, tok: u32) -> u32 {
+        if (tok as usize) < self.vocab_size {
+            tok
+        } else {
+            0
+        }
+    }
+
+    /// Prefetch any cache-missed `succ` rows from `cand_ids` upfront (deduplicated, sorted by
+    /// token ID for NVMe locality, and parallelized via `rayon` when `>= 4` cold misses occur).
+    fn prefetch_succ_misses(&mut self, cand_ids: &[u32]) -> Result<()> {
+        let rank = self.selector_rank;
+        let mut missing = Vec::new();
+        for &raw_id in cand_ids {
+            let sid = self.clamp_tok(raw_id);
+            if !self.succ_cache.contains(sid) {
+                missing.push(sid);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        missing.sort_unstable();
+        missing.dedup();
+        self.succ_cache.misses += missing.len() as u64;
+
+        let raw_fd = self.fd.fd;
+        let base_off = self.succ_q_file_off;
+        if missing.len() >= 4 {
+            let mut fetched = vec![0u8; missing.len() * rank];
+            fetched
+                .par_chunks_exact_mut(rank)
+                .zip(missing.par_iter())
+                .try_for_each(|(dst, &sid)| {
+                    pread_exact(
+                        raw_fd,
+                        dst,
+                        (base_off + (sid as u64) * (rank as u64)) as libc::off_t,
+                    )
+                })?;
+            for (i, &sid) in missing.iter().enumerate() {
+                self.succ_cache.insert(sid, &fetched[i * rank..(i + 1) * rank]);
+            }
+        } else {
+            let mut row = [0u8; SELECTOR_MAX_RANK];
+            for &sid in &missing {
+                pread_exact(
+                    raw_fd,
+                    &mut row[..rank],
+                    (base_off + (sid as u64) * (rank as u64)) as libc::off_t,
+                )?;
+                self.succ_cache.insert(sid, &row[..rank]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact CPU equivalent of `shaders/dflash.metal::dflash_bilinear_lattice`.
+    ///
+    /// Matches Q8 offset-127 dequantization, BF16 RNE rounding of `pv * h_proj`, 32-lane strided
+    /// FMA accumulation + pairwise reduction, unary + bilinear score addition, and strict-`>`
+    /// tie-breaking (lowest candidate index wins ties).
+    pub fn lattice_walk_cpu(
+        &mut self,
+        cand_ids: &[u32],
+        cand_logits: &[f32],
+        h_proj_bf16: &[u16],
+        anchor_id: u32,
+    ) -> Result<[u32; DFLASH_NUM_PROPOSALS]> {
+        let total_cands = DFLASH_NUM_PROPOSALS * DFLASH_SELECTOR_TOPK;
+        let rank = self.selector_rank;
+        let n_groups = rank / 128;
+        if cand_ids.len() < total_cands {
+            bail!(
+                "lattice_walk_cpu cand_ids too short: {} < {total_cands}",
+                cand_ids.len()
+            );
+        }
+        if cand_logits.len() < total_cands {
+            bail!(
+                "lattice_walk_cpu cand_logits too short: {} < {total_cands}",
+                cand_logits.len()
+            );
+        }
+        if h_proj_bf16.len() < DFLASH_NUM_PROPOSALS * rank {
+            bail!(
+                "lattice_walk_cpu h_proj_bf16 too short: {} < {}",
+                h_proj_bf16.len(),
+                DFLASH_NUM_PROPOSALS * rank
+            );
+        }
+
+        self.prefetch_succ_misses(&cand_ids[..total_cands])?;
+
+        let raw_fd = self.fd.fd;
+        let pred_q_base = self.pred_q_file_off;
+        let succ_q_base = self.succ_q_file_off;
+
+        let mut draft_out = [0u32; DFLASH_NUM_PROPOSALS];
+        let mut pred_id = self.clamp_tok(anchor_id);
+        let mut pred_row_buf = [0u8; SELECTOR_MAX_RANK];
+        let mut succ_row_fallback = [0u8; SELECTOR_MAX_RANK];
+        let mut scaled = [0.0f32; SELECTOR_MAX_RANK];
+
+        for s in 0..DFLASH_NUM_PROPOSALS {
+            // 1. Load predecessor Q8 row (cache hit or single F_NOCACHE pread)
+            if let Some(hit) = self.pred_cache.get(pred_id) {
+                pred_row_buf[..rank].copy_from_slice(hit);
+            } else {
+                pread_exact(
+                    raw_fd,
+                    &mut pred_row_buf[..rank],
+                    (pred_q_base + (pred_id as u64) * (rank as u64)) as libc::off_t,
+                )?;
+                self.pred_cache.insert(pred_id, &pred_row_buf[..rank]);
+            }
+
+            // 2. Precompute `scaled[r] = float(bfloat(pv[r] * float(hp[r])))` ONCE per slot
+            let hp = &h_proj_bf16[s * rank..(s + 1) * rank];
+            let ps_off = (pred_id as usize) * n_groups;
+            for g in 0..n_groups {
+                let p_sc = f16::from_bits(self.pred_s[ps_off + g]).to_f32();
+                let g_base = g * 128;
+                for i in 0..128 {
+                    let r = g_base + i;
+                    let pv = ((pred_row_buf[r] as i32 - 127) as f32) * p_sc;
+                    let prod = pv * bf16_to_f32(hp[r]);
+                    scaled[r] = bf16_to_f32(f32_to_bf16_rne(prod));
+                }
+            }
+
+            // 3. Score all 16 candidates and pick argmax (strict `>`, lowest index wins ties)
+            let slot_off = s * DFLASH_SELECTOR_TOPK;
+            let mut best_c = 0usize;
+            let mut best_sc = f32::NEG_INFINITY;
+
+            for c in 0..DFLASH_SELECTOR_TOPK {
+                let raw_cid = cand_ids[slot_off + c];
+                let sid = self.clamp_tok(raw_cid);
+                let succ_q: &[u8] = if let Some(hit) = self.succ_cache.get(sid) {
+                    hit
+                } else {
+                    // Rare fallback if >=3 cold misses in this block collided in the same 2-way set
+                    pread_exact(
+                        raw_fd,
+                        &mut succ_row_fallback[..rank],
+                        (succ_q_base + (sid as u64) * (rank as u64)) as libc::off_t,
+                    )?;
+                    self.succ_cache.insert(sid, &succ_row_fallback[..rank]);
+                    &succ_row_fallback[..rank]
+                };
+
+                // Match GPU 32-lane strided FMA (`for (r = lane; r < R; r += 32)`) + simd_sum tree
+                let ss_off = (sid as usize) * n_groups;
+                let mut lane_acc = [0.0f32; 32];
+                for g in 0..n_groups {
+                    let s_sc = f16::from_bits(self.succ_s[ss_off + g]).to_f32();
+                    let g_base = g * 128;
+                    for sub in 0..4 {
+                        let off = g_base + sub * 32;
+                        let sq = &succ_q[off..off + 32];
+                        let sc = &scaled[off..off + 32];
+                        for lane in 0..32 {
+                            let sv = ((sq[lane] as i32 - 127) as f32) * s_sc;
+                            lane_acc[lane] = sc[lane].mul_add(sv, lane_acc[lane]);
+                        }
+                    }
+                }
+                let mut s16 = [0.0f32; 16];
+                for i in 0..16 {
+                    s16[i] = lane_acc[2 * i] + lane_acc[2 * i + 1];
+                }
+                let mut s8 = [0.0f32; 8];
+                for i in 0..8 {
+                    s8[i] = s16[2 * i] + s16[2 * i + 1];
+                }
+                let mut s4 = [0.0f32; 4];
+                for i in 0..4 {
+                    s4[i] = s8[2 * i] + s8[2 * i + 1];
+                }
+                let acc = (s4[0] + s4[1]) + (s4[2] + s4[3]);
+                let total_score = cand_logits[slot_off + c] + acc;
+
+                if c == 0 || total_score > best_sc {
+                    best_sc = total_score;
+                    best_c = c;
+                }
+            }
+
+            let chosen_tok = cand_ids[slot_off + best_c];
+            draft_out[s] = chosen_tok;
+            pred_id = self.clamp_tok(chosen_tok);
+        }
+
+        Ok(draft_out)
+    }
+}
+
+// =============================================================================
 // DFlash2 Weight Offsets & Drafter Engine
 // =============================================================================
+
+struct DFlashWeightBufs {
+    head_buf: MtlBuffer,
+    head_len: usize,
+    tail_buf: Option<MtlBuffer>,
+    tail_base_off: usize,
+}
+
+impl DFlashWeightBufs {
+    fn full(buf: MtlBuffer) -> Self {
+        let len = buf.len();
+        Self {
+            head_buf: buf,
+            head_len: len,
+            tail_buf: None,
+            tail_base_off: len,
+        }
+    }
+
+    fn from_split(split: DFlashSplitBufs) -> Self {
+        Self {
+            head_buf: split.head_buf,
+            head_len: split.head_len,
+            tail_buf: split.tail_buf,
+            tail_base_off: split.tail_base_off,
+        }
+    }
+
+    #[inline]
+    fn resolve(&self, section_off: usize) -> (&ProtocolObject<dyn MTLBuffer>, usize) {
+        if section_off < self.head_len {
+            (self.head_buf.raw(), section_off)
+        } else if let Some(ref tail) = self.tail_buf {
+            debug_assert!(
+                section_off >= self.tail_base_off,
+                "DFlash2 offset {section_off} falls inside unmapped selector gap [{}, {})",
+                self.head_len,
+                self.tail_base_off
+            );
+            (tail.raw(), section_off - self.tail_base_off)
+        } else {
+            (self.head_buf.raw(), section_off)
+        }
+    }
+
+    fn validate_span(&self, name: &str, section_off: usize, byte_len: usize) -> Result<()> {
+        let end = section_off
+            .checked_add(byte_len)
+            .ok_or_else(|| anyhow!("DFlash2 tensor '{name}' byte span overflow"))?;
+        if end <= self.head_len {
+            return Ok(());
+        }
+        if let Some(ref tail) = self.tail_buf {
+            let tail_end = self.tail_base_off.saturating_add(tail.len());
+            if section_off >= self.tail_base_off && end <= tail_end {
+                return Ok(());
+            }
+        }
+        bail!(
+            "DFlash2 active tensor '{name}' [{section_off}..{end}) is not covered by mapped Metal buffers (head=[0..{}), tail=[{}..{}))",
+            self.head_len,
+            self.tail_base_off,
+            self.tail_base_off + self.tail_buf.as_ref().map_or(0, |b| b.len())
+        );
+    }
+
+    #[inline]
+    fn resident_bytes(&self) -> usize {
+        self.head_len + self.tail_buf.as_ref().map_or(0, |b| b.len())
+    }
+}
 
 #[derive(Clone, Copy)]
 struct DFlashConvOffsets {
@@ -560,11 +1161,171 @@ struct DFlashLayerOffsets {
     down_s_off: usize,
 }
 
+struct ParsedDFlashManifest {
+    dflash_bits: u8,
+    vocab_size: usize,
+    valid_vocab: usize,
+    fc_in_dim: usize,
+    inter_dim: usize,
+    selector_rank: usize,
+    neg_log2_step: f32,
+    fc_q_off: usize,
+    fc_s_off: usize,
+    hidden_norm_off: usize,
+    norm_off: usize,
+    selector_hidden_proj_off: usize,
+    selector_pred_q_off: usize,
+    selector_pred_s_off: usize,
+    selector_succ_q_off: usize,
+    selector_succ_s_off: usize,
+    layers: [DFlashLayerOffsets; DFLASH_LAYERS],
+}
+
+fn parse_dflash_manifest(manifest: &PupBinManifest) -> Result<ParsedDFlashManifest> {
+    let dflash_bits = manifest.dflash_bits;
+    if dflash_bits != 4 && dflash_bits != 8 {
+        bail!("Unsupported dflash_bits={dflash_bits} (expected 4 or 8)");
+    }
+    let col_div = if dflash_bits == 4 { 2usize } else { 1usize };
+
+    let req = |name: &str| -> Result<(usize, Vec<usize>)> {
+        let loc = manifest
+            .tensors
+            .get(name)
+            .ok_or_else(|| anyhow!("DFlash2 tensor '{name}' missing from .pupbin manifest"))?;
+        Ok((loc.offset as usize, loc.shape.clone()))
+    };
+
+    let (fc_q_off, fc_shape) = req("dflash.fc.q")?;
+    if fc_shape.len() != 2 || fc_shape[0] != DFLASH_HIDDEN {
+        bail!("Unexpected dflash.fc.q shape {fc_shape:?}, expected [{DFLASH_HIDDEN}, 10240/5120]");
+    }
+    let fc_in_dim = fc_shape[1] * col_div;
+    let (fc_s_off, _) = req("dflash.fc.s")?;
+    let (hidden_norm_off, _) = req("dflash.hidden_norm")?;
+    let (norm_off, _) = req("dflash.norm")?;
+
+    let (selector_hidden_proj_off, hp_shape) = req("dflash.selector.hidden_proj")?;
+    if hp_shape.len() != 2 || hp_shape[1] != DFLASH_HIDDEN {
+        bail!(
+            "Unexpected dflash.selector.hidden_proj shape {hp_shape:?}, expected [R, {DFLASH_HIDDEN}]"
+        );
+    }
+    let selector_rank = hp_shape[0];
+    if !selector_rank.is_multiple_of(128) || selector_rank == 0 || selector_rank > 256 {
+        bail!("Unsupported DFlash2 selector rank {selector_rank} (expected 128 or 256)");
+    }
+    let (selector_pred_q_off, _) = req("dflash.selector.pred.q")?;
+    let (selector_pred_s_off, _) = req("dflash.selector.pred.s")?;
+    let (selector_succ_q_off, _) = req("dflash.selector.succ.q")?;
+    let (selector_succ_s_off, _) = req("dflash.selector.succ.s")?;
+
+    let mut layer_vec = Vec::with_capacity(DFLASH_LAYERS);
+    let mut inter_dim = DFLASH_INTER;
+
+    let load_conv = |prefix: &str| -> Result<Option<DFlashConvOffsets>> {
+        let bk_key = format!("{prefix}.base_kernel");
+        let kp_key = format!("{prefix}.kernel_proj");
+        match (manifest.tensors.get(&bk_key), manifest.tensors.get(&kp_key)) {
+            (Some(bk), Some(kp)) => {
+                let base_side0_off = bk.offset as usize;
+                let side_stride = DFLASH_CONV_TAPS * DFLASH_HIDDEN * std::mem::size_of::<f32>();
+                Ok(Some(DFlashConvOffsets {
+                    base_side0_off,
+                    base_side1_off: base_side0_off + side_stride,
+                    kernel_proj_off: kp.offset as usize,
+                }))
+            }
+            (None, None) => Ok(None),
+            _ => bail!("Incomplete DFlash2 conv tensors for '{prefix}'"),
+        }
+    };
+
+    let expected_qkv_cols = DFLASH_HIDDEN / col_div;
+    for i in 0..DFLASH_LAYERS {
+        let p = format!("dflash.l{i}");
+        let (input_norm_off, _) = req(&format!("{p}.input_norm"))?;
+        let (post_attn_norm_off, _) = req(&format!("{p}.post_attn_norm"))?;
+        let (q_norm_off, _) = req(&format!("{p}.q_norm"))?;
+        let (k_norm_off, _) = req(&format!("{p}.k_norm"))?;
+        let attn_conv = load_conv(&format!("{p}.attn_conv"))?;
+        let mlp_conv = load_conv(&format!("{p}.mlp_conv"))?;
+
+        let (qkv_q_off, qkv_shape) = req(&format!("{p}.qkv.q"))?;
+        if qkv_shape != [DFLASH_QKV_DIM, expected_qkv_cols] {
+            bail!(
+                "Unexpected {p}.qkv.q shape {qkv_shape:?}, expected [{DFLASH_QKV_DIM}, {expected_qkv_cols}]"
+            );
+        }
+        let (qkv_s_off, _) = req(&format!("{p}.qkv.s"))?;
+        // KV projection occupies rows 2048..2560 of fused QKV.
+        let kv_q_off = qkv_q_off + DFLASH_Q_DIM * expected_qkv_cols;
+        let kv_s_off = qkv_s_off + DFLASH_Q_DIM * (DFLASH_HIDDEN / 128) * 2;
+
+        let (o_q_off, _) = req(&format!("{p}.o.q"))?;
+        let (o_s_off, _) = req(&format!("{p}.o.s"))?;
+        let (gate_up_q_off, _) = req(&format!("{p}.gate_up.q"))?;
+        let (gate_up_s_off, _) = req(&format!("{p}.gate_up.s"))?;
+        let (down_q_off, dn_shape) = req(&format!("{p}.down.q"))?;
+        let (down_s_off, _) = req(&format!("{p}.down.s"))?;
+        if i == 0 && dn_shape.len() == 2 {
+            inter_dim = dn_shape[1] * col_div;
+        }
+
+        layer_vec.push(DFlashLayerOffsets {
+            input_norm_off,
+            post_attn_norm_off,
+            q_norm_off,
+            k_norm_off,
+            attn_conv,
+            mlp_conv,
+            qkv_q_off,
+            qkv_s_off,
+            kv_q_off,
+            kv_s_off,
+            o_q_off,
+            o_s_off,
+            gate_up_q_off,
+            gate_up_s_off,
+            down_q_off,
+            down_s_off,
+        });
+    }
+
+    let layers: [DFlashLayerOffsets; DFLASH_LAYERS] = layer_vec
+        .try_into()
+        .map_err(|_| anyhow!("Failed to initialize DFlash2 layer table"))?;
+
+    let neg_log2_step = -(DFLASH_ROPE_THETA.log2() / (DFLASH_HEAD_DIM as f64 / 2.0)) as f32;
+
+    Ok(ParsedDFlashManifest {
+        dflash_bits,
+        vocab_size: manifest.vocab_size,
+        valid_vocab: manifest.valid_vocab,
+        fc_in_dim,
+        inter_dim,
+        selector_rank,
+        neg_log2_step,
+        fc_q_off,
+        fc_s_off,
+        hidden_norm_off,
+        norm_off,
+        selector_hidden_proj_off,
+        selector_pred_q_off,
+        selector_pred_s_off,
+        selector_succ_q_off,
+        selector_succ_s_off,
+        layers,
+    })
+}
+
 /// Pure Rust + Metal `RadixArk/Qwen4-35B-A3B-Dflash2` drafter referencing zero-copy `.pupbin` weights.
 /// Supports both Q8 (`dflash_bits == 8`) and lossless-target Q4_0 (`dflash_bits == 4`) drafter weights,
-/// plus both Q8 and Q6_0 target shortlist LM heads and on-demand SSD/Metal embeddings.
+/// both Q8 and Q6_0 target shortlist LM heads, on-demand SSD/Metal embeddings, and either Metal-resident
+/// GPU lattice walk (`from_manifest`) or SSD-streamed CPU lattice walk (`from_split_ssd`).
 pub struct DFlashDrafter {
-    dflash_buf: MtlBuffer,
+    weights: DFlashWeightBufs,
+    ssd_selector: Option<Mutex<SsdSelectorTable>>,
     dflash_bits: u8,
     vocab_size: usize,
     valid_vocab: usize,
@@ -588,145 +1349,145 @@ pub struct DFlashDrafter {
 }
 
 impl DFlashDrafter {
-    /// Load all `dflash.*` tensor offsets from `PupBinManifest` referencing `dflash_buf`.
+    /// Load all `dflash.*` tensor offsets from `PupBinManifest` referencing a single full `dflash_buf`
+    /// (Metal-resident GPU `dflash_bilinear_lattice`).
     pub fn from_manifest(manifest: &PupBinManifest, dflash_buf: MtlBuffer) -> Result<Self> {
-        let dflash_bits = manifest.dflash_bits;
-        if dflash_bits != 4 && dflash_bits != 8 {
-            bail!("Unsupported dflash_bits={dflash_bits} (expected 4 or 8)");
-        }
-        let col_div = if dflash_bits == 4 { 2usize } else { 1usize };
-
-        let req = |name: &str| -> Result<(usize, Vec<usize>)> {
-            let loc = manifest
-                .tensors
-                .get(name)
-                .ok_or_else(|| anyhow!("DFlash2 tensor '{name}' missing from .pupbin manifest"))?;
-            Ok((loc.offset as usize, loc.shape.clone()))
-        };
-
-        let (fc_q_off, fc_shape) = req("dflash.fc.q")?;
-        if fc_shape.len() != 2 || fc_shape[0] != DFLASH_HIDDEN {
-            bail!("Unexpected dflash.fc.q shape {fc_shape:?}, expected [{DFLASH_HIDDEN}, 10240/5120]");
-        }
-        let fc_in_dim = fc_shape[1] * col_div;
-        let (fc_s_off, _) = req("dflash.fc.s")?;
-        let (hidden_norm_off, _) = req("dflash.hidden_norm")?;
-        let (norm_off, _) = req("dflash.norm")?;
-
-        let (selector_hidden_proj_off, hp_shape) = req("dflash.selector.hidden_proj")?;
-        if hp_shape.len() != 2 || hp_shape[1] != DFLASH_HIDDEN {
-            bail!(
-                "Unexpected dflash.selector.hidden_proj shape {hp_shape:?}, expected [R, {DFLASH_HIDDEN}]"
-            );
-        }
-        let selector_rank = hp_shape[0];
-        if !selector_rank.is_multiple_of(128) || selector_rank == 0 || selector_rank > 256 {
-            bail!("Unsupported DFlash2 selector rank {selector_rank} (expected 128 or 256)");
-        }
-        let (selector_pred_q_off, _) = req("dflash.selector.pred.q")?;
-        let (selector_pred_s_off, _) = req("dflash.selector.pred.s")?;
-        let (selector_succ_q_off, _) = req("dflash.selector.succ.q")?;
-        let (selector_succ_s_off, _) = req("dflash.selector.succ.s")?;
-
-        let mut layer_vec = Vec::with_capacity(DFLASH_LAYERS);
-        let mut inter_dim = DFLASH_INTER;
-
-        let load_conv = |prefix: &str| -> Result<Option<DFlashConvOffsets>> {
-            let bk_key = format!("{prefix}.base_kernel");
-            let kp_key = format!("{prefix}.kernel_proj");
-            match (manifest.tensors.get(&bk_key), manifest.tensors.get(&kp_key)) {
-                (Some(bk), Some(kp)) => {
-                    let base_side0_off = bk.offset as usize;
-                    let side_stride = DFLASH_CONV_TAPS * DFLASH_HIDDEN * std::mem::size_of::<f32>();
-                    Ok(Some(DFlashConvOffsets {
-                        base_side0_off,
-                        base_side1_off: base_side0_off + side_stride,
-                        kernel_proj_off: kp.offset as usize,
-                    }))
-                }
-                (None, None) => Ok(None),
-                _ => bail!("Incomplete DFlash2 conv tensors for '{prefix}'"),
-            }
-        };
-
-        let expected_qkv_cols = DFLASH_HIDDEN / col_div;
-        for i in 0..DFLASH_LAYERS {
-            let p = format!("dflash.l{i}");
-            let (input_norm_off, _) = req(&format!("{p}.input_norm"))?;
-            let (post_attn_norm_off, _) = req(&format!("{p}.post_attn_norm"))?;
-            let (q_norm_off, _) = req(&format!("{p}.q_norm"))?;
-            let (k_norm_off, _) = req(&format!("{p}.k_norm"))?;
-            let attn_conv = load_conv(&format!("{p}.attn_conv"))?;
-            let mlp_conv = load_conv(&format!("{p}.mlp_conv"))?;
-
-            let (qkv_q_off, qkv_shape) = req(&format!("{p}.qkv.q"))?;
-            if qkv_shape != [DFLASH_QKV_DIM, expected_qkv_cols] {
-                bail!("Unexpected {p}.qkv.q shape {qkv_shape:?}, expected [{DFLASH_QKV_DIM}, {expected_qkv_cols}]");
-            }
-            let (qkv_s_off, _) = req(&format!("{p}.qkv.s"))?;
-            // KV projection occupies rows 2048..2560 of fused QKV.
-            let kv_q_off = qkv_q_off + DFLASH_Q_DIM * expected_qkv_cols;
-            let kv_s_off = qkv_s_off + DFLASH_Q_DIM * (DFLASH_HIDDEN / 128) * 2;
-
-            let (o_q_off, _) = req(&format!("{p}.o.q"))?;
-            let (o_s_off, _) = req(&format!("{p}.o.s"))?;
-            let (gate_up_q_off, _) = req(&format!("{p}.gate_up.q"))?;
-            let (gate_up_s_off, _) = req(&format!("{p}.gate_up.s"))?;
-            let (down_q_off, dn_shape) = req(&format!("{p}.down.q"))?;
-            let (down_s_off, _) = req(&format!("{p}.down.s"))?;
-            if i == 0 && dn_shape.len() == 2 {
-                inter_dim = dn_shape[1] * col_div;
-            }
-
-            layer_vec.push(DFlashLayerOffsets {
-                input_norm_off,
-                post_attn_norm_off,
-                q_norm_off,
-                k_norm_off,
-                attn_conv,
-                mlp_conv,
-                qkv_q_off,
-                qkv_s_off,
-                kv_q_off,
-                kv_s_off,
-                o_q_off,
-                o_s_off,
-                gate_up_q_off,
-                gate_up_s_off,
-                down_q_off,
-                down_s_off,
-            });
-        }
-
-        let layers: [DFlashLayerOffsets; DFLASH_LAYERS] = layer_vec
-            .try_into()
-            .map_err(|_| anyhow!("Failed to initialize DFlash2 layer table"))?;
-
-        let neg_log2_step = -(DFLASH_ROPE_THETA.log2() / (DFLASH_HEAD_DIM as f64 / 2.0)) as f32;
-
+        let p = parse_dflash_manifest(manifest)?;
         Ok(Self {
-            dflash_buf,
-            dflash_bits,
-            vocab_size: manifest.vocab_size,
-            valid_vocab: manifest.valid_vocab,
-            fc_in_dim,
-            inter_dim,
-            selector_rank,
-            neg_log2_step,
-            fc_q_off,
-            fc_s_off,
-            hidden_norm_off,
-            norm_off,
-            selector_hidden_proj_off,
-            selector_pred_q_off,
-            selector_pred_s_off,
-            selector_succ_q_off,
-            selector_succ_s_off,
-            layers,
+            weights: DFlashWeightBufs::full(dflash_buf),
+            ssd_selector: None,
+            dflash_bits: p.dflash_bits,
+            vocab_size: p.vocab_size,
+            valid_vocab: p.valid_vocab,
+            fc_in_dim: p.fc_in_dim,
+            inter_dim: p.inter_dim,
+            selector_rank: p.selector_rank,
+            neg_log2_step: p.neg_log2_step,
+            fc_q_off: p.fc_q_off,
+            fc_s_off: p.fc_s_off,
+            hidden_norm_off: p.hidden_norm_off,
+            norm_off: p.norm_off,
+            selector_hidden_proj_off: p.selector_hidden_proj_off,
+            selector_pred_q_off: p.selector_pred_q_off,
+            selector_pred_s_off: p.selector_pred_s_off,
+            selector_succ_q_off: p.selector_succ_q_off,
+            selector_succ_s_off: p.selector_succ_s_off,
+            layers: p.layers,
         })
     }
 
-    /// Encode a Q8 or Q4_0 drafter matrix-vector / small-batch / prefill projection.
+    /// Load `DFlashDrafter` using split zero-copy Metal buffers (`head_buf` + optional `tail_buf`)
+    /// with `selector.pred` / `selector.succ` streamed on-demand from SSD via `F_NOCACHE` `pread`
+    /// and walked on CPU, saving `~129.13 MB` of Metal & physical RAM without repacking `.pupbin`.
+    pub fn from_split_ssd(manifest: &PupBinManifest, split_bufs: DFlashSplitBufs) -> Result<Self> {
+        let p = parse_dflash_manifest(manifest)?;
+        let ssd = SsdSelectorTable::open(&split_bufs.file_path, manifest)?;
+        let weights = DFlashWeightBufs::from_split(split_bufs);
+
+        // Fail fast if any active (non-selector) dflash.* tensor lies outside head_buf/tail_buf.
+        for (name, loc) in &manifest.tensors {
+            if !name.starts_with("dflash.")
+                || matches!(
+                    name.as_str(),
+                    "dflash.selector.pred.q"
+                        | "dflash.selector.pred.s"
+                        | "dflash.selector.succ.q"
+                        | "dflash.selector.succ.s"
+                )
+            {
+                continue;
+            }
+            weights.validate_span(name, loc.offset as usize, loc.bytes as usize)?;
+        }
+
+        Ok(Self {
+            weights,
+            ssd_selector: Some(Mutex::new(ssd)),
+            dflash_bits: p.dflash_bits,
+            vocab_size: p.vocab_size,
+            valid_vocab: p.valid_vocab,
+            fc_in_dim: p.fc_in_dim,
+            inter_dim: p.inter_dim,
+            selector_rank: p.selector_rank,
+            neg_log2_step: p.neg_log2_step,
+            fc_q_off: p.fc_q_off,
+            fc_s_off: p.fc_s_off,
+            hidden_norm_off: p.hidden_norm_off,
+            norm_off: p.norm_off,
+            selector_hidden_proj_off: p.selector_hidden_proj_off,
+            selector_pred_q_off: p.selector_pred_q_off,
+            selector_pred_s_off: p.selector_pred_s_off,
+            selector_succ_q_off: p.selector_succ_q_off,
+            selector_succ_s_off: p.selector_succ_s_off,
+            layers: p.layers,
+        })
+    }
+
+    /// True if `selector.pred`/`selector.succ` are SSD-streamed and walked on CPU.
+    #[inline]
+    pub fn is_ssd_selector(&self) -> bool {
+        self.ssd_selector.is_some()
+    }
+
+    /// Metal-mapped weight bytes resident for this drafter (`~154.9 MB` in split SSD mode vs
+    /// `~284.0 MB` in full Metal mode on Q4 DFlash2).
+    #[inline]
+    pub fn resident_bytes(&self) -> usize {
+        self.weights.resident_bytes()
+    }
+
+    /// CPU heap bytes held by the SSD selector cache (`0` in GPU-resident mode).
+    pub fn ssd_selector_cache_bytes(&self) -> usize {
+        self.ssd_selector
+            .as_ref()
+            .and_then(|m| m.lock().ok())
+            .map_or(0, |ssd| ssd.cache_bytes())
+    }
+
+    /// Cache statistics `(pred_hits, pred_misses, succ_hits, succ_misses)` when SSD selector is active.
+    pub fn ssd_selector_cache_stats(&self) -> Option<(u64, u64, u64, u64)> {
+        self.ssd_selector
+            .as_ref()
+            .and_then(|m| m.lock().ok())
+            .map(|ssd| ssd.cache_stats())
+    }
+
+    /// Finalize `[u32; 7]` draft tokens after a `propose_block` / `append_and_propose` GPU command
+    /// buffer has completed: runs CPU bilinear lattice walk when `ssd_selector` is active, or reads
+    /// GPU-produced `ring.draft_out` when running in full Metal mode.
+    pub fn finish_draft_tokens(
+        &self,
+        ring: &DFlashRingState,
+        anchor_tok: u32,
+    ) -> Result<[u32; DFLASH_NUM_PROPOSALS]> {
+        if let Some(ref ssd_lock) = self.ssd_selector {
+            let safe_anchor = if (anchor_tok as usize) < self.vocab_size {
+                anchor_tok
+            } else {
+                0
+            };
+            let cand_ids = ring
+                .cand_ids
+                .as_slice::<u32>(DFLASH_NUM_PROPOSALS * DFLASH_SELECTOR_TOPK);
+            let cand_logits = ring
+                .cand_logits
+                .as_slice::<f32>(DFLASH_NUM_PROPOSALS * DFLASH_SELECTOR_TOPK);
+            let h_proj = ring
+                .h_proj
+                .as_slice::<u16>(DFLASH_NUM_PROPOSALS * self.selector_rank);
+            let mut ssd = ssd_lock
+                .lock()
+                .map_err(|_| anyhow!("SsdSelectorTable mutex poisoned"))?;
+            ssd.lattice_walk_cpu(cand_ids, cand_logits, h_proj, safe_anchor)
+        } else {
+            let mut drafts = [0u32; DFLASH_NUM_PROPOSALS];
+            drafts.copy_from_slice(ring.draft_out.as_slice::<u32>(DFLASH_NUM_PROPOSALS));
+            Ok(drafts)
+        }
+    }
+
+    /// Encode a Q8 or Q4_0 drafter matrix-vector / small-batch / prefill projection, resolving
+    /// `q_off` and `s_off` across `head_buf` / `tail_buf`.
     #[allow(clippy::too_many_arguments)]
     fn encode_dflash_proj(
         &self,
@@ -734,7 +1495,6 @@ impl DFlashDrafter {
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         x_buf: &MtlBuffer,
         x_off: usize,
-        w_buf: &MtlBuffer,
         q_off: usize,
         s_off: usize,
         y_buf: &MtlBuffer,
@@ -749,10 +1509,12 @@ impl DFlashDrafter {
             b: b as u32,
             out_f32: 0,
         };
+        let (q_raw, q_rel) = self.weights.resolve(q_off);
+        let (s_raw, s_rel) = self.weights.resolve(s_off);
         let bufs = [
             (x_buf.raw(), x_off),
-            (w_buf.raw(), q_off),
-            (w_buf.raw(), s_off),
+            (q_raw, q_rel),
+            (s_raw, s_rel),
             (y_buf.raw(), y_off),
         ];
         let is_q4 = self.dflash_bits == 4;
@@ -842,7 +1604,6 @@ impl DFlashDrafter {
                 enc,
                 taps_buf,
                 tap_off,
-                &self.dflash_buf,
                 self.fc_q_off,
                 self.fc_s_off,
                 &ring.ctx_h,
@@ -866,7 +1627,7 @@ impl DFlashDrafter {
                 pso_norm,
                 &[
                     (ring.ctx_h.raw(), 0),
-                    (self.dflash_buf.raw(), self.hidden_norm_off),
+                    self.weights.resolve(self.hidden_norm_off),
                     (ring.ctx_h_norm.raw(), 0),
                 ],
                 &[(3, bytemuck::bytes_of(&norm_p))],
@@ -882,7 +1643,6 @@ impl DFlashDrafter {
                     enc,
                     &ring.ctx_h_norm,
                     0,
-                    &self.dflash_buf,
                     layer.kv_q_off,
                     layer.kv_s_off,
                     &ring.ctx_kv,
@@ -911,7 +1671,7 @@ impl DFlashDrafter {
                     pso_ctx_kv,
                     &[
                         (ring.ctx_kv.raw(), layer_idx * ctx_kv_layer_stride),
-                        (self.dflash_buf.raw(), layer.k_norm_off),
+                        self.weights.resolve(layer.k_norm_off),
                         (ring.ring_k[layer_idx].raw(), 0),
                         (ring.ring_v[layer_idx].raw(), 0),
                     ],
@@ -1056,7 +1816,11 @@ impl DFlashDrafter {
         let pso_attn_p2 = ctx.pipeline("dflash_ring_gqa_attn_p2")?;
         let pso_swiglu = ctx.pipeline("pup_swiglu_split")?;
         let pso_topk16 = ctx.pipeline("dflash_topk16_shortlist")?;
-        let pso_lattice = ctx.pipeline("dflash_bilinear_lattice")?;
+        let pso_lattice = if self.ssd_selector.is_none() {
+            Some(ctx.pipeline("dflash_bilinear_lattice")?)
+        } else {
+            None
+        };
 
         // 1. Embed [anchor, MASK x 7] -> ring.hidden [8, 2048] bf16 (tile4 = 0)
         if let Some(emb_buf) = embed.metal_buf() {
@@ -1185,7 +1949,7 @@ impl DFlashDrafter {
                 pso_norm,
                 &[
                     (ring.hidden.raw(), 0),
-                    (self.dflash_buf.raw(), layer.input_norm_off),
+                    self.weights.resolve(layer.input_norm_off),
                     (ring.x_norm.raw(), 0),
                 ],
                 &[(3, bytemuck::bytes_of(&norm_blk_p))],
@@ -1201,7 +1965,7 @@ impl DFlashDrafter {
                     pso_bf16,
                     &[
                         (ring.x_norm.raw(), 0),
-                        (self.dflash_buf.raw(), conv.kernel_proj_off),
+                        self.weights.resolve(conv.kernel_proj_off),
                         (ring.conv_proj.raw(), 0),
                     ],
                     &[(3, bytemuck::bytes_of(&conv_proj_p))],
@@ -1215,7 +1979,7 @@ impl DFlashDrafter {
                     &[
                         (ring.x_norm.raw(), 0),
                         (ring.conv_proj.raw(), 0),
-                        (self.dflash_buf.raw(), conv.base_side0_off),
+                        self.weights.resolve(conv.base_side0_off),
                         (ring.hidden.raw(), 0),
                         (ring.conv_out.raw(), 0),
                     ],
@@ -1235,7 +1999,6 @@ impl DFlashDrafter {
                 enc,
                 qkv_in,
                 0,
-                &self.dflash_buf,
                 layer.qkv_q_off,
                 layer.qkv_s_off,
                 &ring.qkv,
@@ -1252,8 +2015,8 @@ impl DFlashDrafter {
                 pso_qk_rope,
                 &[
                     (ring.qkv.raw(), 0),
-                    (self.dflash_buf.raw(), layer.q_norm_off),
-                    (self.dflash_buf.raw(), layer.k_norm_off),
+                    self.weights.resolve(layer.q_norm_off),
+                    self.weights.resolve(layer.k_norm_off),
                     (ring.q.raw(), 0),
                     (ring.blk_k.raw(), 0),
                     (ring.blk_v.raw(), 0),
@@ -1307,7 +2070,6 @@ impl DFlashDrafter {
                 enc,
                 &ring.attn_out,
                 0,
-                &self.dflash_buf,
                 layer.o_q_off,
                 layer.o_s_off,
                 &ring.conv_out,
@@ -1326,7 +2088,7 @@ impl DFlashDrafter {
                     &[
                         (ring.conv_out.raw(), 0),
                         (ring.conv_proj.raw(), 0),
-                        (self.dflash_buf.raw(), conv.base_side1_off),
+                        self.weights.resolve(conv.base_side1_off),
                         (ring.hidden.raw(), 0),
                         (ring.hidden.raw(), 0),
                     ],
@@ -1356,7 +2118,7 @@ impl DFlashDrafter {
                 pso_norm,
                 &[
                     (ring.hidden.raw(), 0),
-                    (self.dflash_buf.raw(), layer.post_attn_norm_off),
+                    self.weights.resolve(layer.post_attn_norm_off),
                     (ring.x_norm.raw(), 0),
                 ],
                 &[(3, bytemuck::bytes_of(&norm_blk_p))],
@@ -1372,7 +2134,7 @@ impl DFlashDrafter {
                     pso_bf16,
                     &[
                         (ring.x_norm.raw(), 0),
-                        (self.dflash_buf.raw(), conv.kernel_proj_off),
+                        self.weights.resolve(conv.kernel_proj_off),
                         (ring.conv_proj.raw(), 0),
                     ],
                     &[(3, bytemuck::bytes_of(&conv_proj_p))],
@@ -1386,7 +2148,7 @@ impl DFlashDrafter {
                     &[
                         (ring.x_norm.raw(), 0),
                         (ring.conv_proj.raw(), 0),
-                        (self.dflash_buf.raw(), conv.base_side0_off),
+                        self.weights.resolve(conv.base_side0_off),
                         (ring.hidden.raw(), 0),
                         (ring.conv_out.raw(), 0),
                     ],
@@ -1406,7 +2168,6 @@ impl DFlashDrafter {
                 enc,
                 mlp_in,
                 0,
-                &self.dflash_buf,
                 layer.gate_up_q_off,
                 layer.gate_up_s_off,
                 &ring.mlp_gu,
@@ -1432,7 +2193,6 @@ impl DFlashDrafter {
                 enc,
                 &ring.mlp_mid,
                 0,
-                &self.dflash_buf,
                 layer.down_q_off,
                 layer.down_s_off,
                 &ring.mlp_out,
@@ -1451,7 +2211,7 @@ impl DFlashDrafter {
                     &[
                         (ring.mlp_out.raw(), 0),
                         (ring.conv_proj.raw(), 0),
-                        (self.dflash_buf.raw(), conv.base_side1_off),
+                        self.weights.resolve(conv.base_side1_off),
                         (ring.hidden.raw(), 0),
                         (ring.hidden.raw(), 0),
                     ],
@@ -1482,7 +2242,7 @@ impl DFlashDrafter {
             pso_norm,
             &[
                 (ring.hidden.raw(), 0),
-                (self.dflash_buf.raw(), self.norm_off),
+                self.weights.resolve(self.norm_off),
                 (ring.x_norm.raw(), 0),
             ],
             &[(3, bytemuck::bytes_of(&norm_blk_p))],
@@ -1576,39 +2336,42 @@ impl DFlashDrafter {
             pso_bf16,
             &[
                 (ring.x_norm.raw(), proposal_hs_off),
-                (self.dflash_buf.raw(), self.selector_hidden_proj_off),
+                self.weights.resolve(self.selector_hidden_proj_off),
                 (ring.h_proj.raw(), 0),
             ],
             &[(3, bytemuck::bytes_of(&hp_p))],
             (self.selector_rank.div_ceil(4), 1, 1),
             (128, 1, 1),
         );
-        MetalContext::barrier_all(enc);
 
         // 7. Single-TG Q8 bilinear lattice greedy walk -> draft_out [7] u32
-        let lat_p = DFlashLatticeParams {
-            s: DFLASH_NUM_PROPOSALS as u32,
-            k: DFLASH_SELECTOR_TOPK as u32,
-            r: self.selector_rank as u32,
-            anchor_id: safe_anchor,
-        };
-        MetalContext::dispatch_1d(
-            enc,
-            pso_lattice,
-            &[
-                (ring.cand_ids.raw(), 0),
-                (ring.cand_logits.raw(), 0),
-                (ring.h_proj.raw(), 0),
-                (self.dflash_buf.raw(), self.selector_pred_q_off),
-                (self.dflash_buf.raw(), self.selector_pred_s_off),
-                (self.dflash_buf.raw(), self.selector_succ_q_off),
-                (self.dflash_buf.raw(), self.selector_succ_s_off),
-                (ring.draft_out.raw(), 0),
-            ],
-            &[(8, bytemuck::bytes_of(&lat_p))],
-            (1, 1, 1),
-            (512, 1, 1),
-        );
+        //    Skipped when `ssd_selector` is active; `finish_draft_tokens` runs CPU walk instead!
+        if let Some(pso_lattice) = pso_lattice {
+            MetalContext::barrier_all(enc);
+            let lat_p = DFlashLatticeParams {
+                s: DFLASH_NUM_PROPOSALS as u32,
+                k: DFLASH_SELECTOR_TOPK as u32,
+                r: self.selector_rank as u32,
+                anchor_id: safe_anchor,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                pso_lattice,
+                &[
+                    (ring.cand_ids.raw(), 0),
+                    (ring.cand_logits.raw(), 0),
+                    (ring.h_proj.raw(), 0),
+                    self.weights.resolve(self.selector_pred_q_off),
+                    self.weights.resolve(self.selector_pred_s_off),
+                    self.weights.resolve(self.selector_succ_q_off),
+                    self.weights.resolve(self.selector_succ_s_off),
+                    (ring.draft_out.raw(), 0),
+                ],
+                &[(8, bytemuck::bytes_of(&lat_p))],
+                (1, 1, 1),
+                (512, 1, 1),
+            );
+        }
 
         Ok(())
     }
@@ -1687,9 +2450,7 @@ impl DFlashDrafter {
             );
         }
 
-        let mut drafts = [0u32; DFLASH_NUM_PROPOSALS];
-        drafts.copy_from_slice(ring.draft_out.as_slice::<u32>(DFLASH_NUM_PROPOSALS));
-        Ok(drafts)
+        self.finish_draft_tokens(ring, anchor_tok)
     }
 
     /// Chain BOTH `append_context_hidden(keep)` AND the next cycle's `propose_block(anchor_tok)`
@@ -1744,9 +2505,7 @@ impl DFlashDrafter {
             );
         }
 
-        let mut drafts = [0u32; DFLASH_NUM_PROPOSALS];
-        drafts.copy_from_slice(ring.draft_out.as_slice::<u32>(DFLASH_NUM_PROPOSALS));
-        Ok(drafts)
+        self.finish_draft_tokens(ring, anchor_tok)
     }
 }
 
@@ -1838,5 +2597,440 @@ mod tests {
         assert_eq!(resolve_shortlist_base_tiles(Some(0), 15_505), SHORTLIST_MIN_BASE_TILES);
         assert_eq!(resolve_shortlist_base_tiles(Some(99_999), 15_505), SHORTLIST_MAX_TILES);
         assert_eq!(resolve_shortlist_base_tiles(Some(1024), 32), 32);
+    }
+
+    fn reference_lattice_walk(
+        vocab: usize,
+        rank: usize,
+        pred_q: &[u8],
+        pred_s: &[u16],
+        succ_q: &[u8],
+        succ_s: &[u16],
+        cand_ids: &[u32],
+        cand_logits: &[f32],
+        h_proj_bf16: &[u16],
+        anchor_id: u32,
+    ) -> [u32; DFLASH_NUM_PROPOSALS] {
+        let n_groups = rank / 128;
+        let clamp = |t: u32| if (t as usize) < vocab { t as usize } else { 0 };
+        let mut pred = clamp(anchor_id);
+        let mut out = [0u32; DFLASH_NUM_PROPOSALS];
+        for s in 0..DFLASH_NUM_PROPOSALS {
+            let mut best_c = 0usize;
+            let mut best_sc = f32::NEG_INFINITY;
+            for c in 0..DFLASH_SELECTOR_TOPK {
+                let sid = clamp(cand_ids[s * DFLASH_SELECTOR_TOPK + c]);
+                let mut lane_acc = [0.0f32; 32];
+                for lane in 0..32 {
+                    let mut r = lane;
+                    while r < rank {
+                        let g = r >> 7;
+                        let pv = ((pred_q[pred * rank + r] as i32 - 127) as f32)
+                            * f16::from_bits(pred_s[pred * n_groups + g]).to_f32();
+                        let sv = ((succ_q[sid * rank + r] as i32 - 127) as f32)
+                            * f16::from_bits(succ_s[sid * n_groups + g]).to_f32();
+                        let hp = bf16_to_f32(h_proj_bf16[s * rank + r]);
+                        let scaled = bf16_to_f32(f32_to_bf16_rne(pv * hp));
+                        lane_acc[lane] = scaled.mul_add(sv, lane_acc[lane]);
+                        r += 32;
+                    }
+                }
+                let mut sum16 = [0.0f32; 16];
+                for i in 0..16 {
+                    sum16[i] = lane_acc[2 * i] + lane_acc[2 * i + 1];
+                }
+                let mut sum8 = [0.0f32; 8];
+                for i in 0..8 {
+                    sum8[i] = sum16[2 * i] + sum16[2 * i + 1];
+                }
+                let mut sum4 = [0.0f32; 4];
+                for i in 0..4 {
+                    sum4[i] = sum8[2 * i] + sum8[2 * i + 1];
+                }
+                let acc = (sum4[0] + sum4[1]) + (sum4[2] + sum4[3]);
+                let score = cand_logits[s * DFLASH_SELECTOR_TOPK + c] + acc;
+                if c == 0 || score > best_sc {
+                    best_sc = score;
+                    best_c = c;
+                }
+            }
+            let chosen = cand_ids[s * DFLASH_SELECTOR_TOPK + best_c];
+            out[s] = chosen;
+            pred = clamp(chosen);
+        }
+        out
+    }
+
+    #[test]
+    fn ssd_selector_lattice_walk_matches_exact_formula_ties_and_collisions() {
+        use std::io::Write;
+
+        for rank in [128usize, 256usize] {
+            // Vocab large enough to trigger 3-way set collisions in the 2-way 2048-set cache:
+            // tokens 7, 7 + 2048, 7 + 4096 all hash to set 7!
+            let vocab = 4200usize;
+            let n_groups = rank / 128;
+            let mut pred_q = vec![0u8; vocab * rank];
+            let mut pred_s = vec![0u16; vocab * n_groups];
+            let mut succ_q = vec![0u8; vocab * rank];
+            let mut succ_s = vec![0u16; vocab * n_groups];
+
+            for v in 0..vocab {
+                for g in 0..n_groups {
+                    pred_s[v * n_groups + g] =
+                        f16::from_f32(0.005 + 0.0007 * ((v * 3 + g * 11) % 37) as f32).to_bits();
+                    succ_s[v * n_groups + g] =
+                        f16::from_f32(0.004 + 0.0009 * ((v * 5 + g * 13) % 29) as f32).to_bits();
+                }
+                for r in 0..rank {
+                    pred_q[v * rank + r] = ((v.wrapping_mul(31) + r.wrapping_mul(17) + 5) % 255) as u8;
+                    succ_q[v * rank + r] = ((v.wrapping_mul(23) + r.wrapping_mul(13) + 9) % 255) as u8;
+                }
+            }
+            // Force identical rows for tokens 100 and 101 so we can verify tie-breaking!
+            for g in 0..n_groups {
+                succ_s[101 * n_groups + g] = succ_s[100 * n_groups + g];
+            }
+            for r in 0..rank {
+                succ_q[101 * rank + r] = succ_q[100 * rank + r];
+            }
+
+            let scratch_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+            std::fs::create_dir_all(&scratch_dir).unwrap();
+            let path = scratch_dir.join(format!(
+                "ssd_selector_test_r{rank}_{}.bin",
+                std::process::id()
+            ));
+            let pred_q_off = 0u64;
+            let pred_s_off = pred_q.len() as u64;
+            let succ_q_off = pred_s_off + (pred_s.len() * 2) as u64;
+            let succ_s_off = succ_q_off + succ_q.len() as u64;
+            {
+                let mut f = std::fs::File::create(&path).unwrap();
+                f.write_all(&pred_q).unwrap();
+                f.write_all(bytemuck::cast_slice(&pred_s)).unwrap();
+                f.write_all(&succ_q).unwrap();
+                f.write_all(bytemuck::cast_slice(&succ_s)).unwrap();
+                f.flush().unwrap();
+            }
+
+            let mut tbl = SsdSelectorTable::open_from_parts(
+                &path, vocab, rank, pred_q_off, pred_s_off, succ_q_off, succ_s_off,
+            )
+            .unwrap();
+
+            let mut cand_ids = vec![0u32; DFLASH_NUM_PROPOSALS * DFLASH_SELECTOR_TOPK];
+            let mut cand_logits = vec![0.0f32; DFLASH_NUM_PROPOSALS * DFLASH_SELECTOR_TOPK];
+            let mut h_proj = vec![0u16; DFLASH_NUM_PROPOSALS * rank];
+            for s in 0..DFLASH_NUM_PROPOSALS {
+                for c in 0..DFLASH_SELECTOR_TOPK {
+                    cand_ids[s * DFLASH_SELECTOR_TOPK + c] =
+                        ((s * 97 + c * 19 + 3) % vocab) as u32;
+                    cand_logits[s * DFLASH_SELECTOR_TOPK + c] = 5.0 - (c as f32) * 0.12;
+                }
+                for r in 0..rank {
+                    let v = (((s * 43 + r * 7) as f32) * 0.13).sin() * 0.8;
+                    h_proj[s * rank + r] = f32_to_bf16_rne(v);
+                }
+            }
+            // Inject 3 colliding tokens in slot 0 (set 7) to test 2-way eviction fallback
+            cand_ids[0] = 7;
+            cand_ids[1] = 7 + 2048;
+            cand_ids[2] = 7 + 4096;
+            // Inject an exact tie in slot 1 (candidates 2 and 3 have identical succ row & logit)
+            cand_ids[DFLASH_SELECTOR_TOPK + 2] = 100;
+            cand_ids[DFLASH_SELECTOR_TOPK + 3] = 101;
+            cand_logits[DFLASH_SELECTOR_TOPK + 2] = 999.0;
+            cand_logits[DFLASH_SELECTOR_TOPK + 3] = 999.0;
+
+            let expected = reference_lattice_walk(
+                vocab, rank, &pred_q, &pred_s, &succ_q, &succ_s, &cand_ids, &cand_logits, &h_proj,
+                42,
+            );
+            // Slot 1 tie MUST pick candidate 2 (tok 100), not candidate 3 (tok 101)
+            assert_eq!(expected[1], 100);
+
+            // Cold run
+            let got_cold = tbl.lattice_walk_cpu(&cand_ids, &cand_logits, &h_proj, 42).unwrap();
+            assert_eq!(got_cold, expected);
+
+            // Warm run (cache hits)
+            let got_warm = tbl.lattice_walk_cpu(&cand_ids, &cand_logits, &h_proj, 42).unwrap();
+            assert_eq!(got_warm, expected);
+            let (ph, _pm, sh, _sm) = tbl.cache_stats();
+            assert!(ph >= DFLASH_NUM_PROPOSALS as u64);
+            assert!(sh >= (DFLASH_NUM_PROPOSALS * DFLASH_SELECTOR_TOPK) as u64);
+
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires Metal GPU and local ~/.cache/pups-metal/pack-of-pups-q4h-df4.pupbin"]
+    fn ssd_selector_matches_gpu_lattice_walk_and_propose_block_on_pupbin() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let pupbin_path = std::path::PathBuf::from(home)
+            .join(".cache/pups-metal/pack-of-pups-q4h-df4.pupbin");
+        if !pupbin_path.exists() {
+            eprintln!("Skipping live pupbin parity test: {} not found", pupbin_path.display());
+            return;
+        }
+
+        let file = crate::format::PupBinFile::open(&pupbin_path).unwrap();
+        let mut ctx = MetalContext::new().unwrap();
+        let test_shaders: &[(&str, &str)] = &[
+            ("common", include_str!("../shaders/common.metal")),
+            ("q8_gemv", include_str!("../shaders/q8_gemv.metal")),
+            ("q4_q6_gemv", include_str!("../shaders/q4_q6_gemv.metal")),
+            ("pup_moe", include_str!("../shaders/pup_moe.metal")),
+            ("dflash", include_str!("../shaders/dflash.metal")),
+        ];
+        ctx.compile_library(test_shaders, None).unwrap();
+
+        let alloc_before = ctx.device.currentAllocatedSize();
+        let split_bufs = file.dflash_split_metal_bufs(&ctx.device).unwrap().unwrap();
+        let alloc_after_split = ctx.device.currentAllocatedSize();
+        let split_metal_alloc = alloc_after_split.saturating_sub(alloc_before);
+        let saved_bytes = split_bufs.saved_bytes;
+        assert!(split_bufs.is_split(), "Expected middle-gap split on pack-of-pups-q4h-df4.pupbin");
+        assert!(
+            saved_bytes > 128_000_000,
+            "Expected ~129.13 MB saved, got {saved_bytes} bytes"
+        );
+
+        let full_buf = file.dflash_metal_buf(&ctx.device).unwrap().unwrap();
+        let alloc_after_full = ctx.device.currentAllocatedSize();
+        let full_metal_alloc = alloc_after_full.saturating_sub(alloc_after_split);
+        let full_bytes = full_buf.len();
+
+        let gpu_drafter = DFlashDrafter::from_manifest(&file.manifest, full_buf.clone()).unwrap();
+        let ssd_drafter = DFlashDrafter::from_split_ssd(&file.manifest, split_bufs).unwrap();
+        assert!(!gpu_drafter.is_ssd_selector());
+        assert!(ssd_drafter.is_ssd_selector());
+        assert_eq!(gpu_drafter.resident_bytes() - ssd_drafter.resident_bytes(), saved_bytes);
+
+        // 1. Direct kernel-vs-CPU parity test across 20 diverse candidate sets
+        let rank = gpu_drafter.selector_rank;
+        let vocab = file.manifest.valid_vocab;
+        let pso_lattice = ctx.pipeline("dflash_bilinear_lattice").unwrap();
+        let cand_ids_buf =
+            MtlBuffer::alloc(&ctx.device, DFLASH_NUM_PROPOSALS * DFLASH_SELECTOR_TOPK * 4).unwrap();
+        let cand_logits_buf =
+            MtlBuffer::alloc(&ctx.device, DFLASH_NUM_PROPOSALS * DFLASH_SELECTOR_TOPK * 4).unwrap();
+        let h_proj_buf = MtlBuffer::alloc(&ctx.device, DFLASH_NUM_PROPOSALS * rank * 2).unwrap();
+        let draft_out_buf = MtlBuffer::alloc(&ctx.device, DFLASH_NUM_PROPOSALS * 4).unwrap();
+
+        let mut ssd_tbl = SsdSelectorTable::open(&pupbin_path, &file.manifest).unwrap();
+        let mut seed: u64 = 0xD1A5_F1A5_1234_5678;
+        let mut next_u32 = || -> u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+
+        let mut cold_us_total = 0.0f64;
+        let mut warm_us_total = 0.0f64;
+        let trials = 20usize;
+
+        for t in 0..trials {
+            let anchor = if t < 10 {
+                (next_u32() as usize % 4096) as u32
+            } else {
+                (next_u32() as usize % vocab) as u32
+            };
+            let mut c_ids = vec![0u32; DFLASH_NUM_PROPOSALS * DFLASH_SELECTOR_TOPK];
+            let mut c_logits = vec![0.0f32; DFLASH_NUM_PROPOSALS * DFLASH_SELECTOR_TOPK];
+            let mut hp = vec![0u16; DFLASH_NUM_PROPOSALS * rank];
+            for s in 0..DFLASH_NUM_PROPOSALS {
+                for c in 0..DFLASH_SELECTOR_TOPK {
+                    let tok = if t < 10 && c < 12 {
+                        (next_u32() as usize % 4096) as u32
+                    } else {
+                        (next_u32() as usize % vocab) as u32
+                    };
+                    c_ids[s * DFLASH_SELECTOR_TOPK + c] = tok;
+                    let jitter = ((next_u32() & 0xFFFF) as f32) / 65536.0;
+                    c_logits[s * DFLASH_SELECTOR_TOPK + c] = 12.0 - (c as f32) * 0.15 + jitter * 0.25;
+                }
+                for r in 0..rank {
+                    let v = (((next_u32() & 0xFFFF) as f32) / 32768.0 - 1.0) * 1.5;
+                    hp[s * rank + r] = f32_to_bf16_rne(v);
+                }
+            }
+
+            cand_ids_buf
+                .as_mut_slice::<u32>(c_ids.len())
+                .copy_from_slice(&c_ids);
+            cand_logits_buf
+                .as_mut_slice::<f32>(c_logits.len())
+                .copy_from_slice(&c_logits);
+            h_proj_buf
+                .as_mut_slice::<u16>(hp.len())
+                .copy_from_slice(&hp);
+
+            let lat_p = DFlashLatticeParams {
+                s: DFLASH_NUM_PROPOSALS as u32,
+                k: DFLASH_SELECTOR_TOPK as u32,
+                r: rank as u32,
+                anchor_id: anchor,
+            };
+            let cb = ctx.new_aux_command_buffer();
+            let enc = MetalContext::new_concurrent_encoder(&cb);
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_lattice,
+                &[
+                    (cand_ids_buf.raw(), 0),
+                    (cand_logits_buf.raw(), 0),
+                    (h_proj_buf.raw(), 0),
+                    (full_buf.raw(), gpu_drafter.selector_pred_q_off),
+                    (full_buf.raw(), gpu_drafter.selector_pred_s_off),
+                    (full_buf.raw(), gpu_drafter.selector_succ_q_off),
+                    (full_buf.raw(), gpu_drafter.selector_succ_s_off),
+                    (draft_out_buf.raw(), 0),
+                ],
+                &[(8, bytemuck::bytes_of(&lat_p))],
+                (1, 1, 1),
+                (512, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none());
+
+            let mut gpu_out = [0u32; DFLASH_NUM_PROPOSALS];
+            gpu_out.copy_from_slice(draft_out_buf.as_slice::<u32>(DFLASH_NUM_PROPOSALS));
+
+            ssd_tbl.clear_cache();
+            let t0 = std::time::Instant::now();
+            let cpu_cold = ssd_tbl
+                .lattice_walk_cpu(&c_ids, &c_logits, &hp, anchor)
+                .unwrap();
+            cold_us_total += t0.elapsed().as_secs_f64() * 1e6;
+            assert_eq!(cpu_cold, gpu_out, "Cold mismatch on trial {t}");
+
+            let t1 = std::time::Instant::now();
+            let cpu_warm = ssd_tbl
+                .lattice_walk_cpu(&c_ids, &c_logits, &hp, anchor)
+                .unwrap();
+            warm_us_total += t1.elapsed().as_secs_f64() * 1e6;
+            assert_eq!(cpu_warm, gpu_out, "Warm mismatch on trial {t}");
+        }
+
+        // 2. End-to-end propose_block + append_context_hidden + append_and_propose parity
+        let shared_buf = file.shared_metal_buf(&ctx.device).unwrap();
+        let embed = EmbedTable::open_ssd(&file).unwrap();
+        let lm_head_bits = file.manifest.lm_head_bits;
+        let lm_s_off = file.tensor("lm_head.s").unwrap().offset as usize;
+        let (lm_q_or_ql_off, lm_qh_off) = if lm_head_bits == 6 {
+            (
+                file.tensor("lm_head.ql").unwrap().offset as usize,
+                file.tensor("lm_head.qh").unwrap().offset as usize,
+            )
+        } else {
+            (file.tensor("lm_head.q").unwrap().offset as usize, 0)
+        };
+
+        let mut ring_gpu = DFlashRingState::new(&ctx.device).unwrap();
+        let mut ring_ssd = DFlashRingState::new(&ctx.device).unwrap();
+        let mut sl_gpu = DFlashShortlist::new(&ctx.device, file.manifest.valid_vocab).unwrap();
+        let mut sl_ssd = DFlashShortlist::new(&ctx.device, file.manifest.valid_vocab).unwrap();
+
+        // Feed synthetic context hidden taps [4, 10240] bf16 to test head_buf + tail_buf resolution!
+        let n_ctx = 4usize;
+        let mut taps = vec![0u16; n_ctx * gpu_drafter.fc_in_dim];
+        for (i, v) in taps.iter_mut().enumerate() {
+            *v = f32_to_bf16_rne(((i as f32) * 0.017).sin() * 0.25);
+        }
+        let taps_buf = MtlBuffer::from_slice(&ctx.device, &taps).unwrap();
+
+        gpu_drafter
+            .append_context_hidden(&ctx, &mut ring_gpu, &taps_buf, n_ctx)
+            .unwrap();
+        ssd_drafter
+            .append_context_hidden(&ctx, &mut ring_ssd, &taps_buf, n_ctx)
+            .unwrap();
+
+        for &anchor in &[15u32, 785, 220, 198, 4097] {
+            let d_gpu = gpu_drafter
+                .propose_block(
+                    &ctx,
+                    &shared_buf,
+                    &embed,
+                    lm_head_bits,
+                    lm_q_or_ql_off,
+                    lm_qh_off,
+                    lm_s_off,
+                    &mut ring_gpu,
+                    &mut sl_gpu,
+                    anchor,
+                )
+                .unwrap();
+            let d_ssd = ssd_drafter
+                .propose_block(
+                    &ctx,
+                    &shared_buf,
+                    &embed,
+                    lm_head_bits,
+                    lm_q_or_ql_off,
+                    lm_qh_off,
+                    lm_s_off,
+                    &mut ring_ssd,
+                    &mut sl_ssd,
+                    anchor,
+                )
+                .unwrap();
+            assert_eq!(d_ssd, d_gpu, "propose_block mismatch for anchor={anchor}");
+        }
+
+        // Also verify chained append_and_propose!
+        let d_gpu_ap = gpu_drafter
+            .append_and_propose(
+                &ctx,
+                &shared_buf,
+                &embed,
+                lm_head_bits,
+                lm_q_or_ql_off,
+                lm_qh_off,
+                lm_s_off,
+                &mut ring_gpu,
+                &mut sl_gpu,
+                &taps_buf,
+                2,
+                785,
+            )
+            .unwrap();
+        let d_ssd_ap = ssd_drafter
+            .append_and_propose(
+                &ctx,
+                &shared_buf,
+                &embed,
+                lm_head_bits,
+                lm_q_or_ql_off,
+                lm_qh_off,
+                lm_s_off,
+                &mut ring_ssd,
+                &mut sl_ssd,
+                &taps_buf,
+                2,
+                785,
+            )
+            .unwrap();
+        assert_eq!(d_ssd_ap, d_gpu_ap, "append_and_propose mismatch");
+
+        eprintln!(
+            "[DFlash SSD Selector] full_metal={:.2} MB (MTLDevice alloc {:.2} MB), split_metal={:.2} MB (MTLDevice alloc {:.2} MB), saved={:.2} MB, cpu_cache={:.2} MB | cpu_walk cold={:.1} us, warm={:.1} us (avg over {} trials) | cache_stats={:?} | 100% token-exact parity!",
+            full_bytes as f64 / 1e6,
+            full_metal_alloc as f64 / 1e6,
+            ssd_drafter.resident_bytes() as f64 / 1e6,
+            split_metal_alloc as f64 / 1e6,
+            saved_bytes as f64 / 1e6,
+            ssd_drafter.ssd_selector_cache_bytes() as f64 / 1e6,
+            cold_us_total / trials as f64,
+            warm_us_total / trials as f64,
+            trials,
+            ssd_drafter.ssd_selector_cache_stats(),
+        );
     }
 }

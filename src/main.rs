@@ -11,11 +11,17 @@ mod expert_cache;
 #[allow(dead_code)]
 mod format;
 #[allow(dead_code)]
+mod gguf;
+#[allow(dead_code)]
+mod glimmer;
+#[allow(dead_code)]
 mod grammar;
 #[allow(dead_code)]
 mod metal;
 #[allow(dead_code)]
 mod model;
+#[allow(dead_code)]
+mod neutrino;
 #[allow(dead_code)]
 mod pack;
 #[allow(dead_code)]
@@ -210,6 +216,24 @@ enum Command {
         /// Top-p nucleus sampling threshold (used when --temperature > 0)
         #[arg(long, default_value_t = 0.95)]
         top_p: f32,
+        /// KV cache compression mode for Neutrino-2 (k4v2, k3v2, k2qjl, fp16, auto)
+        #[arg(long)]
+        kv_mode: Option<String>,
+        /// Enable Fermion-KV block skipping for Neutrino-2
+        #[arg(long)]
+        kv_blk_skip: bool,
+        /// Prefill chunk size override (e.g., 256, 512, 1024)
+        #[arg(long)]
+        prefill_chunk: Option<usize>,
+        /// Optional DFlash-2 GGUF path for Muse Glimmer 1.5 (auto-discovered sibling if omitted)
+        #[arg(long)]
+        dflash_gguf: Option<PathBuf>,
+        /// Optional layer cache RAM cap in MiB for Muse Glimmer 1.5 Low-RAM streaming
+        #[arg(long)]
+        layer_cache_mib: Option<usize>,
+        /// Maximum speculative proposals per verify step for Muse Glimmer DFlash-2 (1..=15)
+        #[arg(long)]
+        dflash_k: Option<usize>,
     },
     /// Interactive streaming chat CLI
     Chat {
@@ -240,6 +264,24 @@ enum Command {
         /// Top-p nucleus sampling threshold (used when --temperature > 0)
         #[arg(long, default_value_t = 0.95)]
         top_p: f32,
+        /// KV cache compression mode for Neutrino-2 (k4v2, k3v2, k2qjl, fp16, auto)
+        #[arg(long)]
+        kv_mode: Option<String>,
+        /// Enable Fermion-KV block skipping for Neutrino-2
+        #[arg(long)]
+        kv_blk_skip: bool,
+        /// Prefill chunk size override
+        #[arg(long)]
+        prefill_chunk: Option<usize>,
+        /// Optional DFlash-2 GGUF path for Muse Glimmer 1.5
+        #[arg(long)]
+        dflash_gguf: Option<PathBuf>,
+        /// Optional layer cache RAM cap in MiB for Muse Glimmer 1.5 Low-RAM streaming
+        #[arg(long)]
+        layer_cache_mib: Option<usize>,
+        /// Maximum speculative proposals per verify step for Muse Glimmer DFlash-2 (1..=15)
+        #[arg(long)]
+        dflash_k: Option<usize>,
     },
     /// Benchmark prefill (pp512) and 3-domain decode (tg128) + RAM footprint
     Bench {
@@ -270,6 +312,24 @@ enum Command {
         /// Dashboard refresh interval in milliseconds (default 250)
         #[arg(long, default_value_t = 250)]
         tui_interval_ms: u64,
+        /// KV cache compression mode for Neutrino-2 (k4v2, k3v2, k2qjl, fp16, auto)
+        #[arg(long)]
+        kv_mode: Option<String>,
+        /// Enable Fermion-KV block skipping for Neutrino-2
+        #[arg(long)]
+        kv_blk_skip: bool,
+        /// Prefill chunk size override
+        #[arg(long)]
+        prefill_chunk: Option<usize>,
+        /// Optional DFlash-2 GGUF path for Muse Glimmer 1.5
+        #[arg(long)]
+        dflash_gguf: Option<PathBuf>,
+        /// Optional layer cache RAM cap in MiB for Muse Glimmer 1.5 Low-RAM streaming
+        #[arg(long)]
+        layer_cache_mib: Option<usize>,
+        /// Maximum speculative proposals per verify step for Muse Glimmer DFlash-2 (1..=15)
+        #[arg(long)]
+        dflash_k: Option<usize>,
     },
     /// Profile cold-DRAM per-component GPU breakdown (T=1, T=8, T=512) + DFlash2 diagnostics
     Profile {
@@ -277,6 +337,12 @@ enum Command {
         pupbin: PathBuf,
         #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
         max_seq: usize,
+        /// Optional DFlash-2 GGUF path for Muse Glimmer 1.5
+        #[arg(long)]
+        dflash_gguf: Option<PathBuf>,
+        /// Optional layer cache RAM cap in MiB for Muse Glimmer 1.5
+        #[arg(long)]
+        layer_cache_mib: Option<usize>,
     },
     /// Start an OpenAI-compatible HTTP + SSE streaming server
     Serve {
@@ -338,6 +404,24 @@ enum Command {
         /// Max memory budget in MiB for --result-cache (default 32)
         #[arg(long, default_value_t = 32)]
         result_cache_max_mib: usize,
+        /// KV cache compression mode for Neutrino-2 (k4v2, k3v2, k2qjl, fp16, auto)
+        #[arg(long)]
+        kv_mode: Option<String>,
+        /// Enable Fermion-KV block skipping for Neutrino-2
+        #[arg(long)]
+        kv_blk_skip: bool,
+        /// Prefill chunk size override
+        #[arg(long)]
+        prefill_chunk: Option<usize>,
+        /// Optional DFlash-2 GGUF path for Muse Glimmer 1.5
+        #[arg(long)]
+        dflash_gguf: Option<PathBuf>,
+        /// Optional layer cache RAM cap in MiB for Muse Glimmer 1.5 Low-RAM streaming
+        #[arg(long)]
+        layer_cache_mib: Option<usize>,
+        /// Maximum speculative proposals per verify step for Muse Glimmer DFlash-2 (1..=15)
+        #[arg(long)]
+        dflash_k: Option<usize>,
     },
     /// Attach the realtime dashboard TUI to a running `pups serve` instance via /v1/metrics
     Monitor {
@@ -355,6 +439,79 @@ enum Command {
         #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
         max_seq: usize,
     },
+}
+
+fn resolve_glimmer_model_path(path: &Path) -> Option<PathBuf> {
+    let s = path.to_string_lossy();
+    if s.eq_ignore_ascii_case("glimmer") || s.eq_ignore_ascii_case("muse-glimmer") {
+        return glimmer::default_glimmer_gguf_path();
+    }
+    if glimmer::is_gguf_model(path) {
+        return Some(path.to_path_buf());
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_glimmer_config(
+    model_path: PathBuf,
+    dflash_path: Option<PathBuf>,
+    max_seq: usize,
+    enable_dflash: bool,
+    dflash_k: Option<usize>,
+    dflash_p_min: Option<f32>,
+    layer_cache_mib: Option<usize>,
+    prefill_chunk: Option<usize>,
+    quiet: bool,
+) -> glimmer::GlimmerConfig {
+    let mut cfg = glimmer::GlimmerConfig::for_model(model_path);
+    cfg.dflash_path = dflash_path;
+    cfg.max_seq = max_seq;
+    cfg.enable_dflash = enable_dflash;
+    if let Some(k) = dflash_k {
+        cfg.dflash_k = k.clamp(1, 15);
+    }
+    cfg.dflash_p_min = dflash_p_min;
+    cfg.layer_cache_mib = layer_cache_mib;
+    if let Some(pc) = prefill_chunk {
+        cfg.prefill_chunk = Some(pc);
+    }
+    cfg.quiet = quiet;
+    cfg
+}
+
+fn resolve_neutrino_model_path(path: &Path) -> Option<PathBuf> {
+    let s = path.to_string_lossy();
+    if s.eq_ignore_ascii_case("neutrino") || s.eq_ignore_ascii_case("neutrino-2") {
+        return neutrino::default_neutrino_weights_path();
+    }
+    if neutrino::is_neutrino_weights(path) {
+        return Some(path.to_path_buf());
+    }
+    None
+}
+
+fn build_neutrino_config(
+    model_path: PathBuf,
+    max_seq: usize,
+    spec_enabled: bool,
+    kv_mode: Option<&str>,
+    kv_blk_skip: bool,
+    prefill_chunk: Option<usize>,
+    quiet: bool,
+) -> neutrino::NeutrinoConfig {
+    let mut cfg = neutrino::NeutrinoConfig::for_model(model_path);
+    cfg.max_seq = max_seq;
+    cfg.spec_enabled = spec_enabled;
+    if let Some(m) = kv_mode {
+        cfg.kv_mode = m.to_string();
+    }
+    cfg.kv_blk_skip = kv_blk_skip;
+    if let Some(pc) = prefill_chunk {
+        cfg.prefill_chunk = Some(pc);
+    }
+    cfg.quiet = quiet;
+    cfg
 }
 
 fn parse_engram_mode(s: &str) -> Result<EngramMode> {
@@ -389,7 +546,6 @@ struct RuntimeBundle {
     drafter: Option<DFlashDrafter>,
     df_ring: Option<DFlashRingState>,
     df_shortlist: Option<DFlashShortlist>,
-    prefill_taps_buf: Option<MtlBuffer>,
     adaptive_draft: bool,
     /// Optional `--dflash-p-min` override (`None` = auto via `adaptive_slru_p_min`, `Some(0.0)` = disabled, `Some(p > 0.0)` = fixed threshold).
     dflash_p_min: Option<f32>,
@@ -451,13 +607,15 @@ impl RuntimeBundle {
             max_seq,
             enable_dflash,
         )?;
-        let state = ModelState::new_with_options(
+        let mut state = ModelState::new_with_options(
             &engine.ctx.device,
             engine.manifest.num_layers,
             max_seq,
             engine.manifest.vocab_size,
             enable_dflash,
         )?;
+        // Start in decode-only scratch capacity (`two_scratch_` reclamation: saves ~72.7 MB idle/decode!).
+        let _ = state.reclaim_prefill_scratch(&engine.ctx.device)?;
         let tok_dir = PathBuf::from(&engine.manifest.engram_dir);
         let tokenizer = Arc::new(
             PupTokenizer::from_dir(&tok_dir)
@@ -466,18 +624,19 @@ impl RuntimeBundle {
 
         let (lm_head_bits, lm_q_or_ql_off, lm_qh_off, lm_s_off) = engine.lm_head_offsets();
 
-        let (drafter, df_ring, df_shortlist, prefill_taps_buf) = if enable_dflash {
-            let df_buf = engine
-                .dflash_buf
-                .clone()
-                .ok_or_else(|| anyhow!("--dflash requested but .pupbin has no DFlash2 section"))?;
-            let dr = DFlashDrafter::from_manifest(&engine.manifest, df_buf)?;
+        let (drafter, df_ring, df_shortlist) = if enable_dflash {
+            let dr = if let Some(split) = engine.dflash_split.clone() {
+                DFlashDrafter::from_split_ssd(&engine.manifest, split)?
+            } else if let Some(df_buf) = engine.dflash_buf.clone() {
+                DFlashDrafter::from_manifest(&engine.manifest, df_buf)?
+            } else {
+                return Err(anyhow!("--dflash requested but .pupbin has no DFlash2 section"));
+            };
             let ring = DFlashRingState::with_max_chunk(&engine.ctx.device, 512)?;
             let sl = DFlashShortlist::new(&engine.ctx.device, engine.manifest.valid_vocab)?;
-            let taps = MtlBuffer::alloc(&engine.ctx.device, 512 * 10240 * 2)?;
-            (Some(dr), Some(ring), Some(sl), Some(taps))
+            (Some(dr), Some(ring), Some(sl))
         } else {
-            (None, None, None, None)
+            (None, None, None)
         };
 
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -518,9 +677,13 @@ impl RuntimeBundle {
             );
         }
 
-        let prefill_chunk_size = load_tune_profile(&engine.ctx.device_name())
-            .map(|p| p.prefill_chunk_size.clamp(128, 512))
-            .unwrap_or(512);
+        let prefill_chunk_size = if expert_cache_mib.is_some() {
+            1024
+        } else {
+            load_tune_profile(&engine.ctx.device_name())
+                .map(|p| p.prefill_chunk_size.clamp(128, 512))
+                .unwrap_or(512)
+        };
 
         Ok(Self {
             engine,
@@ -529,7 +692,6 @@ impl RuntimeBundle {
             drafter,
             df_ring,
             df_shortlist,
-            prefill_taps_buf,
             adaptive_draft,
             dflash_p_min: None,
             lm_head_bits,
@@ -631,8 +793,21 @@ impl RuntimeBundle {
         {
             sl.observe_tokens(slice);
         }
-        let chunk_sz = self.prefill_chunk_size.clamp(128, 512);
+        let max_chunk_cap = if self.expert_cache_mib.is_some() {
+            1024
+        } else {
+            512
+        };
+        let chunk_sz = self.prefill_chunk_size.clamp(128, max_chunk_cap);
         let n = slice.len();
+        // Ephemeral DFlash2 prefill taps buffer (allocated only for the duration of prefill,
+        // freeing 10.5–21.0 MB immediately upon returning to decode!).
+        let ephemeral_taps = if use_dflash && n > 0 {
+            let cap_toks = n.min(chunk_sz);
+            Some(MtlBuffer::alloc(&self.engine.ctx.device, cap_toks * 10240 * 2)?)
+        } else {
+            None
+        };
         let mut pos = 0usize;
         let mut first_tok = 0u32;
         while pos < n {
@@ -644,12 +819,7 @@ impl RuntimeBundle {
             } else {
                 LogitsMode::None
             };
-            let taps_clone = if use_dflash {
-                self.prefill_taps_buf.clone()
-            } else {
-                None
-            };
-            let tap_arg = taps_clone.as_ref().map(|b| (b, 0usize));
+            let tap_arg = ephemeral_taps.as_ref().map(|b| (b, 0usize));
             let out = self
                 .engine
                 .forward_step(&mut self.state, chunk, lmode, tap_arg, false)?;
@@ -658,7 +828,7 @@ impl RuntimeBundle {
                 && let (Some(dr), Some(ring), Some(taps)) = (
                     self.drafter.as_ref(),
                     self.df_ring.as_mut(),
-                    taps_clone.as_ref(),
+                    ephemeral_taps.as_ref(),
                 )
             {
                 dr.append_context_hidden(&self.engine.ctx, ring, taps, chunk.len())?;
@@ -1863,7 +2033,41 @@ fn main() -> Result<()> {
             raw,
             temperature,
             top_p,
+            kv_mode,
+            kv_blk_skip,
+            prefill_chunk,
+            dflash_gguf,
+            layer_cache_mib,
+            dflash_k,
         } => {
+            if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
+                let cfg = build_glimmer_config(
+                    g_path,
+                    dflash_gguf,
+                    max_seq,
+                    dflash,
+                    dflash_k,
+                    dflash_p_min,
+                    layer_cache_mib,
+                    prefill_chunk,
+                    false,
+                );
+                glimmer::run_generate(cfg, &prompt, max_tokens, thinking, raw, temperature, top_p)?;
+                return Ok(());
+            }
+            if let Some(n_path) = resolve_neutrino_model_path(&pupbin) {
+                let cfg = build_neutrino_config(
+                    n_path,
+                    max_seq,
+                    dflash || !no_adaptive_draft,
+                    kv_mode.as_deref(),
+                    kv_blk_skip,
+                    prefill_chunk,
+                    false,
+                );
+                neutrino::run_generate(cfg, &prompt, max_tokens, thinking, raw, temperature, top_p)?;
+                return Ok(());
+            }
             let mut bundle = RuntimeBundle::load(
                 &pupbin,
                 parse_engram_mode(&engram)?,
@@ -1933,7 +2137,41 @@ fn main() -> Result<()> {
             thinking,
             temperature,
             top_p,
+            kv_mode,
+            kv_blk_skip,
+            prefill_chunk,
+            dflash_gguf,
+            layer_cache_mib,
+            dflash_k,
         } => {
+            if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
+                let cfg = build_glimmer_config(
+                    g_path,
+                    dflash_gguf,
+                    max_seq,
+                    dflash,
+                    dflash_k,
+                    dflash_p_min,
+                    layer_cache_mib,
+                    prefill_chunk,
+                    false,
+                );
+                glimmer::run_chat(cfg, max_tokens, thinking, temperature, top_p)?;
+                return Ok(());
+            }
+            if let Some(n_path) = resolve_neutrino_model_path(&pupbin) {
+                let cfg = build_neutrino_config(
+                    n_path,
+                    max_seq,
+                    dflash || !no_adaptive_draft,
+                    kv_mode.as_deref(),
+                    kv_blk_skip,
+                    prefill_chunk,
+                    false,
+                );
+                neutrino::run_chat(cfg, max_tokens, thinking, temperature, top_p)?;
+                return Ok(());
+            }
             let mut bundle = RuntimeBundle::load(
                 &pupbin,
                 parse_engram_mode(&engram)?,
@@ -2026,7 +2264,41 @@ fn main() -> Result<()> {
             max_seq,
             tui,
             tui_interval_ms,
+            kv_mode,
+            kv_blk_skip,
+            prefill_chunk,
+            dflash_gguf,
+            layer_cache_mib,
+            dflash_k,
         } => {
+            if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
+                let cfg = build_glimmer_config(
+                    g_path,
+                    dflash_gguf,
+                    max_seq,
+                    dflash,
+                    dflash_k,
+                    dflash_p_min,
+                    layer_cache_mib,
+                    prefill_chunk,
+                    false,
+                );
+                glimmer::run_bench(cfg, pp_len, tg_len)?;
+                return Ok(());
+            }
+            if let Some(n_path) = resolve_neutrino_model_path(&pupbin) {
+                let cfg = build_neutrino_config(
+                    n_path,
+                    max_seq,
+                    dflash || !no_adaptive_draft,
+                    kv_mode.as_deref(),
+                    kv_blk_skip,
+                    prefill_chunk,
+                    false,
+                );
+                neutrino::run_bench(cfg, pp_len, tg_len)?;
+                return Ok(());
+            }
             run_bench(
                 &pupbin,
                 pp_len,
@@ -2042,7 +2314,27 @@ fn main() -> Result<()> {
                 tui_interval_ms,
             )?;
         }
-        Command::Profile { pupbin, max_seq } => {
+        Command::Profile {
+            pupbin,
+            max_seq,
+            dflash_gguf,
+            layer_cache_mib,
+        } => {
+            if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
+                let cfg = build_glimmer_config(
+                    g_path,
+                    dflash_gguf,
+                    max_seq,
+                    true,
+                    None,
+                    None,
+                    layer_cache_mib,
+                    None,
+                    false,
+                );
+                glimmer::run_profile(cfg)?;
+                return Ok(());
+            }
             let mut bundle = RuntimeBundle::load(
                 &pupbin,
                 EngramMode::SsdStream,
@@ -2140,6 +2432,12 @@ fn main() -> Result<()> {
             result_cache,
             result_cache_max_entries,
             result_cache_max_mib,
+            kv_mode,
+            kv_blk_skip,
+            prefill_chunk,
+            dflash_gguf,
+            layer_cache_mib,
+            dflash_k,
         } => {
             let stuck_cfg = StuckDetectorConfig {
                 mode: StuckDetectorMode::parse(&stuck_detector)?,
@@ -2158,37 +2456,76 @@ fn main() -> Result<()> {
             }
             result_cache_cfg.max_entries = result_cache_max_entries;
             result_cache_cfg.max_bytes = result_cache_max_mib.saturating_mul(1024 * 1024);
-            let mut bundle = RuntimeBundle::load_with_quiet(
-                &pupbin,
-                parse_engram_mode(&engram)?,
-                EmbedMode::resolve(&embed)?,
-                expert_cache_mib,
-                dflash,
-                !no_adaptive_draft,
-                max_seq,
-                tui,
-            )?;
-            bundle.dflash_p_min = dflash_p_min;
-            let disk_dir = if session_disk_mib > 0 {
-                Some(session_cache_dir)
-            } else {
-                None
-            };
-            bundle.checkpoint_bank = PrefixCheckpointBank::with_disk_parking(
-                prefix_cache_slots,
-                disk_dir,
-                session_disk_mib,
-            );
-            let store = TelemetryStore::new(
-                bundle.build_config_info(&addr, stuck_cfg.mode.as_str()),
-            );
-            bundle.telemetry = Some(store.clone());
-            bundle.sync_checkpoint_telemetry();
 
-            let backend = Arc::new(PupsServerBackend {
-                model_id: "LoyalAI/Pack-of-Pups".to_string(),
-                bundle: Mutex::new(bundle),
-            });
+            let (backend, store): (Arc<dyn InferenceBackend>, TelemetryStore) =
+                if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
+                    let cfg = build_glimmer_config(
+                        g_path,
+                        dflash_gguf,
+                        max_seq,
+                        dflash,
+                        dflash_k,
+                        dflash_p_min,
+                        layer_cache_mib,
+                        prefill_chunk,
+                        tui,
+                    );
+                    let gb = glimmer::GlimmerBundle::load(cfg)?;
+                    let store = TelemetryStore::new(
+                        gb.build_config_info(&addr, stuck_cfg.mode.as_str()),
+                    );
+                    let gb = gb.with_telemetry(store.clone());
+                    (Arc::new(gb), store)
+                } else if let Some(n_path) = resolve_neutrino_model_path(&pupbin) {
+                    let cfg = build_neutrino_config(
+                        n_path,
+                        max_seq,
+                        dflash || !no_adaptive_draft,
+                        kv_mode.as_deref(),
+                        kv_blk_skip,
+                        prefill_chunk,
+                        tui,
+                    );
+                    let nb = neutrino::NeutrinoBundle::load(cfg)?;
+                    let store = TelemetryStore::new(
+                        nb.build_config_info(&addr, stuck_cfg.mode.as_str()),
+                    );
+                    let nb = nb.with_telemetry(Arc::new(store.clone()));
+                    (Arc::new(nb), store)
+                } else {
+                    let mut bundle = RuntimeBundle::load_with_quiet(
+                        &pupbin,
+                        parse_engram_mode(&engram)?,
+                        EmbedMode::resolve(&embed)?,
+                        expert_cache_mib,
+                        dflash,
+                        !no_adaptive_draft,
+                        max_seq,
+                        tui,
+                    )?;
+                    bundle.dflash_p_min = dflash_p_min;
+                    let disk_dir = if session_disk_mib > 0 {
+                        Some(session_cache_dir)
+                    } else {
+                        None
+                    };
+                    bundle.checkpoint_bank = PrefixCheckpointBank::with_disk_parking(
+                        prefix_cache_slots,
+                        disk_dir,
+                        session_disk_mib,
+                    );
+                    let store = TelemetryStore::new(
+                        bundle.build_config_info(&addr, stuck_cfg.mode.as_str()),
+                    );
+                    bundle.telemetry = Some(store.clone());
+                    bundle.sync_checkpoint_telemetry();
+
+                    let backend = Arc::new(PupsServerBackend {
+                        model_id: "LoyalAI/Pack-of-Pups".to_string(),
+                        bundle: Mutex::new(bundle),
+                    });
+                    (backend, store)
+                };
 
             if tui {
                 let (tx_stop, rx_stop) = tokio::sync::oneshot::channel::<()>();

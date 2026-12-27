@@ -18,6 +18,10 @@ use crate::metal::MtlBuffer;
 /// Default maximum prefill chunk length allocated in `ScratchArena`.
 pub const DEFAULT_MAX_CHUNK: usize = 512;
 
+/// Maximum supported dynamic prefill chunk length for `ScratchArena::ensure_prefill_capacity`.
+/// Supports up to 1024-token chunks (e.g. Low-RAM SLRU prefill in 1 NVMe expert stream instead of 2).
+pub const MAX_PREFILL_CHUNK: usize = 1024;
+
 /// Maximum DFlash2 verify / small-batch token count allocated for logits & replay buffers.
 pub const MAX_VERIFY_LEN: usize = 8;
 
@@ -132,7 +136,10 @@ pub struct QsaLayerState {
     pub v_scales: MtlBuffer,
     /// `[max_seq / 4, 128]` BF16 pooled, normalized, RoPE'd indexer keys.
     pub idx_pooled_k: MtlBuffer,
-    /// `[3 + max_chunk, 128]` BF16 trailing `< 4` incomplete raw indexer keys + staging.
+    /// `[3 + MAX_VERIFY_LEN, 128]` (or `[4, 128]` without DFlash2) BF16 trailing `< 4`
+    /// incomplete raw indexer keys + verify-rollback staging. Full 4-token blocks during
+    /// prefill are pooled directly from `ScratchArena::idx_qk`, so this buffer never scales
+    /// with `max_chunk`.
     pub idx_raw_tail: MtlBuffer,
     /// Current populated KV length (tokens written in `[0..offset)`).
     pub offset: usize,
@@ -156,9 +163,27 @@ impl QsaLayerState {
         max_seq: usize,
         max_chunk: usize,
     ) -> Result<Self> {
+        Self::new_with_options(device, max_seq, max_chunk, true)
+    }
+
+    pub fn new_with_options(
+        device: &ProtocolObject<dyn MTLDevice>,
+        max_seq: usize,
+        _max_chunk: usize,
+        enable_dflash: bool,
+    ) -> Result<Self> {
         if max_seq < 64 || !max_seq.is_multiple_of(4) {
             bail!("QsaLayerState max_seq must be >= 64 and divisible by 4, got {max_seq}");
         }
+        // Without DFlash2 verify rollback (`capture_snapshots == false`), `idx_raw_tail` holds
+        // at most 4 rows (completing one 4-token block when `old_tail in 1..=3`); with DFlash2
+        // verify rollback it holds at most `3 + MAX_VERIFY_LEN` (11) rows. Prefill chunks pool
+        // complete 4-token blocks directly from `ScratchArena::idx_qk`.
+        let tail_rows = if enable_dflash {
+            3 + MAX_VERIFY_LEN
+        } else {
+            4
+        };
         Ok(Self {
             max_seq,
             k_codes: MtlBuffer::alloc(device, 2 * max_seq * 128)?,
@@ -166,14 +191,18 @@ impl QsaLayerState {
             k_scales: MtlBuffer::alloc(device, 2 * max_seq * 4 * 2)?,
             v_scales: MtlBuffer::alloc(device, 2 * max_seq * 4 * 2)?,
             idx_pooled_k: MtlBuffer::alloc(device, (max_seq / 4) * 128 * 2)?,
-            idx_raw_tail: MtlBuffer::alloc(device, (3 + max_chunk) * 128 * 2)?,
+            idx_raw_tail: MtlBuffer::alloc(device, tail_rows * 128 * 2)?,
             offset: 0,
             n_pooled: 0,
             tail_len: 0,
             snap_offset: 0,
             snap_n_pooled: 0,
             snap_tail_len: 0,
-            snap_raw_tail_backup: Vec::with_capacity((3 + MAX_VERIFY_LEN) * 128),
+            snap_raw_tail_backup: if enable_dflash {
+                Vec::with_capacity((3 + MAX_VERIFY_LEN) * 128)
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -252,13 +281,207 @@ impl PleState {
     }
 }
 
-/// Pre-allocated activation scratchpad shared across all 40 layers (zero per-step allocations).
+/// Chunk-scaled activation buffers within [`ScratchArena`] that expand on demand for
+/// prefill (`T > MAX_VERIFY_LEN`, up to [`MAX_PREFILL_CHUNK`]) and shrink back to
+/// decode-only capacity (`MAX_VERIFY_LEN = 8`) on [`ScratchArena::reclaim_prefill_scratch`].
+struct ChunkScratchBuffers {
+    max_chunk_alloc: usize,
+    max_prefill_tiles: usize,
+
+    tokens_u32: MtlBuffer,
+    h_4stream: MtlBuffer,
+    hc_normed: MtlBuffer,
+    hc_inj_w: MtlBuffer,
+    hc_down_bf16: MtlBuffer,
+    hc_up: MtlBuffer,
+    x_mixed: MtlBuffer,
+    sub_out: MtlBuffer,
+
+    qkvz: MtlBuffer,
+    gdn_q: MtlBuffer,
+    gdn_k: MtlBuffer,
+    gdn_v: MtlBuffer,
+    gdn_ab: MtlBuffer,
+    gdn_g: MtlBuffer,
+    gdn_beta: MtlBuffer,
+    qsa_q_rot: MtlBuffer,
+    qsa_gate: MtlBuffer,
+    ple_val: MtlBuffer,
+    ple_gated: MtlBuffer,
+    ple_gated_normed: MtlBuffer,
+
+    attn_y: MtlBuffer,
+    qsa_part_o: MtlBuffer,
+    idx_qk: MtlBuffer,
+    idx_q: MtlBuffer,
+    idx_scores: MtlBuffer,
+    sel_blocks: MtlBuffer,
+
+    engram_emb: MtlBuffer,
+    engram_idx: MtlBuffer,
+
+    moe_router: MtlBuffer,
+    moe_sgate: MtlBuffer,
+    moe_sgate_bf16: MtlBuffer,
+    moe_exp_ids: MtlBuffer,
+    moe_exp_w: MtlBuffer,
+    moe_x_rot: MtlBuffer,
+    moe_gu_out: MtlBuffer,
+    moe_mid_rot: MtlBuffer,
+    moe_dn_out: MtlBuffer,
+    moe_sh_gu: MtlBuffer,
+    moe_sh_mid: MtlBuffer,
+    moe_sh_out: MtlBuffer,
+
+    moe_prefill_sorted_tok: MtlBuffer,
+    moe_prefill_inv_perm: MtlBuffer,
+    moe_prefill_tile_e: MtlBuffer,
+    moe_prefill_tile_off: MtlBuffer,
+    moe_prefill_tile_cnt: MtlBuffer,
+}
+
+impl ChunkScratchBuffers {
+    /// Maximum `(T * splits)` slots used by `qsa_tq4_attn_decode` (`T=1 -> <=8`, `2<=T<=8 -> <=4`).
+    #[inline]
+    fn max_qsa_split_slots(smallb_verify: usize) -> usize {
+        (smallb_verify * 4).max(8)
+    }
+
+    fn alloc(
+        device: &ProtocolObject<dyn MTLDevice>,
+        chunk_alloc: usize,
+        max_seq: usize,
+        smallb_verify: usize,
+    ) -> Result<Self> {
+        let max_blks = max_seq / 4;
+        let is_prefill_alloc = chunk_alloc > MAX_VERIFY_LEN;
+        let max_prefill_tiles = if is_prefill_alloc {
+            (256 + (chunk_alloc * 8) / 32).max(512)
+        } else {
+            0
+        };
+        let qsa_split_slots = Self::max_qsa_split_slots(smallb_verify);
+
+        // Strictly non-overlapping activation scratch pools (verified against `src/model.rs`
+        // stage liveness & barrier chains across PLE, HC, GDN, QSA, and MoE):
+        //
+        // - pool_a (~33.6 MB @ chunk=512, ~0.52 MB @ chunk=8): moe_dn_out, moe_gu_out (separated
+        //   from moe_dn_out by barrier(moe_mid_rot)), qkvz, hc_up
+        // - pool_b (~8.4 MB @ 512, ~0.13 MB @ 8): hc_normed, ple_gated, gdn_v, qsa_q_rot, moe_mid_rot
+        // - pool_c (~8.4 MB @ 512, ~0.13 MB @ 8): ple_gated_normed, qsa_gate, gdn_q, moe_x_rot
+        // - pool_d (~4.2 MB @ 512 & seq<=8192, ~64 KiB @ 8): attn_y, idx_scores (separated from
+        //   attn_y by barrier(sel_blocks)), ple_val, moe_sh_out
+        // - pool_e (~2.1 MB @ 512, ~0.52 MB @ 8): gdn_k, qsa_part_o (`[16, T*splits<=32, 256]` f32),
+        //   sub_out (separated from gdn_k / qsa_part_o by barrier(attn_y)), moe_sh_gu
+        let pool_a_bytes = (chunk_alloc * 8 * 2048 * 4).max(chunk_alloc * 12288 * 2);
+        let pool_b_bytes = (chunk_alloc * 8192 * 2).max(chunk_alloc * 8 * 512 * 2);
+        let pool_c_bytes = chunk_alloc * 8192 * 2;
+        let pool_d_bytes = (chunk_alloc * 4096 * 2).max(chunk_alloc * max_blks * 4);
+        let pool_e_bytes = (chunk_alloc * 2048 * 2).max(16 * qsa_split_slots * 256 * 4);
+
+        let pool_a = MtlBuffer::alloc(device, pool_a_bytes)?;
+        let pool_b = MtlBuffer::alloc(device, pool_b_bytes)?;
+        let pool_c = MtlBuffer::alloc(device, pool_c_bytes)?;
+        let pool_d = MtlBuffer::alloc(device, pool_d_bytes)?;
+        let pool_e = MtlBuffer::alloc(device, pool_e_bytes)?;
+
+        let (
+            hc_down_bf16,
+            moe_prefill_sorted_tok,
+            moe_prefill_inv_perm,
+            moe_prefill_tile_e,
+            moe_prefill_tile_off,
+            moe_prefill_tile_cnt,
+        ) = if is_prefill_alloc {
+            (
+                MtlBuffer::alloc(device, chunk_alloc * 256 * 2)?,
+                MtlBuffer::alloc(device, chunk_alloc * 8 * 4)?,
+                MtlBuffer::alloc(device, chunk_alloc * 8 * 4)?,
+                MtlBuffer::alloc(device, max_prefill_tiles * 2)?,
+                MtlBuffer::alloc(device, max_prefill_tiles * 4)?,
+                MtlBuffer::alloc(device, max_prefill_tiles * 2)?,
+            )
+        } else {
+            (
+                MtlBuffer::alloc(device, 16)?,
+                MtlBuffer::alloc(device, 16)?,
+                MtlBuffer::alloc(device, 16)?,
+                MtlBuffer::alloc(device, 16)?,
+                MtlBuffer::alloc(device, 16)?,
+                MtlBuffer::alloc(device, 16)?,
+            )
+        };
+
+        Ok(Self {
+            max_chunk_alloc: chunk_alloc,
+            max_prefill_tiles,
+
+            tokens_u32: MtlBuffer::alloc(device, chunk_alloc * 4)?,
+            h_4stream: MtlBuffer::alloc(device, chunk_alloc * 8192 * 2)?,
+            hc_normed: pool_b.clone(),
+            hc_inj_w: MtlBuffer::alloc(device, chunk_alloc * 4 * 2)?,
+            hc_down_bf16,
+            hc_up: pool_a.clone(),
+            x_mixed: MtlBuffer::alloc(device, chunk_alloc * 2048 * 2)?,
+            sub_out: pool_e.clone(),
+
+            qkvz: pool_a.clone(),
+            gdn_q: pool_c.clone(),
+            gdn_k: pool_e.clone(),
+            gdn_v: pool_b.clone(),
+            gdn_ab: MtlBuffer::alloc(device, chunk_alloc * 64 * 2)?,
+            gdn_g: MtlBuffer::alloc(device, chunk_alloc * 32 * 4)?,
+            gdn_beta: MtlBuffer::alloc(device, chunk_alloc * 32 * 4)?,
+            qsa_q_rot: pool_b.clone(),
+            qsa_gate: pool_c.clone(),
+            ple_val: pool_d.clone(),
+            ple_gated: pool_b.clone(),
+            ple_gated_normed: pool_c.clone(),
+
+            attn_y: pool_d.clone(),
+            qsa_part_o: pool_e.clone(),
+            idx_qk: MtlBuffer::alloc(device, chunk_alloc * 640 * 2)?,
+            idx_q: MtlBuffer::alloc(device, chunk_alloc * 4 * 128 * 2)?,
+            idx_scores: pool_d.clone(),
+            sel_blocks: MtlBuffer::alloc(device, chunk_alloc * QSA_K_SEL * 4)?,
+
+            engram_emb: MtlBuffer::alloc(device, chunk_alloc * 2048 * 2)?,
+            engram_idx: MtlBuffer::alloc(device, chunk_alloc * 16 * 4)?,
+
+            moe_router: MtlBuffer::alloc(device, chunk_alloc * 256 * 4)?,
+            moe_sgate: MtlBuffer::alloc(device, chunk_alloc * 4)?,
+            moe_sgate_bf16: MtlBuffer::alloc(device, chunk_alloc * 2)?,
+            moe_exp_ids: MtlBuffer::alloc(device, chunk_alloc * 8 * 4)?,
+            moe_exp_w: MtlBuffer::alloc(device, chunk_alloc * 8 * 4)?,
+            moe_x_rot: pool_c,
+            moe_gu_out: pool_a.clone(),
+            moe_mid_rot: pool_b,
+            moe_dn_out: pool_a,
+            moe_sh_gu: pool_e,
+            moe_sh_mid: MtlBuffer::alloc(device, chunk_alloc * 512 * 2)?,
+            moe_sh_out: pool_d,
+
+            moe_prefill_sorted_tok,
+            moe_prefill_inv_perm,
+            moe_prefill_tile_e,
+            moe_prefill_tile_off,
+            moe_prefill_tile_cnt,
+        })
+    }
+}
+
+/// Pre-allocated activation scratchpad shared across all 40 layers (zero per-token decode
+/// allocations, with ephemeral prefill-scratch expansion & reclamation up to 1024 tokens).
 pub struct ScratchArena {
+    /// Logical maximum prefill chunk length used by chunking callers (default 512, up to 1024).
     pub max_chunk: usize,
+    /// Currently allocated token capacity of chunk-scaled Metal scratch buffers (`>= MAX_VERIFY_LEN`).
+    pub max_chunk_alloc: usize,
     pub max_verify: usize,
     pub max_seq: usize,
     pub vocab_size: usize,
     pub max_prefill_tiles: usize,
+    smallb_verify: usize,
 
     // Token IDs & HyperConnection streams
     pub tokens_u32: MtlBuffer,
@@ -359,38 +582,20 @@ impl ScratchArena {
         vocab_size: usize,
         enable_dflash: bool,
     ) -> Result<Self> {
-        let max_blks = max_seq / 4;
-        let max_prefill_tiles = (256 + (max_chunk * 8) / 32).max(512);
+        if max_chunk == 0 || max_chunk > MAX_PREFILL_CHUNK {
+            bail!(
+                "ScratchArena max_chunk must be in 1..={MAX_PREFILL_CHUNK}, got {max_chunk}"
+            );
+        }
         let max_argmax_parts = vocab_size.div_ceil(8192).max(32);
         let logits_verify = if enable_dflash { max_verify } else { 1 };
         // Short prompts (2 <= T <= 8) still use small-batch HC and QSA split-KV scratch
         // even when DFlash2 verification is disabled.
         let smallb_verify = max_verify.max(MAX_VERIFY_LEN);
+        let chunk_alloc = max_chunk.max(MAX_VERIFY_LEN);
+        let qsa_split_slots = ChunkScratchBuffers::max_qsa_split_slots(smallb_verify);
 
-        // Strictly non-overlapping activation scratch pools (verified against `src/model.rs`
-        // stage liveness & barrier chains across PLE, HC, GDN, QSA, and MoE):
-        //
-        // - pool_a (~33.6 MB @ chunk=512): moe_dn_out (33.6M), moe_gu_out (16.8M, separated
-        //   from moe_dn_out by barrier(moe_mid_rot)), qkvz (12.6M), hc_up (8.4M)
-        // - pool_b (~8.4 MB): hc_normed (8.4M), ple_gated (8.4M), gdn_v (4.2M),
-        //   qsa_q_rot (4.2M), moe_mid_rot (4.2M)
-        // - pool_c (~8.4 MB): ple_gated_normed (8.4M), qsa_gate (4.2M), gdn_q (2.1M),
-        //   moe_x_rot (2.1M)
-        // - pool_d (~4.2 MB @ seq<=8192): attn_y (4.2M), idx_scores (2.1M@4k / 4.2M@8k,
-        //   separated from attn_y by barrier(sel_blocks)), ple_val (2.1M), moe_sh_out (2.1M)
-        // - pool_e (~2.1 MB): gdn_k (2.1M), qsa_part_o (2.1M), sub_out (2.1M, separated
-        //   from gdn_k / qsa_part_o by barrier(attn_y)), moe_sh_gu (1.05M)
-        let pool_a_bytes = (max_chunk * 8 * 2048 * 4).max(max_chunk * 12288 * 2);
-        let pool_b_bytes = (max_chunk * 8192 * 2).max(max_chunk * 8 * 512 * 2);
-        let pool_c_bytes = max_chunk * 8192 * 2;
-        let pool_d_bytes = (max_chunk * 4096 * 2).max(max_chunk * max_blks * 4);
-        let pool_e_bytes = (max_chunk * 2048 * 2).max(16 * smallb_verify * 16 * 256 * 4);
-
-        let pool_a = MtlBuffer::alloc(device, pool_a_bytes)?;
-        let pool_b = MtlBuffer::alloc(device, pool_b_bytes)?;
-        let pool_c = MtlBuffer::alloc(device, pool_c_bytes)?;
-        let pool_d = MtlBuffer::alloc(device, pool_d_bytes)?;
-        let pool_e = MtlBuffer::alloc(device, pool_e_bytes)?;
+        let chunk = ChunkScratchBuffers::alloc(device, chunk_alloc, max_seq, smallb_verify)?;
 
         let taps_buf = if enable_dflash {
             MtlBuffer::alloc(device, max_verify * DFLASH_NUM_TAPS * 2048 * 2)?
@@ -400,58 +605,60 @@ impl ScratchArena {
 
         Ok(Self {
             max_chunk,
+            max_chunk_alloc: chunk.max_chunk_alloc,
             max_verify: logits_verify,
             max_seq,
             vocab_size,
-            max_prefill_tiles,
+            max_prefill_tiles: chunk.max_prefill_tiles,
+            smallb_verify,
 
-            tokens_u32: MtlBuffer::alloc(device, max_chunk * 4)?,
-            h_4stream: MtlBuffer::alloc(device, max_chunk * 8192 * 2)?,
-            hc_normed: pool_b.clone(),
-            hc_inj_w: MtlBuffer::alloc(device, max_chunk * 4 * 2)?,
+            tokens_u32: chunk.tokens_u32,
+            h_4stream: chunk.h_4stream,
+            hc_normed: chunk.hc_normed,
+            hc_inj_w: chunk.hc_inj_w,
             hc_down_f32: MtlBuffer::alloc(device, smallb_verify * 256 * 4)?,
-            hc_down_bf16: MtlBuffer::alloc(device, max_chunk * 256 * 2)?,
-            hc_up: pool_a.clone(),
-            x_mixed: MtlBuffer::alloc(device, max_chunk * 2048 * 2)?,
-            sub_out: pool_e.clone(),
+            hc_down_bf16: chunk.hc_down_bf16,
+            hc_up: chunk.hc_up,
+            x_mixed: chunk.x_mixed,
+            sub_out: chunk.sub_out,
 
-            qkvz: pool_a.clone(),
-            gdn_q: pool_c.clone(),
-            gdn_k: pool_e.clone(),
-            gdn_v: pool_b.clone(),
-            gdn_ab: MtlBuffer::alloc(device, max_chunk * 64 * 2)?,
-            gdn_g: MtlBuffer::alloc(device, max_chunk * 32 * 4)?,
-            gdn_beta: MtlBuffer::alloc(device, max_chunk * 32 * 4)?,
-            qsa_q_rot: pool_b.clone(),
-            qsa_gate: pool_c.clone(),
-            ple_val: pool_d.clone(),
-            ple_gated: pool_b.clone(),
-            ple_gated_normed: pool_c.clone(),
+            qkvz: chunk.qkvz,
+            gdn_q: chunk.gdn_q,
+            gdn_k: chunk.gdn_k,
+            gdn_v: chunk.gdn_v,
+            gdn_ab: chunk.gdn_ab,
+            gdn_g: chunk.gdn_g,
+            gdn_beta: chunk.gdn_beta,
+            qsa_q_rot: chunk.qsa_q_rot,
+            qsa_gate: chunk.qsa_gate,
+            ple_val: chunk.ple_val,
+            ple_gated: chunk.ple_gated,
+            ple_gated_normed: chunk.ple_gated_normed,
 
-            attn_y: pool_d.clone(),
-            qsa_part_o: pool_e.clone(),
-            qsa_part_m: MtlBuffer::alloc(device, 16 * smallb_verify * 16 * 4)?,
-            qsa_part_l: MtlBuffer::alloc(device, 16 * smallb_verify * 16 * 4)?,
-            idx_qk: MtlBuffer::alloc(device, max_chunk * 640 * 2)?,
-            idx_q: MtlBuffer::alloc(device, max_chunk * 4 * 128 * 2)?,
-            idx_scores: pool_d.clone(),
-            sel_blocks: MtlBuffer::alloc(device, max_chunk * QSA_K_SEL * 4)?,
+            attn_y: chunk.attn_y,
+            qsa_part_o: chunk.qsa_part_o,
+            qsa_part_m: MtlBuffer::alloc(device, 16 * qsa_split_slots * 4)?,
+            qsa_part_l: MtlBuffer::alloc(device, 16 * qsa_split_slots * 4)?,
+            idx_qk: chunk.idx_qk,
+            idx_q: chunk.idx_q,
+            idx_scores: chunk.idx_scores,
+            sel_blocks: chunk.sel_blocks,
 
-            engram_emb: MtlBuffer::alloc(device, max_chunk * 2048 * 2)?,
-            engram_idx: MtlBuffer::alloc(device, max_chunk * 16 * 4)?,
+            engram_emb: chunk.engram_emb,
+            engram_idx: chunk.engram_idx,
 
-            moe_router: MtlBuffer::alloc(device, max_chunk * 256 * 4)?,
-            moe_sgate: MtlBuffer::alloc(device, max_chunk * 4)?,
-            moe_sgate_bf16: MtlBuffer::alloc(device, max_chunk * 2)?,
-            moe_exp_ids: MtlBuffer::alloc(device, max_chunk * 8 * 4)?,
-            moe_exp_w: MtlBuffer::alloc(device, max_chunk * 8 * 4)?,
-            moe_x_rot: pool_c,
-            moe_gu_out: pool_a.clone(),
-            moe_mid_rot: pool_b,
-            moe_dn_out: pool_a,
-            moe_sh_gu: pool_e,
-            moe_sh_mid: MtlBuffer::alloc(device, max_chunk * 512 * 2)?,
-            moe_sh_out: pool_d,
+            moe_router: chunk.moe_router,
+            moe_sgate: chunk.moe_sgate,
+            moe_sgate_bf16: chunk.moe_sgate_bf16,
+            moe_exp_ids: chunk.moe_exp_ids,
+            moe_exp_w: chunk.moe_exp_w,
+            moe_x_rot: chunk.moe_x_rot,
+            moe_gu_out: chunk.moe_gu_out,
+            moe_mid_rot: chunk.moe_mid_rot,
+            moe_dn_out: chunk.moe_dn_out,
+            moe_sh_gu: chunk.moe_sh_gu,
+            moe_sh_mid: chunk.moe_sh_mid,
+            moe_sh_out: chunk.moe_sh_out,
 
             moe_smallb_n_active: MtlBuffer::alloc(device, 4)?,
             moe_smallb_slot_e: MtlBuffer::alloc(device, 16 * 8 * 2)?,
@@ -460,12 +667,12 @@ impl ScratchArena {
             moe_smallb_sorted_tok: MtlBuffer::alloc(device, 16 * 8)?,
             moe_smallb_tok_row_map: MtlBuffer::alloc(device, 16 * 8)?,
 
-            moe_prefill_sorted_tok: MtlBuffer::alloc(device, max_chunk * 8 * 4)?,
-            moe_prefill_inv_perm: MtlBuffer::alloc(device, max_chunk * 8 * 4)?,
+            moe_prefill_sorted_tok: chunk.moe_prefill_sorted_tok,
+            moe_prefill_inv_perm: chunk.moe_prefill_inv_perm,
             moe_prefill_n_tiles: MtlBuffer::alloc(device, 3 * 4)?,
-            moe_prefill_tile_e: MtlBuffer::alloc(device, max_prefill_tiles * 2)?,
-            moe_prefill_tile_off: MtlBuffer::alloc(device, max_prefill_tiles * 4)?,
-            moe_prefill_tile_cnt: MtlBuffer::alloc(device, max_prefill_tiles * 2)?,
+            moe_prefill_tile_e: chunk.moe_prefill_tile_e,
+            moe_prefill_tile_off: chunk.moe_prefill_tile_off,
+            moe_prefill_tile_cnt: chunk.moe_prefill_tile_cnt,
 
             slot_map_u32: MtlBuffer::alloc(device, 256 * 4)?,
 
@@ -475,6 +682,125 @@ impl ScratchArena {
             out_ids_u32: MtlBuffer::alloc(device, logits_verify * 4)?,
             taps_buf,
         })
+    }
+
+    /// Replace all chunk-scaled Metal buffers in-place while leaving fixed decode/verify
+    /// buffers (`logits_f32`, `argmax_*`, `out_ids_u32`, `taps_buf`, `hc_down_f32`,
+    /// `qsa_part_m`/`qsa_part_l`, `moe_smallb_*`, `slot_map_u32`) completely untouched.
+    fn apply_chunk_buffers(&mut self, chunk: ChunkScratchBuffers) {
+        self.max_chunk_alloc = chunk.max_chunk_alloc;
+        self.max_prefill_tiles = chunk.max_prefill_tiles;
+
+        self.tokens_u32 = chunk.tokens_u32;
+        self.h_4stream = chunk.h_4stream;
+        self.hc_normed = chunk.hc_normed;
+        self.hc_inj_w = chunk.hc_inj_w;
+        self.hc_down_bf16 = chunk.hc_down_bf16;
+        self.hc_up = chunk.hc_up;
+        self.x_mixed = chunk.x_mixed;
+        self.sub_out = chunk.sub_out;
+
+        self.qkvz = chunk.qkvz;
+        self.gdn_q = chunk.gdn_q;
+        self.gdn_k = chunk.gdn_k;
+        self.gdn_v = chunk.gdn_v;
+        self.gdn_ab = chunk.gdn_ab;
+        self.gdn_g = chunk.gdn_g;
+        self.gdn_beta = chunk.gdn_beta;
+        self.qsa_q_rot = chunk.qsa_q_rot;
+        self.qsa_gate = chunk.qsa_gate;
+        self.ple_val = chunk.ple_val;
+        self.ple_gated = chunk.ple_gated;
+        self.ple_gated_normed = chunk.ple_gated_normed;
+
+        self.attn_y = chunk.attn_y;
+        self.qsa_part_o = chunk.qsa_part_o;
+        self.idx_qk = chunk.idx_qk;
+        self.idx_q = chunk.idx_q;
+        self.idx_scores = chunk.idx_scores;
+        self.sel_blocks = chunk.sel_blocks;
+
+        self.engram_emb = chunk.engram_emb;
+        self.engram_idx = chunk.engram_idx;
+
+        self.moe_router = chunk.moe_router;
+        self.moe_sgate = chunk.moe_sgate;
+        self.moe_sgate_bf16 = chunk.moe_sgate_bf16;
+        self.moe_exp_ids = chunk.moe_exp_ids;
+        self.moe_exp_w = chunk.moe_exp_w;
+        self.moe_x_rot = chunk.moe_x_rot;
+        self.moe_gu_out = chunk.moe_gu_out;
+        self.moe_mid_rot = chunk.moe_mid_rot;
+        self.moe_dn_out = chunk.moe_dn_out;
+        self.moe_sh_gu = chunk.moe_sh_gu;
+        self.moe_sh_mid = chunk.moe_sh_mid;
+        self.moe_sh_out = chunk.moe_sh_out;
+
+        self.moe_prefill_sorted_tok = chunk.moe_prefill_sorted_tok;
+        self.moe_prefill_inv_perm = chunk.moe_prefill_inv_perm;
+        self.moe_prefill_tile_e = chunk.moe_prefill_tile_e;
+        self.moe_prefill_tile_off = chunk.moe_prefill_tile_off;
+        self.moe_prefill_tile_cnt = chunk.moe_prefill_tile_cnt;
+    }
+
+    /// Returns `true` when chunk-scaled prefill pools (`max_chunk_alloc > MAX_VERIFY_LEN`)
+    /// are currently allocated in Metal unified memory.
+    #[inline]
+    pub fn is_prefill_allocated(&self) -> bool {
+        self.max_chunk_alloc > MAX_VERIFY_LEN
+    }
+
+    /// Ensure all chunk-scaled Metal scratch pools can hold at least `chunk_len` tokens
+    /// (up to [`MAX_PREFILL_CHUNK`] = 1024).
+    ///
+    /// No-op when `self.max_chunk_alloc >= chunk_len.max(MAX_VERIFY_LEN)`.
+    /// Preserves all fixed decode/verify buffers (`logits_f32`, `taps_buf`, etc.) untouched.
+    pub fn ensure_prefill_capacity(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        chunk_len: usize,
+    ) -> Result<()> {
+        if chunk_len > MAX_PREFILL_CHUNK {
+            bail!(
+                "ScratchArena chunk_len {chunk_len} exceeds MAX_PREFILL_CHUNK ({MAX_PREFILL_CHUNK})"
+            );
+        }
+        let target = chunk_len.max(MAX_VERIFY_LEN);
+        if self.max_chunk_alloc >= target {
+            return Ok(());
+        }
+        let chunk = ChunkScratchBuffers::alloc(device, target, self.max_seq, self.smallb_verify)?;
+        self.apply_chunk_buffers(chunk);
+        if target > self.max_chunk {
+            self.max_chunk = target;
+        }
+        Ok(())
+    }
+
+    /// Shrink chunk-scaled prefill pools back to decode-only capacity (`MAX_VERIFY_LEN = 8`),
+    /// immediately releasing the large prefill `MTLBuffer`s (~71 MB at `chunk=512`, ~145 MB
+    /// at `chunk=1024`) during decode and idle time.
+    ///
+    /// Preserves `self.max_chunk` (logical max prefill chunk size) and leaves `logits_f32`,
+    /// `argmax_*`, `out_ids_u32`, `taps_buf`, and all other fixed decode/verify buffers intact.
+    /// Returns the exact number of unique Metal bytes freed (`0` if already decode-only).
+    ///
+    /// # Synchronization
+    /// Call only after any GPU command buffer referencing the prefill scratch buffers has
+    /// completed (e.g., right after `forward_chunk` waits on its command buffer).
+    pub fn reclaim_prefill_scratch(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+    ) -> Result<usize> {
+        if self.max_chunk_alloc <= MAX_VERIFY_LEN {
+            return Ok(0);
+        }
+        let before = self.resident_bytes();
+        let chunk =
+            ChunkScratchBuffers::alloc(device, MAX_VERIFY_LEN, self.max_seq, self.smallb_verify)?;
+        self.apply_chunk_buffers(chunk);
+        let after = self.resident_bytes();
+        Ok(before.saturating_sub(after))
     }
 
     /// Exact unique resident Metal bytes owned by this `ScratchArena` (deduplicated across aliased pools).
@@ -597,7 +923,12 @@ impl ModelState {
 
         let mut qsa = Vec::with_capacity(num_qsa);
         for _ in 0..num_qsa {
-            qsa.push(QsaLayerState::new(device, max_seq, DEFAULT_MAX_CHUNK)?);
+            qsa.push(QsaLayerState::new_with_options(
+                device,
+                max_seq,
+                DEFAULT_MAX_CHUNK,
+                enable_dflash,
+            )?);
         }
 
         let ple = PleState::new_with_options(device, enable_dflash)?;
@@ -631,6 +962,25 @@ impl ModelState {
         self.ple.reset();
         self.seq_pos = 0;
         self.snap_seq_pos = 0;
+    }
+
+    /// Ensure `self.scratch` has prefill buffer capacity for at least `chunk_len` tokens
+    /// (up to [`MAX_PREFILL_CHUNK`] = 1024).
+    pub fn ensure_prefill_capacity(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        chunk_len: usize,
+    ) -> Result<()> {
+        self.scratch.ensure_prefill_capacity(device, chunk_len)
+    }
+
+    /// Reclaim large ephemeral prefill scratch pools back to decode-only capacity
+    /// (`MAX_VERIFY_LEN = 8`), returning the exact Metal bytes freed.
+    pub fn reclaim_prefill_scratch(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+    ) -> Result<usize> {
+        self.scratch.reclaim_prefill_scratch(device)
     }
 
     /// Exact total GPU shared-memory bytes owned by this `ModelState`.
@@ -739,5 +1089,186 @@ mod tests {
         assert_eq!(state_nodf_4k.scratch.logits_f32.len(), vocab * 4);
         assert_eq!(state_nodf_4k.scratch.taps_buf.len(), 16);
         assert_eq!(state_nodf_4k.scratch.hc_down_f32.len(), MAX_VERIFY_LEN * 256 * 4);
+
+        // QSA idx_raw_tail is bounded by verify rollback (11 rows) / 4-token block (4 rows), not max_chunk
+        assert_eq!(
+            state_df_4k.qsa[0].idx_raw_tail.len(),
+            (3 + MAX_VERIFY_LEN) * 128 * 2
+        );
+        assert_eq!(state_nodf_4k.qsa[0].idx_raw_tail.len(), 4 * 128 * 2);
+    }
+
+    fn assert_pool_aliasing_invariants(s: &ScratchArena) {
+        // Mutually exclusive pools share backing MTLBuffers
+        assert_eq!(s.moe_dn_out.contents_ptr(), s.qkvz.contents_ptr());
+        assert_eq!(s.moe_dn_out.contents_ptr(), s.hc_up.contents_ptr());
+        assert_eq!(s.moe_dn_out.contents_ptr(), s.moe_gu_out.contents_ptr());
+
+        assert_eq!(s.hc_normed.contents_ptr(), s.ple_gated.contents_ptr());
+        assert_eq!(s.hc_normed.contents_ptr(), s.gdn_v.contents_ptr());
+        assert_eq!(s.hc_normed.contents_ptr(), s.qsa_q_rot.contents_ptr());
+        assert_eq!(s.hc_normed.contents_ptr(), s.moe_mid_rot.contents_ptr());
+
+        assert_eq!(s.ple_gated_normed.contents_ptr(), s.qsa_gate.contents_ptr());
+        assert_eq!(s.ple_gated_normed.contents_ptr(), s.gdn_q.contents_ptr());
+        assert_eq!(s.ple_gated_normed.contents_ptr(), s.moe_x_rot.contents_ptr());
+
+        assert_eq!(s.attn_y.contents_ptr(), s.idx_scores.contents_ptr());
+        assert_eq!(s.attn_y.contents_ptr(), s.ple_val.contents_ptr());
+        assert_eq!(s.attn_y.contents_ptr(), s.moe_sh_out.contents_ptr());
+
+        assert_eq!(s.gdn_k.contents_ptr(), s.qsa_part_o.contents_ptr());
+        assert_eq!(s.gdn_k.contents_ptr(), s.sub_out.contents_ptr());
+        assert_eq!(s.gdn_k.contents_ptr(), s.moe_sh_gu.contents_ptr());
+
+        // Simultaneously live buffers never alias
+        assert_ne!(s.qkvz.contents_ptr(), s.ple_gated.contents_ptr());
+        assert_ne!(s.qkvz.contents_ptr(), s.ple_gated_normed.contents_ptr());
+        assert_ne!(s.ple_gated.contents_ptr(), s.ple_gated_normed.contents_ptr());
+        assert_ne!(s.ple_val.contents_ptr(), s.qkvz.contents_ptr());
+        assert_ne!(s.qsa_q_rot.contents_ptr(), s.qsa_gate.contents_ptr());
+        assert_ne!(s.qsa_part_o.contents_ptr(), s.attn_y.contents_ptr());
+        assert_ne!(s.moe_dn_out.contents_ptr(), s.moe_mid_rot.contents_ptr());
+        assert_ne!(s.moe_dn_out.contents_ptr(), s.moe_sh_out.contents_ptr());
+    }
+
+    #[test]
+    fn ephemeral_prefill_scratch_reclaim_and_expand_roundtrip() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let vocab = 248_320usize;
+
+        for enable_dflash in [true, false] {
+            let mut state =
+                ModelState::new_with_options(&ctx.device, 40, DEFAULT_MAX_SEQ, vocab, enable_dflash)
+                    .expect("ModelState::new_with_options");
+
+            let initial_scratch = state.scratch.resident_bytes();
+            let initial_total = state.resident_bytes();
+            assert_eq!(state.scratch.max_chunk, DEFAULT_MAX_CHUNK);
+            assert_eq!(state.scratch.max_chunk_alloc, DEFAULT_MAX_CHUNK);
+            assert!(state.scratch.is_prefill_allocated());
+
+            // Write sentinels to fixed decode/verify buffers to prove reclaim/expand never touches them
+            let logits_ptr = state.scratch.logits_f32.contents_ptr();
+            let taps_ptr = state.scratch.taps_buf.contents_ptr();
+            let out_ids_ptr = state.scratch.out_ids_u32.contents_ptr();
+            state.scratch.logits_f32.as_mut_slice::<f32>(4).copy_from_slice(&[1.25, -2.5, 3.75, 4.5]);
+            state.scratch.out_ids_u32.as_mut_slice::<u32>(1)[0] = 42_1337;
+
+            // 1. Reclaim 512 -> 8 decode-only scratch
+            let freed_512 = state
+                .reclaim_prefill_scratch(&ctx.device)
+                .expect("reclaim_prefill_scratch(512 -> 8)");
+            let decode_scratch = state.scratch.resident_bytes();
+            assert_eq!(freed_512, initial_scratch - decode_scratch);
+            assert!(
+                freed_512 >= 71_000_000,
+                "expected >= 71 MB reclaimed from chunk=512 (dflash={enable_dflash}), got {freed_512}"
+            );
+            assert_eq!(state.scratch.max_chunk, DEFAULT_MAX_CHUNK);
+            assert_eq!(state.scratch.max_chunk_alloc, MAX_VERIFY_LEN);
+            assert_eq!(state.scratch.max_prefill_tiles, 0);
+            assert!(!state.scratch.is_prefill_allocated());
+            assert_pool_aliasing_invariants(&state.scratch);
+
+            // Fixed decode/verify buffers & contents remain untouched
+            assert_eq!(state.scratch.logits_f32.contents_ptr(), logits_ptr);
+            assert_eq!(state.scratch.taps_buf.contents_ptr(), taps_ptr);
+            assert_eq!(state.scratch.out_ids_u32.contents_ptr(), out_ids_ptr);
+            assert_eq!(
+                state.scratch.logits_f32.as_slice::<f32>(4),
+                &[1.25, -2.5, 3.75, 4.5]
+            );
+            assert_eq!(state.scratch.out_ids_u32.as_slice::<u32>(1)[0], 42_1337);
+
+            // 2. Idempotent second reclaim frees 0 bytes and does not reallocate
+            let h4_ptr_decode = state.scratch.h_4stream.contents_ptr();
+            let freed_again = state
+                .reclaim_prefill_scratch(&ctx.device)
+                .expect("second reclaim_prefill_scratch");
+            assert_eq!(freed_again, 0);
+            assert_eq!(state.scratch.h_4stream.contents_ptr(), h4_ptr_decode);
+
+            // 3. Partial prefill expand (e.g. 128-token prompt) allocates proportionally
+            state
+                .ensure_prefill_capacity(&ctx.device, 128)
+                .expect("ensure_prefill_capacity(128)");
+            assert_eq!(state.scratch.max_chunk, DEFAULT_MAX_CHUNK);
+            assert_eq!(state.scratch.max_chunk_alloc, 128);
+            assert!(state.scratch.is_prefill_allocated());
+            let scratch_128 = state.scratch.resident_bytes();
+            assert!(scratch_128 > decode_scratch + 15_000_000);
+            assert!(scratch_128 + 50_000_000 < initial_scratch);
+            assert_pool_aliasing_invariants(&state.scratch);
+
+            // Smaller request (64 <= 128) is a zero-allocation no-op
+            let h4_ptr_128 = state.scratch.h_4stream.contents_ptr();
+            state
+                .ensure_prefill_capacity(&ctx.device, 64)
+                .expect("ensure_prefill_capacity(64) no-op");
+            assert_eq!(state.scratch.max_chunk_alloc, 128);
+            assert_eq!(state.scratch.h_4stream.contents_ptr(), h4_ptr_128);
+
+            // 4. Re-expand to 512 restores exact initial byte footprint
+            state
+                .ensure_prefill_capacity(&ctx.device, DEFAULT_MAX_CHUNK)
+                .expect("ensure_prefill_capacity(512)");
+            assert_eq!(state.scratch.max_chunk_alloc, DEFAULT_MAX_CHUNK);
+            assert_eq!(state.scratch.resident_bytes(), initial_scratch);
+            assert_eq!(state.resident_bytes(), initial_total);
+            assert_pool_aliasing_invariants(&state.scratch);
+
+            // 5. Dynamic expansion up to MAX_PREFILL_CHUNK = 1024 (1-pass SLRU prefill)
+            state
+                .ensure_prefill_capacity(&ctx.device, MAX_PREFILL_CHUNK)
+                .expect("ensure_prefill_capacity(1024)");
+            assert_eq!(state.scratch.max_chunk, MAX_PREFILL_CHUNK);
+            assert_eq!(state.scratch.max_chunk_alloc, MAX_PREFILL_CHUNK);
+            assert!(state.scratch.max_prefill_tiles >= 512);
+            assert_eq!(state.scratch.moe_dn_out.len(), MAX_PREFILL_CHUNK * 8 * 2048 * 4);
+            assert_eq!(state.scratch.h_4stream.len(), MAX_PREFILL_CHUNK * 8192 * 2);
+            assert_eq!(state.scratch.moe_prefill_sorted_tok.len(), MAX_PREFILL_CHUNK * 8 * 4);
+            assert_pool_aliasing_invariants(&state.scratch);
+
+            // Reclaiming from 1024 frees >= 144 MB while keeping fixed buffers intact
+            let freed_1024 = state
+                .reclaim_prefill_scratch(&ctx.device)
+                .expect("reclaim_prefill_scratch(1024 -> 8)");
+            assert!(
+                freed_1024 >= 144_000_000,
+                "expected >= 144 MB reclaimed from chunk=1024 (dflash={enable_dflash}), got {freed_1024}"
+            );
+            assert_eq!(state.scratch.max_chunk, MAX_PREFILL_CHUNK);
+            assert_eq!(state.scratch.max_chunk_alloc, MAX_VERIFY_LEN);
+            assert_eq!(state.scratch.resident_bytes(), decode_scratch);
+            assert_eq!(state.scratch.logits_f32.contents_ptr(), logits_ptr);
+            assert_eq!(
+                state.scratch.logits_f32.as_slice::<f32>(4),
+                &[1.25, -2.5, 3.75, 4.5]
+            );
+
+            // 6. Reject out-of-bounds chunk_len > MAX_PREFILL_CHUNK without mutating state
+            assert!(
+                state
+                    .ensure_prefill_capacity(&ctx.device, MAX_PREFILL_CHUNK + 1)
+                    .is_err()
+            );
+            assert_eq!(state.scratch.max_chunk_alloc, MAX_VERIFY_LEN);
+        }
+
+        // Constructor bounds validation
+        assert!(ScratchArena::new(&ctx.device, 0, MAX_VERIFY_LEN, DEFAULT_MAX_SEQ, vocab).is_err());
+        assert!(
+            ScratchArena::new(
+                &ctx.device,
+                MAX_PREFILL_CHUNK + 1,
+                MAX_VERIFY_LEN,
+                DEFAULT_MAX_SEQ,
+                vocab
+            )
+            .is_err()
+        );
     }
 }
