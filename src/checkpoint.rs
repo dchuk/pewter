@@ -8,9 +8,17 @@
 
 use crate::dflash::{DFLASH_LAYERS, DFLASH_RING_CAP, DFlashRingState, DFlashShortlist};
 use crate::state::ModelState;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
-/// Default number of cached hybrid prefix checkpoints (0 disables checkpointing).
+/// Default number of cached hybrid prefix checkpoints in CPU RAM (0 disables checkpointing).
 pub const DEFAULT_PREFIX_CACHE_SLOTS: usize = 4;
+
+/// Default disk budget (MiB) for NVMe-parked conversation checkpoints (`0` disables disk parking).
+pub const DEFAULT_SESSION_DISK_MIB: usize = 2048;
+
+const DISK_MAGIC: &[u8; 8] = b"PUPCP001";
 
 struct GdnLayerSnap {
     conv_state: Vec<u8>,
@@ -303,23 +311,335 @@ impl DFlashSnap {
     }
 }
 
-/// Bounded LRU bank of hybrid prefix checkpoints (`ModelState` + optional `DFlash2` ring).
+/// Binary serialization helpers for SSD conversation parking (`.pupcp`).
+fn write_u32(w: &mut impl Write, v: u32) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+fn write_u64(w: &mut impl Write, v: u64) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+fn write_bytes(w: &mut impl Write, b: &[u8]) -> std::io::Result<()> {
+    write_u64(w, b.len() as u64)?;
+    w.write_all(b)
+}
+fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+fn read_u64(r: &mut impl Read) -> std::io::Result<u64> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+fn read_bytes(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let n = read_u64(r)? as usize;
+    let mut v = vec![0u8; n];
+    r.read_exact(&mut v)?;
+    Ok(v)
+}
+
+fn fnv1a_tokens(tokens: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &t in tokens {
+        for b in t.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn save_checkpoint_file(path: &Path, cp: &PrefixCheckpoint) -> std::io::Result<usize> {
+    let tmp = path.with_extension("pupcp.tmp");
+    let mut f = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&tmp)?);
+    f.write_all(DISK_MAGIC)?;
+    write_u32(&mut f, cp.tokens.len() as u32)?;
+    for &t in &cp.tokens {
+        write_u32(&mut f, t)?;
+    }
+    // ModelStateSnap
+    write_u64(&mut f, cp.model.seq_pos as u64)?;
+    write_u32(&mut f, cp.model.gdn.len() as u32)?;
+    for g in &cp.model.gdn {
+        write_bytes(&mut f, &g.conv_state)?;
+        write_bytes(&mut f, &g.ssm_state)?;
+    }
+    write_u32(&mut f, cp.model.qsa.len() as u32)?;
+    for q in &cp.model.qsa {
+        write_u64(&mut f, q.offset as u64)?;
+        write_u64(&mut f, q.n_pooled as u64)?;
+        write_u64(&mut f, q.tail_len as u64)?;
+        write_bytes(&mut f, &q.k_codes_h0)?;
+        write_bytes(&mut f, &q.k_codes_h1)?;
+        write_bytes(&mut f, &q.v_codes_h0)?;
+        write_bytes(&mut f, &q.v_codes_h1)?;
+        write_bytes(&mut f, &q.k_scales_h0)?;
+        write_bytes(&mut f, &q.k_scales_h1)?;
+        write_bytes(&mut f, &q.v_scales_h0)?;
+        write_bytes(&mut f, &q.v_scales_h1)?;
+        write_bytes(&mut f, &q.idx_pooled_k)?;
+        write_bytes(&mut f, &q.idx_raw_tail)?;
+    }
+    write_u64(&mut f, cp.model.ple.ngram_ctx[0] as u64)?;
+    write_u64(&mut f, cp.model.ple.ngram_ctx[1] as u64)?;
+    write_bytes(&mut f, &cp.model.ple.conv_state)?;
+
+    // Optional DFlashSnap
+    if let Some(ref df) = cp.dflash {
+        write_u32(&mut f, 1)?;
+        write_u64(&mut f, df.ctx_len as u64)?;
+        write_u64(&mut f, df.write_head as u64)?;
+        write_u64(&mut f, df.seq_pos as u64)?;
+        write_u32(&mut f, u32::from(df.full_ring))?;
+        write_u32(&mut f, df.ring_k.len() as u32)?;
+        for l in 0..df.ring_k.len() {
+            write_bytes(&mut f, &df.ring_k[l])?;
+            write_bytes(&mut f, &df.ring_v[l])?;
+        }
+        write_u32(&mut f, df.shortlist_tiles.len() as u32)?;
+        for &t in &df.shortlist_tiles {
+            write_u32(&mut f, t)?;
+        }
+        write_u32(&mut f, df.shortlist_bits.len() as u32)?;
+        for &b in &df.shortlist_bits {
+            write_u64(&mut f, b)?;
+        }
+    } else {
+        write_u32(&mut f, 0)?;
+    }
+    f.flush()?;
+    drop(f);
+    fs::rename(&tmp, path)?;
+    Ok(fs::metadata(path).map(|m| m.len() as usize).unwrap_or(cp.byte_size))
+}
+
+fn read_checkpoint_header(path: &Path) -> std::io::Result<(Vec<u32>, usize)> {
+    let meta = fs::metadata(path)?;
+    let mut f = fs::File::open(path)?;
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic)?;
+    if &magic != DISK_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid pupcp magic",
+        ));
+    }
+    let n = read_u32(&mut f)? as usize;
+    let mut tokens = Vec::with_capacity(n);
+    for _ in 0..n {
+        tokens.push(read_u32(&mut f)?);
+    }
+    Ok((tokens, meta.len() as usize))
+}
+
+fn load_checkpoint_file(path: &Path, tick: u64) -> std::io::Result<PrefixCheckpoint> {
+    let mut f = std::io::BufReader::with_capacity(1 << 20, fs::File::open(path)?);
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic)?;
+    if &magic != DISK_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid pupcp magic",
+        ));
+    }
+    let n_tok = read_u32(&mut f)? as usize;
+    let mut tokens = Vec::with_capacity(n_tok);
+    for _ in 0..n_tok {
+        tokens.push(read_u32(&mut f)?);
+    }
+    let seq_pos = read_u64(&mut f)? as usize;
+    let n_gdn = read_u32(&mut f)? as usize;
+    let mut gdn = Vec::with_capacity(n_gdn);
+    let mut byte_size = n_tok * 4;
+    for _ in 0..n_gdn {
+        let conv_state = read_bytes(&mut f)?;
+        let ssm_state = read_bytes(&mut f)?;
+        byte_size += conv_state.len() + ssm_state.len();
+        gdn.push(GdnLayerSnap {
+            conv_state,
+            ssm_state,
+        });
+    }
+    let n_qsa = read_u32(&mut f)? as usize;
+    let mut qsa = Vec::with_capacity(n_qsa);
+    for _ in 0..n_qsa {
+        let offset = read_u64(&mut f)? as usize;
+        let n_pooled = read_u64(&mut f)? as usize;
+        let tail_len = read_u64(&mut f)? as usize;
+        let k_codes_h0 = read_bytes(&mut f)?;
+        let k_codes_h1 = read_bytes(&mut f)?;
+        let v_codes_h0 = read_bytes(&mut f)?;
+        let v_codes_h1 = read_bytes(&mut f)?;
+        let k_scales_h0 = read_bytes(&mut f)?;
+        let k_scales_h1 = read_bytes(&mut f)?;
+        let v_scales_h0 = read_bytes(&mut f)?;
+        let v_scales_h1 = read_bytes(&mut f)?;
+        let idx_pooled_k = read_bytes(&mut f)?;
+        let idx_raw_tail = read_bytes(&mut f)?;
+        byte_size += k_codes_h0.len()
+            + k_codes_h1.len()
+            + v_codes_h0.len()
+            + v_codes_h1.len()
+            + k_scales_h0.len()
+            + k_scales_h1.len()
+            + v_scales_h0.len()
+            + v_scales_h1.len()
+            + idx_pooled_k.len()
+            + idx_raw_tail.len();
+        qsa.push(QsaLayerSnap {
+            offset,
+            n_pooled,
+            tail_len,
+            k_codes_h0,
+            k_codes_h1,
+            v_codes_h0,
+            v_codes_h1,
+            k_scales_h0,
+            k_scales_h1,
+            v_scales_h0,
+            v_scales_h1,
+            idx_pooled_k,
+            idx_raw_tail,
+        });
+    }
+    let ng0 = read_u64(&mut f)? as i64;
+    let ng1 = read_u64(&mut f)? as i64;
+    let ple_conv = read_bytes(&mut f)?;
+    byte_size += ple_conv.len();
+
+    let has_df = read_u32(&mut f)? != 0;
+    let dflash = if has_df {
+        let ctx_len = read_u64(&mut f)? as usize;
+        let write_head = read_u64(&mut f)? as usize;
+        let df_seq_pos = read_u64(&mut f)? as usize;
+        let full_ring = read_u32(&mut f)? != 0;
+        let nl = read_u32(&mut f)? as usize;
+        let mut ring_k = Vec::with_capacity(nl);
+        let mut ring_v = Vec::with_capacity(nl);
+        for _ in 0..nl {
+            let rk = read_bytes(&mut f)?;
+            let rv = read_bytes(&mut f)?;
+            byte_size += rk.len() + rv.len();
+            ring_k.push(rk);
+            ring_v.push(rv);
+        }
+        let nt = read_u32(&mut f)? as usize;
+        let mut shortlist_tiles = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            shortlist_tiles.push(read_u32(&mut f)?);
+        }
+        let nb = read_u32(&mut f)? as usize;
+        let mut shortlist_bits = Vec::with_capacity(nb);
+        for _ in 0..nb {
+            shortlist_bits.push(read_u64(&mut f)?);
+        }
+        byte_size += nt * 4 + nb * 8;
+        Some(DFlashSnap {
+            ctx_len,
+            write_head,
+            seq_pos: df_seq_pos,
+            ring_k,
+            ring_v,
+            full_ring,
+            shortlist_tiles,
+            shortlist_bits,
+        })
+    } else {
+        None
+    };
+
+    Ok(PrefixCheckpoint {
+        tokens,
+        pinned: false,
+        last_used_tick: tick,
+        hits: 0,
+        byte_size,
+        model: ModelStateSnap {
+            seq_pos,
+            gdn,
+            qsa,
+            ple: PleSnap {
+                ngram_ctx: [ng0, ng1],
+                conv_state: ple_conv,
+            },
+        },
+        dflash,
+    })
+}
+
+struct DiskEntry {
+    tokens: Vec<u32>,
+    path: PathBuf,
+    file_bytes: usize,
+    last_used_tick: u64,
+}
+
+/// Bounded LRU bank of hybrid prefix checkpoints (`ModelState` + optional `DFlash2` ring)
+/// with optional NVMe SSD conversation parking (`--session-cache-dir`, Strata-style disk tier).
 pub struct PrefixCheckpointBank {
     max_slots: usize,
     tick: u64,
     total_restores: u64,
+    disk_restores: u64,
     total_saved_tokens: u64,
     slots: Vec<PrefixCheckpoint>,
+    disk_dir: Option<PathBuf>,
+    max_disk_bytes: usize,
+    disk_entries: Vec<DiskEntry>,
 }
 
 impl PrefixCheckpointBank {
     pub fn new(max_slots: usize) -> Self {
+        Self::with_disk_parking(max_slots, None, 0)
+    }
+
+    /// Construct a Session Bank with optional NVMe SSD conversation parking.
+    /// Scans existing `*.pupcp` headers in `< 1 ms` so conversations survive server restarts!
+    pub fn with_disk_parking(
+        max_slots: usize,
+        disk_dir: Option<PathBuf>,
+        max_disk_mib: usize,
+    ) -> Self {
+        let mut disk_entries = Vec::new();
+        let active_dir = if max_slots > 0 && max_disk_mib > 0 {
+            if let Some(dir) = disk_dir {
+                let _ = fs::create_dir_all(&dir);
+                if let Ok(rd) = fs::read_dir(&dir) {
+                    let mut tick = 0u64;
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("pupcp")
+                            && let Ok((tokens, file_bytes)) = read_checkpoint_header(&p)
+                        {
+                            tick += 1;
+                            disk_entries.push(DiskEntry {
+                                tokens,
+                                path: p,
+                                file_bytes,
+                                last_used_tick: tick,
+                            });
+                        }
+                    }
+                }
+                Some(dir)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Self {
             max_slots,
-            tick: 0,
+            tick: disk_entries.len() as u64,
             total_restores: 0,
+            disk_restores: 0,
             total_saved_tokens: 0,
             slots: Vec::with_capacity(max_slots),
+            disk_dir: active_dir,
+            max_disk_bytes: max_disk_mib * 1024 * 1024,
+            disk_entries,
         }
     }
 
@@ -329,6 +649,14 @@ impl PrefixCheckpointBank {
 
     pub fn len(&self) -> usize {
         self.slots.len()
+    }
+
+    pub fn disk_len(&self) -> usize {
+        self.disk_entries.len()
+    }
+
+    pub fn disk_restores(&self) -> u64 {
+        self.disk_restores
     }
 
     pub fn max_slots(&self) -> usize {
@@ -351,7 +679,130 @@ impl PrefixCheckpointBank {
         self.slots.iter().any(|s| s.tokens.as_slice() == tokens)
     }
 
-    /// Find the checkpoint with the longest strict prefix matching `prompt_ids`.
+    fn park_to_disk(&mut self, cp: &PrefixCheckpoint) {
+        let Some(ref dir) = self.disk_dir else {
+            return;
+        };
+        if self.max_disk_bytes == 0 {
+            return;
+        }
+        if self
+            .disk_entries
+            .iter()
+            .any(|e| e.tokens.as_slice() == cp.tokens.as_slice())
+        {
+            return;
+        }
+        let fname = format!("{:016x}_{}.pupcp", fnv1a_tokens(&cp.tokens), cp.tokens.len());
+        let path = dir.join(fname);
+        if let Ok(file_bytes) = save_checkpoint_file(&path, cp) {
+            self.tick += 1;
+            self.disk_entries.push(DiskEntry {
+                tokens: cp.tokens.clone(),
+                path,
+                file_bytes,
+                last_used_tick: self.tick,
+            });
+            // Enforce disk budget by evicting oldest parked files
+            let mut total: usize = self.disk_entries.iter().map(|e| e.file_bytes).sum();
+            while total > self.max_disk_bytes && self.disk_entries.len() > 1 {
+                if let Some((idx, _)) = self
+                    .disk_entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_used_tick)
+                {
+                    let removed = self.disk_entries.swap_remove(idx);
+                    total = total.saturating_sub(removed.file_bytes);
+                    let _ = fs::remove_file(&removed.path);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Find the longest matching prefix across BOTH in-RAM slots and NVMe-parked `.pupcp` files,
+    /// restoring it bit-exactly into `state` (+ optional DFlash2 ring/shortlist).
+    /// Returns `Some((restored_tokens, from_disk))` on hit.
+    pub fn restore_longest_prefix(
+        &mut self,
+        prompt_ids: &[u32],
+        state: &mut ModelState,
+        df_ring: Option<&mut DFlashRingState>,
+        df_shortlist: Option<&mut DFlashShortlist>,
+    ) -> Option<(Vec<u32>, bool)> {
+        if self.max_slots == 0 || prompt_ids.is_empty() {
+            return None;
+        }
+
+        let ram_best = self.find_longest_prefix(prompt_ids).map(|i| (i, self.slots[i].tokens.len()));
+        let mut disk_best: Option<(usize, usize)> = None;
+        for (idx, ent) in self.disk_entries.iter().enumerate() {
+            let n = ent.tokens.len();
+            if n > 0 && n < prompt_ids.len() && prompt_ids.starts_with(&ent.tokens) {
+                if disk_best.is_none_or(|(_, bl)| n > bl) {
+                    disk_best = Some((idx, n));
+                }
+            }
+        }
+
+        match (ram_best, disk_best) {
+            (Some((ri, rlen)), Some((_, dlen))) if rlen >= dlen => {
+                Some((self.restore(ri, state, df_ring, df_shortlist), false))
+            }
+            (Some((ri, _)), None) => Some((self.restore(ri, state, df_ring, df_shortlist), false)),
+            (_, Some((di, _))) => {
+                let path = self.disk_entries[di].path.clone();
+                self.tick += 1;
+                let tick = self.tick;
+                if let Ok(cp) = load_checkpoint_file(&path, tick) {
+                    self.disk_entries[di].last_used_tick = tick;
+                    cp.model.restore(state);
+                    if let (Some(snap_df), Some(ring), Some(sl)) =
+                        (cp.dflash.as_ref(), df_ring, df_shortlist)
+                    {
+                        snap_df.restore(ring, sl);
+                    }
+                    let toks = cp.tokens.clone();
+                    self.total_restores += 1;
+                    self.disk_restores += 1;
+                    self.total_saved_tokens += toks.len() as u64;
+                    // Promote loaded checkpoint into RAM slots
+                    self.insert_ram_slot(cp);
+                    Some((toks, true))
+                } else {
+                    None
+                }
+            }
+            (None, None) => None,
+        }
+    }
+
+    fn insert_ram_slot(&mut self, cp: PrefixCheckpoint) {
+        if self.slots.len() >= self.max_slots {
+            let evict_idx = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.pinned)
+                .min_by_key(|(_, s)| s.last_used_tick)
+                .or_else(|| {
+                    self.slots
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, s)| s.last_used_tick)
+                })
+                .map(|(i, _)| i);
+            if let Some(i) = evict_idx {
+                let evicted = self.slots.swap_remove(i);
+                self.park_to_disk(&evicted);
+            }
+        }
+        self.slots.push(cp);
+    }
+
+    /// Find the in-RAM checkpoint with the longest strict prefix matching `prompt_ids`.
     pub fn find_longest_prefix(&self, prompt_ids: &[u32]) -> Option<usize> {
         if self.max_slots == 0 || prompt_ids.is_empty() {
             return None;
@@ -392,8 +843,8 @@ impl PrefixCheckpointBank {
     }
 
     /// Capture and store the current inference state under `tokens`.
-    /// When `pinned == true` (e.g., system prompt + tool definitions), non-pinned session slots are
-    /// evicted first before a pinned slot is ever evicted.
+    /// Pinned system checkpoints are also persisted to disk when SSD parking is enabled so
+    /// even cold server restarts start warm!
     pub fn capture_and_store(
         &mut self,
         tokens: &[u32],
@@ -414,26 +865,6 @@ impl PrefixCheckpointBank {
             return;
         }
 
-        // Evict LRU if full: prefer evicting non-pinned slots (leaving room for pinned system prefixes).
-        if self.slots.len() >= self.max_slots {
-            let evict_idx = self
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| !s.pinned)
-                .min_by_key(|(_, s)| s.last_used_tick)
-                .or_else(|| {
-                    self.slots
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, s)| s.last_used_tick)
-                })
-                .map(|(i, _)| i);
-            if let Some(i) = evict_idx {
-                self.slots.swap_remove(i);
-            }
-        }
-
         let (model_snap, mut byte_size) = ModelStateSnap::capture(state);
         let dflash_snap = match (df_ring, df_shortlist) {
             (Some(ring), Some(sl)) => {
@@ -445,7 +876,7 @@ impl PrefixCheckpointBank {
         };
         byte_size += tokens.len() * 4;
 
-        self.slots.push(PrefixCheckpoint {
+        let cp = PrefixCheckpoint {
             tokens: tokens.to_vec(),
             pinned,
             last_used_tick: self.tick,
@@ -453,19 +884,26 @@ impl PrefixCheckpointBank {
             byte_size,
             model: model_snap,
             dflash: dflash_snap,
-        });
+        };
+        if pinned {
+            self.park_to_disk(&cp);
+        }
+        self.insert_ram_slot(cp);
     }
 }
 
-/// Find the byte offset immediately after the leading `<|im_start|>system\n...<|im_end|>\n` block
-/// in a rendered Qwen4 chat prompt so we can automatically checkpoint shared system+tools prefixes.
+/// Find the byte offset immediately after ALL leading `<|im_start|>system\n...<|im_end|>\n` blocks
+/// in a rendered Qwen4 chat prompt (covering both the `Reasoning effort` + `<tools>` system block
+/// and any subsequent user-supplied `role: "system"` block!).
 pub fn find_system_block_byte_end(rendered_prompt: &str) -> Option<usize> {
-    if !rendered_prompt.starts_with("<|im_start|>system\n") {
-        return None;
+    const SYS_OPEN: &str = "<|im_start|>system\n";
+    const END_MARK: &str = "<|im_end|>\n";
+    let mut pos = 0usize;
+    while rendered_prompt[pos..].starts_with(SYS_OPEN) {
+        let rel_end = rendered_prompt[pos..].find(END_MARK)?;
+        pos += rel_end + END_MARK.len();
     }
-    let marker = "<|im_end|>\n";
-    let end = rendered_prompt.find(marker)?;
-    Some(end + marker.len())
+    if pos > 0 { Some(pos) } else { None }
 }
 
 #[cfg(test)]
@@ -475,11 +913,11 @@ mod tests {
 
     #[test]
     fn find_system_block_detects_qwen4_header() {
-        let p = "<|im_start|>system\nYou are helpful.\n<tools>...</tools><|im_end|>\n<|im_start|>user\nhi<|im_end|>\n";
+        let p = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nYou are helpful.\n<tools>...</tools><|im_end|>\n<|im_start|>user\nhi<|im_end|>\n";
         let end = find_system_block_byte_end(p).unwrap();
         assert_eq!(
             &p[..end],
-            "<|im_start|>system\nYou are helpful.\n<tools>...</tools><|im_end|>\n"
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nYou are helpful.\n<tools>...</tools><|im_end|>\n"
         );
         assert!(find_system_block_byte_end("<|im_start|>user\nhi").is_none());
     }
@@ -539,5 +977,51 @@ mod tests {
             0xCD
         );
         assert_eq!(bank.total_restores(), 1);
+    }
+
+    #[test]
+    fn disk_parking_persists_and_restores_across_bank_restarts() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state.seq_pos = 8;
+        state.ple.ngram_ctx = [11, 22];
+        state.gdn[0].ssm_state.as_mut_slice::<f32>(16)[3] = 7.75;
+        state.qsa[0].offset = 8;
+        state.qsa[0].n_pooled = 2;
+        state.qsa[0].k_codes.as_mut_slice::<u8>(8 * 128)[17] = 0x5E;
+
+        let dir = std::path::PathBuf::from("target/test_pupcp_parking");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Bank #1 parks pinned system checkpoint to disk
+        let sys_toks = vec![100, 101, 102, 103, 104];
+        {
+            let mut bank1 = PrefixCheckpointBank::with_disk_parking(1, Some(dir.clone()), 128);
+            bank1.capture_and_store(&sys_toks, true, &state, None, None);
+            assert_eq!(bank1.disk_len(), 1);
+        }
+
+        // Simulate full server restart: zero GPU state and open Bank #2 on the same directory
+        state.reset();
+        assert_eq!(state.seq_pos, 0);
+        let mut bank2 = PrefixCheckpointBank::with_disk_parking(2, Some(dir.clone()), 128);
+        assert_eq!(bank2.len(), 0);
+        assert_eq!(bank2.disk_len(), 1);
+
+        let query = vec![100, 101, 102, 103, 104, 200, 201];
+        let (restored_toks, from_disk) = bank2
+            .restore_longest_prefix(&query, &mut state, None, None)
+            .expect("disk-parked checkpoint must restore across restarts");
+        assert!(from_disk);
+        assert_eq!(restored_toks, sys_toks);
+        assert_eq!(state.seq_pos, 8);
+        assert_eq!(state.ple.ngram_ctx, [11, 22]);
+        assert_eq!(state.gdn[0].ssm_state.as_slice::<f32>(16)[3], 7.75);
+        assert_eq!(state.qsa[0].k_codes.as_slice::<u8>(8 * 128)[17], 0x5E);
+        assert_eq!(bank2.disk_restores(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

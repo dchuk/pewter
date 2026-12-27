@@ -11,6 +11,8 @@ mod expert_cache;
 #[allow(dead_code)]
 mod format;
 #[allow(dead_code)]
+mod grammar;
+#[allow(dead_code)]
 mod metal;
 #[allow(dead_code)]
 mod model;
@@ -30,6 +32,8 @@ mod telemetry;
 mod tokenizer;
 #[allow(dead_code)]
 mod tui;
+#[allow(dead_code)]
+mod tune;
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -41,11 +45,13 @@ use clap::{Parser, Subcommand};
 use objc2_metal::MTLCommandBuffer;
 
 use crate::checkpoint::{
-    DEFAULT_PREFIX_CACHE_SLOTS, PrefixCheckpointBank, find_system_block_byte_end,
+    DEFAULT_PREFIX_CACHE_SLOTS, DEFAULT_SESSION_DISK_MIB, PrefixCheckpointBank,
+    find_system_block_byte_end,
 };
 use crate::dflash::{DFlashDrafter, DFlashRingState, DFlashShortlist, verify_greedy, verify_greedy_k};
 use crate::embed_stream::EmbedMode;
 use crate::engram::EngramMode;
+use crate::grammar::{JsonGrammarState, select_constrained_token};
 use crate::metal::MtlBuffer;
 use crate::model::{LogitsMode, PupEngine};
 use crate::pack::PackOptions;
@@ -58,6 +64,18 @@ use crate::server::{
 use crate::state::{DEFAULT_MAX_SEQ, ModelState};
 use crate::telemetry::{EngineConfigInfo, TelemetryStore};
 use crate::tokenizer::PupTokenizer;
+use crate::tune::{ChipTuneProfile, default_tune_profile_path, load_tune_profile, save_tune_profile};
+
+fn default_session_cache_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home)
+            .join(".cache")
+            .join("pups-metal")
+            .join("sessions")
+    } else {
+        PathBuf::from("sessions")
+    }
+}
 
 fn default_pupbin_path() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
@@ -286,6 +304,12 @@ enum Command {
         /// Number of hybrid prefix checkpoints kept in CPU RAM (0 disables Session Bank; default 4)
         #[arg(long, default_value_t = DEFAULT_PREFIX_CACHE_SLOTS)]
         prefix_cache_slots: usize,
+        /// Directory for NVMe-parked conversation checkpoints (survives restarts)
+        #[arg(long, default_value_os_t = default_session_cache_dir())]
+        session_cache_dir: PathBuf,
+        /// Disk budget in MiB for NVMe-parked session checkpoints (0 disables disk parking; default 2048)
+        #[arg(long, default_value_t = DEFAULT_SESSION_DISK_MIB)]
+        session_disk_mib: usize,
     },
     /// Attach the realtime dashboard TUI to a running `pups serve` instance via /v1/metrics
     Monitor {
@@ -295,6 +319,13 @@ enum Command {
         /// Poll / refresh interval in milliseconds (default 250)
         #[arg(long, default_value_t = 250)]
         interval_ms: u64,
+    },
+    /// Auto-tune chunk sizes, Engram mode, and DFlash2 settings for this Apple Silicon chip
+    Tune {
+        #[arg(default_value_os_t = default_pupbin_path())]
+        pupbin: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
+        max_seq: usize,
     },
 }
 
@@ -340,6 +371,7 @@ struct RuntimeBundle {
     /// for zero-copy multi-turn prefix reuse in `pups serve`.
     fed_tokens: Vec<u32>,
     checkpoint_bank: PrefixCheckpointBank,
+    prefill_chunk_size: usize,
     engram_mode: EngramMode,
     expert_cache_mib: Option<usize>,
     load_ms: f64,
@@ -456,6 +488,10 @@ impl RuntimeBundle {
             );
         }
 
+        let prefill_chunk_size = load_tune_profile(&engine.ctx.device_name())
+            .map(|p| p.prefill_chunk_size.clamp(128, 512))
+            .unwrap_or(512);
+
         Ok(Self {
             engine,
             state,
@@ -471,6 +507,7 @@ impl RuntimeBundle {
             lm_s_off,
             fed_tokens: Vec::new(),
             checkpoint_bank: PrefixCheckpointBank::new(0),
+            prefill_chunk_size,
             engram_mode,
             expert_cache_mib,
             load_ms,
@@ -546,8 +583,9 @@ impl RuntimeBundle {
         }
     }
 
-    /// Run prefill over a token slice `slice` in 512-token chunks; returns last token's sampled ID
+    /// Run prefill over a token slice `slice` in tuned chunks; returns last token's sampled ID
     /// when `emit_last == true`.
+    #[allow(clippy::too_many_arguments)]
     fn prefill_slice(
         &mut self,
         slice: &[u32],
@@ -555,13 +593,14 @@ impl RuntimeBundle {
         emit_last: bool,
         sampling: SamplingParams,
         rng: &mut Rng64,
+        mut grammar: Option<&mut JsonGrammarState>,
     ) -> Result<u32> {
         if use_dflash
             && let Some(ref mut sl) = self.df_shortlist
         {
             sl.observe_tokens(slice);
         }
-        let chunk_sz = 512usize;
+        let chunk_sz = self.prefill_chunk_size.clamp(128, 512);
         let n = slice.len();
         let mut pos = 0usize;
         let mut first_tok = 0u32;
@@ -594,26 +633,41 @@ impl RuntimeBundle {
                 dr.append_context_hidden(&self.engine.ctx, ring, taps, chunk.len())?;
             }
             if is_last && emit_last {
-                first_tok = if sampling.is_greedy() {
-                    *out.argmax_ids
-                        .last()
-                        .ok_or_else(|| anyhow!("Empty argmax from prefill"))?
-                } else {
-                    let vocab = self.engine.manifest.vocab_size;
-                    let valid_v = self.engine.manifest.valid_vocab;
+                let vocab = self.engine.manifest.vocab_size;
+                let valid_v = self.engine.manifest.valid_vocab;
+                if let Some(ref mut gst) = grammar {
                     let logits = out.logits_slice(&self.state, vocab);
-                    sample_from_logits(&logits[..valid_v], sampling, rng)
-                };
+                    let eos_ids = self.tokenizer.eos_token_ids();
+                    let tok_ref = &self.tokenizer;
+                    if let Some((tok, next_st)) =
+                        select_constrained_token(gst, &logits[..valid_v], eos_ids, |id| {
+                            tok_ref.decode_token_piece(id)
+                        })
+                    {
+                        if let Some(ns) = next_st {
+                            **gst = ns;
+                        }
+                        first_tok = tok;
+                    } else {
+                        first_tok = *out.argmax_ids.last().unwrap_or(&eos_ids[0]);
+                    }
+                } else if sampling.is_greedy() {
+                    first_tok = *out
+                        .argmax_ids
+                        .last()
+                        .ok_or_else(|| anyhow!("Empty argmax from prefill"))?;
+                } else {
+                    let logits = out.logits_slice(&self.state, vocab);
+                    first_tok = sample_from_logits(&logits[..valid_v], sampling, rng);
+                }
             }
             pos = end;
         }
         Ok(first_tok)
     }
 
-    /// Run prefill with exact-prefix state reuse + hybrid Session Bank checkpointing when `reuse_prefix == true`:
-    /// 1. Zero-copy in-place continuation when `prompt_ids` extends `self.fed_tokens`.
-    /// 2. Bit-exact Session Bank checkpoint restore (~10-15 ms) when a longer saved prefix matches.
-    /// 3. Automatic pinned system-prompt+tools checkpointing at `sys_prefix_len` on cold prefill.
+    /// Run prefill with exact-prefix state reuse + hybrid Session Bank (RAM + SSD parking):
+    #[allow(clippy::too_many_arguments)]
     fn prefill_impl(
         &mut self,
         prompt_ids: &[u32],
@@ -622,9 +676,11 @@ impl RuntimeBundle {
         sys_prefix_len: Option<usize>,
         sampling: SamplingParams,
         rng: &mut Rng64,
+        grammar: Option<&mut JsonGrammarState>,
     ) -> Result<(u32, f64, usize)> {
         let t0 = Instant::now();
         let mut restored_from_bank = false;
+        let mut restored_from_disk = false;
         let reused = if reuse_prefix
             && !self.fed_tokens.is_empty()
             && prompt_ids.len() > self.fed_tokens.len()
@@ -642,16 +698,16 @@ impl RuntimeBundle {
                     self.df_shortlist.as_ref(),
                 );
             }
-            if let Some(cp_idx) = self.checkpoint_bank.find_longest_prefix(prompt_ids) {
-                let restored = self.checkpoint_bank.restore(
-                    cp_idx,
-                    &mut self.state,
-                    self.df_ring.as_mut(),
-                    self.df_shortlist.as_mut(),
-                );
+            if let Some((restored, from_disk)) = self.checkpoint_bank.restore_longest_prefix(
+                prompt_ids,
+                &mut self.state,
+                self.df_ring.as_mut(),
+                self.df_shortlist.as_mut(),
+            ) {
                 let n_restored = restored.len();
                 self.fed_tokens = restored;
                 restored_from_bank = true;
+                restored_from_disk = from_disk;
                 n_restored
             } else {
                 self.reset();
@@ -666,9 +722,10 @@ impl RuntimeBundle {
             store.begin_prefill(prompt_ids.len(), reused);
             if restored_from_bank {
                 store.log_event(
-                    "BANK",
+                    if restored_from_disk { "DISK" } else { "BANK" },
                     format!(
-                        "Restored {reused}-tok hybrid checkpoint in {:.1}ms (skipped cold prefill)",
+                        "Restored {reused}-tok hybrid checkpoint from {} in {:.1}ms",
+                        if restored_from_disk { "NVMe" } else { "RAM" },
                         t0.elapsed().as_secs_f64() * 1000.0
                     ),
                     "ok",
@@ -677,8 +734,6 @@ impl RuntimeBundle {
         }
         self.sync_checkpoint_telemetry();
 
-        // If a shared system+tools boundary lies strictly inside the new suffix and isn't checkpointed
-        // yet, split prefill there so we can pin a reusable system+tools checkpoint!
         let split_sys = if reuse_prefix
             && self.checkpoint_bank.is_enabled()
             && let Some(sys_n) = sys_prefix_len
@@ -699,6 +754,7 @@ impl RuntimeBundle {
                 false,
                 sampling,
                 rng,
+                None,
             )?;
             self.checkpoint_bank.capture_and_store(
                 &self.fed_tokens,
@@ -708,9 +764,9 @@ impl RuntimeBundle {
                 self.df_shortlist.as_ref(),
             );
             self.sync_checkpoint_telemetry();
-            self.prefill_slice(&prompt_ids[sys_n..], use_dflash, true, sampling, rng)?
+            self.prefill_slice(&prompt_ids[sys_n..], use_dflash, true, sampling, rng, grammar)?
         } else {
-            self.prefill_slice(&prompt_ids[reused..], use_dflash, true, sampling, rng)?
+            self.prefill_slice(&prompt_ids[reused..], use_dflash, true, sampling, rng, grammar)?
         };
 
         let pp_sec = t0.elapsed().as_secs_f64();
@@ -721,7 +777,7 @@ impl RuntimeBundle {
         Ok((first_tok, pp_sec, reused))
     }
 
-    /// Run fresh prefill (auto-chunked in 512-token chunks) and return `(first_token_id, prefill_sec)`.
+    /// Run fresh prefill (auto-chunked) and return `(first_token_id, prefill_sec)`.
     fn prefill(&mut self, prompt_ids: &[u32], use_dflash: bool) -> Result<(u32, f64)> {
         let mut rng = Rng64::from_entropy();
         let (tok, sec, _) = self.prefill_impl(
@@ -731,12 +787,13 @@ impl RuntimeBundle {
             None,
             SamplingParams::default(),
             &mut rng,
+            None,
         )?;
         Ok((tok, sec))
     }
 
-    /// Run multi-turn prefix-cached prefill (with Session Bank + sampling) and return
-    /// `(first_token_id, prefill_sec, reused_tokens)`.
+    /// Run multi-turn prefix-cached prefill (with Session Bank + sampling + optional JSON grammar).
+    #[allow(clippy::too_many_arguments)]
     fn prefill_cached_with_sampling(
         &mut self,
         prompt_ids: &[u32],
@@ -744,8 +801,17 @@ impl RuntimeBundle {
         sys_prefix_len: Option<usize>,
         sampling: SamplingParams,
         rng: &mut Rng64,
+        grammar: Option<&mut JsonGrammarState>,
     ) -> Result<(u32, f64, usize)> {
-        self.prefill_impl(prompt_ids, use_dflash, true, sys_prefix_len, sampling, rng)
+        self.prefill_impl(
+            prompt_ids,
+            use_dflash,
+            true,
+            sys_prefix_len,
+            sampling,
+            rng,
+            grammar,
+        )
     }
 
     /// Run greedy decode (`max_tokens`, optionally streaming via callback `on_token`).
@@ -768,12 +834,13 @@ impl RuntimeBundle {
             stop_on_eos,
             SamplingParams::default(),
             &mut rng,
+            None,
             on_token,
         )
     }
 
-    /// Run decode supporting both zero-overhead greedy (`temperature <= 0`) and mathematically
-    /// lossless Leviathan-Chen rejection sampling (`temperature > 0`) under DFlash2!
+    /// Run decode supporting zero-overhead greedy, lossless Leviathan-Chen rejection sampling
+    /// (`temperature > 0`) under DFlash2, and incremental JSON/JSON-Schema grammar masking!
     #[allow(clippy::too_many_arguments)]
     fn decode_with_sampling<F>(
         &mut self,
@@ -783,6 +850,7 @@ impl RuntimeBundle {
         stop_on_eos: bool,
         sampling: SamplingParams,
         rng: &mut Rng64,
+        mut grammar: Option<&mut JsonGrammarState>,
         mut on_token: F,
     ) -> Result<DecodeStats>
     where
@@ -820,7 +888,7 @@ impl RuntimeBundle {
         let vocab_stride = self.engine.manifest.vocab_size;
         let valid_vocab = self.engine.manifest.valid_vocab;
 
-        if use_dflash && self.drafter.is_some() {
+        if use_dflash && self.drafter.is_some() && grammar.is_none() {
             if let Some(ref mut sl) = self.df_shortlist {
                 sl.observe_tokens(&[cur_tok]);
             }
@@ -986,7 +1054,23 @@ impl RuntimeBundle {
                     false,
                 )?;
                 self.fed_tokens.push(cur_tok);
-                let nxt = if is_greedy {
+                let nxt = if let Some(ref mut gst) = grammar {
+                    let logits = out.logits_slice(&self.state, vocab_stride);
+                    let eos_ids = self.tokenizer.eos_token_ids();
+                    let tok_ref = &self.tokenizer;
+                    if let Some((tok, next_st)) =
+                        select_constrained_token(gst, &logits[..valid_vocab], eos_ids, |id| {
+                            tok_ref.decode_token_piece(id)
+                        })
+                    {
+                        if let Some(ns) = next_st {
+                            **gst = ns;
+                        }
+                        tok
+                    } else {
+                        eos_ids[0]
+                    }
+                } else if is_greedy {
                     out.argmax_ids[0]
                 } else {
                     let logits = out.logits_slice(&self.state, vocab_stride);
@@ -1059,7 +1143,8 @@ impl InferenceBackend for PupsServerBackend {
                 None
             }
         });
-        let use_df = req.use_dflash && guard.drafter.is_some();
+        let mut grammar_st = req.response_format.as_ref().map(JsonGrammarState::new);
+        let use_df = req.use_dflash && guard.drafter.is_some() && grammar_st.is_none();
         let sampling = SamplingParams {
             temperature: req.temperature,
             top_p: req.top_p,
@@ -1072,6 +1157,7 @@ impl InferenceBackend for PupsServerBackend {
             sys_prefix_len,
             sampling,
             &mut rng,
+            grammar_st.as_mut(),
         )?;
         let preserve_special =
             req.tools.as_ref().is_some_and(|t| !t.is_empty()) || req.enable_thinking;
@@ -1087,6 +1173,7 @@ impl InferenceBackend for PupsServerBackend {
             true,
             sampling,
             &mut rng,
+            grammar_st.as_mut(),
             |tid| {
                 if !tok_ref.is_eos(tid) {
                     all_ids.push(tid);
@@ -1598,7 +1685,7 @@ fn main() -> Result<()> {
             let sampling = SamplingParams { temperature, top_p };
             let mut rng = Rng64::from_entropy();
             let (first_tok, pp_sec, _) =
-                bundle.prefill_impl(&ids, dflash, false, None, sampling, &mut rng)?;
+                bundle.prefill_impl(&ids, dflash, false, None, sampling, &mut rng, None)?;
             let mut printed = String::new();
             let mut acc_ids = Vec::new();
             let tok = bundle.tokenizer.clone();
@@ -1609,6 +1696,7 @@ fn main() -> Result<()> {
                 true,
                 sampling,
                 &mut rng,
+                None,
                 |tid| {
                     if !tok.is_eos(tid) {
                         acc_ids.push(tid);
@@ -1687,6 +1775,7 @@ fn main() -> Result<()> {
                     None,
                     sampling,
                     &mut rng,
+                    None,
                 )?;
                 print!("Pup> ");
                 io::stdout().flush()?;
@@ -1700,6 +1789,7 @@ fn main() -> Result<()> {
                     true,
                     sampling,
                     &mut rng,
+                    None,
                     |tid| {
                         if !tok.is_eos(tid) {
                             acc_ids.push(tid);
@@ -1840,6 +1930,8 @@ fn main() -> Result<()> {
             stuck_error,
             stuck_whitelist,
             prefix_cache_slots,
+            session_cache_dir,
+            session_disk_mib,
         } => {
             let stuck_cfg = StuckDetectorConfig {
                 mode: StuckDetectorMode::parse(&stuck_detector)?,
@@ -1862,7 +1954,16 @@ fn main() -> Result<()> {
                 max_seq,
                 tui,
             )?;
-            bundle.checkpoint_bank = PrefixCheckpointBank::new(prefix_cache_slots);
+            let disk_dir = if session_disk_mib > 0 {
+                Some(session_cache_dir)
+            } else {
+                None
+            };
+            bundle.checkpoint_bank = PrefixCheckpointBank::with_disk_parking(
+                prefix_cache_slots,
+                disk_dir,
+                session_disk_mib,
+            );
             let store = TelemetryStore::new(
                 bundle.build_config_info(&addr, stuck_cfg.mode.as_str()),
             );
@@ -1911,6 +2012,97 @@ fn main() -> Result<()> {
         }
         Command::Monitor { url, interval_ms } => {
             tui::run_remote_monitor(&url, interval_ms)?;
+        }
+        Command::Tune { pupbin, max_seq } => {
+            let mut hw_mon = sysmon::SysMonitor::new();
+            let hw = hw_mon.sample();
+            let mut bundle = RuntimeBundle::load(
+                &pupbin,
+                EngramMode::SsdStream,
+                EmbedMode::SsdStream,
+                None,
+                true,
+                true,
+                max_seq,
+            )?;
+            let chip_name = bundle.engine.ctx.device_name();
+            println!("========================================================================");
+            println!(
+                "pups-metal Auto-Tuner — {} ({} GPU cores)",
+                chip_name, hw.gpu_cores
+            );
+            // Warmup
+            let (w_tok, _) = bundle.prefill(&[785, 6722, 315, 9625, 374], true)?;
+            let _ = bundle.decode_greedy(w_tok, 8, true, false, |_| {})?;
+
+            // 1. Tune prefill chunk size (256 vs 512 on pp512)
+            let base = "Explain Mixture-of-Experts, Gated DeltaNet, HyperConnections, and Apple Silicon unified memory bandwidth. ";
+            let base_ids = bundle.tokenizer.encode(base, false)?;
+            let mut pp_ids = Vec::with_capacity(576);
+            while pp_ids.len() < 512 {
+                pp_ids.extend_from_slice(&base_ids);
+            }
+            pp_ids.truncate(512);
+
+            bundle.prefill_chunk_size = 256;
+            let (_, t256) = bundle.prefill(&pp_ids, true)?;
+            let tps256 = 512.0 / t256;
+
+            bundle.prefill_chunk_size = 512;
+            let (_, t512) = bundle.prefill(&pp_ids, true)?;
+            let tps512 = 512.0 / t512;
+
+            let best_chunk = if tps256 > tps512 * 1.01 { 256 } else { 512 };
+            println!(
+                "  Prefill chunk=256: {:6.1} tok/s | chunk=512: {:6.1} tok/s  -> winner: {}",
+                tps256, tps512, best_chunk
+            );
+
+            // 2. Tune DFlash2 adaptive (L=4..8) vs fixed (L=8) on code + math
+            let prompts = [
+                "Write a Python LRU cache with doubly linked list and hash map.",
+                "Solve step by step: 14 trays of 24 croissants, sell 5/8 at $3.50 each. What is revenue?",
+            ];
+            let mut run_df = |adaptive: bool| -> Result<f64> {
+                bundle.adaptive_draft = adaptive;
+                let mut sum = 0.0;
+                for p in prompts {
+                    let chat = bundle
+                        .tokenizer
+                        .apply_chat_template(&[("user".to_string(), p.to_string())], false)?;
+                    let ids = bundle.tokenizer.encode(&chat, false)?;
+                    let (ft, _) = bundle.prefill(&ids, true)?;
+                    let st = bundle.decode_greedy(ft, 96, true, false, |_| {})?;
+                    sum += st.tokens.len().saturating_sub(1) as f64 / st.elapsed_sec.max(1e-6);
+                }
+                Ok(sum / prompts.len() as f64)
+            };
+            let tps_adapt = run_df(true)?;
+            let tps_fixed = run_df(false)?;
+            let best_adaptive = tps_adapt >= tps_fixed;
+            println!(
+                "  DFlash2 adaptive(L=4..8): {:6.1} tok/s | fixed(L=8): {:6.1} tok/s  -> winner: {}",
+                tps_adapt,
+                tps_fixed,
+                if best_adaptive { "adaptive" } else { "fixed-8" }
+            );
+
+            let profile = ChipTuneProfile {
+                chip_name: chip_name.clone(),
+                gpu_cores: hw.gpu_cores,
+                prefill_chunk_size: best_chunk,
+                adaptive_draft: best_adaptive,
+                recommended_engram: "ssd".to_string(),
+                recommended_embed: "ssd".to_string(),
+                pp512_chunk256_tps: tps256,
+                pp512_chunk512_tps: tps512,
+                dflash_adaptive_tps: tps_adapt,
+                dflash_fixed8_tps: tps_fixed,
+            };
+            let out_path = default_tune_profile_path(&chip_name);
+            save_tune_profile(&out_path, &profile)?;
+            println!("  Saved chip profile -> {}", out_path.display());
+            println!("========================================================================");
         }
     }
     Ok(())

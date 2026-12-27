@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::grammar::ResponseFormatSpec;
 use crate::sysmon::SysMonitor;
 use crate::telemetry::TelemetryStore;
 use anyhow::{Context, Result};
@@ -57,6 +58,7 @@ pub struct GenRequest {
     pub top_p: f32,
     pub enable_thinking: bool,
     pub use_dflash: bool,
+    pub response_format: Option<ResponseFormatSpec>,
 }
 
 /// Incremental text / stats chunk streamed from an [`InferenceBackend`].
@@ -612,6 +614,8 @@ struct ChatCompletionsRequest {
     tool_choice: Option<Value>,
     #[serde(default)]
     stop: Option<Value>,
+    #[serde(default)]
+    response_format: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1828,6 +1832,7 @@ async fn handle_chat_completions(
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
         enable_thinking,
         use_dflash: req.use_dflash.unwrap_or(true),
+        response_format: ResponseFormatSpec::from_openai_value(req.response_format.as_ref()),
     };
 
     let req_id = next_completion_id();
@@ -2420,6 +2425,7 @@ async fn handle_anthropic_messages(
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
         enable_thinking,
         use_dflash: true,
+        response_format: None,
     };
 
     let msg_id = next_anthropic_msg_id();

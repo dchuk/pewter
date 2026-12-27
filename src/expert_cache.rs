@@ -30,8 +30,14 @@ const F_RDAHEAD: libc::c_int = 45;
 /// Default number of transformer layers when `BoundedExpertCache::open` is called without layer count.
 const DEFAULT_NUM_LAYERS: usize = 40;
 
-/// Number of host staging slots for speculative Layer-`L+1` expert prefetch (`4 * 909,312 B = 3.64 MB`).
-const PREFETCH_SLOTS: usize = 4;
+/// Number of host staging slots for speculative Layer-`L+1` expert prefetch (`8 * 909,312 B = 7.27 MB`).
+const PREFETCH_SLOTS: usize = 8;
+
+/// Interval (in expert accesses) at which TinyLFU frequency counters are halved (`>>= 1`) to stay adaptive.
+const TINYLFU_DECAY_INTERVAL: u64 = 16_384;
+
+/// Hidden dimension of the MoE router projection `[256, 2048]` BF16.
+const ROUTER_HIDDEN_DIM: usize = 2048;
 
 /// Sentinel packed key indicating an empty or in-progress staging slot.
 const EMPTY_SLOT_KEY: u32 = u32::MAX;
@@ -219,7 +225,7 @@ impl TransitionPredictor {
 }
 
 // =============================================================================
-// Background Single-Worker 4-Slot Staging Prefetcher (3.64 MB host RAM)
+// Background Single-Worker 8-Slot Staging Prefetcher + Router Lookahead (7.27 MB host RAM)
 // =============================================================================
 
 struct StagingSlot {
@@ -227,12 +233,71 @@ struct StagingSlot {
     data: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
+enum PrefetchKind {
+    Explicit {
+        experts: [u16; PREFETCH_SLOTS],
+        count: usize,
+    },
+    RouterLookahead {
+        x_bf16: Box<[u16; ROUTER_HIDDEN_DIM]>,
+        router_buf: MtlBuffer,
+        router_byte_off: usize,
+        cached_mask: [u64; 4],
+    },
+}
+
 struct PrefetchRequest {
     next_layer: u16,
-    experts: [u16; 4],
-    count: usize,
+    kind: PrefetchKind,
     gen_id: u64,
+}
+
+/// Fast CPU BF16 `router_w [256, 2048] @ x [2048]` lookahead scorer returning top-8 uncached experts.
+fn score_router_lookahead(
+    x_bf16: &[u16; ROUTER_HIDDEN_DIM],
+    router_w: &[u16],
+    cached_mask: &[u64; 4],
+) -> ([u16; PREFETCH_SLOTS], usize) {
+    let mut x_f32 = [0.0f32; ROUTER_HIDDEN_DIM];
+    for (dst, &b) in x_f32.iter_mut().zip(x_bf16.iter()) {
+        *dst = f32::from_bits((b as u32) << 16);
+    }
+
+    let mut scores = [(f32::NEG_INFINITY, 0u16); 256];
+    for e in 0..256usize {
+        let row = &router_w[e * ROUTER_HIDDEN_DIM..(e + 1) * ROUTER_HIDDEN_DIM];
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let mut k = 0usize;
+        while k < ROUTER_HIDDEN_DIM {
+            s0 += f32::from_bits((row[k] as u32) << 16) * x_f32[k];
+            s1 += f32::from_bits((row[k + 1] as u32) << 16) * x_f32[k + 1];
+            s2 += f32::from_bits((row[k + 2] as u32) << 16) * x_f32[k + 2];
+            s3 += f32::from_bits((row[k + 3] as u32) << 16) * x_f32[k + 3];
+            k += 4;
+        }
+        scores[e] = ((s0 + s1) + (s2 + s3), e as u16);
+    }
+
+    // Select top-8 routed experts (partial sort via select_nth_unstable_by)
+    scores.select_nth_unstable_by(7, |a, b| b.0.total_cmp(&a.0));
+    scores[..8].sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut out = [0u16; PREFETCH_SLOTS];
+    let mut count = 0usize;
+    for &(_, e) in &scores[..8] {
+        let is_cached = (cached_mask[(e as usize) >> 6] & (1u64 << (e & 63))) != 0;
+        if !is_cached {
+            out[count] = e;
+            count += 1;
+            if count == PREFETCH_SLOTS {
+                break;
+            }
+        }
+    }
+    (out, count)
 }
 
 struct PrefetchJobState {
@@ -295,12 +360,38 @@ impl PrefetchEngine {
                         st.pending.take().unwrap()
                     };
 
-                    for i in 0..req.count.min(4) {
+                    let (experts, count) = match req.kind {
+                        PrefetchKind::Explicit { experts, count } => (experts, count),
+                        PrefetchKind::RouterLookahead {
+                            x_bf16,
+                            router_buf,
+                            router_byte_off,
+                            cached_mask,
+                        } => {
+                            if worker_shared.latest_gen.load(Ordering::Acquire) != req.gen_id {
+                                continue;
+                            }
+                            let need_bytes = 256 * ROUTER_HIDDEN_DIM * 2;
+                            if router_byte_off + need_bytes > router_buf.len() {
+                                continue;
+                            }
+                            let router_w = unsafe {
+                                std::slice::from_raw_parts(
+                                    (router_buf.contents_ptr() as *const u8).add(router_byte_off)
+                                        as *const u16,
+                                    256 * ROUTER_HIDDEN_DIM,
+                                )
+                            };
+                            score_router_lookahead(&x_bf16, router_w, &cached_mask)
+                        }
+                    };
+
+                    for i in 0..count.min(PREFETCH_SLOTS) {
                         // Preempt immediately if the main thread moved on to a newer layer.
                         if worker_shared.latest_gen.load(Ordering::Acquire) != req.gen_id {
                             break;
                         }
-                        let e = req.experts[i];
+                        let e = experts[i];
                         let target = pack_key(req.next_layer, e);
 
                         // Skip if already staged in any slot.
@@ -356,12 +447,42 @@ impl PrefetchEngine {
         if count == 0 {
             return;
         }
+        let mut arr = [0u16; PREFETCH_SLOTS];
+        let n = count.min(4);
+        arr[..n].copy_from_slice(&experts[..n]);
         let gen_id = self.shared.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let mut st = self.shared.job_mu.lock().unwrap();
         st.pending = Some(PrefetchRequest {
             next_layer,
-            experts,
-            count: count.min(4),
+            kind: PrefetchKind::Explicit {
+                experts: arr,
+                count: n,
+            },
+            gen_id,
+        });
+        st.busy = true;
+        self.shared.job_cv.notify_one();
+    }
+
+    /// Enqueue a zero-main-thread-cost router-guided lookahead prefetch for `next_layer`.
+    fn submit_router_lookahead(
+        &self,
+        next_layer: u16,
+        x_bf16: Box<[u16; ROUTER_HIDDEN_DIM]>,
+        router_buf: MtlBuffer,
+        router_byte_off: usize,
+        cached_mask: [u64; 4],
+    ) {
+        let gen_id = self.shared.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut st = self.shared.job_mu.lock().unwrap();
+        st.pending = Some(PrefetchRequest {
+            next_layer,
+            kind: PrefetchKind::RouterLookahead {
+                x_bf16,
+                router_buf,
+                router_byte_off,
+                cached_mask,
+            },
             gen_id,
         });
         st.busy = true;
@@ -443,6 +564,11 @@ pub struct BoundedExpertCache {
     prob_q: VecDeque<(u32, u64)>,
     prot_q: VecDeque<(u32, u64)>,
     epoch: u64,
+    /// TinyLFU decaying access frequency table (`[num_layers * 256]` = 20 KB) resisting scan thrashing.
+    freq: Vec<u16>,
+    freq_ops: u64,
+    /// O(1) per-layer 256-bit residency mask (`40 * 32 B = 1.28 KB`) avoiding 256 HashMap lookups/layer.
+    layer_cached_mask: Vec<[u64; 4]>,
     predictor: TransitionPredictor,
     last_layer: Option<u16>,
     last_top1: Option<u16>,
@@ -519,6 +645,9 @@ impl BoundedExpertCache {
             prob_q: VecDeque::with_capacity(max_slots),
             prot_q: VecDeque::with_capacity(max_slots),
             epoch: 0,
+            freq: vec![0u16; num_layers * 256],
+            freq_ops: 0,
+            layer_cached_mask: vec![[0u64; 4]; num_layers],
             predictor: TransitionPredictor::new(num_layers),
             last_layer: None,
             last_top1: None,
@@ -537,55 +666,184 @@ impl BoundedExpertCache {
         self.max_slots * EXPERT_STRIDE_BYTES
     }
 
+    #[inline]
+    fn freq_of(&self, layer: u16, expert: u16) -> u16 {
+        let idx = (layer as usize) * 256 + (expert as usize);
+        self.freq.get(idx).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn bump_freq(&mut self, layer: u16, expert: u16) -> u16 {
+        let idx = (layer as usize) * 256 + (expert as usize);
+        if idx >= self.freq.len() {
+            self.freq.resize(((layer as usize) + 1) * 256, 0);
+        }
+        self.freq[idx] = self.freq[idx].saturating_add(1);
+        let val = self.freq[idx];
+        self.freq_ops += 1;
+        if self.freq_ops.is_multiple_of(TINYLFU_DECAY_INTERVAL) {
+            for c in &mut self.freq {
+                *c >>= 1;
+            }
+        }
+        val
+    }
+
+    /// TinyLFU scan-resistant victim selection: sample up to `sample_k` oldest non-stale,
+    /// non-pinned candidates from `prob_q` (or `prot_q` fallback) and evict the lowest-frequency one!
     fn evict_one(&mut self, pinned_layer: u16, pinned_experts: &[u16]) -> Result<u32> {
-        // First try probationary queue (oldest non-stale, non-pinned entry)
-        while let Some((slot, ep)) = self.prob_q.pop_front() {
+        const SAMPLE_K: usize = 8;
+
+        // 1. Sample from Probationary queue first.
+        let mut cands: Vec<(u32, u64, u16)> = Vec::with_capacity(SAMPLE_K);
+        let mut skipped: Vec<(u32, u64)> = Vec::new();
+        while cands.len() < SAMPLE_K
+            && let Some((slot, ep)) = self.prob_q.pop_front()
+        {
             if let Some(ent) = self.slots[slot as usize]
                 && ent.segment == Segment::Probationary
                 && ent.last_epoch == ep
             {
                 if ent.key.0 == pinned_layer && pinned_experts.contains(&ent.key.1) {
-                    self.prob_q.push_back((slot, ep));
+                    skipped.push((slot, ep));
                     continue;
                 }
-                self.map.remove(&ent.key);
-                self.slots[slot as usize] = None;
-                return Ok(slot);
+                cands.push((slot, ep, self.freq_of(ent.key.0, ent.key.1)));
             }
         }
-        // Fall back to protected queue
-        while let Some((slot, ep)) = self.prot_q.pop_front() {
+        for s in skipped {
+            self.prob_q.push_back(s);
+        }
+        if !cands.is_empty() {
+            let best_i = cands
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, ep, fr))| (*fr, *ep))
+                .map(|(i, _)| i)
+                .unwrap();
+            let (victim_slot, _, _) = cands.swap_remove(best_i);
+            // Return unchosen candidates to the front preserving recency order.
+            cands.sort_unstable_by_key(|&(_, ep, _)| ep);
+            for (slot, ep, _) in cands.into_iter().rev() {
+                self.prob_q.push_front((slot, ep));
+            }
+            let ent = self.slots[victim_slot as usize].take().unwrap();
+            self.map.remove(&ent.key);
+            if let Some(m) = self.layer_cached_mask.get_mut(ent.key.0 as usize) {
+                m[(ent.key.1 as usize) >> 6] &= !(1u64 << (ent.key.1 & 63));
+            }
+            return Ok(victim_slot);
+        }
+
+        // 2. Fallback: sample from Protected queue and evict the lowest-frequency candidate.
+        let mut prot_cands: Vec<(u32, u64, u16)> = Vec::with_capacity(SAMPLE_K);
+        let mut prot_skipped: Vec<(u32, u64)> = Vec::new();
+        while prot_cands.len() < SAMPLE_K
+            && let Some((slot, ep)) = self.prot_q.pop_front()
+        {
             if let Some(ent) = self.slots[slot as usize]
                 && ent.segment == Segment::Protected
                 && ent.last_epoch == ep
             {
                 if ent.key.0 == pinned_layer && pinned_experts.contains(&ent.key.1) {
-                    self.prot_q.push_back((slot, ep));
+                    prot_skipped.push((slot, ep));
                     continue;
                 }
-                self.map.remove(&ent.key);
-                self.slots[slot as usize] = None;
-                self.protected_len = self.protected_len.saturating_sub(1);
-                return Ok(slot);
+                prot_cands.push((slot, ep, self.freq_of(ent.key.0, ent.key.1)));
             }
         }
+        for s in prot_skipped {
+            self.prot_q.push_back(s);
+        }
+        if !prot_cands.is_empty() {
+            let best_i = prot_cands
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, ep, fr))| (*fr, *ep))
+                .map(|(i, _)| i)
+                .unwrap();
+            let (victim_slot, _, _) = prot_cands.swap_remove(best_i);
+            prot_cands.sort_unstable_by_key(|&(_, ep, _)| ep);
+            for (slot, ep, _) in prot_cands.into_iter().rev() {
+                self.prot_q.push_front((slot, ep));
+            }
+            let ent = self.slots[victim_slot as usize].take().unwrap();
+            self.map.remove(&ent.key);
+            if let Some(m) = self.layer_cached_mask.get_mut(ent.key.0 as usize) {
+                m[(ent.key.1 as usize) >> 6] &= !(1u64 << (ent.key.1 & 63));
+            }
+            self.protected_len = self.protected_len.saturating_sub(1);
+            return Ok(victim_slot);
+        }
+
         Err(anyhow!("BoundedExpertCache exhausted: all slots pinned"))
     }
 
     fn demote_one_protected(&mut self) {
-        while let Some((slot, ep)) = self.prot_q.pop_front() {
-            if let Some(ent) = self.slots[slot as usize].as_mut()
+        const SAMPLE_K: usize = 4;
+        let mut cands: Vec<(u32, u64, u16)> = Vec::with_capacity(SAMPLE_K);
+        while cands.len() < SAMPLE_K
+            && let Some((slot, ep)) = self.prot_q.pop_front()
+        {
+            if let Some(ent) = self.slots[slot as usize]
                 && ent.segment == Segment::Protected
                 && ent.last_epoch == ep
             {
-                self.epoch += 1;
-                ent.segment = Segment::Probationary;
-                ent.last_epoch = self.epoch;
-                self.protected_len = self.protected_len.saturating_sub(1);
-                self.prob_q.push_back((slot, self.epoch));
-                break;
+                cands.push((slot, ep, self.freq_of(ent.key.0, ent.key.1)));
             }
         }
+        if cands.is_empty() {
+            return;
+        }
+        let best_i = cands
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, ep, fr))| (*fr, *ep))
+            .map(|(i, _)| i)
+            .unwrap();
+        let (demote_slot, _, _) = cands.swap_remove(best_i);
+        cands.sort_unstable_by_key(|&(_, ep, _)| ep);
+        for (slot, ep, _) in cands.into_iter().rev() {
+            self.prot_q.push_front((slot, ep));
+        }
+        if let Some(ent) = self.slots[demote_slot as usize].as_mut() {
+            self.epoch += 1;
+            ent.segment = Segment::Probationary;
+            ent.last_epoch = self.epoch;
+            self.protected_len = self.protected_len.saturating_sub(1);
+            self.prob_q.push_back((demote_slot, self.epoch));
+        }
+    }
+
+    /// Submit a zero-stall router-guided lookahead prefetch for `next_layer` by evaluating
+    /// `W_router[next_layer] @ x_mixed` directly on the background prefetch worker thread.
+    pub fn trigger_router_lookahead(
+        &self,
+        next_layer: u16,
+        x_mixed_bf16: &[u16],
+        shared_buf: &MtlBuffer,
+        next_router_byte_off: usize,
+    ) {
+        if x_mixed_bf16.len() < ROUTER_HIDDEN_DIM || (next_layer as usize) >= self.num_layers {
+            return;
+        }
+        let Some(ref pf) = self.prefetch else {
+            return;
+        };
+        let cached_mask = self
+            .layer_cached_mask
+            .get(next_layer as usize)
+            .copied()
+            .unwrap_or([0u64; 4]);
+        let mut x_copy = Box::new([0u16; ROUTER_HIDDEN_DIM]);
+        x_copy.copy_from_slice(&x_mixed_bf16[..ROUTER_HIDDEN_DIM]);
+        pf.submit_router_lookahead(
+            next_layer,
+            x_copy,
+            shared_buf.clone(),
+            next_router_byte_off,
+            cached_mask,
+        );
     }
 
     /// Predict up to 4 uncached expert IDs for `layer + 1` given `active_experts` resolved at `layer`.
@@ -619,26 +877,29 @@ impl BoundedExpertCache {
             self.predictor.observe(prev_l, prev_e, unique_experts);
         }
 
-        // 2. Resolve hits, staging-buffer prefetch hits, and cold misses.
+        // 2. Update TinyLFU frequencies and resolve hits, prefetch staging hits, and cold misses.
         let base_ptr = self.slab_buf.contents_ptr() as *mut u8;
         let mut to_load: Vec<(u16, u32)> = Vec::new();
         for &e in unique_experts {
             let key = (layer, e);
+            let cur_freq = self.bump_freq(layer, e);
             if let Some(&slot) = self.map.get(&key) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 self.epoch += 1;
                 let ep = self.epoch;
                 let entry = self.slots[slot as usize].as_mut().unwrap();
                 entry.last_epoch = ep;
-                if entry.segment == Segment::Probationary {
+                if entry.segment == Segment::Probationary && cur_freq >= 2 {
                     entry.segment = Segment::Protected;
                     self.protected_len += 1;
                     self.prot_q.push_back((slot, ep));
                     if self.protected_len > self.protected_cap {
                         self.demote_one_protected();
                     }
-                } else {
+                } else if entry.segment == Segment::Protected {
                     self.prot_q.push_back((slot, ep));
+                } else {
+                    self.prob_q.push_back((slot, ep));
                 }
                 slot_map[e as usize] = slot;
             } else {
@@ -656,6 +917,9 @@ impl BoundedExpertCache {
                     last_epoch: ep,
                 });
                 self.map.insert(key, slot);
+                if let Some(m) = self.layer_cached_mask.get_mut(layer as usize) {
+                    m[(e as usize) >> 6] |= 1u64 << (e & 63);
+                }
                 self.prob_q.push_back((slot, ep));
                 slot_map[e as usize] = slot;
 

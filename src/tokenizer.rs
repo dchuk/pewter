@@ -733,6 +733,11 @@ impl PupTokenizer {
             .map_err(|e| anyhow!("Tokenizer decode failed: {e}"))
     }
 
+    /// Decode a single token ID into its raw text piece (used by incremental grammar masking).
+    pub fn decode_token_piece(&self, id: u32) -> Option<String> {
+        self.tokenizer.decode(&[id], false).ok()
+    }
+
     /// Return recognized EOS token IDs (always includes `248044` and `248046`).
     #[inline]
     pub fn eos_token_ids(&self) -> &[u32] {

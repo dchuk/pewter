@@ -3242,6 +3242,15 @@ impl PupEngine {
                 let mut slot_map = [0u32; 256];
                 if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
                     cache.ensure_experts(layer_idx as u16, &uniq[..n_uniq], &mut slot_map)?;
+                    if let Some(next_layer) = self.layers.get(layer_idx + 1) {
+                        let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(2048);
+                        cache.trigger_router_lookahead(
+                            (layer_idx + 1) as u16,
+                            x_bf16,
+                            &self.shared_buf,
+                            next_layer.moe.router,
+                        );
+                    }
                 }
                 state
                     .scratch
@@ -3506,6 +3515,15 @@ impl PupEngine {
                 let mut slot_map = [0u32; 256];
                 if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
                     cache.ensure_experts(layer_idx as u16, uniq, &mut slot_map)?;
+                    if let Some(next_layer) = self.layers.get(layer_idx + 1) {
+                        let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(2048);
+                        cache.trigger_router_lookahead(
+                            (layer_idx + 1) as u16,
+                            x_bf16,
+                            &self.shared_buf,
+                            next_layer.moe.router,
+                        );
+                    }
                 }
                 state
                     .scratch
