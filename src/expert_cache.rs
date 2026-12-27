@@ -17,11 +17,14 @@
 //!      while preserving persistent slots `>= 512` untouched for hybrid skip-cached prefill.
 
 use std::ffi::CString;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
 use objc2::runtime::ProtocolObject;
@@ -69,12 +72,12 @@ fn effective_prefetch_max() -> usize {
         .unwrap_or(DEFAULT_PREFETCH_MAX)
 }
 
-fn effective_tinylfu_decay() -> u64 {
+fn effective_tinylfu_decay(num_layers: usize) -> u64 {
     std::env::var("PUPS_EXPERT_DECAY")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|d| d.max(512))
-        .unwrap_or(TINYLFU_DECAY_INTERVAL)
+        .map(|d| d.max(256))
+        .unwrap_or_else(|| ((num_layers.max(1) as u64) * DUAL_DECAY_LAYER_STRIDE).max(256))
 }
 
 fn tight_stale_admit_enabled() -> bool {
@@ -83,11 +86,32 @@ fn tight_stale_admit_enabled() -> bool {
         .unwrap_or(true)
 }
 
+fn expert_profile_enabled() -> bool {
+    std::env::var("PEWTER_EXPERT_PROFILE")
+        .ok()
+        .or_else(|| std::env::var("PUPS_EXPERT_PROFILE").ok())
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true)
+}
+
 /// Maximum token rows evaluated in parallel during all-`T` router lookahead (`1..=8`).
 const LOOKAHEAD_MAX_T: usize = 8;
 
-/// Interval (in expert accesses) at which TinyLFU frequency counters are halved (`>>= 1`) to stay adaptive.
-const TINYLFU_DECAY_INTERVAL: u64 = 16_384;
+/// Dual-decay EMA constants inspired by `RustingStudio/RustingStrata`:
+/// - `fast_ema` decays by `0.95` every `num_layers * 32` accesses (~4 tokens -> ~54-token smooth
+///   half-life, matching W-TinyLFU's proven `16,384`-op halving without integer quantization cliffs).
+/// - `slow_ema` decays by `0.999` on the same cadence to preserve globally hot cross-domain experts
+///   and persist across sessions in a ~40 KB binary profile (`~/.cache/pewter/expert_freq_<fp>.bin`).
+const DUAL_DECAY_LAYER_STRIDE: u64 = 32;
+const FAST_EMA_KEEP: f32 = 0.95;
+const SLOW_EMA_KEEP: f32 = 0.999;
+const SLOW_EMA_SCORE_WEIGHT: f32 = 0.05;
+const PROFILE_LOAD_LAYER_CAP: f32 = 8.0;
+const ONE_HIT_MAX_SCORE: f32 = 1.0 + SLOW_EMA_SCORE_WEIGHT + 1e-3;
+const PROFILE_MIN_ACCESSES_TO_SAVE: u64 = 1024;
+const PROFILE_MAGIC: &[u8; 8] = b"PWEF0001";
+const PROFILE_VERSION: u32 = 1;
+const PROFILE_HEADER_BYTES: usize = 36;
 
 /// Hidden dimension of the MoE router projection `[256, 2048]` BF16.
 const ROUTER_HIDDEN_DIM: usize = 2048;
@@ -339,7 +363,162 @@ impl TransitionPredictor {
 }
 
 // =============================================================================
-// Per-Layer Partitioned Exact W-TinyLFU Persistent Cache Policy
+// Persistent ~40 KB Expert Frequency Profile (RustingStrata-style Warm-Start)
+// =============================================================================
+
+fn fnv1a64_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_update(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+/// Compute a stable 64-bit model fingerprint from filename, byte size, experts offset, and layer count.
+fn compute_model_fingerprint(
+    pupbin_path: &Path,
+    experts_base_offset: u64,
+    num_layers: usize,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    if let Some(name) = pupbin_path.file_name() {
+        h = fnv1a64_update(h, name.as_bytes());
+    }
+    let file_len = fs::metadata(pupbin_path).map(|m| m.len()).unwrap_or(0);
+    h = fnv1a64_update(h, &file_len.to_le_bytes());
+    h = fnv1a64_update(h, &experts_base_offset.to_le_bytes());
+    h = fnv1a64_update(h, &(num_layers as u64).to_le_bytes());
+    h
+}
+
+fn default_expert_profile_path(fingerprint: u64) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("PEWTER_EXPERT_PROFILE_PATH") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join(".cache")
+            .join("pewter")
+            .join(format!("expert_freq_{fingerprint:016x}.bin")),
+    )
+}
+
+#[derive(Debug, Clone)]
+struct ExpertFreqProfile {
+    num_layers: usize,
+    fingerprint: u64,
+    slow_ema: Vec<f32>,
+}
+
+impl ExpertFreqProfile {
+    fn to_bytes(&self) -> Vec<u8> {
+        let count = self.num_layers * 256;
+        let payload_len = count * 4;
+        let mut payload = Vec::with_capacity(payload_len);
+        for i in 0..count {
+            let v = self.slow_ema.get(i).copied().unwrap_or(0.0);
+            let clean = if v.is_finite() && v > 0.0 { v } else { 0.0 };
+            payload.extend_from_slice(&clean.to_le_bytes());
+        }
+        let checksum = fnv1a64(&payload);
+        let mut out = Vec::with_capacity(PROFILE_HEADER_BYTES + payload_len);
+        out.extend_from_slice(PROFILE_MAGIC);
+        out.extend_from_slice(&PROFILE_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.num_layers as u32).to_le_bytes());
+        out.extend_from_slice(&256u32.to_le_bytes());
+        out.extend_from_slice(&self.fingerprint.to_le_bytes());
+        out.extend_from_slice(&checksum.to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn from_bytes(bytes: &[u8], expected_layers: usize, expected_fingerprint: u64) -> Option<Self> {
+        if bytes.len() < PROFILE_HEADER_BYTES {
+            return None;
+        }
+        if &bytes[0..8] != PROFILE_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        let num_layers = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+        let num_experts = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+        let fingerprint = u64::from_le_bytes(bytes[20..28].try_into().ok()?);
+        let expected_checksum = u64::from_le_bytes(bytes[28..36].try_into().ok()?);
+        if version != PROFILE_VERSION
+            || num_layers != expected_layers
+            || num_experts != 256
+            || fingerprint != expected_fingerprint
+        {
+            return None;
+        }
+        let payload = &bytes[PROFILE_HEADER_BYTES..];
+        let count = num_layers * 256;
+        if payload.len() != count * 4 {
+            return None;
+        }
+        if fnv1a64(payload) != expected_checksum {
+            return None;
+        }
+        let mut slow_ema = Vec::with_capacity(count);
+        for chunk in payload.chunks_exact(4) {
+            let v = f32::from_le_bytes(chunk.try_into().ok()?);
+            slow_ema.push(if v.is_finite() && v > 0.0 { v } else { 0.0 });
+        }
+        Some(Self {
+            num_layers,
+            fingerprint,
+            slow_ema,
+        })
+    }
+
+    fn load_from_path(
+        path: &Path,
+        expected_layers: usize,
+        expected_fingerprint: u64,
+    ) -> Option<Self> {
+        let mut f = fs::File::open(path).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        Self::from_bytes(&buf, expected_layers, expected_fingerprint)
+    }
+
+    fn save_atomic(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_name = format!(
+            "{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("expert_freq"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        let data = self.to_bytes();
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp_path)?;
+            f.write_all(&data)?;
+            f.flush()?;
+        }
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+}
+
+// =============================================================================
+// Per-Layer Partitioned Exact Dual-Decay W-TinyLFU Persistent Cache Policy
 // =============================================================================
 
 #[derive(Debug, Clone, Copy)]
@@ -358,7 +537,7 @@ struct PartitionAccessPlan {
     bypassed_misses: Vec<u16>,
 }
 
-/// Exact per-layer partitioned W-TinyLFU metadata covering `[0..persist_cap)` of `slab_buf`.
+/// Exact per-layer partitioned dual-decay W-TinyLFU metadata covering `[0..persist_cap)` of `slab_buf`.
 struct PartitionPolicy {
     num_layers: usize,
     persist_cap: usize,
@@ -367,8 +546,13 @@ struct PartitionPolicy {
     layer_exp_to_slot: Vec<[u32; 256]>,
     /// `O(1)` per-layer 256-bit residency mask (`40 * 32 B = 1.28 KB`) for router lookahead.
     layer_cached_mask: Vec<[u64; 4]>,
-    /// Decaying access frequency counters (`[num_layers * 256]` = `20 KB`), halved every `16,384` ops.
-    freq: Vec<u16>,
+    /// Short-term EMA frequency (`[num_layers * 256]` = `40 KB`), decayed by `0.95` every ~8 tokens.
+    fast_ema: Vec<f32>,
+    /// Long-term EMA frequency (`[num_layers * 256]` = `40 KB`), decayed by `0.999` on the same cadence.
+    slow_ema: Vec<f32>,
+    /// Per-session raw access counts (`[num_layers * 256]` = `20 KB`) to guard tight stale-victim admission.
+    raw_hits: Vec<u16>,
+    decay_cadence: u64,
     freq_ops: u64,
     epoch: u64,
 }
@@ -406,39 +590,117 @@ impl PartitionPolicy {
         }
         debug_assert_eq!(total_assigned, persist_cap);
 
+        let decay_cadence = effective_tinylfu_decay(num_layers);
         Self {
             num_layers,
             persist_cap,
             layer_slots,
             layer_exp_to_slot: vec![[UNMAPPED_SLOT; 256]; num_layers],
             layer_cached_mask: vec![[0u64; 4]; num_layers],
-            freq: vec![0u16; num_layers * 256],
+            fast_ema: vec![0.0f32; num_layers * 256],
+            slow_ema: vec![0.0f32; num_layers * 256],
+            raw_hits: vec![0u16; num_layers * 256],
+            decay_cadence,
             freq_ops: 0,
             epoch: 0,
         }
     }
 
     #[inline]
-    fn freq_of(&self, layer: u16, expert: u16) -> u16 {
+    fn score_of(&self, layer: u16, expert: u16) -> f32 {
         let idx = (layer as usize) * 256 + (expert as usize);
-        self.freq.get(idx).copied().unwrap_or(0)
+        let f = self.fast_ema.get(idx).copied().unwrap_or(0.0);
+        let s = self.slow_ema.get(idx).copied().unwrap_or(0.0);
+        f + SLOW_EMA_SCORE_WEIGHT * s
     }
 
     #[inline]
-    fn bump_freq(&mut self, layer: u16, expert: u16) -> u16 {
+    fn bump_freq(&mut self, layer: u16, expert: u16) -> (f32, u16) {
         let idx = (layer as usize) * 256 + (expert as usize);
-        if idx >= self.freq.len() {
-            self.freq.resize(((layer as usize) + 1) * 256, 0);
+        if idx >= self.fast_ema.len() {
+            let new_len = ((layer as usize) + 1) * 256;
+            self.fast_ema.resize(new_len, 0.0);
+            self.slow_ema.resize(new_len, 0.0);
+            self.raw_hits.resize(new_len, 0);
         }
-        self.freq[idx] = self.freq[idx].saturating_add(1);
-        let val = self.freq[idx];
+        self.fast_ema[idx] += 1.0;
+        self.slow_ema[idx] += 1.0;
+        self.raw_hits[idx] = self.raw_hits[idx].saturating_add(1);
+        let score = self.fast_ema[idx] + SLOW_EMA_SCORE_WEIGHT * self.slow_ema[idx];
+        let raw = self.raw_hits[idx];
         self.freq_ops += 1;
-        if self.freq_ops.is_multiple_of(effective_tinylfu_decay()) {
-            for c in &mut self.freq {
-                *c >>= 1;
+        if self.freq_ops.is_multiple_of(self.decay_cadence) {
+            for f in &mut self.fast_ema {
+                *f *= FAST_EMA_KEEP;
+            }
+            for s in &mut self.slow_ema {
+                *s *= SLOW_EMA_KEEP;
             }
         }
-        val
+        (score, raw)
+    }
+
+    /// Seed dual-decay counters from a persisted `slow_ema` profile and assign each layer's top
+    /// `cap_l` experts into persistent slots, placing the hottest experts into slots `>= 512`
+    /// first so they survive `T >= 64` prefill streaming windows untouched!
+    ///
+    /// Returns `(layer, expert, persistent_slot)` assignments ready to be `pread` into `slab_buf`.
+    fn seed_from_profile(&mut self, loaded_slow: &[f32]) -> Vec<(u16, u16, u32)> {
+        let mut assignments = Vec::with_capacity(self.persist_cap);
+        for l in 0..self.num_layers {
+            let base = l * 256;
+            if base + 256 > loaded_slow.len() {
+                break;
+            }
+            let layer_slice = &loaded_slow[base..base + 256];
+            let max_v = layer_slice
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .fold(0.0f32, f32::max);
+            if max_v <= 0.0 {
+                continue;
+            }
+            let scale = if max_v > PROFILE_LOAD_LAYER_CAP {
+                PROFILE_LOAD_LAYER_CAP / max_v
+            } else {
+                1.0
+            };
+
+            let mut ranked: Vec<(u16, f32)> = Vec::with_capacity(256);
+            for (e, &raw_v) in layer_slice.iter().enumerate() {
+                let v = if raw_v.is_finite() && raw_v > 0.0 {
+                    raw_v * scale
+                } else {
+                    0.0
+                };
+                self.slow_ema[base + e] = v;
+                self.fast_ema[base + e] = 0.5 * v;
+                if v > 0.0 {
+                    ranked.push((e as u16, v));
+                }
+            }
+            ranked.sort_unstable_by(|a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+
+            // Place the hottest experts into the highest slot indices (`>= PREFILL_STREAM_SLOTS`
+            // first) so prefill streaming `[0..512)` never evicts the warmest per-layer core!
+            let cap_l = self.layer_slots[l].len();
+            let take = ranked.len().min(cap_l);
+            for (rank_i, &(e, _)) in ranked.iter().take(take).enumerate() {
+                let local_idx = cap_l - 1 - rank_i;
+                let eu = e as usize;
+                let p_slot = self.layer_slots[l][local_idx].slot;
+                self.epoch += 1;
+                self.layer_slots[l][local_idx].expert = e;
+                self.layer_slots[l][local_idx].last_epoch = self.epoch;
+                self.layer_exp_to_slot[l][eu] = p_slot;
+                self.layer_cached_mask[l][eu >> 6] |= 1u64 << (eu & 63);
+                assignments.push((l as u16, e, p_slot));
+            }
+        }
+        assignments
     }
 
     #[inline]
@@ -500,7 +762,7 @@ impl PartitionPolicy {
             }
             seen_mask[word] |= bit;
 
-            let f_new = self.bump_freq(layer, e);
+            let (f_new, raw_new) = self.bump_freq(layer, e);
             if l >= self.num_layers {
                 misses += 1;
                 bypassed_misses.push(e);
@@ -535,9 +797,18 @@ impl PartitionPolicy {
                 continue;
             }
 
-            // 2. Partition full: exact scan (27..115 entries, < 80 ns) for minimum `(freq, last_epoch)`
-            //    non-pinned victim.
-            let mut best_victim: Option<(usize, u16, u64)> = None;
+            // 2. Partition full: exact scan (27..115 entries, < 80 ns) tracking BOTH:
+            //    - `best_victim`: minimum `(score, last_epoch)` non-pinned resident slot
+            //    - `stale_victim`: lowest-score non-pinned slot whose age exceeds `stale_threshold`
+            //      (so a stale old-domain expert cannot hide behind continuous f32 score differences!)
+            let cap_l = self.layer_slots[l].len();
+            let stale_threshold = if cap_l >= 64 {
+                (cap_l as u64) * 16
+            } else {
+                (self.num_layers as u64) * (cap_l as u64) * 6
+            };
+            let mut best_victim: Option<(usize, f32, u64)> = None;
+            let mut stale_victim: Option<(usize, f32, u64)> = None;
             for (idx, ent) in self.layer_slots[l].iter().enumerate() {
                 let ve = ent.expert as usize;
                 if ve >= 256 {
@@ -546,35 +817,54 @@ impl PartitionPolicy {
                 if (pinned_mask[ve >> 6] & (1u64 << (ve & 63))) != 0 {
                     continue;
                 }
-                let vf = self.freq_of(layer, ent.expert);
+                let vf = self.score_of(layer, ent.expert);
                 let is_better = match best_victim {
                     None => true,
-                    Some((_, bf, bep)) => (vf, ent.last_epoch) < (bf, bep),
+                    Some((_, bf, bep)) => {
+                        vf < bf - 1e-5 || ((vf - bf).abs() <= 1e-5 && ent.last_epoch < bep)
+                    }
                 };
                 if is_better {
                     best_victim = Some((idx, vf, ent.last_epoch));
                 }
+                if self.epoch.saturating_sub(ent.last_epoch) > stale_threshold {
+                    let is_better_stale = match stale_victim {
+                        None => true,
+                        Some((_, sf, sep)) => {
+                            vf < sf - 1e-5 || ((vf - sf).abs() <= 1e-5 && ent.last_epoch < sep)
+                        }
+                    };
+                    if is_better_stale {
+                        stale_victim = Some((idx, vf, ent.last_epoch));
+                    }
+                }
             }
 
-            // 3. W-TinyLFU admission gate:
-            //    - Tight caches (`cap_l < 64`, e.g. 1024/1536 MiB): strict `f_new > f_victim`
-            //      eliminates Belady cyclic thrashing under 43-expert T=8 verify bursts.
+            // 3. Dual-decay W-TinyLFU admission gate:
+            //    - Tight caches (`cap_l < 64`, e.g. 1024/1536 MiB): enforce W-TinyLFU's 1-hit wonder
+            //      filter (`has_admit_evidence`: hit >= 2x this session OR backed by persisted warm
+            //      profile!) so decayed resident slots are NEVER evicted by one-off cold tail misses!
+            //      Once repeat evidence exists, admit over `best_victim` if `f_new > f_victim`, else
+            //      evict `stale_victim` when `tight_stale_admit_enabled()` is on.
             //    - Roomy caches (`cap_l >= 64`, e.g. 4096 MiB = 115 slots/layer >> 43 experts):
-            //      allow `f_new >= f_victim` or stale-epoch aging so domain shifts (code -> math -> prose)
-            //      warm immediately without getting locked out by stale frequencies!
-            let cap_l = self.layer_slots[l].len();
-            let admit = if let Some((victim_idx, f_victim, v_epoch)) = best_victim {
-                let stale_age = (cap_l as u64) * 16;
-                let tight_stale_age = (self.num_layers as u64) * (cap_l as u64) * 6;
-                let allow = if cap_l >= 64 {
-                    f_new >= f_victim || self.epoch.saturating_sub(v_epoch) > stale_age
-                } else if tight_stale_admit_enabled() {
-                    f_new > f_victim
-                        || (f_new >= 2 && self.epoch.saturating_sub(v_epoch) > tight_stale_age)
+            //      allow `f_new >= f_victim` or any stale victim so domain shifts warm immediately.
+            let has_admit_evidence = raw_new >= 2 || f_new > ONE_HIT_MAX_SCORE;
+            let admit = if cap_l >= 64 {
+                if let Some((victim_idx, f_victim, _)) = best_victim
+                    && f_new >= f_victim - 1e-5
+                {
+                    Some(victim_idx)
                 } else {
-                    f_new > f_victim
-                };
-                if allow { Some(victim_idx) } else { None }
+                    stale_victim.map(|(idx, _, _)| idx)
+                }
+            } else if !has_admit_evidence {
+                None
+            } else if let Some((victim_idx, f_victim, _)) = best_victim
+                && f_new > f_victim + 1e-5
+            {
+                Some(victim_idx)
+            } else if tight_stale_admit_enabled() {
+                stale_victim.map(|(idx, _, _)| idx)
             } else {
                 None
             };
@@ -627,8 +917,8 @@ impl PartitionPolicy {
             }
         }
 
-        // Pass 2: evict the global lowest-`(freq, last_epoch)` slot across all other layers.
-        let mut best: Option<(usize, usize, u16, u64)> = None;
+        // Pass 2: evict the global lowest-`(score, last_epoch)` slot across all other layers.
+        let mut best: Option<(usize, usize, f32, u64)> = None;
         for step in 0..self.num_layers {
             let ol = (start_other + step) % self.num_layers;
             if ol == cur {
@@ -638,10 +928,12 @@ impl PartitionPolicy {
                 if already_borrowed.contains(&ent.slot) {
                     continue;
                 }
-                let vf = self.freq_of(ol as u16, ent.expert);
+                let vf = self.score_of(ol as u16, ent.expert);
                 let is_better = match best {
                     None => true,
-                    Some((_, _, bf, bep)) => (vf, ent.last_epoch) < (bf, bep),
+                    Some((_, _, bf, bep)) => {
+                        vf < bf - 1e-5 || ((vf - bf).abs() <= 1e-5 && ent.last_epoch < bep)
+                    }
                 };
                 if is_better {
                     best = Some((ol, idx, vf, ent.last_epoch));
@@ -1215,6 +1507,9 @@ pub struct BoundedExpertCache {
     prefetch: Option<PrefetchEngine>,
     prefill_stream_active: bool,
     inflight_prefill: Option<InflightPrefill>,
+    model_fingerprint: u64,
+    profile_path: Option<PathBuf>,
+    warm_started_slots: usize,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub prefetch_hits: AtomicU64,
@@ -1270,7 +1565,7 @@ impl BoundedExpertCache {
 
         let slab_buf = MtlBuffer::alloc(device, slab_bytes)?;
         let slab_backing = Arc::new(SlabBacking::Metal(slab_buf.clone()));
-        let policy = PartitionPolicy::new(num_layers, max_slots);
+        let mut policy = PartitionPolicy::new(num_layers, max_slots);
         let bank_bases = [policy.persist_cap, policy.persist_cap + TRANSIENT_BANK_SLOTS];
 
         let io_pool = Arc::new(
@@ -1280,6 +1575,59 @@ impl BoundedExpertCache {
                 .build()
                 .map_err(|e| anyhow!("Failed to create NVMe I/O thread pool: {e}"))?,
         );
+
+        let model_fingerprint =
+            compute_model_fingerprint(pupbin_path, experts_base_offset, num_layers.max(1));
+        let profile_path = if expert_profile_enabled() {
+            default_expert_profile_path(model_fingerprint)
+        } else {
+            None
+        };
+
+        let mut warm_started_slots = 0usize;
+        if let Some(ref ppath) = profile_path
+            && let Some(prof) =
+                ExpertFreqProfile::load_from_path(ppath, num_layers.max(1), model_fingerprint)
+        {
+            let t0 = Instant::now();
+            let mut assignments = policy.seed_from_profile(&prof.slow_ema);
+            if !assignments.is_empty() {
+                // Sort by `(layer, expert)` so NVMe sequential locality is maximized across QD=4 workers.
+                assignments.sort_unstable_by_key(|&(l, e, _)| (l, e));
+                let base_addr = slab_backing.base_ptr() as usize;
+                let warm_res: Result<()> = io_pool.install(|| {
+                    assignments
+                        .par_iter()
+                        .try_for_each(|&(layer, expert, p_slot)| -> Result<()> {
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (base_addr + (p_slot as usize) * EXPERT_STRIDE_BYTES)
+                                        as *mut u8,
+                                    EXPERT_STRIDE_BYTES,
+                                )
+                            };
+                            pread_expert_run(fd, experts_base_offset, layer, expert, 1, dst)
+                        })
+                });
+                if warm_res.is_ok() {
+                    warm_started_slots = assignments.len();
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "[pewter] Warm-started SLRU cache: {}/{} slots from {} in {:.1} ms",
+                        warm_started_slots,
+                        policy.persist_cap,
+                        ppath
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("profile"),
+                        ms
+                    );
+                } else {
+                    // Roll back policy cleanly if disk read failed for any reason.
+                    policy = PartitionPolicy::new(num_layers, max_slots);
+                }
+            }
+        }
 
         let prefetch = Some(PrefetchEngine::start(
             fd,
@@ -1306,6 +1654,9 @@ impl BoundedExpertCache {
             prefetch,
             prefill_stream_active: false,
             inflight_prefill: None,
+            model_fingerprint,
+            profile_path,
+            warm_started_slots,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             prefetch_hits: AtomicU64::new(0),
@@ -1936,6 +2287,23 @@ impl BoundedExpertCache {
             (self.prefetch_hits.load(Ordering::Relaxed) as f64) / (m as f64)
         }
     }
+    /// Number of SLRU persistent slots warm-started from a persisted expert profile on open.
+    pub fn warm_started_slots(&self) -> usize {
+        self.warm_started_slots
+    }
+
+    /// Persist the current `slow_ema` expert frequency profile atomically to disk (if enabled).
+    pub fn save_profile(&self) -> Result<()> {
+        let Some(ref path) = self.profile_path else {
+            return Ok(());
+        };
+        let prof = ExpertFreqProfile {
+            num_layers: self.num_layers,
+            fingerprint: self.model_fingerprint,
+            slow_ema: self.policy.slow_ema.clone(),
+        };
+        prof.save_atomic(path)
+    }
 }
 
 /// Find the first contiguous run of `Empty` slots of length `>= need` in `slots`,
@@ -1967,6 +2335,11 @@ fn find_empty_run(slots: &[BankSlotState; TRANSIENT_BANK_SLOTS], need: usize) ->
 
 impl Drop for BoundedExpertCache {
     fn drop(&mut self) {
+        // Persist the ~40 KB long-term expert frequency profile when real inference occurred.
+        let total_ops = self.hits.load(Ordering::Relaxed) + self.misses.load(Ordering::Relaxed);
+        if total_ops >= PROFILE_MIN_ACCESSES_TO_SAVE {
+            let _ = self.save_profile();
+        }
         // Join async prefill stream and background prefetch workers BEFORE closing `self.fd`.
         self.end_prefill_stream();
         self.prefetch.take();
@@ -2260,5 +2633,104 @@ mod tests {
             .count();
         assert_eq!(kept_before, kept_after);
         assert!(kept_after > 500);
+    }
+
+    #[test]
+    fn expert_freq_profile_roundtrip_and_checksum_validation() {
+        let mut slow = vec![0.0f32; 40 * 256];
+        for l in 0..40usize {
+            for e in 0..256usize {
+                slow[l * 256 + e] = ((l * 17 + e * 3) % 97) as f32 * 0.5;
+            }
+        }
+        let prof = ExpertFreqProfile {
+            num_layers: 40,
+            fingerprint: 0xDEAD_BEEF_CAFE_BABEu64,
+            slow_ema: slow.clone(),
+        };
+        let bytes = prof.to_bytes();
+        assert_eq!(bytes.len(), PROFILE_HEADER_BYTES + 40 * 256 * 4);
+
+        let parsed =
+            ExpertFreqProfile::from_bytes(&bytes, 40, 0xDEAD_BEEF_CAFE_BABEu64).expect("valid");
+        assert_eq!(parsed.slow_ema, slow);
+
+        // Wrong fingerprint or layer count must reject.
+        assert!(ExpertFreqProfile::from_bytes(&bytes, 40, 0x1234).is_none());
+        assert!(ExpertFreqProfile::from_bytes(&bytes, 36, 0xDEAD_BEEF_CAFE_BABEu64).is_none());
+
+        // Single flipped payload byte must fail checksum.
+        let mut corrupt = bytes.clone();
+        corrupt[PROFILE_HEADER_BYTES + 123] ^= 0x01;
+        assert!(ExpertFreqProfile::from_bytes(&corrupt, 40, 0xDEAD_BEEF_CAFE_BABEu64).is_none());
+
+        // Atomic save + reload inside target/scratch (never /tmp).
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bench_tmp");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let path = scratch.join(format!("profile_rt_{}.bin", std::process::id()));
+        prof.save_atomic(&path).unwrap();
+        let disk = ExpertFreqProfile::load_from_path(&path, 40, 0xDEAD_BEEF_CAFE_BABEu64)
+            .expect("disk reload");
+        assert_eq!(disk.slow_ema, slow);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dual_decay_warm_start_preserves_hot_core_across_prefill_and_domain_shift() {
+        let num_layers = 40usize;
+        let max_slots = (1024 * 1024 * 1024) / EXPERT_STRIDE_BYTES; // 1,180 slots -> ~27/layer
+        let mut policy = PartitionPolicy::new(num_layers, max_slots);
+
+        // Build a synthetic profile where experts 0..10 are universally hottest, 10..27 are warm.
+        let mut slow = vec![0.0f32; num_layers * 256];
+        for l in 0..num_layers {
+            for e in 0..10usize {
+                slow[l * 256 + e] = 100.0 - (e as f32);
+            }
+            for e in 10..27usize {
+                slow[l * 256 + e] = 40.0 - (e as f32);
+            }
+        }
+        let assignments = policy.seed_from_profile(&slow);
+        assert_eq!(assignments.len(), policy.persist_cap.min(num_layers * 27));
+
+        // Verify hottest experts (0..10) were placed in slots >= PREFILL_STREAM_SLOTS so
+        // prefill streaming invalidation `[0..512)` leaves the hot core 100% resident!
+        policy.invalidate_slots_below(PREFILL_STREAM_SLOTS);
+        for l in 0..num_layers {
+            for e in 0..10u16 {
+                assert!(
+                    policy.is_cached(l as u16, e),
+                    "hot core expert ({l}, {e}) should survive prefill invalidation"
+                );
+            }
+        }
+
+        // Verify domain shift: hammering new experts 200..215 eventually admits them while
+        // keeping universally hit experts 0..5 resident via fast+slow EMA.
+        let mut slot_map = [0u32; 256];
+        let mut domain_b: Vec<u16> = (0..5u16).chain(200..215u16).collect();
+        domain_b.sort_unstable();
+        for _ in 0..30 {
+            for l in 0..num_layers {
+                let _ = policy.plan_access(l as u16, &domain_b, &mut slot_map);
+            }
+        }
+        let mut admitted_new = 0usize;
+        for e in 200..215u16 {
+            if policy.is_cached(0, e) {
+                admitted_new += 1;
+            }
+        }
+        assert!(
+            admitted_new >= 12,
+            "Expected domain-B hot experts to be admitted after shift, got {admitted_new}/15"
+        );
+        for e in 0..5u16 {
+            assert!(
+                policy.is_cached(0, e),
+                "Universally hot expert (0, {e}) must stay resident across shift"
+            );
+        }
     }
 }

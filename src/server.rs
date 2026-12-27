@@ -18,6 +18,7 @@ use crate::grammar::ResponseFormatSpec;
 use crate::sysmon::SysMonitor;
 use crate::telemetry::TelemetryStore;
 use anyhow::{Context, Result};
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -2093,6 +2094,10 @@ pub fn build_router_with_options(
         .route("/v1/result-cache/stats", get(handle_result_cache_stats))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/messages", post(handle_anthropic_messages))
+        .route("/api/version", get(handle_ollama_version))
+        .route("/api/tags", get(handle_ollama_tags))
+        .route("/api/chat", post(handle_ollama_chat))
+        .route("/api/generate", post(handle_ollama_generate))
         .with_state(state)
 }
 
@@ -2133,10 +2138,36 @@ pub async fn serve_openai_with_telemetry(
     .await
 }
 
-/// Bind `addr` and serve the OpenAI-compatible API with explicit [`ResultCacheConfig`].
+/// Bind `addr` and serve the OpenAI / Anthropic / Ollama-compatible HTTP API with explicit [`ResultCacheConfig`].
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_openai_with_options(
     addr: &str,
+    backend: Arc<dyn InferenceBackend>,
+    stuck_cfg: StuckDetectorConfig,
+    telemetry: Option<TelemetryStore>,
+    quiet_stderr: bool,
+    shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+    result_cache_cfg: ResultCacheConfig,
+) -> Result<()> {
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("Failed to bind OpenAI HTTP server on '{addr}'"))?;
+    serve_on_listener(
+        listener,
+        backend,
+        stuck_cfg,
+        telemetry,
+        quiet_stderr,
+        shutdown,
+        result_cache_cfg,
+    )
+    .await
+}
+
+/// Serve the HTTP API on an already-bound [`TcpListener`] (useful for `pewter launch` zero-race startup).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_on_listener(
+    listener: TcpListener,
     backend: Arc<dyn InferenceBackend>,
     stuck_cfg: StuckDetectorConfig,
     telemetry: Option<TelemetryStore>,
@@ -2151,9 +2182,6 @@ pub async fn serve_openai_with_options(
         quiet_stderr,
         result_cache_cfg,
     );
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("Failed to bind OpenAI HTTP server on '{addr}'"))?;
     if let Some(rx) = shutdown {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -3491,6 +3519,748 @@ async fn handle_anthropic_messages(
 }
 
 // =============================================================================
+// Ollama-Compatible API (`/api/version`, `/api/tags`, `/api/chat`, `/api/generate`)
+// =============================================================================
+
+/// Format Unix seconds as an RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) without extra crates.
+fn format_rfc3339_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let sod = unix_secs % 86_400;
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+    // Howard Hinnant civil-from-days algorithm (exact proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OllamaOptions {
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    num_predict: Option<i64>,
+    #[serde(default)]
+    stop: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaChatRequest {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<ChatMessageIn>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    format: Option<Value>,
+    #[serde(default)]
+    think: Option<bool>,
+    #[serde(default)]
+    options: Option<OllamaOptions>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaGenerateRequest {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    system: Option<String>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    format: Option<Value>,
+    #[serde(default)]
+    think: Option<bool>,
+    #[serde(default)]
+    options: Option<OllamaOptions>,
+}
+
+fn ollama_response_format(fmt: Option<&Value>) -> Option<ResponseFormatSpec> {
+    let val = fmt?;
+    if val.as_str() == Some("json") {
+        return Some(ResponseFormatSpec::JsonObject);
+    }
+    if val.is_object() {
+        return ResponseFormatSpec::from_openai_value(Some(&json!({
+            "type": "json_schema",
+            "json_schema": { "schema": val }
+        })));
+    }
+    None
+}
+
+fn ollama_tool_calls_value(calls: &[ParsedToolCall]) -> Value {
+    let arr: Vec<Value> = calls
+        .iter()
+        .map(|tc| {
+            let args_val = serde_json::from_str::<Value>(&tc.arguments)
+                .unwrap_or_else(|_| json!({}));
+            json!({
+                "function": {
+                    "name": tc.name,
+                    "arguments": args_val,
+                }
+            })
+        })
+        .collect();
+    Value::Array(arr)
+}
+
+fn ollama_error_response(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+fn ndjson_stream_response<S>(s: S) -> Response
+where
+    S: futures::Stream<Item = std::result::Result<String, Infallible>> + Send + 'static,
+{
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+        Body::from_stream(s),
+    )
+        .into_response()
+}
+
+async fn handle_ollama_version() -> Json<Value> {
+    Json(json!({
+        "version": format!("{}-pewter", env!("CARGO_PKG_VERSION")),
+    }))
+}
+
+async fn handle_ollama_tags(State(state): State<ServerState>) -> Json<Value> {
+    let model_id = state.backend.model_id();
+    let modified_at = format_rfc3339_utc(state.started_unix);
+    Json(json!({
+        "models": [
+            {
+                "name": model_id,
+                "model": model_id,
+                "modified_at": modified_at,
+                "size": 0,
+                "digest": "pewter-local",
+                "details": {
+                    "parent_model": "",
+                    "format": "pewter",
+                    "family": "pewter",
+                    "families": ["pewter"],
+                    "parameter_size": "",
+                    "quantization_level": ""
+                }
+            }
+        ]
+    }))
+}
+
+async fn handle_ollama_chat(
+    State(state): State<ServerState>,
+    Json(req): Json<OllamaChatRequest>,
+) -> Response {
+    if req.messages.is_empty() {
+        return ollama_error_response(StatusCode::BAD_REQUEST, "messages must not be empty");
+    }
+
+    let model_name = req
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| state.backend.model_id().to_string());
+    let opts = req.options.unwrap_or_default();
+    let is_stream = req.stream.unwrap_or(true);
+    let enable_thinking = req.think.unwrap_or(false);
+    let max_tokens = match opts.num_predict {
+        Some(n) if n > 0 => n as usize,
+        _ => DEFAULT_MAX_TOKENS,
+    };
+    let temperature = opts.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let top_p = opts.top_p.unwrap_or(DEFAULT_TOP_P);
+    let stop = parse_stop_sequences(opts.stop.as_ref());
+
+    let mut tools_active = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let mut effective_tools = if tools_active { req.tools.clone() } else { None };
+
+    let mut raw_messages: Vec<Value> = req
+        .messages
+        .iter()
+        .filter_map(|m| serde_json::to_value(m).ok())
+        .collect();
+    let mut messages: Vec<(String, String)> = req
+        .messages
+        .into_iter()
+        .map(|m| {
+            let text = m.content.as_text();
+            (m.role, text)
+        })
+        .collect();
+
+    if tools_active && let Some(trip) = detect_stuck_loop(&raw_messages, &state.stuck_cfg) {
+        state.stuck_stats.record(trip.kind);
+        if state.stuck_cfg.mode == StuckDetectorMode::Enforce {
+            tools_active = false;
+            effective_tools = None;
+            let note = format!(
+                "[System notice: {} Tools are temporarily disabled for this turn. Do NOT repeat the same tool call; concisely diagnose the root cause and provide your final answer or concrete next step.]",
+                trip.summary
+            );
+            raw_messages.push(json!({ "role": "user", "content": note }));
+            messages.push(("user".to_string(), note));
+        }
+    }
+
+    let gen_req = GenRequest {
+        messages,
+        raw_messages,
+        tools: effective_tools.clone(),
+        tool_choice: None,
+        stop,
+        max_tokens,
+        temperature,
+        top_p,
+        enable_thinking,
+        use_dflash: true,
+        response_format: ollama_response_format(req.format.as_ref()),
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<Result<GenChunk>>();
+    let backend = Arc::clone(&state.backend);
+    let t0 = Instant::now();
+    tokio::task::spawn_blocking(move || {
+        let tx_err = tx.clone();
+        if let Err(err) = backend.generate_stream(gen_req, tx) {
+            let _ = tx_err.send(Err(err));
+        }
+    });
+
+    if !is_stream {
+        let mut full_text = String::new();
+        let mut finish_reason: Option<String> = None;
+        let mut prompt_tokens = 0usize;
+        let mut completion_tokens = 0usize;
+
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok(chunk) => {
+                    full_text.push_str(&chunk.text);
+                    if chunk.finish_reason.is_some() {
+                        finish_reason = chunk.finish_reason;
+                    }
+                    if chunk.prompt_tokens > 0 {
+                        prompt_tokens = chunk.prompt_tokens;
+                    }
+                    if chunk.completion_tokens > 0 {
+                        completion_tokens = chunk.completion_tokens;
+                    }
+                }
+                Err(err) => {
+                    return ollama_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("{err:#}"),
+                    );
+                }
+            }
+        }
+
+        let elapsed_ns = t0.elapsed().as_nanos() as u64;
+        let created_at = format_rfc3339_utc(unix_timestamp());
+        let mut msg = json!({
+            "role": "assistant",
+            "content": "",
+        });
+        let done_reason;
+        if tools_active {
+            let parsed =
+                parse_assistant_output(&full_text, effective_tools.as_deref(), enable_thinking);
+            msg["content"] = Value::String(parsed.content);
+            if let Some(thinking) = parsed.reasoning_content {
+                msg["thinking"] = Value::String(thinking);
+            }
+            if !parsed.tool_calls.is_empty() {
+                msg["tool_calls"] = ollama_tool_calls_value(&parsed.tool_calls);
+                done_reason = "stop".to_string();
+            } else {
+                done_reason = finish_reason.unwrap_or_else(|| "stop".to_string());
+            }
+        } else {
+            let (thinking, body) = extract_thinking(&full_text, enable_thinking);
+            msg["content"] = Value::String(body.to_string());
+            if let Some(th) = thinking {
+                msg["thinking"] = Value::String(th);
+            }
+            done_reason = finish_reason.unwrap_or_else(|| "stop".to_string());
+        }
+
+        return Json(json!({
+            "model": model_name,
+            "created_at": created_at,
+            "message": msg,
+            "done": true,
+            "done_reason": done_reason,
+            "total_duration": elapsed_ns,
+            "load_duration": 0,
+            "prompt_eval_count": prompt_tokens,
+            "prompt_eval_duration": 0,
+            "eval_count": completion_tokens,
+            "eval_duration": elapsed_ns,
+        }))
+        .into_response();
+    }
+
+    // Streaming NDJSON (`application/x-ndjson`)
+    struct OllamaChatStreamState {
+        rx: mpsc::UnboundedReceiver<Result<GenChunk>>,
+        model: String,
+        tools_active: bool,
+        tools: Option<Vec<Value>>,
+        enable_thinking: bool,
+        mode: StreamMode,
+        pending_text: String,
+        tool_buf: String,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        finish_reason: String,
+        t0: Instant,
+        done: bool,
+        queue: VecDeque<String>,
+    }
+
+    impl OllamaChatStreamState {
+        fn push_delta(&mut self, content: &str, thinking: Option<&str>) {
+            if content.is_empty() && thinking.is_none_or(|t| t.is_empty()) {
+                return;
+            }
+            let created_at = format_rfc3339_utc(unix_timestamp());
+            let mut msg = json!({
+                "role": "assistant",
+                "content": content,
+            });
+            if let Some(th) = thinking
+                && !th.is_empty()
+            {
+                msg["thinking"] = Value::String(th.to_string());
+            }
+            let mut line = json!({
+                "model": self.model,
+                "created_at": created_at,
+                "message": msg,
+                "done": false,
+            })
+            .to_string();
+            line.push('\n');
+            self.queue.push_back(line);
+        }
+
+        fn push_tool_calls(&mut self, calls: Vec<(String, String)>) {
+            if calls.is_empty() {
+                return;
+            }
+            let parsed: Vec<ParsedToolCall> = calls
+                .into_iter()
+                .map(|(name, arguments)| ParsedToolCall {
+                    id: next_tool_call_id(),
+                    name,
+                    arguments,
+                })
+                .collect();
+            let created_at = format_rfc3339_utc(unix_timestamp());
+            let mut line = json!({
+                "model": self.model,
+                "created_at": created_at,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": ollama_tool_calls_value(&parsed),
+                },
+                "done": false,
+            })
+            .to_string();
+            line.push('\n');
+            self.queue.push_back(line);
+        }
+
+        fn process_delta(&mut self, delta: &str) {
+            if delta.is_empty() {
+                return;
+            }
+            if !self.tools_active && !self.enable_thinking {
+                self.push_delta(delta, None);
+                return;
+            }
+            self.pending_text.push_str(delta);
+            loop {
+                match self.mode {
+                    StreamMode::Thinking => {
+                        if let Some(pos) = self.pending_text.find(THINK_CLOSE) {
+                            let thought = self.pending_text[..pos].to_string();
+                            self.pending_text.drain(..pos + THINK_CLOSE.len());
+                            self.push_delta("", Some(&thought));
+                            self.mode = StreamMode::Normal;
+                        } else {
+                            let hold = longest_suffix_prefix_len(&self.pending_text, THINK_CLOSE);
+                            let safe = self.pending_text.len() - hold;
+                            if safe > 0 {
+                                let out = self.pending_text[..safe].to_string();
+                                self.pending_text.drain(..safe);
+                                self.push_delta("", Some(&out));
+                            }
+                            break;
+                        }
+                    }
+                    StreamMode::Normal => {
+                        if self.tools_active
+                            && let Some(pos) = self.pending_text.find(TOOL_CALL_OPEN)
+                        {
+                            let before = self.pending_text[..pos].to_string();
+                            self.pending_text.drain(..pos + TOOL_CALL_OPEN.len());
+                            if !before.trim().is_empty() {
+                                self.push_delta(&before, None);
+                            }
+                            self.tool_buf.clear();
+                            self.mode = StreamMode::InToolCall;
+                        } else if self.tools_active {
+                            let hold =
+                                longest_suffix_prefix_len(&self.pending_text, TOOL_CALL_OPEN);
+                            let safe = self.pending_text.len() - hold;
+                            if safe > 0 {
+                                let out = self.pending_text[..safe].to_string();
+                                self.pending_text.drain(..safe);
+                                self.push_delta(&out, None);
+                            }
+                            break;
+                        } else {
+                            let out = std::mem::take(&mut self.pending_text);
+                            self.push_delta(&out, None);
+                            break;
+                        }
+                    }
+                    StreamMode::InToolCall => {
+                        self.tool_buf.push_str(&self.pending_text);
+                        self.pending_text.clear();
+                        if let Some(pos) = self.tool_buf.find(TOOL_CALL_CLOSE) {
+                            let inner = self.tool_buf[..pos].to_string();
+                            let rest = self.tool_buf[pos + TOOL_CALL_CLOSE.len()..].to_string();
+                            self.tool_buf.clear();
+                            let calls = parse_tool_call_inner(&inner, self.tools.as_deref());
+                            if !calls.is_empty() {
+                                self.push_tool_calls(calls);
+                            } else {
+                                self.push_delta(&format!("{TOOL_CALL_OPEN}{inner}{TOOL_CALL_CLOSE}"), None);
+                            }
+                            self.pending_text = rest;
+                            self.mode = StreamMode::Normal;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        fn finish(&mut self) {
+            if self.done {
+                return;
+            }
+            self.done = true;
+            if !self.pending_text.is_empty() {
+                let tail = std::mem::take(&mut self.pending_text);
+                match self.mode {
+                    StreamMode::Thinking => self.push_delta("", Some(&tail)),
+                    StreamMode::Normal | StreamMode::InToolCall => self.push_delta(&tail, None),
+                }
+            }
+            if !self.tool_buf.is_empty() {
+                let buf = std::mem::take(&mut self.tool_buf);
+                let calls = parse_tool_call_inner(&buf, self.tools.as_deref());
+                if !calls.is_empty() {
+                    self.push_tool_calls(calls);
+                } else {
+                    self.push_delta(&format!("{TOOL_CALL_OPEN}{buf}"), None);
+                }
+            }
+            let elapsed_ns = self.t0.elapsed().as_nanos() as u64;
+            let created_at = format_rfc3339_utc(unix_timestamp());
+            let mut done_line = json!({
+                "model": self.model,
+                "created_at": created_at,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                },
+                "done": true,
+                "done_reason": self.finish_reason,
+                "total_duration": elapsed_ns,
+                "load_duration": 0,
+                "prompt_eval_count": self.prompt_tokens,
+                "prompt_eval_duration": 0,
+                "eval_count": self.completion_tokens,
+                "eval_duration": elapsed_ns,
+            })
+            .to_string();
+            done_line.push('\n');
+            self.queue.push_back(done_line);
+        }
+    }
+
+    let init = OllamaChatStreamState {
+        rx,
+        model: model_name,
+        tools_active,
+        tools: effective_tools,
+        enable_thinking,
+        mode: if enable_thinking {
+            StreamMode::Thinking
+        } else {
+            StreamMode::Normal
+        },
+        pending_text: String::new(),
+        tool_buf: String::new(),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        finish_reason: "stop".to_string(),
+        t0,
+        done: false,
+        queue: VecDeque::new(),
+    };
+
+    let ndjson = stream::unfold(init, |mut st| async move {
+        loop {
+            if let Some(line) = st.queue.pop_front() {
+                return Some((Ok::<String, Infallible>(line), st));
+            }
+            if st.done {
+                return None;
+            }
+            match st.rx.recv().await {
+                Some(Ok(chunk)) => {
+                    if chunk.prompt_tokens > 0 {
+                        st.prompt_tokens = chunk.prompt_tokens;
+                    }
+                    if chunk.completion_tokens > 0 {
+                        st.completion_tokens = chunk.completion_tokens;
+                    }
+                    if let Some(fr) = chunk.finish_reason {
+                        st.finish_reason = fr;
+                    }
+                    st.process_delta(&chunk.text);
+                }
+                Some(Err(err)) => {
+                    st.done = true;
+                    let mut line = json!({ "error": format!("{err:#}") }).to_string();
+                    line.push('\n');
+                    return Some((Ok::<String, Infallible>(line), st));
+                }
+                None => {
+                    st.finish();
+                }
+            }
+        }
+    });
+
+    ndjson_stream_response(ndjson)
+}
+
+async fn handle_ollama_generate(
+    State(state): State<ServerState>,
+    Json(req): Json<OllamaGenerateRequest>,
+) -> Response {
+    let model_name = req
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| state.backend.model_id().to_string());
+    let opts = req.options.unwrap_or_default();
+    let is_stream = req.stream.unwrap_or(true);
+    let enable_thinking = req.think.unwrap_or(false);
+    let max_tokens = match opts.num_predict {
+        Some(n) if n > 0 => n as usize,
+        _ => DEFAULT_MAX_TOKENS,
+    };
+    let temperature = opts.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let top_p = opts.top_p.unwrap_or(DEFAULT_TOP_P);
+    let stop = parse_stop_sequences(opts.stop.as_ref());
+
+    let mut messages = Vec::new();
+    let mut raw_messages = Vec::new();
+    if let Some(sys) = req.system
+        && !sys.trim().is_empty()
+    {
+        raw_messages.push(json!({ "role": "system", "content": sys }));
+        messages.push(("system".to_string(), sys));
+    }
+    raw_messages.push(json!({ "role": "user", "content": req.prompt }));
+    messages.push(("user".to_string(), req.prompt));
+
+    let gen_req = GenRequest {
+        messages,
+        raw_messages,
+        tools: None,
+        tool_choice: None,
+        stop,
+        max_tokens,
+        temperature,
+        top_p,
+        enable_thinking,
+        use_dflash: true,
+        response_format: ollama_response_format(req.format.as_ref()),
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<Result<GenChunk>>();
+    let backend = Arc::clone(&state.backend);
+    let t0 = Instant::now();
+    tokio::task::spawn_blocking(move || {
+        let tx_err = tx.clone();
+        if let Err(err) = backend.generate_stream(gen_req, tx) {
+            let _ = tx_err.send(Err(err));
+        }
+    });
+
+    if !is_stream {
+        let mut full_text = String::new();
+        let mut finish_reason: Option<String> = None;
+        let mut prompt_tokens = 0usize;
+        let mut completion_tokens = 0usize;
+
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok(chunk) => {
+                    full_text.push_str(&chunk.text);
+                    if chunk.finish_reason.is_some() {
+                        finish_reason = chunk.finish_reason;
+                    }
+                    if chunk.prompt_tokens > 0 {
+                        prompt_tokens = chunk.prompt_tokens;
+                    }
+                    if chunk.completion_tokens > 0 {
+                        completion_tokens = chunk.completion_tokens;
+                    }
+                }
+                Err(err) => {
+                    return ollama_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("{err:#}"),
+                    );
+                }
+            }
+        }
+
+        let elapsed_ns = t0.elapsed().as_nanos() as u64;
+        let created_at = format_rfc3339_utc(unix_timestamp());
+        let (thinking, body) = extract_thinking(&full_text, enable_thinking);
+        let mut out = json!({
+            "model": model_name,
+            "created_at": created_at,
+            "response": body,
+            "done": true,
+            "done_reason": finish_reason.unwrap_or_else(|| "stop".to_string()),
+            "total_duration": elapsed_ns,
+            "load_duration": 0,
+            "prompt_eval_count": prompt_tokens,
+            "prompt_eval_duration": 0,
+            "eval_count": completion_tokens,
+            "eval_duration": elapsed_ns,
+        });
+        if let Some(th) = thinking {
+            out["thinking"] = Value::String(th);
+        }
+        return Json(out).into_response();
+    }
+
+    struct OllamaGenStreamState {
+        rx: mpsc::UnboundedReceiver<Result<GenChunk>>,
+        model: String,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        finish_reason: String,
+        t0: Instant,
+        done: bool,
+    }
+
+    let init = OllamaGenStreamState {
+        rx,
+        model: model_name,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        finish_reason: "stop".to_string(),
+        t0,
+        done: false,
+    };
+
+    let ndjson = stream::unfold(init, |mut st| async move {
+        if st.done {
+            return None;
+        }
+        loop {
+            match st.rx.recv().await {
+                Some(Ok(chunk)) => {
+                    if chunk.prompt_tokens > 0 {
+                        st.prompt_tokens = chunk.prompt_tokens;
+                    }
+                    if chunk.completion_tokens > 0 {
+                        st.completion_tokens = chunk.completion_tokens;
+                    }
+                    if let Some(fr) = chunk.finish_reason {
+                        st.finish_reason = fr;
+                    }
+                    if !chunk.text.is_empty() {
+                        let created_at = format_rfc3339_utc(unix_timestamp());
+                        let mut line = json!({
+                            "model": st.model,
+                            "created_at": created_at,
+                            "response": chunk.text,
+                            "done": false,
+                        })
+                        .to_string();
+                        line.push('\n');
+                        return Some((Ok::<String, Infallible>(line), st));
+                    }
+                }
+                Some(Err(err)) => {
+                    st.done = true;
+                    let mut line = json!({ "error": format!("{err:#}") }).to_string();
+                    line.push('\n');
+                    return Some((Ok::<String, Infallible>(line), st));
+                }
+                None => {
+                    st.done = true;
+                    let elapsed_ns = st.t0.elapsed().as_nanos() as u64;
+                    let created_at = format_rfc3339_utc(unix_timestamp());
+                    let mut line = json!({
+                        "model": st.model,
+                        "created_at": created_at,
+                        "response": "",
+                        "done": true,
+                        "done_reason": st.finish_reason,
+                        "total_duration": elapsed_ns,
+                        "load_duration": 0,
+                        "prompt_eval_count": st.prompt_tokens,
+                        "prompt_eval_duration": 0,
+                        "eval_count": st.completion_tokens,
+                        "eval_duration": elapsed_ns,
+                    })
+                    .to_string();
+                    line.push('\n');
+                    return Some((Ok::<String, Infallible>(line), st));
+                }
+            }
+        }
+    });
+
+    ndjson_stream_response(ndjson)
+}
+
+// =============================================================================
 // Unit Tests
 // =============================================================================
 
@@ -4770,5 +5540,123 @@ mod tests {
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.misses, 2);
         assert_eq!(stats.entries, 2);
+    }
+
+    #[tokio::test]
+    async fn ollama_version_tags_chat_and_generate_endpoints() {
+        let backend = Arc::new(MockBackend {
+            chunks: vec![
+                "Let me ".to_string(),
+                "think.</think>Hello ".to_string(),
+                "world!".to_string(),
+            ],
+        });
+        let state = ServerState {
+            backend: backend.clone(),
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        // 1. GET /api/version
+        let Json(ver) = handle_ollama_version().await;
+        assert!(ver["version"].as_str().unwrap().contains("pewter"));
+
+        // 2. GET /api/tags
+        let Json(tags) = handle_ollama_tags(State(state.clone())).await;
+        assert_eq!(tags["models"][0]["name"], "LoyalAI/Pack-of-Pups");
+        assert_eq!(tags["models"][0]["modified_at"], "2023-11-14T22:13:20Z");
+
+        // 3. POST /api/chat (non-streaming + thinking)
+        let chat_req: OllamaChatRequest = serde_json::from_value(json!({
+            "model": "LoyalAI/Pack-of-Pups",
+            "stream": false,
+            "think": true,
+            "messages": [{"role": "user", "content": "Hi"}]
+        }))
+        .unwrap();
+        let resp = handle_ollama_chat(State(state.clone()), Json(chat_req)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["done"], true);
+        assert_eq!(v["message"]["role"], "assistant");
+        assert_eq!(v["message"]["content"], "Hello world!");
+        assert_eq!(v["message"]["thinking"], "Let me think.");
+        assert_eq!(v["prompt_eval_count"], 42);
+        assert_eq!(v["eval_count"], 3);
+
+        // 4. POST /api/chat (streaming NDJSON default)
+        let stream_req: OllamaChatRequest = serde_json::from_value(json!({
+            "model": "LoyalAI/Pack-of-Pups",
+            "think": true,
+            "messages": [{"role": "user", "content": "Hi"}]
+        }))
+        .unwrap();
+        let resp_s = handle_ollama_chat(State(state.clone()), Json(stream_req)).await;
+        assert_eq!(resp_s.status(), StatusCode::OK);
+        assert_eq!(
+            resp_s
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "application/x-ndjson"
+        );
+        let raw_s = axum::body::to_bytes(resp_s.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let lines: Vec<Value> = String::from_utf8(raw_s.to_vec())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert!(lines.len() >= 3);
+        assert_eq!(lines.last().unwrap()["done"], true);
+        let mut combined_content = String::new();
+        let mut combined_thinking = String::new();
+        for l in &lines {
+            if let Some(c) = l["message"]["content"].as_str() {
+                combined_content.push_str(c);
+            }
+            if let Some(t) = l["message"]["thinking"].as_str() {
+                combined_thinking.push_str(t);
+            }
+        }
+        assert_eq!(combined_content, "Hello world!");
+        assert_eq!(combined_thinking, "Let me think.");
+
+        // 5. POST /api/generate (streaming NDJSON)
+        let gen_backend = Arc::new(MockBackend {
+            chunks: vec!["4".to_string(), "2".to_string()],
+        });
+        let gen_state = ServerState {
+            backend: gen_backend,
+            ..state.clone()
+        };
+        let gen_req: OllamaGenerateRequest = serde_json::from_value(json!({
+            "prompt": "Answer?",
+            "system": "Be concise."
+        }))
+        .unwrap();
+        let resp_g = handle_ollama_generate(State(gen_state), Json(gen_req)).await;
+        assert_eq!(resp_g.status(), StatusCode::OK);
+        let raw_g = axum::body::to_bytes(resp_g.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let glines: Vec<Value> = String::from_utf8(raw_g.to_vec())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert_eq!(glines.len(), 3);
+        assert_eq!(glines[0]["response"], "4");
+        assert_eq!(glines[1]["response"], "2");
+        assert_eq!(glines[2]["done"], true);
     }
 }

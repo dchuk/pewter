@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use objc2_metal::MTLCommandBuffer;
 
 use crate::checkpoint::{
@@ -122,6 +122,26 @@ fn discover_hf_snapshot(repo_folder: &str) -> Option<PathBuf> {
         .collect();
     entries.sort();
     entries.pop()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LaunchHarness {
+    /// Launch Anthropic Claude Code pointed at pewter's /v1/messages endpoint
+    Claude,
+    /// Launch Pi coding agent pointed at pewter's /v1/chat/completions endpoint
+    Pi,
+    /// Launch OpenCode pointed at pewter's OpenAI + Ollama endpoints
+    Opencode,
+}
+
+impl LaunchHarness {
+    fn binary_name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Pi => "pi",
+            Self::Opencode => "opencode",
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -449,6 +469,51 @@ enum Command {
         pupbin: PathBuf,
         #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
         max_seq: usize,
+    },
+    /// Start an in-process pewter server and launch a coding agent harness (claude, pi, or opencode)
+    Launch {
+        /// Coding agent harness to launch
+        #[arg(value_enum)]
+        harness: LaunchHarness,
+        /// Model path or shortcut (`glimmer`, `neutrino`, or path to `.pupbin`/`.gguf`)
+        #[arg(default_value_os_t = default_pupbin_path())]
+        pupbin: PathBuf,
+        /// Bind address (default 127.0.0.1:0 picks an ephemeral free port automatically)
+        #[arg(long, default_value = "127.0.0.1:0")]
+        addr: String,
+        /// Print environment variables and launch command without loading the model or starting the harness
+        #[arg(long)]
+        args: bool,
+        #[arg(long, default_value = "ssd")]
+        engram: String,
+        #[arg(long, default_value = "ssd")]
+        embed: String,
+        #[arg(long)]
+        expert_cache_mib: Option<usize>,
+        /// Disable speculative decoding (enabled by default in `pewter launch`)
+        #[arg(long)]
+        no_dflash: bool,
+        #[arg(long)]
+        no_adaptive_draft: bool,
+        #[arg(long)]
+        dflash_p_min: Option<f32>,
+        #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
+        max_seq: usize,
+        #[arg(long)]
+        kv_mode: Option<String>,
+        #[arg(long)]
+        kv_blk_skip: bool,
+        #[arg(long)]
+        prefill_chunk: Option<usize>,
+        #[arg(long)]
+        dflash_gguf: Option<PathBuf>,
+        #[arg(long)]
+        layer_cache_mib: Option<usize>,
+        #[arg(long)]
+        dflash_k: Option<usize>,
+        /// Extra arguments forwarded verbatim to the harness after `--`
+        #[arg(last = true)]
+        extra_args: Vec<String>,
     },
 }
 
@@ -2690,6 +2755,360 @@ fn main() -> Result<()> {
             println!("  Saved chip profile -> {}", out_path.display());
             println!("========================================================================");
         }
+        Command::Launch {
+            harness,
+            pupbin,
+            addr,
+            args: print_args_only,
+            engram,
+            embed,
+            expert_cache_mib,
+            no_dflash,
+            no_adaptive_draft,
+            dflash_p_min,
+            max_seq,
+            kv_mode,
+            kv_blk_skip,
+            prefill_chunk,
+            dflash_gguf,
+            layer_cache_mib,
+            dflash_k,
+            extra_args,
+        } => {
+            let dflash = !no_dflash;
+            if print_args_only {
+                let display_addr = if addr.ends_with(":0") {
+                    addr.trim_end_matches(":0").to_string() + ":8080"
+                } else {
+                    addr.clone()
+                };
+                let model_id = resolve_launch_model_id(&pupbin);
+                let pi_dir = default_launch_pi_dir();
+                let spec = build_launch_spec(
+                    harness,
+                    &format!("http://{display_addr}"),
+                    &model_id,
+                    Some(&pi_dir),
+                    &extra_args,
+                );
+                print_launch_spec(&spec);
+                return Ok(());
+            }
+
+            let stuck_cfg = StuckDetectorConfig::default();
+            let result_cache_cfg = crate::server::ResultCacheConfig::from_env();
+
+            let rt = tokio::runtime::Runtime::new()?;
+            let listener = rt.block_on(tokio::net::TcpListener::bind(&addr)).with_context(|| {
+                format!("Failed to bind local server socket on '{addr}' for `pewter launch`")
+            })?;
+            let bound_addr = listener.local_addr()?.to_string();
+            let base_url = format!("http://{bound_addr}");
+
+            let (backend, store): (Arc<dyn InferenceBackend>, TelemetryStore) =
+                if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
+                    let cfg = build_glimmer_config(
+                        g_path,
+                        dflash_gguf,
+                        max_seq,
+                        dflash,
+                        dflash_k,
+                        dflash_p_min,
+                        layer_cache_mib,
+                        prefill_chunk,
+                        false,
+                    );
+                    let gb = glimmer::GlimmerBundle::load(cfg)?;
+                    let store = TelemetryStore::new(
+                        gb.build_config_info(&bound_addr, stuck_cfg.mode.as_str()),
+                    );
+                    let gb = gb.with_telemetry(store.clone());
+                    (Arc::new(gb), store)
+                } else if let Some(n_path) = resolve_neutrino_model_path(&pupbin) {
+                    let cfg = build_neutrino_config(
+                        n_path,
+                        max_seq,
+                        dflash || !no_adaptive_draft,
+                        kv_mode.as_deref(),
+                        kv_blk_skip,
+                        prefill_chunk,
+                        false,
+                    );
+                    let nb = neutrino::NeutrinoBundle::load(cfg)?;
+                    let store = TelemetryStore::new(
+                        nb.build_config_info(&bound_addr, stuck_cfg.mode.as_str()),
+                    );
+                    let nb = nb.with_telemetry(Arc::new(store.clone()));
+                    (Arc::new(nb), store)
+                } else {
+                    let mut bundle = RuntimeBundle::load_with_quiet(
+                        &pupbin,
+                        parse_engram_mode(&engram)?,
+                        EmbedMode::resolve(&embed)?,
+                        expert_cache_mib,
+                        dflash,
+                        !no_adaptive_draft,
+                        max_seq,
+                        false,
+                    )?;
+                    bundle.dflash_p_min = dflash_p_min;
+                    bundle.checkpoint_bank = PrefixCheckpointBank::with_disk_parking(
+                        DEFAULT_PREFIX_CACHE_SLOTS,
+                        Some(default_session_cache_dir()),
+                        DEFAULT_SESSION_DISK_MIB,
+                    );
+                    let store = TelemetryStore::new(
+                        bundle.build_config_info(&bound_addr, stuck_cfg.mode.as_str()),
+                    );
+                    bundle.telemetry = Some(store.clone());
+                    bundle.sync_checkpoint_telemetry();
+
+                    let backend = Arc::new(PupsServerBackend {
+                        model_id: "LoyalAI/Pack-of-Pups".to_string(),
+                        bundle: Mutex::new(bundle),
+                    });
+                    (backend, store)
+                };
+
+            let model_id = backend.model_id().to_string();
+            let pi_dir = if harness == LaunchHarness::Pi {
+                let dir = default_launch_pi_dir();
+                write_pi_provider_config(&dir, &base_url, &model_id, max_seq)?;
+                Some(dir)
+            } else {
+                None
+            };
+            let spec = build_launch_spec(
+                harness,
+                &base_url,
+                &model_id,
+                pi_dir.as_deref(),
+                &extra_args,
+            );
+
+            let (tx_stop, rx_stop) = tokio::sync::oneshot::channel::<()>();
+            let srv_handle = std::thread::spawn(move || {
+                let _ = rt.block_on(server::serve_on_listener(
+                    listener,
+                    backend,
+                    stuck_cfg,
+                    Some(store),
+                    true,
+                    Some(rx_stop),
+                    result_cache_cfg,
+                ));
+            });
+
+            eprintln!(
+                "[pewter] Serving {model_id} on {base_url} — launching `{}`...",
+                spec.program
+            );
+
+            let mut cmd = std::process::Command::new(&spec.program);
+            cmd.args(&spec.args);
+            for (k, v) in &spec.env {
+                cmd.env(k, v);
+            }
+
+            let run_res = cmd.status();
+            let _ = tx_stop.send(());
+            let _ = srv_handle.join();
+
+            match run_res {
+                Ok(status) => {
+                    if !status.success() {
+                        std::process::exit(status.code().unwrap_or(1));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    eprintln!(
+                        "[pewter] Could not find `{}` on PATH. Install it or run with `--args` to print the env/command.",
+                        spec.program
+                    );
+                    print_launch_spec(&spec);
+                    return Err(anyhow!("Harness binary `{}` not found on PATH", spec.program));
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("Failed to launch `{}`", spec.program));
+                }
+            }
+        }
     }
     Ok(())
+}
+
+struct LaunchSpec {
+    program: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+fn default_launch_pi_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home)
+            .join(".cache")
+            .join("pewter")
+            .join("launch")
+            .join("pi-agent")
+    } else {
+        PathBuf::from(".pewter-launch-pi")
+    }
+}
+
+fn resolve_launch_model_id(pupbin: &Path) -> String {
+    if resolve_glimmer_model_path(pupbin).is_some()
+        || pupbin
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("glimmer")
+    {
+        return "Muse-Glimmer-1.5-30B".to_string();
+    }
+    if resolve_neutrino_model_path(pupbin).is_some()
+        || pupbin
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("neutrino")
+    {
+        return "Fermion/Neutrino-2".to_string();
+    }
+    "LoyalAI/Pack-of-Pups".to_string()
+}
+
+fn write_pi_provider_config(
+    dir: &Path,
+    base_url: &str,
+    model_id: &str,
+    max_seq: usize,
+) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let cfg = serde_json::json!({
+        "providers": {
+            "pewter": {
+                "baseUrl": format!("{base_url}/v1"),
+                "api": "openai-completions",
+                "apiKey": "pewter-local",
+                "models": [
+                    {
+                        "id": model_id,
+                        "name": format!("{model_id} (pewter local)"),
+                        "reasoning": true,
+                        "input": ["text"],
+                        "contextWindow": max_seq,
+                        "maxTokens": 4096
+                    }
+                ]
+            }
+        }
+    });
+    let path = dir.join("models.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?;
+    Ok(())
+}
+
+fn build_launch_spec(
+    harness: LaunchHarness,
+    base_url: &str,
+    model_id: &str,
+    pi_dir: Option<&Path>,
+    extra_args: &[String],
+) -> LaunchSpec {
+    let mut env = Vec::new();
+    let mut args = Vec::new();
+    match harness {
+        LaunchHarness::Claude => {
+            env.push(("ANTHROPIC_BASE_URL".to_string(), base_url.to_string()));
+            env.push(("ANTHROPIC_AUTH_TOKEN".to_string(), "pewter-local".to_string()));
+            env.push(("ANTHROPIC_API_KEY".to_string(), "pewter-local".to_string()));
+            env.push(("ANTHROPIC_MODEL".to_string(), model_id.to_string()));
+            env.push((
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+                "1".to_string(),
+            ));
+            args.push("--model".to_string());
+            args.push(model_id.to_string());
+        }
+        LaunchHarness::Pi => {
+            env.push(("OPENAI_BASE_URL".to_string(), format!("{base_url}/v1")));
+            env.push(("OPENAI_API_KEY".to_string(), "pewter-local".to_string()));
+            if let Some(dir) = pi_dir {
+                env.push((
+                    "PI_CODING_AGENT_DIR".to_string(),
+                    dir.to_string_lossy().to_string(),
+                ));
+            }
+            args.push("--provider".to_string());
+            args.push("pewter".to_string());
+            args.push("--model".to_string());
+            args.push(model_id.to_string());
+        }
+        LaunchHarness::Opencode => {
+            env.push(("OPENAI_BASE_URL".to_string(), format!("{base_url}/v1")));
+            env.push(("OPENAI_API_KEY".to_string(), "pewter-local".to_string()));
+            env.push(("OLLAMA_HOST".to_string(), base_url.to_string()));
+        }
+    }
+    args.extend(extra_args.iter().cloned());
+    LaunchSpec {
+        program: harness.binary_name().to_string(),
+        args,
+        env,
+    }
+}
+
+fn print_launch_spec(spec: &LaunchSpec) {
+    for (k, v) in &spec.env {
+        println!("export {k}={v}");
+    }
+    if spec.args.is_empty() {
+        println!("{}", spec.program);
+    } else {
+        println!("{} {}", spec.program, spec.args.join(" "));
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn launch_spec_generates_expected_env_and_args_for_all_harnesses() {
+        let claude = build_launch_spec(
+            LaunchHarness::Claude,
+            "http://127.0.0.1:8080",
+            "LoyalAI/Pack-of-Pups",
+            None,
+            &["--print".to_string()],
+        );
+        assert_eq!(claude.program, "claude");
+        assert!(claude.env.iter().any(|(k, v)| k == "ANTHROPIC_BASE_URL" && v == "http://127.0.0.1:8080"));
+        assert!(claude.env.iter().any(|(k, v)| k == "ANTHROPIC_AUTH_TOKEN" && v == "pewter-local"));
+        assert_eq!(claude.args, vec!["--model", "LoyalAI/Pack-of-Pups", "--print"]);
+
+        let pi_dir = Path::new("pi-agent-dir");
+        let pi = build_launch_spec(
+            LaunchHarness::Pi,
+            "http://127.0.0.1:9090",
+            "Muse-Glimmer-1.5-30B",
+            Some(pi_dir),
+            &[],
+        );
+        assert_eq!(pi.program, "pi");
+        assert!(pi.env.iter().any(|(k, v)| k == "OPENAI_BASE_URL" && v == "http://127.0.0.1:9090/v1"));
+        assert!(pi.env.iter().any(|(k, v)| k == "PI_CODING_AGENT_DIR" && v == "pi-agent-dir"));
+        assert_eq!(pi.args, vec!["--provider", "pewter", "--model", "Muse-Glimmer-1.5-30B"]);
+
+        let oc = build_launch_spec(
+            LaunchHarness::Opencode,
+            "http://127.0.0.1:8080",
+            "Fermion/Neutrino-2",
+            None,
+            &["--version".to_string()],
+        );
+        assert_eq!(oc.program, "opencode");
+        assert!(oc.env.iter().any(|(k, v)| k == "OPENAI_BASE_URL" && v == "http://127.0.0.1:8080/v1"));
+        assert!(oc.env.iter().any(|(k, v)| k == "OLLAMA_HOST" && v == "http://127.0.0.1:8080"));
+        assert_eq!(oc.args, vec!["--version"]);
+    }
 }

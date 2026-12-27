@@ -2,7 +2,7 @@
 
 *(Formerly `pups-metal` — all existing `github.com/dchuk/pups-metal` links and git remotes redirect here automatically.)*
 
-A standalone, zero-Python, zero-MLX **Rust + direct Apple Metal 3.1** inference engine for Apple Silicon — purpose-built to run frontier **26B–35B local models** fast and in tight unified memory on M1–M5 Macs with a single binary (`pewter`), dual OpenAI + Anthropic HTTP/SSE agent APIs, and a zero-`sudo` realtime TUI dashboard.
+A standalone, zero-Python, zero-MLX **Rust + direct Apple Metal 3.1** inference engine for Apple Silicon — purpose-built to run frontier **26B–35B local models** fast and in tight unified memory on M1–M5 Macs with a single binary (`pewter`), triple OpenAI + Anthropic + Ollama HTTP APIs, one-command coding-agent launching (`pewter launch`), and a zero-`sudo` realtime TUI dashboard.
 
 ### Supported Models (Auto-Detected in One Binary)
 
@@ -83,7 +83,7 @@ Tested end-to-end by hooking the [`pi`](https://github.com/badlogic/pi-mono) cod
 
 1. **Pack-of-Pups (Qwen4-35B-A3B Ternary MoE):**
    - Zero-copy `.pupbin` v2 container (`mmap` + `newBufferWithBytesNoCopy`, `0.25 s` load), 9-bit LUT SoA ternary experts (`2.3125 bpw`, `9.31 GB`), activation-side WHT-512, fused `hc_inject_and_prologue_8192`, SWAR `0x64006400u` `q8_gemm_prefill` (`3.509 TFLOPS`), short-`K` zero-barrier `Q8`/`Q6`/`Q4` matvecs (`190 GB/s`), 4-lane GDN prefill, and TQ4 Block-H64 Hadamard KV (`26.2 MB` @ 4K).
-   - **3-Tier Low-RAM Streaming (`2.46–5.95 GB`):** Async `F_NOCACHE` Engram (`EpochDedupIndexer`), SSD-streamed `embed` (`-516 MB`) & DFlash-2 selectors (`-129.1 MB`), ephemeral prefill scratch (`-83.2 MB`), per-layer W-TinyLFU + stale-victim admission + 96-slot ping-pong bypass bank + all-`T` `QD=4` router lookahead prefetcher + `1024`-token double-buffered async prefill (`404.2 tok/s`).
+   - **3-Tier Low-RAM Streaming (`2.46–5.95 GB`):** Async `F_NOCACHE` Engram (`EpochDedupIndexer`), SSD-streamed `embed` (`-516 MB`) & DFlash-2 selectors (`-129.1 MB`), ephemeral prefill scratch (`-83.2 MB`), per-layer **dual-decay W-TinyLFU** (`0.95` fast / `0.999` slow EMA + 1-hit wonder guard + explicit stale-victim aging + **`40 KB` persistent cross-session expert profile** at `~/.cache/pewter/expert_freq_<fp>.bin` that pre-warms `1,084/1,084` slots in **`~173 ms`**, protects the hottest core in slots `>= 512` across prefill streaming, and lifts cold first-turn interactive chat prompt speed **`+19.1%`** `37.2 → 44.3 tok/s`), 96-slot ping-pong bypass bank, all-`T` `QD=4` router lookahead prefetcher, and `1024`-token double-buffered async prefill (`404.2 tok/s`).
    - **Long-Context DFlash-2 Prefill Elision:** Skips target tap blits & drafter K/V projections on prefill chunks strictly before the final `2,040`-token sliding ring window.
 
 2. **Muse Glimmer 1.5-30B (Zero-Copy GGUF v3 + Metal 3.1):**
@@ -95,7 +95,7 @@ Tested end-to-end by hooking the [`pi`](https://github.com/badlogic/pi-mono) cod
    - Direct `dlopen` into `libfermion_n2.dylib` + Metal 4 `fermion_n2.metallib`, native Rust chat template & `<think>`/`<tool_call>` translator, slot 0/1 prefix KV snapshots, Fermion-KV dual seal-boundary guard, live M1 Pro `verify_tree` calibration, and strict unanimous suffix lookup.
 
 4. **Shared Server, Agent & Observability Infrastructure:**
-   - **Dual OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) Server (`pewter serve`)** across all 3 models: SSE streaming, tool calling, incremental JSON-Schema grammar decoding (`response_format`), server-side agent stuck-loop guard (`--stuck-detector`), compact BF16 `.pupcp` v2 Session Bank with NVMe conversation parking, opt-in SV-10 deterministic greedy result cache (`--result-cache`), crash-atomic shader-hashed `MTLBinaryArchive` cache, `pewter tune` per-chip auto-tuner, and Ratatui `--tui` / `pewter monitor` dashboard (`IOKit` + `libIOReport.dylib`).
+   - **Triple OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) + Ollama (`/api/chat`, `/api/generate`, `/api/tags`, `/api/version`) Server (`pewter serve`)** across all 3 models: SSE & NDJSON streaming, tool calling, `<think>` extraction, incremental JSON-Schema grammar decoding (`response_format`), server-side agent stuck-loop guard (`--stuck-detector`), compact BF16 `.pupcp` v2 Session Bank with NVMe conversation parking, opt-in SV-10 deterministic greedy result cache (`--result-cache`), one-command **`pewter launch <claude|pi|opencode>`** agent runner, crash-atomic shader-hashed `MTLBinaryArchive` cache, `pewter tune` per-chip auto-tuner, and Ratatui `--tui` / `pewter monitor` dashboard (`IOKit` + `libIOReport.dylib`).
 
 ---
 
@@ -155,9 +155,18 @@ huggingface-cli download unsloth/Muse-Glimmer-1.5-30B-GGUF \
 ./target/release/pewter serve neutrino --max-seq 32768 --addr 127.0.0.1:8080 --tui
 ```
 
-### Connect Claude Code or `pi` to `pewter serve`
+### One-Command Agent Launch (`claude`, `pi`, `opencode`) or Connect to `pewter serve`
 ```bash
-# Claude Code (Anthropic /v1/messages)
+# One-command launch: starts pewter on an ephemeral port, launches the agent, and cleans up on exit
+./target/release/pewter launch claude --max-seq 8192
+./target/release/pewter launch pi glimmer --max-seq 8192
+./target/release/pewter launch opencode neutrino --max-seq 32768
+
+# Dry-run: print exact environment variables and command without loading the model
+./target/release/pewter launch claude --args
+
+# Or point any Ollama / OpenAI / Anthropic client at a running `pewter serve` instance:
+OLLAMA_HOST=http://127.0.0.1:8080 curl -s http://127.0.0.1:8080/api/tags
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local claude --model LoyalAI/Pack-of-Pups
 
 # Attach the realtime TUI to any running pewter server from another terminal
@@ -174,7 +183,8 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local claude --mod
 | `pewter info` | Verify `.pupbin` manifest and measure zero-copy Metal `mmap` load latency |
 | `pewter generate [MODEL]` | Single-shot streaming generation for Pack-of-Pups, `glimmer` (`.gguf`), or `neutrino` (`.weights`) |
 | `pewter chat [MODEL]` | Interactive multi-turn streaming chat CLI with exact prefix reuse |
-| `pewter serve [MODEL]` | Dual OpenAI + Anthropic server (`/v1/chat/completions`, `/v1/messages`, `/v1/models`, `/v1/metrics`, JSON-Schema grammar, `--tui`, `--stuck-detector`, Session Bank, `--result-cache`) |
+| `pewter serve [MODEL]` | Triple OpenAI + Anthropic + Ollama server (`/v1/chat/completions`, `/v1/messages`, `/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/v1/models`, `/v1/metrics`, JSON-Schema grammar, `--tui`, `--stuck-detector`, Session Bank, `--result-cache`) |
+| `pewter launch <claude\|pi\|opencode> [MODEL]` | Start an in-process `pewter` server on an ephemeral port and launch a coding agent harness (`--args` prints env/command without running) |
 | `pewter monitor [URL]` | Attach the realtime Ratatui dashboard TUI to a running `pewter serve` instance |
 | `pewter tune` | Auto-tune prefill chunking & DFlash2 profile for this Apple Silicon chip (`~/.cache/pewter/tune_<chip>.json`) |
 | `pewter bench [MODEL]` | Benchmark prompt processing (`--pp-len`) and 3-domain decode (`--tg-len`) + RAM (supports `--tui`) |
@@ -184,7 +194,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local claude --mod
 Key flags:
 - `--engram <ssd|mmap|metal|auto>` / `--embed <ssd|metal|auto>` — Zero-bloat `F_NOCACHE` NVMe streaming for Pack-of-Pups Layer-2 Engram & token embeddings (`ssd` default)
 - `--dflash` / `--dflash-p-min <P>` / `--no-adaptive-draft` — Speculative decoding controls (Pack-of-Pups & Muse Glimmer; `GLIMMER_DFLASH_TREE=0|1` toggles Spine-First Draft Tree)
-- `--expert-cache-mib <MiB>` — Bounded per-layer W-TinyLFU MoE expert cache for Pack-of-Pups (`768..4096 MiB`)
+- `--expert-cache-mib <MiB>` — Bounded per-layer dual-decay W-TinyLFU MoE expert cache for Pack-of-Pups (`768..4096 MiB`; auto-persists a `40 KB` warm-start profile to `~/.cache/pewter/expert_freq_*.bin`, disable with `PEWTER_EXPERT_PROFILE=0`)
 - `--layer-cache-mib <MiB>` — Bounded double-buffered NVMe layer streaming for Muse Glimmer (`8192 MiB`)
 - `--max-seq <N>` — Pre-allocated KV cache capacity in tokens (`4096` default; `32768` recommended for Neutrino-2)
 - `--tui` *(alias `--dashboard`)* — Realtime Ratatui performance, GPU, and Unified Memory dashboard
@@ -220,6 +230,9 @@ Key flags:
 | **[Kryzern/ember-engine](https://github.com/Kryzern/ember-engine)** | Open Source | Validation of host/SSD-mapped selector codebooks, 1024-token prefill chunking, and dynamic DFlash-2 verification widths |
 | **[KyaniteLabs/SandRunes](https://github.com/KyaniteLabs/SandRunes)** | MIT | Empirical Apple Silicon Qwen4 + DFlash-2 insights & falsifications: per-token `p_min` truncation, short-`K` zero-barrier single-SG `Q8`/`Q6`/`Q4` matvecs, crash-atomic shader-hashed `MTLBinaryArchive`, `O(1)` `EpochDedupIndexer` Engram dedup (`MO-07`), and opt-in `SV-10` deterministic greedy result cache |
 | **[kvmem/kvmem](https://github.com/kvmem/kvmem)** | Apache-2.0 | `two_scratch_` ephemeral prefill scratch reclamation, DFlash-2 split-reserve sizing, and zero-VRAM-idle vision design |
+| **[RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata)** *(AnviLLM)* | Open Source | Dual-decay (`0.95` fast / `0.999` slow EMA) MoE expert frequency scoring and compact `40 KB` persistent cross-session warm-start frequency profiles |
+| **[recursive-oss/rec](https://github.com/recursive-oss/rec)** *(Flint)* | MIT | One-command coding-agent launcher ergonomics (`pewter launch pi\|opencode` with `--args` dry-run mode) |
+| **[rayanht/alloy](https://github.com/rayanht/alloy)** | Open Source | Ollama-compatible `/api/chat`, `/api/generate`, `/api/tags`, `/api/version` endpoints and `pewter launch claude` integration ergonomics |
 | **[Niko1221/Strata](https://github.com/Niko1221/Strata)** | MIT | 3-tier memory principle, per-layer W-TinyLFU MoE caching, router-guided lookahead prefetching, and NVMe `.pupcp` conversation parking |
 | **[incoai/splash](https://github.com/incoai/splash)** | Apache-2.0 | Model-specialized Metal + DFlash-2 architecture, `pewter tune` per-chip auto-tuning workflow, and JSON-Schema constrained decoding |
 | **[youssofal/MTPLX](https://github.com/youssofal/MTPLX)** | Apache-2.0 | Clean-room inspiration for hybrid prefix Session Bank checkpointing, dual OpenAI + Anthropic `/v1/messages` agent APIs, and exact Leviathan-Chen rejection sampling |
