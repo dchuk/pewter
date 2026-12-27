@@ -730,13 +730,33 @@ impl RuntimeBundle {
             (None, None, None)
         };
 
+        // Pin persistent weight, KV, and scratch buffers in the Metal 4 Residency Set.
+        {
+            let mut res_bufs: Vec<&MtlBuffer> = vec![&engine.shared_buf];
+            match &engine.expert_store {
+                crate::expert_cache::ExpertStore::Resident { layer_bufs } => {
+                    for b in layer_bufs {
+                        res_bufs.push(b);
+                    }
+                }
+                crate::expert_cache::ExpertStore::BoundedSlru(c) => {
+                    res_bufs.push(c.slab_buf());
+                }
+            }
+            if let Some(ref df_b) = engine.dflash_buf {
+                res_bufs.push(df_b);
+            }
+            engine.ctx.register_resident(&res_bufs);
+        }
+
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let active_gb = engine.active_ram_bytes(&state) as f64 / 1e9;
         let (phys_gb, rss_gb) = macos_memory_gb();
         if !quiet_stderr {
             eprintln!(
-                "[pewter] Loaded in {:.1} ms | quant=d{}/lm{}/df{}{} | embed={:?} | engram={:?} | experts={} | dflash={} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
+                "[pewter] Loaded in {:.1} ms | metal={} | quant=d{}/lm{}/df{}{} | embed={:?} | engram={:?} | experts={} | dflash={} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
                 load_ms,
+                engine.ctx.metal_target_tag(),
                 engine.manifest.dense_bits,
                 engine.manifest.lm_head_bits,
                 engine.manifest.dflash_bits,

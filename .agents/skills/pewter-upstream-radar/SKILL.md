@@ -55,23 +55,33 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
   `incoai/splash`, `youssofal/MTPLX`, `fermionresearch/collider`,
   `vladkens/macmon`, `pratikgx/local-ai-field-notes`
 
-### 3. Inspect New Commits, Releases, and Notes Since `last_checked_utc`
+### 3. Fan Out Parallel Subagents to Inspect Commits, Releases & Diffs
 
-For each repository (batched cleanly, respecting rate limits):
+**Always parallelize repository analysis** instead of checking repos sequentially:
 
-1. Prefer `gh api` (authenticated GitHub CLI, fast and structured):
-   - Latest commits since `since`:
-     `gh api "repos/<owner>/<repo>/commits?since=<since>&per_page=20" --jq '.[] | {sha: .sha[0:7], date: .commit.author.date, msg: (.commit.message | split("\n")[0])}'`
-   - Latest releases (if any):
-     `gh api "repos/<owner>/<repo>/releases?per_page=3" --jq '.[] | {tag: .tag_name, date: .published_at, name: .name}'`
-   - Note: Always double-quote URLs containing `?` in zsh.
-2. If `gh` is unavailable or unauthenticated, fall back to web search queries
-   for recent commits/releases of the most active repos.
-3. For any promising commit (especially touching `metal`, `shader`, `q4`, `q6`,
-   `q8`, `moe`, `slru`, `tinylfu`, `dflash`, `eagle`, `spec`, `tree`, `kv`,
-   `gdn`, `engram`, `mmap`, `nocache`, `prefetch`, `serve`, `ollama`, `mcp`,
-   `claude`, `pi`), fetch its diff summary or commit details via:
-   `gh api "repos/<owner>/<repo>/commits/<sha>" --jq '{message: .commit.message, files: [.files[].filename]}'`
+1. Partition the discovered GitHub repositories into **3–5 balanced domain
+   batches** (~4–6 repos per subagent), e.g.:
+   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `oxinfer`, `nanoattention`
+   - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `splash`, `MTPLX`
+   - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `HKV`, `oxil`
+   - *Batch D (Serving, Launchers & Telemetry):* `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`
+2. Spawn one subagent per batch **in parallel** (using `invoke_subagent` with a
+   network-capable agent type such as `self`, or `run_workflow` for large repo
+   lists). Pass each subagent:
+   - Its repo batch and the `since` UTC timestamp,
+   - The `pewter` repo path so it can cross-check `src/`, `shaders/`, and `README.md`,
+   - The hygiene rule: **never write files to `/tmp` or `/private/tmp`** (use `target/scratch/` if needed and clean up).
+3. Inside each subagent, for every repo in its batch:
+   - Prefer `gh api` (authenticated GitHub CLI; always double-quote URLs containing `?` in zsh):
+     - Recent commits since `since`:
+       `gh api "repos/<owner>/<repo>/commits?since=<since>&per_page=25" --jq '.[] | {sha: .sha[0:7], date: .commit.author.date, msg: (.commit.message | split("\n")[0])}'`
+     - Recent releases:
+       `gh api "repos/<owner>/<repo>/releases?per_page=3" --jq '.[] | {tag: .tag_name, date: .published_at, name: .name}'`
+   - If `gh` is unavailable or unauthenticated, fall back to web search for recent commits/releases.
+   - For any promising commit (touching `metal`, `shader`, `q4`, `q6`, `q8`, `moe`, `slru`, `tinylfu`, `dflash`, `eagle`, `spec`, `tree`, `kv`, `gdn`, `engram`, `mmap`, `nocache`, `prefetch`, `serve`, `ollama`, `mcp`, `claude`, `pi`), fetch its diff/file summary via:
+     `gh api "repos/<owner>/<repo>/commits/<sha>" --jq '{message: .commit.message, files: [.files[].filename]}'`
+   - Cross-check candidate techniques directly against `pewter`'s codebase and return only **net-new, unimplemented** ideas plus a 1-line summary of quiet repos.
+4. Wait for all subagents to report back, deduplicate overlapping findings across batches, and synthesize the unified ranked report.
 
 ### 4. Filter Out Already-Adopted Ideas
 

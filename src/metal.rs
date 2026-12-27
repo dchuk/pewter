@@ -9,15 +9,53 @@ use objc2::rc::Retained;
 use objc2::runtime::{ProtocolObject, ProtocolObject as Proto};
 use objc2_foundation::{NSArray, NSRange, NSString, NSURL};
 use objc2_metal::{
-    MTLBarrierScope, MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLBlitCommandEncoder,
-    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
-    MTLComputeCommandEncoder, MTLComputePipelineDescriptor, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLFunction, MTLFunctionType,
-    MTLLanguageVersion, MTLLibrary, MTLPipelineOption, MTLResource, MTLResourceOptions, MTLSize,
+    MTLAllocation, MTLBarrierScope, MTLBinaryArchive, MTLBinaryArchiveDescriptor,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType,
+    MTLFunction, MTLFunctionType, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLMathMode,
+    MTLPipelineOption, MTLResidencySet, MTLResidencySetDescriptor, MTLResource,
+    MTLResourceOptions, MTLSize,
 };
 
 const PAGE_SIZE: usize = 4096;
-const METAL_LANG_VERSION: &str = "3.1";
+const METAL_LANG_VERSION_3_1: &str = "3.1";
+const METAL_LANG_VERSION_3_2: &str = "3.2";
+const METAL_LANG_VERSION_4_0: &str = "4.0";
+
+fn select_metal_language_version(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> (MTLLanguageVersion, &'static str) {
+    if let Ok(raw) = std::env::var("PEWTER_METAL_LANG") {
+        match raw.trim() {
+            "3.1" | "31" => return (MTLLanguageVersion::Version3_1, METAL_LANG_VERSION_3_1),
+            "3.2" | "32" => return (MTLLanguageVersion::Version3_2, METAL_LANG_VERSION_3_2),
+            "4.0" | "4" | "40" => {
+                if device.supportsFamily(MTLGPUFamily::Metal4) {
+                    return (MTLLanguageVersion::Version4_0, METAL_LANG_VERSION_4_0);
+                }
+            }
+            _ => {}
+        }
+    }
+    if device.supportsFamily(MTLGPUFamily::Metal4) {
+        (MTLLanguageVersion::Version4_0, METAL_LANG_VERSION_4_0)
+    } else {
+        (MTLLanguageVersion::Version3_1, METAL_LANG_VERSION_3_1)
+    }
+}
+
+fn residency_set_enabled() -> bool {
+    std::env::var("PEWTER_RESIDENCY_SET")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true)
+}
+
+fn unretained_cb_enabled() -> bool {
+    std::env::var("PEWTER_UNRETAINED_CB")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        .unwrap_or(false)
+}
 
 fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -272,16 +310,31 @@ impl MtlBuffer {
     }
 }
 
-/// Core Metal runtime context holding device, primary + auxiliary command queues, and compiled pipelines.
+struct ResidencySetGuard {
+    inner: std::sync::Mutex<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+}
+
+// `MTLResidencySet` is serialized by `self.inner` mutex on mutations and safe to keep alive
+// alongside the queue that references it across threads.
+unsafe impl Send for ResidencySetGuard {}
+unsafe impl Sync for ResidencySetGuard {}
+
+/// Core Metal runtime context holding device, primary + auxiliary command queues,
+/// optional Metal 3.2/4.0 `MTLResidencySet`, and compiled pipelines.
 pub struct MetalContext {
     pub device: Retained<ProtocolObject<dyn MTLDevice>>,
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pub aux_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    residency_set: Option<ResidencySetGuard>,
+    pub lang_version: MTLLanguageVersion,
+    pub lang_version_str: &'static str,
+    pub metal4_supported: bool,
+    pub unretained_cb: bool,
     pub pipelines: HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
 }
 
 impl MetalContext {
-    /// Initialize Metal on the default Apple Silicon GPU.
+    /// Initialize Metal on the default Apple Silicon GPU (auto-targeting Metal 4.0 when supported).
     pub fn new() -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().context("No Metal GPU device found")?;
         let queue = device
@@ -290,12 +343,70 @@ impl MetalContext {
         let aux_queue = device
             .newCommandQueue()
             .context("Failed to create auxiliary Metal command queue")?;
+
+        let metal4_supported = device.supportsFamily(MTLGPUFamily::Metal4);
+        let (lang_version, lang_version_str) = select_metal_language_version(&device);
+        let unretained_cb = unretained_cb_enabled();
+
+        let residency_set = if residency_set_enabled() {
+            let desc = MTLResidencySetDescriptor::new();
+            unsafe {
+                desc.setInitialCapacity(256);
+            }
+            desc.setLabel(Some(&NSString::from_str("pewter.residency")));
+            match device.newResidencySetWithDescriptor_error(&desc) {
+                Ok(rs) => {
+                    rs.requestResidency();
+                    queue.addResidencySet(&rs);
+                    aux_queue.addResidencySet(&rs);
+                    Some(ResidencySetGuard {
+                        inner: std::sync::Mutex::new(rs),
+                    })
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             device,
             queue,
             aux_queue,
+            residency_set,
+            lang_version,
+            lang_version_str,
+            metal4_supported,
+            unretained_cb,
             pipelines: HashMap::new(),
         })
+    }
+
+    /// Short display tag for active Metal target (e.g. `4.0+res` or `3.1`).
+    pub fn metal_target_tag(&self) -> String {
+        if self.residency_set.is_some() {
+            format!("{}+res", self.lang_version_str)
+        } else {
+            self.lang_version_str.to_string()
+        }
+    }
+
+    /// Register long-lived Metal buffers into the queue-attached `MTLResidencySet` (Metal 3.2/4.0)
+    /// so the GPU pins residency once instead of re-tracking them on every command buffer commit.
+    pub fn register_resident(&self, bufs: &[&MtlBuffer]) {
+        let Some(ref rs_guard) = self.residency_set else {
+            return;
+        };
+        if bufs.is_empty() {
+            return;
+        }
+        if let Ok(rs) = rs_guard.inner.lock() {
+            for buf in bufs {
+                let alloc: &ProtocolObject<dyn MTLAllocation> = Proto::from_ref(buf.raw());
+                rs.addAllocation(alloc);
+            }
+            rs.commit();
+        }
     }
 
     /// Device display name (e.g., `Apple M1 Pro`).
@@ -319,14 +430,16 @@ impl MetalContext {
         cache_dir: Option<&Path>,
     ) -> Result<()> {
         let opts = MTLCompileOptions::new();
-        #[allow(deprecated)]
-        opts.setFastMathEnabled(true);
-        opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
+        opts.setMathMode(MTLMathMode::Fast);
+        opts.setLanguageVersion(self.lang_version);
 
         // Optionally open or create a shader-hashed binary archive for pipeline caching.
         let archive_name = cache_dir.map(|_| {
-            let hash =
-                compute_pipeline_archive_hash(&self.device_name(), METAL_LANG_VERSION, sources);
+            let hash = compute_pipeline_archive_hash(
+                &self.device_name(),
+                self.lang_version_str,
+                sources,
+            );
             pipeline_archive_filename(hash)
         });
         let archive_path = match (cache_dir, archive_name.as_deref()) {
@@ -467,17 +580,29 @@ impl MetalContext {
 
     /// Allocate a new command buffer on this context's primary command queue.
     pub fn new_command_buffer(&self) -> Retained<ProtocolObject<dyn MTLCommandBuffer>> {
-        self.queue
-            .commandBuffer()
-            .expect("Metal commandQueue.commandBuffer() returned nil")
+        if self.unretained_cb {
+            self.queue
+                .commandBufferWithUnretainedReferences()
+                .expect("Metal commandQueue.commandBufferWithUnretainedReferences() returned nil")
+        } else {
+            self.queue
+                .commandBuffer()
+                .expect("Metal commandQueue.commandBuffer() returned nil")
+        }
     }
 
     /// Allocate a new command buffer on the auxiliary command queue (used to overlap
     /// DFlash2 `append_and_propose` concurrently with target `rollback_async` on idle GPU cores).
     pub fn new_aux_command_buffer(&self) -> Retained<ProtocolObject<dyn MTLCommandBuffer>> {
-        self.aux_queue
-            .commandBuffer()
-            .expect("Metal aux commandQueue.commandBuffer() returned nil")
+        if self.unretained_cb {
+            self.aux_queue
+                .commandBufferWithUnretainedReferences()
+                .expect("Metal aux commandQueue.commandBufferWithUnretainedReferences() returned nil")
+        } else {
+            self.aux_queue
+                .commandBuffer()
+                .expect("Metal aux commandQueue.commandBuffer() returned nil")
+        }
     }
 
     /// Create a concurrent compute command encoder (`MTLDispatchType::Concurrent`).
@@ -498,11 +623,13 @@ impl MetalContext {
 
     /// Pre-wire `StorageModeShared` scratch buffers on GPU at load time via a single
     /// `MTLBlitCommandEncoder` fill pass, eliminating the ~100-140 ms macOS page-fault stall on
-    /// the first inference request (`warpgrid` startup pre-wiring optimization).
+    /// the first inference request (`warpgrid` startup pre-wiring optimization), and register them
+    /// into the active `MTLResidencySet`.
     pub fn prewire_buffers(&self, bufs: &[&MtlBuffer]) {
         if bufs.is_empty() {
             return;
         }
+        self.register_resident(bufs);
         let cb = self.new_command_buffer();
         if let Some(blit) = cb.blitCommandEncoder() {
             for buf in bufs {
@@ -712,7 +839,7 @@ mod tests {
 
         let cur_hash = compute_pipeline_archive_hash(
             "Apple Test GPU",
-            METAL_LANG_VERSION,
+            METAL_LANG_VERSION_4_0,
             &[("k.metal", "kernel void k() {}")],
         );
         let keep_name = pipeline_archive_filename(cur_hash);
