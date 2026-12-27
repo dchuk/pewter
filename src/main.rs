@@ -25,6 +25,10 @@ mod neutrino;
 #[allow(dead_code)]
 mod pack;
 #[allow(dead_code)]
+mod picker;
+#[allow(dead_code)]
+mod presets;
+#[allow(dead_code)]
 mod prompt_lookup;
 #[allow(dead_code)]
 mod sampling;
@@ -147,11 +151,11 @@ impl LaunchHarness {
 #[derive(Parser)]
 #[command(
     name = "pewter",
-    about = "Native Apple Silicon Rust + Metal 3.1 inference engine (Pack-of-Pups, Muse Glimmer 1.5-30B, Neutrino-2)"
+    about = "Native Apple Silicon Rust + Metal 3.1 inference engine (Pack-of-Pups, Muse Glimmer 1.5-30B, Neutrino-2). Run with no arguments for the interactive TUI model & mode picker."
 )]
 struct Cli {
     #[command(subcommand)]
-    cmd: Command,
+    cmd: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -216,8 +220,10 @@ enum Command {
     },
     /// Generate text from a prompt
     Generate {
-        #[arg(default_value_os_t = default_pupbin_path())]
-        pupbin: PathBuf,
+        /// Model path or shortcut (`glimmer`, `neutrino`, `.pupbin`, `.gguf`). Omit with a preset flag (e.g. `--pups-low-ram`).
+        pupbin: Option<PathBuf>,
+        #[command(flatten)]
+        presets: presets::PresetArgs,
         #[arg(short, long)]
         prompt: String,
         #[arg(long, default_value_t = 128)]
@@ -235,8 +241,8 @@ enum Command {
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
         #[arg(long)]
         dflash_p_min: Option<f32>,
-        #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
-        max_seq: usize,
+        #[arg(long)]
+        max_seq: Option<usize>,
         #[arg(long)]
         thinking: bool,
         #[arg(long)]
@@ -268,8 +274,10 @@ enum Command {
     },
     /// Interactive streaming chat CLI
     Chat {
-        #[arg(default_value_os_t = default_pupbin_path())]
-        pupbin: PathBuf,
+        /// Model path or shortcut (`glimmer`, `neutrino`, `.pupbin`, `.gguf`). Omit to pick interactively or use a preset flag.
+        pupbin: Option<PathBuf>,
+        #[command(flatten)]
+        presets: presets::PresetArgs,
         #[arg(long, default_value_t = 512)]
         max_tokens: usize,
         #[arg(long, default_value = "ssd")]
@@ -285,8 +293,8 @@ enum Command {
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
         #[arg(long)]
         dflash_p_min: Option<f32>,
-        #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
-        max_seq: usize,
+        #[arg(long)]
+        max_seq: Option<usize>,
         #[arg(long)]
         thinking: bool,
         /// Sampling temperature (0.0 = greedy; > 0.0 uses lossless Leviathan-Chen rejection sampling under DFlash2)
@@ -316,8 +324,10 @@ enum Command {
     },
     /// Benchmark prefill (pp512) and 3-domain decode (tg128) + RAM footprint
     Bench {
-        #[arg(default_value_os_t = default_pupbin_path())]
-        pupbin: PathBuf,
+        /// Model path or shortcut (`glimmer`, `neutrino`, `.pupbin`, `.gguf`). Omit to pick interactively or use a preset flag.
+        pupbin: Option<PathBuf>,
+        #[command(flatten)]
+        presets: presets::PresetArgs,
         #[arg(long, default_value_t = 512)]
         pp_len: usize,
         #[arg(long, default_value_t = 128)]
@@ -335,8 +345,8 @@ enum Command {
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
         #[arg(long)]
         dflash_p_min: Option<f32>,
-        #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
-        max_seq: usize,
+        #[arg(long)]
+        max_seq: Option<usize>,
         /// Launch the realtime Ratatui dashboard TUI during the benchmark
         #[arg(long, alias = "dashboard")]
         tui: bool,
@@ -375,10 +385,12 @@ enum Command {
         #[arg(long)]
         layer_cache_mib: Option<usize>,
     },
-    /// Start an OpenAI-compatible HTTP + SSE streaming server
+    /// Start an OpenAI + Anthropic + Ollama compatible HTTP streaming server
     Serve {
-        #[arg(default_value_os_t = default_pupbin_path())]
-        pupbin: PathBuf,
+        /// Model path or shortcut (`glimmer`, `neutrino`, `.pupbin`, `.gguf`). Omit to pick interactively or use a preset flag.
+        pupbin: Option<PathBuf>,
+        #[command(flatten)]
+        presets: presets::PresetArgs,
         #[arg(long, default_value = "127.0.0.1:8080")]
         addr: String,
         #[arg(long, default_value = "ssd")]
@@ -394,8 +406,8 @@ enum Command {
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
         #[arg(long)]
         dflash_p_min: Option<f32>,
-        #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
-        max_seq: usize,
+        #[arg(long)]
+        max_seq: Option<usize>,
         /// Launch the realtime Ratatui dashboard TUI alongside the HTTP server
         #[arg(long, alias = "dashboard")]
         tui: bool,
@@ -470,14 +482,17 @@ enum Command {
         #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
         max_seq: usize,
     },
+    /// List all named model + RAM presets (`--pups-low-ram`, `--glimmer-low-ram`, etc.) and local install status
+    Presets,
     /// Start an in-process pewter server and launch a coding agent harness (claude, pi, or opencode)
     Launch {
         /// Coding agent harness to launch
         #[arg(value_enum)]
         harness: LaunchHarness,
-        /// Model path or shortcut (`glimmer`, `neutrino`, or path to `.pupbin`/`.gguf`)
-        #[arg(default_value_os_t = default_pupbin_path())]
-        pupbin: PathBuf,
+        /// Model path or shortcut (`glimmer`, `neutrino`, or path to `.pupbin`/`.gguf`). Omit to pick interactively or use a preset flag.
+        pupbin: Option<PathBuf>,
+        #[command(flatten)]
+        presets: presets::PresetArgs,
         /// Bind address (default 127.0.0.1:0 picks an ephemeral free port automatically)
         #[arg(long, default_value = "127.0.0.1:0")]
         addr: String,
@@ -497,8 +512,8 @@ enum Command {
         no_adaptive_draft: bool,
         #[arg(long)]
         dflash_p_min: Option<f32>,
-        #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
-        max_seq: usize,
+        #[arg(long)]
+        max_seq: Option<usize>,
         #[arg(long)]
         kv_mode: Option<String>,
         #[arg(long)]
@@ -2019,9 +2034,191 @@ fn run_bench(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_command_config(
+    explicit_model: Option<PathBuf>,
+    preset_args: &presets::PresetArgs,
+    locked_action: Option<picker::PickerAction>,
+    cli_dflash: bool,
+    cli_engram: &str,
+    cli_embed: &str,
+    cli_expert_cache_mib: Option<usize>,
+    cli_layer_cache_mib: Option<usize>,
+    cli_kv_mode: Option<String>,
+    cli_kv_blk_skip: bool,
+    cli_max_seq: Option<usize>,
+) -> Result<Option<presets::ResolvedRunConfig>> {
+    let mut preset = preset_args.resolve()?;
+    let mut model = explicit_model;
+
+    if model.is_none()
+        && preset.is_none()
+        && let Some(act) = locked_action
+        && picker::is_interactive_tty()
+    {
+        let Some(sel) = picker::run_model_picker(Some(act))? else {
+            return Ok(None);
+        };
+        preset = Some(sel.preset);
+        model = Some(sel.model_path);
+    }
+
+    let default_path = default_pupbin_path();
+    let resolved = presets::apply_preset_overrides(
+        model,
+        preset,
+        &default_path,
+        cli_dflash,
+        cli_engram,
+        cli_embed,
+        cli_expert_cache_mib,
+        cli_layer_cache_mib,
+        cli_kv_mode,
+        cli_kv_blk_skip,
+        cli_max_seq,
+        DEFAULT_MAX_SEQ,
+    );
+    if let Some(pid) = resolved.preset {
+        let spec = pid.spec();
+        eprintln!(
+            "[pewter] Preset `{}`: {} — {} ({})",
+            spec.slug, spec.title, spec.mode_tag, spec.ram_summary
+        );
+    }
+    Ok(Some(resolved))
+}
+
+fn command_from_picker(sel: picker::PickerSelection) -> Command {
+    let preset_args = presets::PresetArgs {
+        preset: Some(sel.preset),
+        ..Default::default()
+    };
+    let model = Some(sel.model_path);
+    match sel.action {
+        picker::PickerAction::Chat => Command::Chat {
+            pupbin: model,
+            presets: preset_args,
+            max_tokens: 512,
+            engram: "ssd".to_string(),
+            embed: "ssd".to_string(),
+            expert_cache_mib: None,
+            dflash: false,
+            no_adaptive_draft: false,
+            dflash_p_min: None,
+            max_seq: None,
+            thinking: false,
+            temperature: 0.0,
+            top_p: 0.95,
+            kv_mode: None,
+            kv_blk_skip: false,
+            prefill_chunk: None,
+            dflash_gguf: None,
+            layer_cache_mib: None,
+            dflash_k: None,
+        },
+        picker::PickerAction::ServeTui | picker::PickerAction::ServeHeadless => Command::Serve {
+            pupbin: model,
+            presets: preset_args,
+            addr: "127.0.0.1:8080".to_string(),
+            engram: "ssd".to_string(),
+            embed: "ssd".to_string(),
+            expert_cache_mib: None,
+            dflash: false,
+            no_adaptive_draft: false,
+            dflash_p_min: None,
+            max_seq: None,
+            tui: sel.action == picker::PickerAction::ServeTui,
+            tui_interval_ms: 250,
+            stuck_detector: "enforce".to_string(),
+            stuck_repeat: 3,
+            stuck_alt: 6,
+            stuck_error: 2,
+            stuck_whitelist: String::new(),
+            prefix_cache_slots: DEFAULT_PREFIX_CACHE_SLOTS,
+            session_cache_dir: default_session_cache_dir(),
+            session_disk_mib: DEFAULT_SESSION_DISK_MIB,
+            result_cache: false,
+            result_cache_max_entries: crate::server::DEFAULT_RESULT_CACHE_MAX_ENTRIES,
+            result_cache_max_mib: 32,
+            kv_mode: None,
+            kv_blk_skip: false,
+            prefill_chunk: None,
+            dflash_gguf: None,
+            layer_cache_mib: None,
+            dflash_k: None,
+        },
+        picker::PickerAction::LaunchClaude
+        | picker::PickerAction::LaunchPi
+        | picker::PickerAction::LaunchOpencode => Command::Launch {
+            harness: match sel.action {
+                picker::PickerAction::LaunchClaude => LaunchHarness::Claude,
+                picker::PickerAction::LaunchPi => LaunchHarness::Pi,
+                _ => LaunchHarness::Opencode,
+            },
+            pupbin: model,
+            presets: preset_args,
+            addr: "127.0.0.1:0".to_string(),
+            args: false,
+            engram: "ssd".to_string(),
+            embed: "ssd".to_string(),
+            expert_cache_mib: None,
+            no_dflash: false,
+            no_adaptive_draft: false,
+            dflash_p_min: None,
+            max_seq: None,
+            kv_mode: None,
+            kv_blk_skip: false,
+            prefill_chunk: None,
+            dflash_gguf: None,
+            layer_cache_mib: None,
+            dflash_k: None,
+            extra_args: Vec::new(),
+        },
+        picker::PickerAction::BenchTui => Command::Bench {
+            pupbin: model,
+            presets: preset_args,
+            pp_len: 512,
+            tg_len: 128,
+            engram: "ssd".to_string(),
+            embed: "ssd".to_string(),
+            expert_cache_mib: None,
+            dflash: false,
+            no_adaptive_draft: false,
+            dflash_p_min: None,
+            max_seq: None,
+            tui: true,
+            tui_interval_ms: 250,
+            kv_mode: None,
+            kv_blk_skip: false,
+            prefill_chunk: None,
+            dflash_gguf: None,
+            layer_cache_mib: None,
+            dflash_k: None,
+        },
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.cmd {
+    let cmd = match cli.cmd {
+        Some(c) => c,
+        None => {
+            if picker::is_interactive_tty() {
+                match picker::run_model_picker(None)? {
+                    Some(sel) => command_from_picker(sel),
+                    None => return Ok(()),
+                }
+            } else {
+                presets::print_presets_table();
+                return Ok(());
+            }
+        }
+    };
+    dispatch_command(cmd)
+}
+
+fn dispatch_command(cmd: Command) -> Result<()> {
+    match cmd {
         Command::Pack {
             hf_dir,
             out,
@@ -2117,6 +2314,7 @@ fn main() -> Result<()> {
         }
         Command::Generate {
             pupbin,
+            presets,
             prompt,
             max_tokens,
             engram,
@@ -2137,6 +2335,31 @@ fn main() -> Result<()> {
             layer_cache_mib,
             dflash_k,
         } => {
+            let Some(rcfg) = resolve_command_config(
+                pupbin,
+                &presets,
+                None,
+                dflash,
+                &engram,
+                &embed,
+                expert_cache_mib,
+                layer_cache_mib,
+                kv_mode,
+                kv_blk_skip,
+                max_seq,
+            )?
+            else {
+                return Ok(());
+            };
+            let pupbin = rcfg.model_path;
+            let dflash = rcfg.dflash;
+            let engram = rcfg.engram;
+            let embed = rcfg.embed;
+            let expert_cache_mib = rcfg.expert_cache_mib;
+            let layer_cache_mib = rcfg.layer_cache_mib;
+            let kv_mode = rcfg.kv_mode;
+            let kv_blk_skip = rcfg.kv_blk_skip;
+            let max_seq = rcfg.max_seq;
             if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
                 let cfg = build_glimmer_config(
                     g_path,
@@ -2223,6 +2446,7 @@ fn main() -> Result<()> {
         }
         Command::Chat {
             pupbin,
+            presets,
             max_tokens,
             engram,
             embed,
@@ -2241,6 +2465,31 @@ fn main() -> Result<()> {
             layer_cache_mib,
             dflash_k,
         } => {
+            let Some(rcfg) = resolve_command_config(
+                pupbin,
+                &presets,
+                Some(picker::PickerAction::Chat),
+                dflash,
+                &engram,
+                &embed,
+                expert_cache_mib,
+                layer_cache_mib,
+                kv_mode,
+                kv_blk_skip,
+                max_seq,
+            )?
+            else {
+                return Ok(());
+            };
+            let pupbin = rcfg.model_path;
+            let dflash = rcfg.dflash;
+            let engram = rcfg.engram;
+            let embed = rcfg.embed;
+            let expert_cache_mib = rcfg.expert_cache_mib;
+            let layer_cache_mib = rcfg.layer_cache_mib;
+            let kv_mode = rcfg.kv_mode;
+            let kv_blk_skip = rcfg.kv_blk_skip;
+            let max_seq = rcfg.max_seq;
             if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
                 let cfg = build_glimmer_config(
                     g_path,
@@ -2350,6 +2599,7 @@ fn main() -> Result<()> {
         }
         Command::Bench {
             pupbin,
+            presets,
             pp_len,
             tg_len,
             engram,
@@ -2368,6 +2618,31 @@ fn main() -> Result<()> {
             layer_cache_mib,
             dflash_k,
         } => {
+            let Some(rcfg) = resolve_command_config(
+                pupbin,
+                &presets,
+                Some(picker::PickerAction::BenchTui),
+                dflash,
+                &engram,
+                &embed,
+                expert_cache_mib,
+                layer_cache_mib,
+                kv_mode,
+                kv_blk_skip,
+                max_seq,
+            )?
+            else {
+                return Ok(());
+            };
+            let pupbin = rcfg.model_path;
+            let dflash = rcfg.dflash;
+            let engram = rcfg.engram;
+            let embed = rcfg.embed;
+            let expert_cache_mib = rcfg.expert_cache_mib;
+            let layer_cache_mib = rcfg.layer_cache_mib;
+            let kv_mode = rcfg.kv_mode;
+            let kv_blk_skip = rcfg.kv_blk_skip;
+            let max_seq = rcfg.max_seq;
             if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
                 let cfg = build_glimmer_config(
                     g_path,
@@ -2508,6 +2783,7 @@ fn main() -> Result<()> {
         }
         Command::Serve {
             pupbin,
+            presets,
             addr,
             engram,
             embed,
@@ -2536,6 +2812,36 @@ fn main() -> Result<()> {
             layer_cache_mib,
             dflash_k,
         } => {
+            let locked_act = if tui {
+                picker::PickerAction::ServeTui
+            } else {
+                picker::PickerAction::ServeHeadless
+            };
+            let Some(rcfg) = resolve_command_config(
+                pupbin,
+                &presets,
+                Some(locked_act),
+                dflash,
+                &engram,
+                &embed,
+                expert_cache_mib,
+                layer_cache_mib,
+                kv_mode,
+                kv_blk_skip,
+                max_seq,
+            )?
+            else {
+                return Ok(());
+            };
+            let pupbin = rcfg.model_path;
+            let dflash = rcfg.dflash;
+            let engram = rcfg.engram;
+            let embed = rcfg.embed;
+            let expert_cache_mib = rcfg.expert_cache_mib;
+            let layer_cache_mib = rcfg.layer_cache_mib;
+            let kv_mode = rcfg.kv_mode;
+            let kv_blk_skip = rcfg.kv_blk_skip;
+            let max_seq = rcfg.max_seq;
             let stuck_cfg = StuckDetectorConfig {
                 mode: StuckDetectorMode::parse(&stuck_detector)?,
                 repeat_limit: stuck_repeat,
@@ -2755,9 +3061,13 @@ fn main() -> Result<()> {
             println!("  Saved chip profile -> {}", out_path.display());
             println!("========================================================================");
         }
+        Command::Presets => {
+            presets::print_presets_table();
+        }
         Command::Launch {
             harness,
             pupbin,
+            presets,
             addr,
             args: print_args_only,
             engram,
@@ -2775,7 +3085,40 @@ fn main() -> Result<()> {
             dflash_k,
             extra_args,
         } => {
-            let dflash = !no_dflash;
+            let locked_act = if print_args_only {
+                None
+            } else {
+                Some(match harness {
+                    LaunchHarness::Claude => picker::PickerAction::LaunchClaude,
+                    LaunchHarness::Pi => picker::PickerAction::LaunchPi,
+                    LaunchHarness::Opencode => picker::PickerAction::LaunchOpencode,
+                })
+            };
+            let Some(rcfg) = resolve_command_config(
+                pupbin,
+                &presets,
+                locked_act,
+                !no_dflash,
+                &engram,
+                &embed,
+                expert_cache_mib,
+                layer_cache_mib,
+                kv_mode,
+                kv_blk_skip,
+                max_seq,
+            )?
+            else {
+                return Ok(());
+            };
+            let pupbin = rcfg.model_path;
+            let dflash = !no_dflash && rcfg.dflash;
+            let engram = rcfg.engram;
+            let embed = rcfg.embed;
+            let expert_cache_mib = rcfg.expert_cache_mib;
+            let layer_cache_mib = rcfg.layer_cache_mib;
+            let kv_mode = rcfg.kv_mode;
+            let kv_blk_skip = rcfg.kv_blk_skip;
+            let max_seq = rcfg.max_seq;
             if print_args_only {
                 let display_addr = if addr.ends_with(":0") {
                     addr.trim_end_matches(":0").to_string() + ":8080"

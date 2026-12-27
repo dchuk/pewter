@@ -1,8 +1,20 @@
-# pewter
+<p align="center">
+  <img src="docs/pewter-logo.png" alt="pewter logo" width="96" />
+</p>
+
+<h1 align="center">pewter</h1>
+
+<p align="center">
+  <em>Native Rust + direct Apple Metal 3.1 inference engine for Apple Silicon</em>
+</p>
+
+<p align="center">
+  <img src="docs/pewter-banner.png" alt="pewter abstract brushed metal banner" width="100%" />
+</p>
 
 *(Formerly `pups-metal` — all existing `github.com/dchuk/pups-metal` links and git remotes redirect here automatically.)*
 
-A standalone, zero-Python, zero-MLX **Rust + direct Apple Metal 3.1** inference engine for Apple Silicon — purpose-built to run frontier **26B–35B local models** fast and in tight unified memory on M1–M5 Macs with a single binary (`pewter`), triple OpenAI + Anthropic + Ollama HTTP APIs, one-command coding-agent launching (`pewter launch`), and a zero-`sudo` realtime TUI dashboard.
+A standalone, zero-Python, zero-MLX **Rust + direct Apple Metal 3.1** inference engine for Apple Silicon — purpose-built to run frontier **26B–35B local models** fast and in tight unified memory on M1–M5 Macs with a single binary (`pewter`), an interactive TUI model & mode picker, simple named presets (`--pups-low-ram`, `--glimmer-low-ram`, `--neutrino-fast`), triple OpenAI + Anthropic + Ollama HTTP APIs, one-command coding-agent launching (`pewter launch`), and a zero-`sudo` realtime TUI dashboard.
 
 ### Supported Models (Auto-Detected in One Binary)
 
@@ -113,6 +125,35 @@ cd pewter
 cargo build --release
 ```
 
+### Interactive TUI Picker & Simple Named Presets
+
+Don't want to memorize flags? Run `pewter` with **no arguments** (or run `pewter chat` / `pewter serve` / `pewter bench` / `pewter launch claude` without a model) to open the interactive Ratatui model & mode picker — or pass a single named preset flag (both hyphenated and underscored forms work, e.g. `--pups-low-ram` or `--pups_low_ram`):
+
+```bash
+# Open the interactive TUI model, mode & action picker
+./target/release/pewter
+
+# List all named presets and see which models are already downloaded on your Mac
+./target/release/pewter presets
+
+# One-flag serving, chat, benchmarking, or agent launching:
+./target/release/pewter serve --pups-low-ram --tui         # ~3.3 GB Metal / 2.0 GB Phys (alias: --pups_low_ram)
+./target/release/pewter chat --pups-fast                   # ~12.0 GB Metal, 67 tok/s mean
+./target/release/pewter serve --glimmer-low-ram --tui      # ~11.1 GB Metal / 0.9 GB Phys
+./target/release/pewter launch claude --neutrino-fast      # ~5.5 GB Resident, 32K ctx
+```
+
+| Preset Flag *(or `--preset <name>`)* | RAM Footprint | M1 Pro Speed | Under the Hood |
+| :--- | :---: | :---: | :--- |
+| `--pups-fast` *(`--pups_fast`)* | `~12.0 GB` Metal | `67 tok/s` · `406 pp` | Pack-of-Pups Q8+DF4 resident, `max-seq 8192`, SSD Engram/embed |
+| `--pups-balanced` *(`--pups_balanced`)* | `~6.0 GB` Metal | `37–45 tok/s` · `381 pp` | Pack-of-Pups Q4H + `4096 MiB` dual-decay SLRU + DFlash-2 |
+| `--pups-low-ram` *(`--pups_low_ram`)* | `~3.3 GB` Metal / `2.0 GB` Phys | `30 tok/s` · `378 pp` | Pack-of-Pups Q4H + `1536 MiB` SLRU + 40 KB warm-start |
+| `--pups-ultra-low` *(`--pups_ultra_low`)* | `~2.7 GB` Metal / `1.4 GB` Phys | `27 tok/s` · `404 pp1024` | Pack-of-Pups Q4H + `1024 MiB` SLRU + 40 KB warm-start |
+| `--glimmer-fast` *(`--glimmer_fast`)* | `~16.8 GB` Metal / `0.4 GB` Phys | `14.7 tok/s` · `63 pp` | Muse Glimmer 1.5-30B resident + Spine-First DFlash-2 Tree |
+| `--glimmer-low-ram` *(`--glimmer_low_ram`)* | `~11.1 GB` Metal / `0.9 GB` Phys | `10.3 tok/s` · `59 pp` | Muse Glimmer 1.5-30B `8192 MiB` NVMe stream + DFlash-2 |
+| `--neutrino-fast` *(`--neutrino_fast`)* | `~5.5 GB` Resident | `30.0 tok/s` · `201 pp` | Neutrino-2 `k4v2` + EAGLE-3 Tree16, `max-seq 32768` |
+| `--neutrino-compact` *(`--neutrino_compact`)* | `~5.4 GB` Resident | `~30 tok/s` · `201 pp` | Neutrino-2 `k3v2` + block-skipping, `max-seq 32768` |
+
 ### 1. Run Pack-of-Pups (35B MoE)
 ```bash
 huggingface-cli download LoyalAI/Pack-of-Pups
@@ -179,6 +220,8 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local claude --mod
 
 | Command | Description |
 | :--- | :--- |
+| `pewter` *(no args)* | Launch the interactive Ratatui **TUI Model, Mode & Action Picker** |
+| `pewter presets` | List all 8 named presets (`--pups-low-ram`, `--glimmer-low-ram`, `--neutrino-fast`, etc.) and local install status |
 | `pewter pack` | One-time repack from HuggingFace `LoyalAI/Pack-of-Pups` (+ optional `DFlash2`) to `.pupbin` v2 |
 | `pewter info` | Verify `.pupbin` manifest and measure zero-copy Metal `mmap` load latency |
 | `pewter generate [MODEL]` | Single-shot streaming generation for Pack-of-Pups, `glimmer` (`.gguf`), or `neutrino` (`.weights`) |
@@ -199,6 +242,20 @@ Key flags:
 - `--max-seq <N>` — Pre-allocated KV cache capacity in tokens (`4096` default; `32768` recommended for Neutrino-2)
 - `--tui` *(alias `--dashboard`)* — Realtime Ratatui performance, GPU, and Unified Memory dashboard
 - `--stuck-detector <enforce|observe|off>` / `--result-cache` / `--prefix-cache-slots <N>` — Server-side agent guardrails & caching
+
+---
+
+## Agent Skills & Community Benchmarks
+
+`pewter` bundles three portable Agent Skills under [`.agents/skills/`](.agents/skills/) (auto-discovered by **Antigravity**, **Codex**, **Pi**, and other `SKILL.md`-compatible coding agents):
+
+| Skill | Path | What It Does |
+| :--- | :--- | :--- |
+| **`pewter-upstream-radar`** | [`.agents/skills/pewter-upstream-radar/SKILL.md`](.agents/skills/pewter-upstream-radar/SKILL.md) | Scans every upstream GitHub project referenced in this README since the last run, filters out ideas already in `pewter`, and outputs a ranked optimization backlog *(great on a weekly `/schedule`)* |
+| **`pewter-profile-mac`** | [`.agents/skills/pewter-profile-mac/SKILL.md`](.agents/skills/pewter-profile-mac/SKILL.md) | Profiles your exact Apple Silicon Mac (chip, GPU cores, unified RAM, macOS, installed models), runs RAM-safe benchmarks, recommends the best named presets, and builds a zero-PII community benchmark row |
+| **`pewter-optimize-for-chip`** | [`.agents/skills/pewter-optimize-for-chip/SKILL.md`](.agents/skills/pewter-optimize-for-chip/SKILL.md) | Profiles chip-specific bottlenecks (M1–M5 / Base–Ultra), validates runtime-gated non-regressing optimizations with A/B + bit-exact parity checks, and prepares a clean upstream PR + benchmark entry |
+
+- **Community Benchmarks Registry:** Compare and submit verified Apple Silicon numbers across M1/M2/M3/M4/M5 Macs in **[`docs/COMMUNITY_BENCHMARKS.md`](docs/COMMUNITY_BENCHMARKS.md)** (or via the [Benchmark Report issue template](.github/ISSUE_TEMPLATE/benchmark_report.md)).
 
 ---
 
