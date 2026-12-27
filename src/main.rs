@@ -19,6 +19,8 @@ mod model;
 #[allow(dead_code)]
 mod pack;
 #[allow(dead_code)]
+mod prompt_lookup;
+#[allow(dead_code)]
 mod sampling;
 #[allow(dead_code)]
 mod server;
@@ -55,8 +57,10 @@ use crate::grammar::{JsonGrammarState, select_constrained_token};
 use crate::metal::MtlBuffer;
 use crate::model::{LogitsMode, PupEngine};
 use crate::pack::PackOptions;
+use crate::prompt_lookup::propose_prompt_lookup;
 use crate::sampling::{
-    Rng64, SamplingParams, sample_dflash_drafts, sample_from_logits, verify_speculative_exact,
+    Rng64, SamplingParams, adaptive_slru_p_min, sample_dflash_drafts, sample_from_logits,
+    truncate_draft_by_confidence, verify_speculative_exact,
 };
 use crate::server::{
     GenChunk, GenRequest, InferenceBackend, StuckDetectorConfig, StuckDetectorMode,
@@ -167,6 +171,9 @@ enum Command {
         dflash: bool,
         #[arg(long)]
         no_adaptive_draft: bool,
+        /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
+        #[arg(long)]
+        dflash_p_min: Option<f32>,
         #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
         max_seq: usize,
     },
@@ -188,6 +195,9 @@ enum Command {
         dflash: bool,
         #[arg(long)]
         no_adaptive_draft: bool,
+        /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
+        #[arg(long)]
+        dflash_p_min: Option<f32>,
         #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
         max_seq: usize,
         #[arg(long)]
@@ -217,6 +227,9 @@ enum Command {
         dflash: bool,
         #[arg(long)]
         no_adaptive_draft: bool,
+        /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
+        #[arg(long)]
+        dflash_p_min: Option<f32>,
         #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
         max_seq: usize,
         #[arg(long)]
@@ -246,6 +259,9 @@ enum Command {
         dflash: bool,
         #[arg(long)]
         no_adaptive_draft: bool,
+        /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
+        #[arg(long)]
+        dflash_p_min: Option<f32>,
         #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
         max_seq: usize,
         /// Launch the realtime Ratatui dashboard TUI during the benchmark
@@ -278,6 +294,9 @@ enum Command {
         dflash: bool,
         #[arg(long)]
         no_adaptive_draft: bool,
+        /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
+        #[arg(long)]
+        dflash_p_min: Option<f32>,
         #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
         max_seq: usize,
         /// Launch the realtime Ratatui dashboard TUI alongside the HTTP server
@@ -310,6 +329,15 @@ enum Command {
         /// Disk budget in MiB for NVMe-parked session checkpoints (0 disables disk parking; default 2048)
         #[arg(long, default_value_t = DEFAULT_SESSION_DISK_MIB)]
         session_disk_mib: usize,
+        /// Enable opt-in deterministic greedy result dedup cache (SV-10; also via PUPS_RESULT_CACHE=1)
+        #[arg(long)]
+        result_cache: bool,
+        /// Max entries for --result-cache (default 256)
+        #[arg(long, default_value_t = crate::server::DEFAULT_RESULT_CACHE_MAX_ENTRIES)]
+        result_cache_max_entries: usize,
+        /// Max memory budget in MiB for --result-cache (default 32)
+        #[arg(long, default_value_t = 32)]
+        result_cache_max_mib: usize,
     },
     /// Attach the realtime dashboard TUI to a running `pups serve` instance via /v1/metrics
     Monitor {
@@ -363,6 +391,8 @@ struct RuntimeBundle {
     df_shortlist: Option<DFlashShortlist>,
     prefill_taps_buf: Option<MtlBuffer>,
     adaptive_draft: bool,
+    /// Optional `--dflash-p-min` override (`None` = auto via `adaptive_slru_p_min`, `Some(0.0)` = disabled, `Some(p > 0.0)` = fixed threshold).
+    dflash_p_min: Option<f32>,
     lm_head_bits: u8,
     lm_q_or_ql_off: usize,
     lm_qh_off: usize,
@@ -501,6 +531,7 @@ impl RuntimeBundle {
             df_shortlist,
             prefill_taps_buf,
             adaptive_draft,
+            dflash_p_min: None,
             lm_head_bits,
             lm_q_or_ql_off,
             lm_qh_off,
@@ -893,13 +924,90 @@ impl RuntimeBundle {
                 sl.observe_tokens(&[cur_tok]);
             }
 
-            // Initial block proposal before the loop; subsequent proposals are fused with
-            // `append_context_hidden` in ONE single command buffer on `aux_queue` via `append_and_propose`.
-            let mut greedy_drafts = {
+            let is_bounded_slru = !self.engine.expert_store.is_resident();
+            let mut prev_slru_stats: (u64, u64, u64) = match self.engine.expert_store {
+                crate::expert_cache::ExpertStore::BoundedSlru(ref c) => c.stats(),
+                _ => (0, 0, 0),
+            };
+            let mut ema_acc: f64 = 4.5;
+            let mut ema_alpha: f64 = 0.72;
+            let mut ema_miss: f64 = if is_bounded_slru { 0.45 } else { 0.0 };
+            let mut ema_pf_hit: f64 = 0.25;
+
+            let choose_k_draft = |adaptive: bool,
+                                  bounded: bool,
+                                  ema_acc: f64,
+                                  alpha: f64,
+                                  miss_rate: f64,
+                                  pf_hit: f64,
+                                  is_pl: bool|
+             -> usize {
+                if !adaptive {
+                    return 7;
+                }
+                if !bounded || miss_rate < 0.30 {
+                    if ema_acc < 1.8 {
+                        3
+                    } else if ema_acc < 3.2 {
+                        5
+                    } else {
+                        7
+                    }
+                } else {
+                    // SSD-aware closed-form throughput maximizer over truncated-geometric acceptance:
+                    //   E[keep(k)] = 1 + sum_{i=1..k} alpha^i
+                    //   T(k)       = t_gpu(k) + draft_ms + U(1+k) * miss_rate * (1 - 0.5*pf_hit) * c_io
+                    let draft_ms = if is_pl { 0.0 } else { 3.0 };
+                    let io_eff = miss_rate * (1.0 - 0.5 * pf_hit).clamp(0.35, 1.0) * 0.18;
+                    let candidates: &[usize] = if alpha < 0.28 && miss_rate > 0.50 {
+                        &[1, 2, 3, 4, 5, 7]
+                    } else {
+                        &[2, 3, 4, 5, 7]
+                    };
+                    let mut best_k = 3usize;
+                    let mut best_tps = -1.0f64;
+                    for &k in candidates {
+                        let mut expected_keep = 1.0f64;
+                        let mut pow_a = alpha;
+                        for _ in 0..k {
+                            expected_keep += pow_a;
+                            pow_a *= alpha;
+                        }
+                        let t_gpu = 24.0 + 3.2 * (k as f64) + draft_ms;
+                        let unique_experts = 40.0 * (8.0 + 4.8 * (k as f64));
+                        let t_cyc = t_gpu + unique_experts * io_eff;
+                        let tps = expected_keep / t_cyc;
+                        if tps > best_tps {
+                            best_tps = tps;
+                            best_k = k;
+                        }
+                    }
+                    best_k
+                }
+            };
+
+            // Initial proposal before the loop: try `< 0.01 ms` CPU prompt-lookup first on greedy
+            // decoding, falling back to GPU DFlash2 `propose_block` when no suffix match exists.
+            let init_k = choose_k_draft(
+                self.adaptive_draft,
+                is_bounded_slru,
+                ema_acc,
+                ema_alpha,
+                ema_miss,
+                ema_pf_hit,
+                true,
+            );
+            let (mut greedy_drafts, mut pending_pl_len): ([u32; 7], Option<usize>) = if is_greedy
+                && let Some((pl_drafts, pl_len)) =
+                    propose_prompt_lookup(&self.fed_tokens, cur_tok, init_k)
+                && pl_len >= 3.min(init_k)
+            {
+                (pl_drafts, Some(pl_len))
+            } else {
                 let dr = self.drafter.as_ref().unwrap();
                 let ring = self.df_ring.as_mut().unwrap();
                 let sl = self.df_shortlist.as_mut().unwrap();
-                dr.propose_block(
+                let d = dr.propose_block(
                     &self.engine.ctx,
                     &self.engine.shared_buf,
                     &self.engine.embed,
@@ -910,33 +1018,71 @@ impl RuntimeBundle {
                     ring,
                     sl,
                     cur_tok,
-                )?
+                )?;
+                (d, None)
             };
 
-            let mut ema_acc: f64 = 4.5;
             while generated.len() < max_tokens {
                 cycles += 1;
-                let k_draft = if self.adaptive_draft {
-                    if ema_acc < 1.8 {
-                        3
-                    } else if ema_acc < 3.2 {
-                        5
-                    } else {
-                        7
+                let target_k = choose_k_draft(
+                    self.adaptive_draft,
+                    is_bounded_slru,
+                    ema_acc,
+                    ema_alpha,
+                    ema_miss,
+                    ema_pf_hit,
+                    pending_pl_len.is_some(),
+                );
+                let eff_p_min = match self.dflash_p_min {
+                    Some(p) if p <= 0.0 => 0.0,
+                    Some(p) => adaptive_slru_p_min(p, is_bounded_slru, ema_miss),
+                    None if self.adaptive_draft => {
+                        adaptive_slru_p_min(0.0, is_bounded_slru, ema_miss)
                     }
+                    None => 0.0,
+                };
+
+                let (k_draft, drafts, cand_ids, q_probs) = if let Some(pl_len) = pending_pl_len {
+                    // CPU prompt-lookup hit: `df_ring` holds stale candidates; do not apply DFlash2 p_min.
+                    (
+                        pl_len.min(target_k).max(1),
+                        greedy_drafts,
+                        [[0u32; 16]; 7],
+                        [[0.0f32; 16]; 7],
+                    )
+                } else if is_greedy {
+                    let k = if eff_p_min > 0.0 {
+                        let (c_ids, c_logits) =
+                            self.df_ring.as_ref().unwrap().read_top16_candidates();
+                        truncate_draft_by_confidence(
+                            &greedy_drafts,
+                            &c_ids,
+                            &c_logits,
+                            target_k,
+                            1,
+                            eff_p_min,
+                        )
+                    } else {
+                        target_k
+                    };
+                    (k, greedy_drafts, [[0u32; 16]; 7], [[0.0f32; 16]; 7])
                 } else {
-                    7
+                    let (c_ids, c_logits) = self.df_ring.as_ref().unwrap().read_top16_candidates();
+                    // Truncate deterministically from drafter logits BEFORE sampling so k_draft
+                    // is independent of the RNG draw (keeps Leviathan-Chen rejection sampling lossless).
+                    let k = truncate_draft_by_confidence(
+                        &greedy_drafts,
+                        &c_ids,
+                        &c_logits,
+                        target_k,
+                        1,
+                        eff_p_min,
+                    );
+                    let (sd, qp) = sample_dflash_drafts(&c_ids, &c_logits, k, sampling, rng);
+                    (k, sd, c_ids, qp)
                 };
                 let verify_len = 1 + k_draft;
                 total_drafted += k_draft;
-
-                let (drafts, cand_ids, q_probs) = if is_greedy {
-                    (greedy_drafts, [[0u32; 16]; 7], [[0.0f32; 16]; 7])
-                } else {
-                    let (c_ids, c_logits) = self.df_ring.as_ref().unwrap().read_top16_candidates();
-                    let (sd, qp) = sample_dflash_drafts(&c_ids, &c_logits, k_draft, sampling, rng);
-                    (sd, c_ids, qp)
-                };
 
                 let mut verify_toks = [0u32; 8];
                 verify_toks[0] = cur_tok;
@@ -968,9 +1114,31 @@ impl RuntimeBundle {
                 let keep = n_acc + 1;
                 total_accepted += n_acc;
 
+                // Update per-token truncated-geometric acceptance probability and SLRU cycle miss rate.
+                let trials = (n_acc + 1).min(k_draft).max(1);
+                let alpha_cyc = (n_acc as f64) / (trials as f64);
+                ema_alpha = (0.75 * ema_alpha + 0.25 * alpha_cyc).clamp(0.05, 0.96);
                 ema_acc = 0.7 * ema_acc + 0.3 * (n_acc as f64);
-                if n_acc == k_draft {
+                if !is_bounded_slru && n_acc == k_draft {
                     ema_acc = ema_acc.max(3.5);
+                }
+                if let crate::expert_cache::ExpertStore::BoundedSlru(ref c) =
+                    self.engine.expert_store
+                {
+                    let cur = c.stats();
+                    let dh = cur.0.saturating_sub(prev_slru_stats.0);
+                    let dm = cur.1.saturating_sub(prev_slru_stats.1);
+                    let dp = cur.2.saturating_sub(prev_slru_stats.2);
+                    prev_slru_stats = cur;
+                    let tot = dh + dm;
+                    if tot > 0 {
+                        let m_cyc = (dm as f64) / (tot as f64);
+                        ema_miss = 0.70 * ema_miss + 0.30 * m_cyc;
+                    }
+                    if dm > 0 {
+                        let pf_cyc = (dp as f64) / (dm as f64);
+                        ema_pf_hit = 0.70 * ema_pf_hit + 0.30 * pf_cyc;
+                    }
                 }
 
                 let mut emitted = Vec::with_capacity(keep);
@@ -997,7 +1165,7 @@ impl RuntimeBundle {
                 }
 
                 // Enqueue GPU rollback asynchronously on primary `queue` so it overlaps concurrently
-                // with disjoint DFlash2 `append_and_propose` on `aux_queue` (only 2 syncs/cycle!).
+                // with disjoint DFlash2 `append_context_hidden` / `append_and_propose` on `aux_queue`.
                 let rb_cb = self.engine.rollback_async(&mut self.state, verify_len, keep)?;
                 self.fed_tokens.extend_from_slice(&verify_toks[..keep]);
                 cur_tok = next_tok;
@@ -1021,12 +1189,34 @@ impl RuntimeBundle {
                     break;
                 }
 
-                // Single-CB chained append_context_hidden(keep) + next cycle's propose_block(cur_tok)
-                greedy_drafts = {
+                // Hybrid drafter: on greedy decoding, try `< 0.01 ms` CPU suffix prompt-lookup first.
+                // On hit, only append the accepted hidden states to keep `df_ring` synchronized and
+                // skip the GPU DFlash2 `propose_block` pass completely!
+                let next_k_pl = choose_k_draft(
+                    self.adaptive_draft,
+                    is_bounded_slru,
+                    ema_acc,
+                    ema_alpha,
+                    ema_miss,
+                    ema_pf_hit,
+                    true,
+                );
+                if is_greedy
+                    && let Some((pl_drafts, pl_len)) =
+                        propose_prompt_lookup(&self.fed_tokens, cur_tok, next_k_pl)
+                    && pl_len >= 3.min(next_k_pl)
+                {
+                    let dr = self.drafter.as_ref().unwrap();
+                    let ring = self.df_ring.as_mut().unwrap();
+                    dr.append_context_hidden(&self.engine.ctx, ring, &taps_buf, keep)?;
+                    greedy_drafts = pl_drafts;
+                    pending_pl_len = Some(pl_len);
+                } else {
+                    // Single-CB chained append_context_hidden(keep) + next cycle's propose_block(cur_tok)
                     let dr = self.drafter.as_ref().unwrap();
                     let ring = self.df_ring.as_mut().unwrap();
                     let sl = self.df_shortlist.as_mut().unwrap();
-                    dr.append_and_propose(
+                    greedy_drafts = dr.append_and_propose(
                         &self.engine.ctx,
                         &self.engine.shared_buf,
                         &self.engine.embed,
@@ -1039,8 +1229,9 @@ impl RuntimeBundle {
                         &taps_buf,
                         keep,
                         cur_tok,
-                    )?
-                };
+                    )?;
+                    pending_pl_len = None;
+                }
                 rb_cb.waitUntilCompleted();
             }
         } else {
@@ -1254,6 +1445,7 @@ struct RefParity {
     text: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_parity(
     pupbin: &Path,
     ref_json: &Path,
@@ -1262,6 +1454,7 @@ fn run_parity(
     expert_cache_mib: Option<usize>,
     use_dflash: bool,
     adaptive_draft: bool,
+    dflash_p_min: Option<f32>,
     max_seq: usize,
 ) -> Result<()> {
     let raw = std::fs::read_to_string(ref_json)
@@ -1277,6 +1470,7 @@ fn run_parity(
         adaptive_draft,
         max_seq,
     )?;
+    bundle.dflash_p_min = dflash_p_min;
     let (first_tok, pp_sec) = bundle.prefill(&ref_data.prompt_ids, use_dflash)?;
 
     // Inspect prefill top-5 logits from scratch.logits_f32
@@ -1504,6 +1698,7 @@ fn run_bench(
     expert_cache_mib: Option<usize>,
     use_dflash: bool,
     adaptive_draft: bool,
+    dflash_p_min: Option<f32>,
     max_seq: usize,
     enable_tui: bool,
     tui_interval_ms: u64,
@@ -1518,6 +1713,7 @@ fn run_bench(
         max_seq,
         enable_tui,
     )?;
+    bundle.dflash_p_min = dflash_p_min;
 
     if enable_tui {
         let store = TelemetryStore::new(bundle.build_config_info("benchmark", "off"));
@@ -1637,6 +1833,7 @@ fn main() -> Result<()> {
             expert_cache_mib,
             dflash,
             no_adaptive_draft,
+            dflash_p_min,
             max_seq,
         } => {
             run_parity(
@@ -1647,6 +1844,7 @@ fn main() -> Result<()> {
                 expert_cache_mib,
                 dflash,
                 !no_adaptive_draft,
+                dflash_p_min,
                 max_seq,
             )?;
         }
@@ -1659,6 +1857,7 @@ fn main() -> Result<()> {
             expert_cache_mib,
             dflash,
             no_adaptive_draft,
+            dflash_p_min,
             max_seq,
             thinking,
             raw,
@@ -1674,6 +1873,7 @@ fn main() -> Result<()> {
                 !no_adaptive_draft,
                 max_seq,
             )?;
+            bundle.dflash_p_min = dflash_p_min;
             let text_in = if raw {
                 prompt
             } else {
@@ -1728,6 +1928,7 @@ fn main() -> Result<()> {
             expert_cache_mib,
             dflash,
             no_adaptive_draft,
+            dflash_p_min,
             max_seq,
             thinking,
             temperature,
@@ -1742,6 +1943,7 @@ fn main() -> Result<()> {
                 !no_adaptive_draft,
                 max_seq,
             )?;
+            bundle.dflash_p_min = dflash_p_min;
             let sampling = SamplingParams { temperature, top_p };
             let mut rng = Rng64::from_entropy();
             let mut history: Vec<(String, String)> = Vec::new();
@@ -1820,6 +2022,7 @@ fn main() -> Result<()> {
             expert_cache_mib,
             dflash,
             no_adaptive_draft,
+            dflash_p_min,
             max_seq,
             tui,
             tui_interval_ms,
@@ -1833,6 +2036,7 @@ fn main() -> Result<()> {
                 expert_cache_mib,
                 dflash,
                 !no_adaptive_draft,
+                dflash_p_min,
                 max_seq,
                 tui,
                 tui_interval_ms,
@@ -1921,6 +2125,7 @@ fn main() -> Result<()> {
             expert_cache_mib,
             dflash,
             no_adaptive_draft,
+            dflash_p_min,
             max_seq,
             tui,
             tui_interval_ms,
@@ -1932,6 +2137,9 @@ fn main() -> Result<()> {
             prefix_cache_slots,
             session_cache_dir,
             session_disk_mib,
+            result_cache,
+            result_cache_max_entries,
+            result_cache_max_mib,
         } => {
             let stuck_cfg = StuckDetectorConfig {
                 mode: StuckDetectorMode::parse(&stuck_detector)?,
@@ -1944,6 +2152,12 @@ fn main() -> Result<()> {
                     .filter(|s| !s.is_empty())
                     .collect(),
             };
+            let mut result_cache_cfg = crate::server::ResultCacheConfig::from_env();
+            if result_cache {
+                result_cache_cfg.enabled = true;
+            }
+            result_cache_cfg.max_entries = result_cache_max_entries;
+            result_cache_cfg.max_bytes = result_cache_max_mib.saturating_mul(1024 * 1024);
             let mut bundle = RuntimeBundle::load_with_quiet(
                 &pupbin,
                 parse_engram_mode(&engram)?,
@@ -1954,6 +2168,7 @@ fn main() -> Result<()> {
                 max_seq,
                 tui,
             )?;
+            bundle.dflash_p_min = dflash_p_min;
             let disk_dir = if session_disk_mib > 0 {
                 Some(session_cache_dir)
             } else {
@@ -1983,13 +2198,14 @@ fn main() -> Result<()> {
                     let Ok(rt) = tokio::runtime::Runtime::new() else {
                         return;
                     };
-                    if let Err(e) = rt.block_on(server::serve_openai_with_telemetry(
+                    if let Err(e) = rt.block_on(server::serve_openai_with_options(
                         &srv_addr,
                         backend,
                         stuck_cfg,
                         Some(srv_store.clone()),
                         true,
                         Some(rx_stop),
+                        result_cache_cfg,
                     )) {
                         srv_store.log_event("ERR", format!("HTTP server error: {e:#}"), "warn");
                     }
@@ -2000,13 +2216,14 @@ fn main() -> Result<()> {
                 tui_res?;
             } else {
                 let rt = tokio::runtime::Runtime::new()?;
-                rt.block_on(server::serve_openai_with_telemetry(
+                rt.block_on(server::serve_openai_with_options(
                     &addr,
                     backend,
                     stuck_cfg,
                     Some(store),
                     false,
                     None,
+                    result_cache_cfg,
                 ))?;
             }
         }

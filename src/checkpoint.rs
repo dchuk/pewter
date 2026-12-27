@@ -1,13 +1,16 @@
-//! Bit-exact hybrid Prefix Checkpoint Bank ("Session Bank") for `pups serve`.
+//! Compact hybrid Prefix Checkpoint Bank ("Session Bank") for `pups serve`.
 //!
 //! Snapshots and restores the complete hybrid inference state (30 GDN recurrent + conv layers,
 //! 10 QSA TQ4 Hadamard KV caches + sparse indexer state, Layer-1 PLE n-gram/conv state, and
-//! optional DFlash2 KV ring + shortlist) into plain CPU RAM so:
+//! optional DFlash2 KV ring + shortlist) into plain CPU RAM and optional NVMe `.pupcp` files:
 //! - Repeated system prompts + tool definitions restore in ~10-15 ms instead of ~4.4 s cold prefill.
 //! - Multiple concurrent agent sessions / tabs share one `pups serve` without thrashing each other.
+//! - GDN `ssm_state` matrices (`30 × 32 × 128 × 128`) are compressed from FP32 to BF16 (`PUPCP002`,
+//!   backward-compatible with `PUPCP001`), cutting per-slot RAM and NVMe size by ~45% (~75 MB -> ~43 MB).
 
 use crate::dflash::{DFLASH_LAYERS, DFLASH_RING_CAP, DFlashRingState, DFlashShortlist};
 use crate::state::ModelState;
+use rayon::prelude::*;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,11 +21,32 @@ pub const DEFAULT_PREFIX_CACHE_SLOTS: usize = 4;
 /// Default disk budget (MiB) for NVMe-parked conversation checkpoints (`0` disables disk parking).
 pub const DEFAULT_SESSION_DISK_MIB: usize = 2048;
 
-const DISK_MAGIC: &[u8; 8] = b"PUPCP001";
+/// Legacy `.pupcp` v1 magic (raw FP32 GDN `ssm_state`, still readable for backward compatibility).
+const DISK_MAGIC_V1: &[u8; 8] = b"PUPCP001";
+/// Compact `.pupcp` v2 magic (BF16-compressed GDN `ssm_state`, ~45% smaller RAM & NVMe slots).
+const DISK_MAGIC: &[u8; 8] = b"PUPCP002";
+
+/// Convert IEEE-754 `f32` to `bfloat16` bit pattern (`u16`) using round-to-nearest-even (RNE).
+#[inline]
+pub fn f32_to_bf16_rne(x: f32) -> u16 {
+    let u = x.to_bits();
+    if (u & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((u >> 16) | 0x0040) as u16;
+    }
+    let lsb = (u >> 16) & 1;
+    (u.wrapping_add(0x7FFF).wrapping_add(lsb) >> 16) as u16
+}
+
+/// Convert `bfloat16` bit pattern (`u16`) back to IEEE-754 `f32`.
+#[inline]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
 
 struct GdnLayerSnap {
     conv_state: Vec<u8>,
-    ssm_state: Vec<u8>,
+    /// BF16-compressed `[32, 128, 128]` recurrent SSM state (`1 MiB` per layer vs `2 MiB` FP32).
+    ssm_state_bf16: Vec<u16>,
 }
 
 struct QsaLayerSnap {
@@ -83,15 +107,22 @@ impl ModelStateSnap {
     fn capture(state: &ModelState) -> (Self, usize) {
         let mut bytes = 0usize;
 
-        let mut gdn = Vec::with_capacity(state.gdn.len());
-        for g in &state.gdn {
-            let cs = g.conv_state.as_slice::<u8>(g.conv_state.len()).to_vec();
-            let ss = g.ssm_state.as_slice::<u8>(g.ssm_state.len()).to_vec();
-            bytes += cs.len() + ss.len();
-            gdn.push(GdnLayerSnap {
-                conv_state: cs,
-                ssm_state: ss,
-            });
+        let gdn: Vec<GdnLayerSnap> = state
+            .gdn
+            .par_iter()
+            .map(|g| {
+                let cs = g.conv_state.as_slice::<u8>(g.conv_state.len()).to_vec();
+                let n_elems = g.ssm_state.len() / std::mem::size_of::<f32>();
+                let src = g.ssm_state.as_slice::<f32>(n_elems);
+                let ssm_state_bf16: Vec<u16> = src.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+                GdnLayerSnap {
+                    conv_state: cs,
+                    ssm_state_bf16,
+                }
+            })
+            .collect();
+        for g in &gdn {
+            bytes += g.conv_state.len() + g.ssm_state_bf16.len() * std::mem::size_of::<u16>();
         }
 
         let mut qsa = Vec::with_capacity(state.qsa.len());
@@ -173,14 +204,19 @@ impl ModelStateSnap {
         state.seq_pos = self.seq_pos;
         state.snap_seq_pos = self.seq_pos;
 
-        for (dst, src) in state.gdn.iter_mut().zip(self.gdn.iter()) {
-            dst.conv_state
-                .as_mut_slice::<u8>(src.conv_state.len())
-                .copy_from_slice(&src.conv_state);
-            dst.ssm_state
-                .as_mut_slice::<u8>(src.ssm_state.len())
-                .copy_from_slice(&src.ssm_state);
-        }
+        state
+            .gdn
+            .par_iter_mut()
+            .zip(self.gdn.par_iter())
+            .for_each(|(dst, src)| {
+                dst.conv_state
+                    .as_mut_slice::<u8>(src.conv_state.len())
+                    .copy_from_slice(&src.conv_state);
+                let dst_ssm = dst.ssm_state.as_mut_slice::<f32>(src.ssm_state_bf16.len());
+                for (d, &b) in dst_ssm.iter_mut().zip(src.ssm_state_bf16.iter()) {
+                    *d = bf16_to_f32(b);
+                }
+            });
 
         for (dst, src) in state.qsa.iter_mut().zip(self.qsa.iter()) {
             dst.offset = src.offset;
@@ -322,6 +358,21 @@ fn write_bytes(w: &mut impl Write, b: &[u8]) -> std::io::Result<()> {
     write_u64(w, b.len() as u64)?;
     w.write_all(b)
 }
+fn write_u16_le_bytes(w: &mut impl Write, data: &[u16]) -> std::io::Result<()> {
+    let byte_len = data.len() * std::mem::size_of::<u16>();
+    write_u64(w, byte_len as u64)?;
+    #[cfg(target_endian = "little")]
+    {
+        w.write_all(bytemuck::cast_slice(data))
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &v in data {
+            w.write_all(&v.to_le_bytes())?;
+        }
+        Ok(())
+    }
+}
 fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
     let mut buf = [0u8; 4];
     r.read_exact(&mut buf)?;
@@ -337,6 +388,44 @@ fn read_bytes(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
     let mut v = vec![0u8; n];
     r.read_exact(&mut v)?;
     Ok(v)
+}
+fn read_u16_le_bytes(r: &mut impl Read) -> std::io::Result<Vec<u16>> {
+    let n_bytes = read_u64(r)? as usize;
+    if !n_bytes.is_multiple_of(2) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "odd byte length for BF16 ssm_state",
+        ));
+    }
+    let mut v = vec![0u16; n_bytes / 2];
+    #[cfg(target_endian = "little")]
+    {
+        r.read_exact(bytemuck::cast_slice_mut(&mut v))?;
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for slot in &mut v {
+            let mut b = [0u8; 2];
+            r.read_exact(&mut b)?;
+            *slot = u16::from_le_bytes(b);
+        }
+    }
+    Ok(v)
+}
+fn read_f32_le_as_bf16(r: &mut impl Read) -> std::io::Result<Vec<u16>> {
+    let n_bytes = read_u64(r)? as usize;
+    if !n_bytes.is_multiple_of(4) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "misaligned byte length for legacy FP32 ssm_state",
+        ));
+    }
+    let mut raw = vec![0u8; n_bytes];
+    r.read_exact(&mut raw)?;
+    Ok(raw
+        .chunks_exact(4)
+        .map(|c| f32_to_bf16_rne(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+        .collect())
 }
 
 fn fnv1a_tokens(tokens: &[u32]) -> u64 {
@@ -363,7 +452,7 @@ fn save_checkpoint_file(path: &Path, cp: &PrefixCheckpoint) -> std::io::Result<u
     write_u32(&mut f, cp.model.gdn.len() as u32)?;
     for g in &cp.model.gdn {
         write_bytes(&mut f, &g.conv_state)?;
-        write_bytes(&mut f, &g.ssm_state)?;
+        write_u16_le_bytes(&mut f, &g.ssm_state_bf16)?;
     }
     write_u32(&mut f, cp.model.qsa.len() as u32)?;
     for q in &cp.model.qsa {
@@ -419,7 +508,7 @@ fn read_checkpoint_header(path: &Path) -> std::io::Result<(Vec<u32>, usize)> {
     let mut f = fs::File::open(path)?;
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)?;
-    if &magic != DISK_MAGIC {
+    if &magic != DISK_MAGIC && &magic != DISK_MAGIC_V1 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "invalid pupcp magic",
@@ -437,12 +526,16 @@ fn load_checkpoint_file(path: &Path, tick: u64) -> std::io::Result<PrefixCheckpo
     let mut f = std::io::BufReader::with_capacity(1 << 20, fs::File::open(path)?);
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)?;
-    if &magic != DISK_MAGIC {
+    let ssm_is_bf16 = if &magic == DISK_MAGIC {
+        true
+    } else if &magic == DISK_MAGIC_V1 {
+        false
+    } else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "invalid pupcp magic",
         ));
-    }
+    };
     let n_tok = read_u32(&mut f)? as usize;
     let mut tokens = Vec::with_capacity(n_tok);
     for _ in 0..n_tok {
@@ -454,11 +547,15 @@ fn load_checkpoint_file(path: &Path, tick: u64) -> std::io::Result<PrefixCheckpo
     let mut byte_size = n_tok * 4;
     for _ in 0..n_gdn {
         let conv_state = read_bytes(&mut f)?;
-        let ssm_state = read_bytes(&mut f)?;
-        byte_size += conv_state.len() + ssm_state.len();
+        let ssm_state_bf16 = if ssm_is_bf16 {
+            read_u16_le_bytes(&mut f)?
+        } else {
+            read_f32_le_as_bf16(&mut f)?
+        };
+        byte_size += conv_state.len() + ssm_state_bf16.len() * std::mem::size_of::<u16>();
         gdn.push(GdnLayerSnap {
             conv_state,
-            ssm_state,
+            ssm_state_bf16,
         });
     }
     let n_qsa = read_u32(&mut f)? as usize;
@@ -923,6 +1020,73 @@ mod tests {
     }
 
     #[test]
+    fn bf16_rne_roundtrip_accuracy() {
+        // Exact BF16-representable values (including zero, negative zero, exact fractions)
+        for x in [0.0f32, 1.0, -1.0, 0.5, -0.5, 3.25, -3.25, 7.75, -7.75, -256.0] {
+            let rt = bf16_to_f32(f32_to_bf16_rne(x));
+            assert_eq!(rt, x, "expected exact BF16 roundtrip for {x}");
+        }
+        assert_eq!(
+            bf16_to_f32(f32_to_bf16_rne(-0.0f32)).to_bits(),
+            (-0.0f32).to_bits()
+        );
+        assert_eq!(bf16_to_f32(f32_to_bf16_rne(f32::INFINITY)), f32::INFINITY);
+        assert_eq!(
+            bf16_to_f32(f32_to_bf16_rne(f32::NEG_INFINITY)),
+            f32::NEG_INFINITY
+        );
+        assert!(bf16_to_f32(f32_to_bf16_rne(f32::NAN)).is_nan());
+
+        // Round-to-nearest-even tie breaking
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x3F80_8000)), 0x3F80); // tie -> even
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x3F81_8000)), 0x3F82); // tie -> round up to even
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x3F80_8001)), 0x3F81); // above tie -> round up
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x3F80_7FFF)), 0x3F80); // below tie -> round down
+
+        // Subnormal values (exact BF16 subnormal, overflow to smallest normal, underflow to zero)
+        let sub_exact = f32::from_bits(0x0040_0000);
+        assert_eq!(
+            bf16_to_f32(f32_to_bf16_rne(sub_exact)).to_bits(),
+            sub_exact.to_bits()
+        );
+        let neg_sub_exact = f32::from_bits(0x8040_0000);
+        assert_eq!(
+            bf16_to_f32(f32_to_bf16_rne(neg_sub_exact)).to_bits(),
+            neg_sub_exact.to_bits()
+        );
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x007F_FFFF)), 0x0080);
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x0000_0001)), 0x0000);
+
+        // Typical recurrent activation magnitudes (< 0.4% relative error, worst-case 2^-8 = 0.390625%)
+        let typical = [
+            1e-5f32,
+            1e-3,
+            0.012_345,
+            0.123_456,
+            0.987_654,
+            3.141_592_7,
+            42.195,
+            1_234.567,
+            -1e-5,
+            -1e-3,
+            -0.012_345,
+            -0.333_333_3,
+            -0.876_543,
+            -2.718_281_8,
+            -99.95,
+            -8_192.25,
+        ];
+        for &x in &typical {
+            let rt = bf16_to_f32(f32_to_bf16_rne(x));
+            let rel_err = (rt - x).abs() / x.abs();
+            assert!(
+                rel_err < 0.004,
+                "BF16 roundtrip relative error {rel_err} >= 0.4% for x={x} (rt={rt})"
+            );
+        }
+    }
+
+    #[test]
     fn checkpoint_bank_roundtrips_model_state_and_evicts_lru() {
         let Ok(ctx) = MetalContext::new() else {
             return;
@@ -932,7 +1096,12 @@ mod tests {
         state.ple.ngram_ctx = [42, 99];
         state.ple.conv_state.as_mut_slice::<u16>(8)[3] = 0x3C00;
         state.gdn[0].conv_state.as_mut_slice::<u16>(8)[5] = 0x4200;
-        state.gdn[0].ssm_state.as_mut_slice::<f32>(16)[7] = 3.25;
+        {
+            let ssm = state.gdn[0].ssm_state.as_mut_slice::<f32>(16);
+            ssm[7] = 3.25;
+            ssm[8] = -4.5;
+            ssm[9] = 0.123_456;
+        }
         state.qsa[0].offset = 12;
         state.qsa[0].n_pooled = 3;
         state.qsa[0].tail_len = 0;
@@ -944,7 +1113,15 @@ mod tests {
         let sys_toks = vec![1, 2, 3, 4];
         bank.capture_and_store(&sys_toks, true, &state, None, None);
         assert_eq!(bank.len(), 1);
+        let raw_fp32_ssm_bytes: usize = state.gdn.iter().map(|g| g.ssm_state.len()).sum();
         assert!(bank.total_bytes() > 0);
+        // BF16 halves GDN ssm_state (3 layers * 1 MiB = 3 MiB vs 6 MiB FP32)
+        assert!(
+            bank.total_bytes() < raw_fp32_ssm_bytes,
+            "expected BF16 checkpoint ({} B) < raw FP32 ssm_state ({} B)",
+            bank.total_bytes(),
+            raw_fp32_ssm_bytes
+        );
 
         // Add two more non-pinned checkpoints -> pinned system checkpoint must survive!
         let sess_a = vec![1, 2, 3, 4, 10, 11];
@@ -969,7 +1146,10 @@ mod tests {
         assert_eq!(state.ple.ngram_ctx, [42, 99]);
         assert_eq!(state.ple.conv_state.as_slice::<u16>(8)[3], 0x3C00);
         assert_eq!(state.gdn[0].conv_state.as_slice::<u16>(8)[5], 0x4200);
-        assert_eq!(state.gdn[0].ssm_state.as_slice::<f32>(16)[7], 3.25);
+        let ssm = state.gdn[0].ssm_state.as_slice::<f32>(16);
+        assert_eq!(ssm[7], 3.25);
+        assert_eq!(ssm[8], -4.5);
+        assert!((ssm[9] - 0.123_456).abs() / 0.123_456 < 0.004);
         assert_eq!(state.qsa[0].offset, 12);
         assert_eq!(state.qsa[0].k_codes.as_slice::<u8>(12 * 128)[100], 0xAB);
         assert_eq!(
@@ -987,7 +1167,11 @@ mod tests {
         let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
         state.seq_pos = 8;
         state.ple.ngram_ctx = [11, 22];
-        state.gdn[0].ssm_state.as_mut_slice::<f32>(16)[3] = 7.75;
+        {
+            let ssm = state.gdn[0].ssm_state.as_mut_slice::<f32>(16);
+            ssm[3] = 7.75;
+            ssm[4] = -0.654_321;
+        }
         state.qsa[0].offset = 8;
         state.qsa[0].n_pooled = 2;
         state.qsa[0].k_codes.as_mut_slice::<u8>(8 * 128)[17] = 0x5E;
@@ -995,12 +1179,21 @@ mod tests {
         let dir = std::path::PathBuf::from("target/test_pupcp_parking");
         let _ = fs::remove_dir_all(&dir);
 
-        // Bank #1 parks pinned system checkpoint to disk
+        // Bank #1 parks pinned system checkpoint to disk in compact PUPCP002 format
         let sys_toks = vec![100, 101, 102, 103, 104];
         {
             let mut bank1 = PrefixCheckpointBank::with_disk_parking(1, Some(dir.clone()), 128);
             bank1.capture_and_store(&sys_toks, true, &state, None, None);
             assert_eq!(bank1.disk_len(), 1);
+            let mut magic = [0u8; 8];
+            let mut f = fs::File::open(&bank1.disk_entries[0].path).unwrap();
+            f.read_exact(&mut magic).unwrap();
+            assert_eq!(&magic, DISK_MAGIC);
+            assert!(
+                bank1.disk_entries[0].file_bytes < 4 * 1024 * 1024,
+                "expected compact BF16 .pupcp file (< 4 MiB for 3 GDN layers), got {} B",
+                bank1.disk_entries[0].file_bytes
+            );
         }
 
         // Simulate full server restart: zero GPU state and open Bank #2 on the same directory
@@ -1018,10 +1211,109 @@ mod tests {
         assert_eq!(restored_toks, sys_toks);
         assert_eq!(state.seq_pos, 8);
         assert_eq!(state.ple.ngram_ctx, [11, 22]);
-        assert_eq!(state.gdn[0].ssm_state.as_slice::<f32>(16)[3], 7.75);
+        let ssm = state.gdn[0].ssm_state.as_slice::<f32>(16);
+        assert_eq!(ssm[3], 7.75);
+        assert!((ssm[4] + 0.654_321).abs() / 0.654_321 < 0.004);
         assert_eq!(state.qsa[0].k_codes.as_slice::<u8>(8 * 128)[17], 0x5E);
         assert_eq!(bank2.disk_restores(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_pupcp001_disk_file_loads_and_compresses_to_bf16() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state.seq_pos = 4;
+        state.ple.ngram_ctx = [7, 8];
+        state.gdn[0].ssm_state.as_mut_slice::<f32>(16)[5] = 3.25;
+        state.gdn[0].ssm_state.as_mut_slice::<f32>(16)[6] = -0.375;
+
+        let dir = std::path::PathBuf::from("target/test_pupcp_v1_compat");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let toks = vec![10u32, 20, 30, 40];
+        let path = dir.join("legacy_v1.pupcp");
+        {
+            let mut f = std::io::BufWriter::new(fs::File::create(&path).unwrap());
+            f.write_all(DISK_MAGIC_V1).unwrap();
+            write_u32(&mut f, toks.len() as u32).unwrap();
+            for &t in &toks {
+                write_u32(&mut f, t).unwrap();
+            }
+            write_u64(&mut f, state.seq_pos as u64).unwrap();
+            write_u32(&mut f, state.gdn.len() as u32).unwrap();
+            for g in &state.gdn {
+                write_bytes(&mut f, g.conv_state.as_slice::<u8>(g.conv_state.len())).unwrap();
+                write_bytes(&mut f, g.ssm_state.as_slice::<u8>(g.ssm_state.len())).unwrap();
+            }
+            write_u32(&mut f, state.qsa.len() as u32).unwrap();
+            for _ in &state.qsa {
+                write_u64(&mut f, 0).unwrap();
+                write_u64(&mut f, 0).unwrap();
+                write_u64(&mut f, 0).unwrap();
+                for _ in 0..10 {
+                    write_bytes(&mut f, &[]).unwrap();
+                }
+            }
+            write_u64(&mut f, state.ple.ngram_ctx[0] as u64).unwrap();
+            write_u64(&mut f, state.ple.ngram_ctx[1] as u64).unwrap();
+            write_bytes(
+                &mut f,
+                state
+                    .ple
+                    .conv_state
+                    .as_slice::<u8>(state.ple.conv_state.len()),
+            )
+            .unwrap();
+            write_u32(&mut f, 0).unwrap(); // no DFlash
+            f.flush().unwrap();
+        }
+
+        state.reset();
+        let mut bank = PrefixCheckpointBank::with_disk_parking(2, Some(dir.clone()), 128);
+        assert_eq!(bank.disk_len(), 1);
+
+        let query = vec![10, 20, 30, 40, 50];
+        let (restored_toks, from_disk) = bank
+            .restore_longest_prefix(&query, &mut state, None, None)
+            .expect("legacy PUPCP001 checkpoint must restore seamlessly");
+        assert!(from_disk);
+        assert_eq!(restored_toks, toks);
+        assert_eq!(state.seq_pos, 4);
+        assert_eq!(state.ple.ngram_ctx, [7, 8]);
+        let ssm = state.gdn[0].ssm_state.as_slice::<f32>(16);
+        assert_eq!(ssm[5], 3.25);
+        assert_eq!(ssm[6], -0.375);
+        // Loaded slot in RAM must now be BF16-compressed (< 4 MiB for 3 GDN layers)
+        assert!(bank.total_bytes() < 4 * 1024 * 1024);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bf16_checkpoint_saves_31mb_on_30_gdn_layers() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let state = ModelState::new_with_options(&ctx.device, 40, 64, 128, false).unwrap();
+        assert_eq!(state.gdn.len(), 30);
+
+        let mut bank = PrefixCheckpointBank::new(1);
+        let toks = vec![1u32, 2, 3, 4];
+        bank.capture_and_store(&toks, true, &state, None, None);
+
+        let raw_fp32_ssm_bytes: usize = state.gdn.iter().map(|g| g.ssm_state.len()).sum();
+        let gdn_conv_bytes: usize = state.gdn.iter().map(|g| g.conv_state.len()).sum();
+        let expected_bf16_slot_bytes =
+            gdn_conv_bytes + raw_fp32_ssm_bytes / 2 + state.ple.conv_state.len() + toks.len() * 4;
+        let expected_fp32_slot_bytes = expected_bf16_slot_bytes + raw_fp32_ssm_bytes / 2;
+
+        assert_eq!(bank.total_bytes(), expected_bf16_slot_bytes);
+        let saved_bytes = expected_fp32_slot_bytes - bank.total_bytes();
+        assert_eq!(saved_bytes, 30 * 32 * 128 * 128 * 2); // 31,457,280 B (~31.46 MB)
     }
 }

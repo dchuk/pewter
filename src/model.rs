@@ -833,7 +833,7 @@ impl PupEngine {
                 );
             }
         } else if batch == 1 {
-            let pso = self.ctx.pipeline("q8_lm_head_t1")?;
+            let pso = self.ctx.pipeline("q8_lm_head_t1_shortk")?;
             MetalContext::dispatch_1d(
                 encoder,
                 pso,
@@ -845,7 +845,7 @@ impl PupEngine {
                 ],
                 &[(4, bytemuck::bytes_of(&params))],
                 (m.div_ceil(8), 1, 1),
-                (128, 1, 1),
+                (32, 1, 1),
             );
         } else {
             let pso = self.ctx.pipeline("q8_lm_head_batch")?;
@@ -1233,6 +1233,14 @@ impl PupEngine {
         // ---------------------------------------------------------------------
         // 2. 40 Transformer Layers
         // ---------------------------------------------------------------------
+        let prefill_stream_mode = t_len >= 64 && !self.expert_store.is_resident();
+        if prefill_stream_mode
+            && let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store
+        {
+            cache.begin_prefill_stream();
+            cache.start_prefill_layer_async(0);
+        }
+
         let num_layers = self.layers.len();
         for layer_idx in 0..num_layers {
             let lw = self.layers[layer_idx];
@@ -1366,6 +1374,12 @@ impl PupEngine {
         enc.endEncoding();
         cb.commit();
         cb.waitUntilCompleted();
+
+        if prefill_stream_mode
+            && let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store
+        {
+            cache.end_prefill_stream();
+        }
 
         // Finalize QSA snapshot tail backups on CPU after verify GPU completion.
         if capture_snapshots {
@@ -1629,7 +1643,12 @@ impl PupEngine {
         match self.manifest.dense_bits {
             6 => {
                 if t_len == 1 {
-                    let pso = self.ctx.pipeline("q6_gemv_t1")?;
+                    let (kname, tg_x) = if n <= 2048 && m <= 2048 {
+                        ("q6_gemv_t1_shortk", 64)
+                    } else {
+                        ("q6_gemv_t1", 128)
+                    };
+                    let pso = self.ctx.pipeline(kname)?;
                     MetalContext::dispatch_1d(
                         enc,
                         pso,
@@ -1642,7 +1661,7 @@ impl PupEngine {
                         ],
                         &[(5, bytemuck::bytes_of(&params))],
                         (m.div_ceil(8), 1, 1),
-                        (128, 1, 1),
+                        (tg_x, 1, 1),
                     );
                 } else if t_len <= MAX_VERIFY_LEN {
                     let pso = self.ctx.pipeline("q6_gemv_smallb")?;
@@ -1680,7 +1699,7 @@ impl PupEngine {
             }
             4 => {
                 if t_len == 1 {
-                    let pso = self.ctx.pipeline("q4_gemv_t1")?;
+                    let pso = self.ctx.pipeline("q4_gemv_t1_shortk")?;
                     MetalContext::dispatch_1d(
                         enc,
                         pso,
@@ -1692,7 +1711,7 @@ impl PupEngine {
                         ],
                         &[(4, bytemuck::bytes_of(&params))],
                         (m.div_ceil(8), 1, 1),
-                        (128, 1, 1),
+                        (64, 1, 1),
                     );
                 } else if t_len <= MAX_VERIFY_LEN {
                     let pso = self.ctx.pipeline("q4_gemv_smallb")?;
@@ -1728,7 +1747,12 @@ impl PupEngine {
             }
             _ => {
                 if t_len == 1 {
-                    let pso = self.ctx.pipeline("q8_gemv_t1")?;
+                    let (kname, tg_x) = if n <= 2048 {
+                        ("q8_gemv_t1_shortk", 32)
+                    } else {
+                        ("q8_gemv_t1", 128)
+                    };
+                    let pso = self.ctx.pipeline(kname)?;
                     MetalContext::dispatch_1d(
                         enc,
                         pso,
@@ -1740,10 +1764,10 @@ impl PupEngine {
                         ],
                         &[(4, bytemuck::bytes_of(&params))],
                         (m.div_ceil(8), 1, 1),
-                        (128, 1, 1),
+                        (tg_x, 1, 1),
                     );
                 } else if t_len <= MAX_VERIFY_LEN {
-                    let pso = self.ctx.pipeline("q8_gemv_smallb")?;
+                    let pso = self.ctx.pipeline("q8_gemv_smallb_16")?;
                     MetalContext::dispatch_1d(
                         enc,
                         pso,
@@ -1754,8 +1778,8 @@ impl PupEngine {
                             (y_buf.raw(), y_off),
                         ],
                         &[(4, bytemuck::bytes_of(&params))],
-                        (m.div_ceil(32), 1, 1),
-                        (128, 1, 1),
+                        (m.div_ceil(16), 1, 1),
+                        (64, 1, 1),
                     );
                 } else {
                     let pso = self.ctx.pipeline("q8_gemm_prefill")?;
@@ -2451,7 +2475,19 @@ impl PupEngine {
         };
 
         // 2. Causal conv1d + SiLU + in-register L2-norm on Q & K + FP32 g/beta gates
-        let pso_cg = self.ctx.pipeline("gdn_conv_and_gates")?;
+        let (pso_cg, cg_grid, cg_tg) = if t_len >= 16 {
+            (
+                self.ctx.pipeline("gdn_conv_and_gates_prefill")?,
+                (1, t_len.div_ceil(16), 16),
+                (32, 4, 1),
+            )
+        } else {
+            (
+                self.ctx.pipeline("gdn_conv_and_gates")?,
+                (1, t_len.div_ceil(4), 64),
+                (32, 1, 1),
+            )
+        };
         let cg_p = GdnConvGatesParams {
             t: t_len as u32,
             qkv_stride: 12288,
@@ -2479,8 +2515,8 @@ impl PupEngine {
                 (gdn.conv_history.raw(), 0),
             ],
             &[(13, bytemuck::bytes_of(&cg_p))],
-            (1, t_len.div_ceil(4), 64),
-            (32, 1, 1),
+            cg_grid,
+            cg_tg,
         );
         std::mem::swap(&mut gdn.conv_state, &mut gdn.conv_state_alt);
         MetalContext::barrier_buffers(
@@ -2521,7 +2557,14 @@ impl PupEngine {
             );
             MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
         } else {
-            let pso_rec = self.ctx.pipeline("gdn_recurrence_multi")?;
+            let (pso_rec, rec_grid) = if t_len >= 16 {
+                (
+                    self.ctx.pipeline("gdn_recurrence_prefill_4lane")?,
+                    (1, 4, 32),
+                )
+            } else {
+                (self.ctx.pipeline("gdn_recurrence_multi")?, (1, 8, 32))
+            };
             let rec_p = GdnRecurrenceParams {
                 t: t_len as u32,
                 write_state: (!capture_snapshots) as u32,
@@ -2542,7 +2585,7 @@ impl PupEngine {
                     (gdn.ssm_state.raw(), 0),
                 ],
                 &[(8, bytemuck::bytes_of(&rec_p))],
-                (1, 8, 32),
+                rec_grid,
                 (32, 4, 1),
             );
             MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
@@ -3241,12 +3284,17 @@ impl PupEngine {
                 }
                 let mut slot_map = [0u32; 256];
                 if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
-                    cache.ensure_experts(layer_idx as u16, &uniq[..n_uniq], &mut slot_map)?;
+                    cache.ensure_experts_no_auto_prefetch(
+                        layer_idx as u16,
+                        &uniq[..n_uniq],
+                        &mut slot_map,
+                    )?;
                     if let Some(next_layer) = self.layers.get(layer_idx + 1) {
                         let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(2048);
-                        cache.trigger_router_lookahead(
+                        cache.trigger_router_lookahead_batch(
                             (layer_idx + 1) as u16,
                             x_bf16,
+                            1,
                             &self.shared_buf,
                             next_layer.moe.router,
                         );
@@ -3514,12 +3562,13 @@ impl PupEngine {
                 let uniq = state.scratch.moe_smallb_slot_e.as_slice::<u16>(n_active);
                 let mut slot_map = [0u32; 256];
                 if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
-                    cache.ensure_experts(layer_idx as u16, uniq, &mut slot_map)?;
+                    cache.ensure_experts_no_auto_prefetch(layer_idx as u16, uniq, &mut slot_map)?;
                     if let Some(next_layer) = self.layers.get(layer_idx + 1) {
-                        let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(2048);
-                        cache.trigger_router_lookahead(
+                        let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(t_len * 2048);
+                        cache.trigger_router_lookahead_batch(
                             (layer_idx + 1) as u16,
                             x_bf16,
+                            t_len,
                             &self.shared_buf,
                             next_layer.moe.router,
                         );
@@ -3791,19 +3840,27 @@ impl PupEngine {
                 cb.commit();
                 cb.waitUntilCompleted();
                 let n_tiles = state.scratch.moe_prefill_n_tiles.as_slice::<u32>(3)[2] as usize;
-                let tile_es = state.scratch.moe_prefill_tile_e.as_slice::<u16>(n_tiles);
-                let mut seen = [false; 256];
-                let mut uniq = Vec::with_capacity(256);
-                for &e in tile_es {
-                    let eu = e as usize;
-                    if eu < 256 && !seen[eu] {
-                        seen[eu] = true;
-                        uniq.push(e);
-                    }
-                }
                 let mut slot_map = [0u32; 256];
+                let num_layers = self.layers.len();
                 if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
-                    cache.ensure_experts(layer_idx as u16, &uniq, &mut slot_map)?;
+                    if t_len >= 64 {
+                        cache.wait_prefill_layer(layer_idx as u16, &mut slot_map)?;
+                        if layer_idx + 1 < num_layers {
+                            cache.start_prefill_layer_async((layer_idx + 1) as u16);
+                        }
+                    } else {
+                        let tile_es = state.scratch.moe_prefill_tile_e.as_slice::<u16>(n_tiles);
+                        let mut seen = [false; 256];
+                        let mut uniq = Vec::with_capacity(256);
+                        for &e in tile_es {
+                            let eu = e as usize;
+                            if eu < 256 && !seen[eu] {
+                                seen[eu] = true;
+                                uniq.push(e);
+                            }
+                        }
+                        cache.ensure_experts(layer_idx as u16, &uniq, &mut slot_map)?;
+                    }
                 }
                 state
                     .scratch

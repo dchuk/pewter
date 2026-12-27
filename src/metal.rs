@@ -17,6 +17,90 @@ use objc2_metal::{
 };
 
 const PAGE_SIZE: usize = 4096;
+const METAL_LANG_VERSION: &str = "3.1";
+
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+fn fnv1a_update_framed(h: u64, bytes: &[u8]) -> u64 {
+    let h = fnv1a_update(h, &(bytes.len() as u64).to_le_bytes());
+    fnv1a_update(h, bytes)
+}
+
+fn compute_pipeline_archive_hash(
+    device_name: &str,
+    metal_lang_version: &str,
+    sources: &[(&str, &str)],
+) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = FNV_OFFSET_BASIS;
+    h = fnv1a_update_framed(h, device_name.as_bytes());
+    h = fnv1a_update_framed(h, metal_lang_version.as_bytes());
+    h = fnv1a_update(h, &(sources.len() as u64).to_le_bytes());
+    for &(label, src) in sources {
+        h = fnv1a_update_framed(h, label.as_bytes());
+        h = fnv1a_update_framed(h, src.as_bytes());
+    }
+    h
+}
+
+fn pipeline_archive_filename(hash: u64) -> String {
+    format!("pipelines_{hash:016x}.binarchive")
+}
+
+fn is_dead_tmp_pid(name: &str, current_tmp_prefix: &str) -> bool {
+    let Some(rest) = name.strip_prefix(current_tmp_prefix) else {
+        return false;
+    };
+    let Some(pid_str) = rest.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Ok(pid) = pid_str.parse::<libc::pid_t>() else {
+        return true;
+    };
+    if pid <= 0 {
+        return true;
+    }
+    let alive = unsafe { libc::kill(pid, 0) == 0 }
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    !alive
+}
+
+fn prune_stale_archives(cache_dir: &Path, keep_filename: &str) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let current_tmp_prefix = format!("{keep_filename}.");
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name == keep_filename {
+            continue;
+        }
+        let is_stale_archive = name.starts_with("pipelines_") && name.ends_with(".binarchive");
+        let is_orphan_tmp = name.contains(".binarchive.")
+            && name.ends_with(".tmp")
+            && (!name.starts_with(&current_tmp_prefix)
+                || is_dead_tmp_pid(name, &current_tmp_prefix));
+        if is_stale_archive || is_orphan_tmp {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 
 /// Thin, safe wrapper around a Metal `MTLBuffer` (`StorageModeShared`).
 #[derive(Clone)]
@@ -226,8 +310,9 @@ impl MetalContext {
 
     /// Compile all `(name, source)` Metal shader sources and register every kernel function.
     ///
-    /// When `cache_dir` is provided, loads/updates `cache_dir/pipelines_v1.binarchive`
-    /// via `MTLBinaryArchive` so subsequent launches skip shader JIT compilation.
+    /// When `cache_dir` is provided, loads/updates `cache_dir/pipelines_<hash>.binarchive`
+    /// via `MTLBinaryArchive` (using crash-atomic temp-file serialization + rename and
+    /// stale-archive pruning) so subsequent launches skip shader JIT compilation.
     pub fn compile_library(
         &mut self,
         sources: &[(&str, &str)],
@@ -238,8 +323,16 @@ impl MetalContext {
         opts.setFastMathEnabled(true);
         opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
 
-        // Optionally open or create a binary archive for pipeline caching.
-        let archive_path = cache_dir.map(|d| d.join("pipelines_v1.binarchive"));
+        // Optionally open or create a shader-hashed binary archive for pipeline caching.
+        let archive_name = cache_dir.map(|_| {
+            let hash =
+                compute_pipeline_archive_hash(&self.device_name(), METAL_LANG_VERSION, sources);
+            pipeline_archive_filename(hash)
+        });
+        let archive_path = match (cache_dir, archive_name.as_deref()) {
+            (Some(dir), Some(name)) => Some(dir.join(name)),
+            _ => None,
+        };
         let mut archive: Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>> = None;
         let mut archive_dirty = false;
 
@@ -340,12 +433,25 @@ impl MetalContext {
         }
 
         if archive_dirty
-            && let (Some(arch), Some(path)) = (archive, archive_path)
+            && let (Some(arch), Some(path), Some(name)) =
+                (archive, archive_path.as_deref(), archive_name.as_deref())
             && let Some(parent) = path.parent()
+            && std::fs::create_dir_all(parent).is_ok()
         {
-            let _ = std::fs::create_dir_all(parent);
-            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-            let _ = arch.serializeToURL_error(&url);
+            let tmp_path = parent.join(format!("{name}.{}.tmp", std::process::id()));
+            let _ = std::fs::remove_file(&tmp_path);
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&tmp_path.to_string_lossy()));
+            if arch.serializeToURL_error(&url).is_ok() {
+                if std::fs::rename(&tmp_path, path).is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+
+        if let (Some(dir), Some(name)) = (cache_dir, archive_name.as_deref()) {
+            prune_stale_archives(dir, name);
         }
 
         Ok(())
@@ -513,5 +619,124 @@ impl MetalContext {
         unsafe {
             encoder.memoryBarrierWithResources_count(ptr, resources.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct ScratchDirGuard(PathBuf);
+
+    impl Drop for ScratchDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn pipeline_archive_hash_is_deterministic_and_sensitive() {
+        let srcs_a = [
+            ("rms.metal", "kernel void rms() {}"),
+            ("gemm.metal", "kernel void gemm() {}"),
+        ];
+        let h1 = compute_pipeline_archive_hash("Apple M3 Max", "3.1", &srcs_a);
+        let h2 = compute_pipeline_archive_hash("Apple M3 Max", "3.1", &srcs_a);
+        assert_eq!(h1, h2);
+
+        let filename = pipeline_archive_filename(h1);
+        assert!(filename.starts_with("pipelines_"));
+        assert!(filename.ends_with(".binarchive"));
+        assert_eq!(filename.len(), "pipelines_".len() + 16 + ".binarchive".len());
+
+        // Sensitive to device name, language version, source content, label, and order.
+        assert_ne!(
+            h1,
+            compute_pipeline_archive_hash("Apple M4 Max", "3.1", &srcs_a)
+        );
+        assert_ne!(
+            h1,
+            compute_pipeline_archive_hash("Apple M3 Max", "3.2", &srcs_a)
+        );
+        let srcs_modified = [
+            ("rms.metal", "kernel void rms() { /* v2 */ }"),
+            ("gemm.metal", "kernel void gemm() {}"),
+        ];
+        assert_ne!(
+            h1,
+            compute_pipeline_archive_hash("Apple M3 Max", "3.1", &srcs_modified)
+        );
+        let srcs_reordered = [srcs_a[1], srcs_a[0]];
+        assert_ne!(
+            h1,
+            compute_pipeline_archive_hash("Apple M3 Max", "3.1", &srcs_reordered)
+        );
+
+        // Framed hashing prevents concatenation ambiguity across boundaries.
+        let h_ab_c = compute_pipeline_archive_hash("GPU", "3.1", &[("ab", "c")]);
+        let h_a_bc = compute_pipeline_archive_hash("GPU", "3.1", &[("a", "bc")]);
+        assert_ne!(h_ab_c, h_a_bc);
+    }
+
+    #[test]
+    fn prune_stale_archives_removes_old_and_orphan_tmp_files() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("scratch")
+            .join(format!("metal_archive_prune_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = ScratchDirGuard(dir.clone());
+
+        let cur_hash = compute_pipeline_archive_hash(
+            "Apple Test GPU",
+            METAL_LANG_VERSION,
+            &[("k.metal", "kernel void k() {}")],
+        );
+        let keep_name = pipeline_archive_filename(cur_hash);
+        let cur_live_tmp = format!("{keep_name}.{}.tmp", std::process::id());
+
+        let files = [
+            keep_name.as_str(),
+            "pipelines_v1.binarchive",
+            "pipelines_0123456789abcdef.binarchive",
+            "pipelines_0123456789abcdef.binarchive.99999.tmp",
+            "pipelines_v1.binarchive.42.tmp",
+            cur_live_tmp.as_str(),
+            "unrelated.txt",
+        ];
+        for f in files {
+            std::fs::write(dir.join(f), b"stub").unwrap();
+        }
+
+        prune_stale_archives(&dir, &keep_name);
+
+        assert!(dir.join(&keep_name).is_file(), "current archive must stay");
+        assert!(
+            dir.join(&cur_live_tmp).is_file(),
+            "active tmp for current hash/live pid must stay"
+        );
+        assert!(
+            dir.join("unrelated.txt").is_file(),
+            "unrelated files must stay"
+        );
+        assert!(
+            !dir.join("pipelines_v1.binarchive").exists(),
+            "legacy v1 archive should be pruned"
+        );
+        assert!(
+            !dir.join("pipelines_0123456789abcdef.binarchive").exists(),
+            "older hashed archive should be pruned"
+        );
+        assert!(
+            !dir.join("pipelines_0123456789abcdef.binarchive.99999.tmp")
+                .exists(),
+            "orphaned tmp for stale hash should be pruned"
+        );
+        assert!(
+            !dir.join("pipelines_v1.binarchive.42.tmp").exists(),
+            "orphaned tmp for legacy archive should be pruned"
+        );
     }
 }

@@ -277,6 +277,156 @@ pub fn verify_speculative_exact(
     (n_accepted, bonus)
 }
 
+/// Default per-token confidence truncation threshold in Resident (all-experts-in-RAM) mode
+/// when no explicit `--dflash-p-min` override is supplied.
+///
+/// Conservative (`0.25`): preserves full `k = 7` blocks on confident code/JSON/prose while
+/// pruning high-entropy draft slots whose shortlist softmax probability is `< 25%`, saving
+/// unnecessary MoE expert DRAM reads on doomed speculative tokens.
+pub const DFLASH_RESIDENT_DEFAULT_P_MIN: f32 = 0.25;
+
+/// Minimum confidence threshold applied in `BoundedSlru` mode once SLRU miss rate exceeds `0.20`.
+pub const DFLASH_SLRU_P_MIN_LOW: f32 = 0.35;
+
+/// Maximum confidence threshold applied in `BoundedSlru` mode at high SLRU miss rates (`>= 0.80`).
+pub const DFLASH_SLRU_P_MIN_HIGH: f32 = 0.65;
+
+/// Compute per-position drafter softmax confidence for `drafts[s]` over DFlash2's top-16
+/// shortlist logits (`cand_ids[s]`, `cand_logits[s]`).
+///
+/// Because DFlash2's bilinear lattice walk (`dflash_lattice_greedy`) can select a non-top-1
+/// candidate from `cand_ids[s][0..16]`, this looks up the exact probability of `drafts[s]`
+/// in `cand_ids[s]` rather than blindly assuming index `0`. If `drafts[s]` is not present in
+/// `cand_ids[s]` (or logits are non-finite), confidence defaults conservatively to `0.0`.
+/// Positions `>= drafts.len().min(cand_ids.len()).min(cand_logits.len()).min(7)` are `0.0`.
+pub fn dflash_draft_confidences(
+    drafts: &[u32],
+    cand_ids: &[[u32; DFLASH_TOPK]],
+    cand_logits: &[[f32; DFLASH_TOPK]],
+) -> [f32; DFLASH_NUM_PROPOSALS] {
+    let mut conf = [0.0f32; DFLASH_NUM_PROPOSALS];
+    let n = drafts
+        .len()
+        .min(cand_ids.len())
+        .min(cand_logits.len())
+        .min(DFLASH_NUM_PROPOSALS);
+
+    for s in 0..n {
+        let logits = &cand_logits[s];
+        let ids = &cand_ids[s];
+        let mut max_l = f32::NEG_INFINITY;
+        for &x in logits {
+            if x.is_finite() && x > max_l {
+                max_l = x;
+            }
+        }
+        if !max_l.is_finite() {
+            continue;
+        }
+
+        let target = drafts[s];
+        let mut sum = 0.0f64;
+        let mut matched = 0.0f64;
+        let mut found = false;
+        for c in 0..DFLASH_TOPK {
+            let x = logits[c];
+            if !x.is_finite() {
+                continue;
+            }
+            let e = ((x - max_l) as f64).exp();
+            sum += e;
+            if ids[c] == target {
+                matched += e;
+                found = true;
+            }
+        }
+
+        if found && sum > 0.0 && sum.is_finite() {
+            conf[s] = (matched / sum).clamp(0.0, 1.0) as f32;
+        }
+    }
+
+    conf
+}
+
+/// Truncate a DFlash2 draft block at the first proposal position whose drafter softmax confidence
+/// falls below `p_min`, clamped to `[min_k.min(max_k), max_k]`.
+///
+/// Because speculative verification is prefix-serial (a mismatch at slot `s` discards all slots
+/// `> s`), stopping at the first uncertain slot eliminates wasted MoE expert DRAM/NVMe reads
+/// without sacrificing accepted tokens on confident spans (code, JSON, identifiers).
+///
+/// - When `p_min <= 0.0` (or non-finite), immediately returns `max_k` with zero overhead.
+/// - Otherwise returns the largest `k` in `min_k.min(max_k)..=max_k` such that every position
+///   `s < k` has `dflash_draft_confidences(...)[s] >= p_min`, bounded by available slice length.
+pub fn truncate_draft_by_confidence(
+    drafts: &[u32],
+    cand_ids: &[[u32; DFLASH_TOPK]],
+    cand_logits: &[[f32; DFLASH_TOPK]],
+    max_k: usize,
+    min_k: usize,
+    p_min: f32,
+) -> usize {
+    if !p_min.is_finite() || p_min <= 0.0 {
+        return max_k;
+    }
+    let eff_max = max_k
+        .min(drafts.len())
+        .min(cand_ids.len())
+        .min(cand_logits.len())
+        .min(DFLASH_NUM_PROPOSALS);
+    let eff_min = min_k.min(eff_max);
+    if eff_max <= eff_min {
+        return eff_min;
+    }
+
+    let conf = dflash_draft_confidences(
+        &drafts[..eff_max],
+        &cand_ids[..eff_max],
+        &cand_logits[..eff_max],
+    );
+    let mut k = 0usize;
+    while k < eff_max && conf[k] >= p_min {
+        k += 1;
+    }
+    k.max(eff_min)
+}
+
+/// Resolve the effective DFlash2 per-token confidence truncation threshold `p_min`.
+///
+/// - If `base_p_min > 0.0` (and finite), respects the caller / `--dflash-p-min` override
+///   (clamped to `<= 1.0`).
+/// - Otherwise (`base_p_min <= 0.0` = automatic mode):
+///   - In `BoundedSlru` (SSD-paged MoE expert cache) mode:
+///     - When `miss_rate > 0.20`, smoothly ramps linearly over `miss_rate ∈ (0.20, 0.80]` from
+///       `0.35` up to `0.65` (hitting SandRunes' empirical `0.55` sweet spot around
+///       `miss_rate = 0.60`), pruning uncertain drafts more aggressively as NVMe miss cost rises.
+///     - When `miss_rate <= 0.20` (cache mostly hot), smoothly bridges from `0.25` (at `0.0`)
+///       to `0.35` (at `0.20`) with no step discontinuity.
+///   - In Resident mode (`!is_bounded_slru`): returns the conservative default
+///     [`DFLASH_RESIDENT_DEFAULT_P_MIN`] (`0.25`).
+pub fn adaptive_slru_p_min(base_p_min: f32, is_bounded_slru: bool, miss_rate: f64) -> f32 {
+    if base_p_min.is_finite() && base_p_min > 0.0 {
+        return base_p_min.min(1.0);
+    }
+    if !is_bounded_slru {
+        return DFLASH_RESIDENT_DEFAULT_P_MIN;
+    }
+    let m = if miss_rate.is_finite() {
+        miss_rate.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if m > 0.20 {
+        let t = ((m - 0.20) / 0.60).clamp(0.0, 1.0) as f32;
+        DFLASH_SLRU_P_MIN_LOW + (DFLASH_SLRU_P_MIN_HIGH - DFLASH_SLRU_P_MIN_LOW) * t
+    } else {
+        let t = (m / 0.20).clamp(0.0, 1.0) as f32;
+        DFLASH_RESIDENT_DEFAULT_P_MIN
+            + (DFLASH_SLRU_P_MIN_LOW - DFLASH_RESIDENT_DEFAULT_P_MIN) * t
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +530,222 @@ mod tests {
             );
             assert_eq!(n_acc, 3);
         }
+    }
+
+    fn make_shortlist_ids() -> [[u32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS] {
+        let mut cand_ids = [[0u32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+        for s in 0..DFLASH_NUM_PROPOSALS {
+            for c in 0..DFLASH_TOPK {
+                cand_ids[s][c] = (s as u32) * 100 + (c as u32) + 1;
+            }
+        }
+        cand_ids
+    }
+
+    #[test]
+    fn truncate_p_min_non_positive_passthrough() {
+        let cand_ids = make_shortlist_ids();
+        // Completely uniform logits -> softmax prob = 1/16 = 0.0625 everywhere.
+        let cand_logits = [[0.0f32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+        let drafts: [u32; DFLASH_NUM_PROPOSALS] = std::array::from_fn(|s| cand_ids[s][0]);
+
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &cand_logits, 7, 1, 0.0),
+            7
+        );
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &cand_logits, 5, 1, -0.25),
+            5
+        );
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &cand_logits, 4, 1, f32::NAN),
+            4
+        );
+    }
+
+    #[test]
+    fn truncate_early_on_flat_and_stops_at_first_uncertain_slot() {
+        let cand_ids = make_shortlist_ids();
+        let mut cand_logits = [[0.0f32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+        let drafts: [u32; DFLASH_NUM_PROPOSALS] = std::array::from_fn(|s| cand_ids[s][0]);
+
+        // Slots 0, 1 are sharp (~0.99); slot 2 is flat (~0.0625); slots 3..7 are sharp (~0.99).
+        for s in [0usize, 1, 3, 4, 5, 6] {
+            cand_logits[s][0] = 8.0;
+        }
+
+        let conf = dflash_draft_confidences(&drafts, &cand_ids, &cand_logits);
+        assert!(conf[0] > 0.99, "slot 0 conf={}", conf[0]);
+        assert!(conf[1] > 0.99, "slot 1 conf={}", conf[1]);
+        assert!(
+            (conf[2] - 1.0 / 16.0).abs() < 1e-5,
+            "slot 2 conf={}",
+            conf[2]
+        );
+        assert!(conf[3] > 0.99, "slot 3 conf={}", conf[3]);
+
+        // Must stop at first uncertain slot (s = 2) -> k = 2, NOT include sharp slots 3..7.
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &cand_logits, 7, 1, 0.55),
+            2
+        );
+        // All-flat logits truncate down to min_k = 1.
+        let all_flat = [[0.0f32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &all_flat, 7, 1, 0.55),
+            1
+        );
+    }
+
+    #[test]
+    fn truncate_retains_full_k7_on_sharp_logits() {
+        let cand_ids = make_shortlist_ids();
+        let mut cand_logits = [[-2.0f32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+        let drafts: [u32; DFLASH_NUM_PROPOSALS] = std::array::from_fn(|s| cand_ids[s][0]);
+        for s in 0..DFLASH_NUM_PROPOSALS {
+            cand_logits[s][0] = 6.0;
+        }
+
+        let conf = dflash_draft_confidences(&drafts, &cand_ids, &cand_logits);
+        for (s, &p) in conf.iter().enumerate() {
+            assert!(p > 0.99, "sharp slot {s} had low confidence {p}");
+        }
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &cand_logits, 7, 1, 0.65),
+            7
+        );
+        // Respects max_k < 7 even when all 7 slots are confident.
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &cand_logits, 5, 1, 0.65),
+            5
+        );
+    }
+
+    #[test]
+    fn lattice_non_top1_candidate_matching_and_stability() {
+        let cand_ids = make_shortlist_ids();
+        let mut cand_logits = [[-1000.0f32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+
+        // Slot 0: large-magnitude logits (tests shift-by-max numerical stability),
+        // top-1 is index 0 (+1000.0), lattice chooses index 3 (+999.0):
+        // p(index 3) = exp(-1) / (1 + exp(-1)) ≈ 0.26894
+        cand_logits[0].fill(980.0);
+        cand_logits[0][0] = 1000.0;
+        cand_logits[0][3] = 999.0;
+
+        // Slot 1: lattice chooses index 2 which actually holds the highest logit (unsorted shortlist)
+        cand_logits[1].fill(0.0);
+        cand_logits[1][2] = 7.0;
+
+        // Slot 2: token not present in cand_ids -> conservative 0.0 confidence
+        cand_logits[2].fill(0.0);
+        cand_logits[2][0] = 10.0;
+
+        let drafts = [
+            cand_ids[0][3],
+            cand_ids[1][2],
+            999_999, // absent from cand_ids[2]
+            cand_ids[3][0],
+            cand_ids[4][0],
+            cand_ids[5][0],
+            cand_ids[6][0],
+        ];
+
+        let conf = dflash_draft_confidences(&drafts, &cand_ids, &cand_logits);
+        let expected_s0 = (1.0f64 / (1.0 + 1.0f64.exp())) as f32;
+        assert!(
+            (conf[0] - expected_s0).abs() < 1e-4,
+            "expected non-top1 prob {expected_s0:.5}, got {:.5}",
+            conf[0]
+        );
+        assert!(conf[1] > 0.98, "expected slot 1 index 2 prob > 0.98, got {}", conf[1]);
+        assert_eq!(conf[2], 0.0, "missing candidate must report 0.0 confidence");
+
+        // At p_min = 0.20, slots 0 (~0.269) and 1 (~0.986) pass, slot 2 (0.0) stops -> k = 2.
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &cand_logits, 7, 1, 0.20),
+            2
+        );
+        // At p_min = 0.40, slot 0 (~0.269 < 0.40) stops immediately -> clamped to min_k = 1.
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &cand_logits, 7, 1, 0.40),
+            1
+        );
+    }
+
+    #[test]
+    fn truncate_min_k_clamping() {
+        let cand_ids = make_shortlist_ids();
+        let cand_logits = [[0.0f32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+        let drafts: [u32; DFLASH_NUM_PROPOSALS] = std::array::from_fn(|s| cand_ids[s][0]);
+
+        // All confidences are 0.0625 < 0.55, so result clamps up to min_k.
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &cand_logits, 7, 3, 0.55),
+            3
+        );
+        // When min_k > max_k, result clamps to min_k.min(max_k) == max_k.
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &cand_logits, 2, 5, 0.55),
+            2
+        );
+        // Zero max_k returns 0.
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &cand_logits, 0, 1, 0.55),
+            0
+        );
+        // p_min > 1.0 still clamps cleanly to min_k.
+        assert_eq!(
+            truncate_draft_by_confidence(&drafts, &cand_ids, &cand_logits, 7, 2, 1.5),
+            2
+        );
+    }
+
+    #[test]
+    fn adaptive_slru_p_min_bounds_and_overrides() {
+        // Explicit user override (> 0.0) always wins in both Resident and BoundedSlru modes.
+        assert_eq!(adaptive_slru_p_min(0.55, false, 0.0), 0.55);
+        assert_eq!(adaptive_slru_p_min(0.42, true, 0.90), 0.42);
+        assert_eq!(adaptive_slru_p_min(1.50, true, 0.50), 1.0);
+
+        // Resident mode auto default is conservative constant DFLASH_RESIDENT_DEFAULT_P_MIN.
+        assert_eq!(
+            adaptive_slru_p_min(0.0, false, 0.0),
+            DFLASH_RESIDENT_DEFAULT_P_MIN
+        );
+        assert_eq!(
+            adaptive_slru_p_min(0.0, false, 0.95),
+            DFLASH_RESIDENT_DEFAULT_P_MIN
+        );
+
+        // BoundedSlru auto mode: smooth monotonic ramp in [0.35, 0.65] for miss_rate > 0.20.
+        let p_low = adaptive_slru_p_min(0.0, true, 0.2001);
+        let p_mid = adaptive_slru_p_min(0.0, true, 0.50);
+        let p_60 = adaptive_slru_p_min(0.0, true, 0.60);
+        let p_high = adaptive_slru_p_min(0.0, true, 0.80);
+        let p_max = adaptive_slru_p_min(0.0, true, 1.0);
+
+        assert!((DFLASH_SLRU_P_MIN_LOW..=DFLASH_SLRU_P_MIN_HIGH).contains(&p_low));
+        assert!((DFLASH_SLRU_P_MIN_LOW..=DFLASH_SLRU_P_MIN_HIGH).contains(&p_mid));
+        assert!((DFLASH_SLRU_P_MIN_LOW..=DFLASH_SLRU_P_MIN_HIGH).contains(&p_60));
+        assert!((DFLASH_SLRU_P_MIN_LOW..=DFLASH_SLRU_P_MIN_HIGH).contains(&p_high));
+        assert!((DFLASH_SLRU_P_MIN_LOW..=DFLASH_SLRU_P_MIN_HIGH).contains(&p_max));
+        assert!(p_low < p_mid && p_mid < p_60 && p_60 < p_high);
+        assert!((p_60 - 0.55).abs() < 1e-5, "miss=0.60 expected ~0.55, got {p_60}");
+        assert!((p_high - 0.65).abs() < 1e-5, "miss=0.80 expected 0.65, got {p_high}");
+        assert!((p_max - 0.65).abs() < 1e-5, "miss=1.00 expected 0.65, got {p_max}");
+
+        // Continuity at miss_rate = 0.20 and safe handling of low / NaN miss rates.
+        let p_at_20 = adaptive_slru_p_min(0.0, true, 0.20);
+        assert!((p_at_20 - DFLASH_SLRU_P_MIN_LOW).abs() < 1e-5);
+        assert!((p_low - p_at_20).abs() < 1e-3);
+        assert_eq!(
+            adaptive_slru_p_min(0.0, true, 0.0),
+            DFLASH_RESIDENT_DEFAULT_P_MIN
+        );
+        assert_eq!(
+            adaptive_slru_p_min(0.0, true, f64::NAN),
+            DFLASH_RESIDENT_DEFAULT_P_MIN
+        );
     }
 }

@@ -125,6 +125,22 @@ static inline half2 q46_dot_q6_u32_swar(uint ql, uint qh16, half2 x04, half2 x15
     return acc;
 }
 
+// SWAR 8-weight Q6 unpack (0 int->float) + Apple G13 mixed-precision FP16xFP32->FP32 FMA.
+// Eliminates x float->half conversion/packing overhead AND achieves full FP32 accuracy (< 1e-6).
+static inline float q46_dot_q6_u32_swar_f32(uint ql, uint qh16, float4 xa, float4 xb, float acc) {
+    const uint qh = (qh16 & 0x00FFu) | ((qh16 & 0xFF00u) << 8);
+    const half2 bias = half2(1056.0h);
+    const half2 w04 = as_type<half2>(( ql        & 0x000F000Fu) | ((qh & 0x00030003u) << 4) | 0x64006400u) - bias;
+    const half2 w15 = as_type<half2>(((ql >>  4) & 0x000F000Fu) | ((qh & 0x000C000Cu) << 2) | 0x64006400u) - bias;
+    const half2 w26 = as_type<half2>(((ql >>  8) & 0x000F000Fu) | ( qh & 0x00300030u      ) | 0x64006400u) - bias;
+    const half2 w37 = as_type<half2>(((ql >> 12) & 0x000F000Fu) | ((qh & 0x00C000C0u) >> 2) | 0x64006400u) - bias;
+    acc = metal::fma(float(w04.x), xa.x, acc); acc = metal::fma(float(w04.y), xb.x, acc);
+    acc = metal::fma(float(w15.x), xa.y, acc); acc = metal::fma(float(w15.y), xb.y, acc);
+    acc = metal::fma(float(w26.x), xa.z, acc); acc = metal::fma(float(w26.y), xb.z, acc);
+    acc = metal::fma(float(w37.x), xa.w, acc); acc = metal::fma(float(w37.y), xb.w, acc);
+    return acc;
+}
+
 // Signed dot of 4 Q4 nibbles packed in `pq16` (2 bytes) against `xf` (128-group tail).
 static inline float q46_sdot_q4_u16(ushort pq16, float4 xf, float acc) {
     const uint u = uint(pq16);
@@ -417,6 +433,100 @@ kernel void q4_gemv_t1(
     }
 }
 
+// Short-K / High-Efficiency Zero-Barrier Q4_0 GEMV (NSG=2, NR0=4, TG=64, 8 rows/TG).
+// Amortizes SWAR x unpack across 4 rows/SG with zero branch divergence (clamped row ptrs)
+// and bit-exact parity (0.00e+00 diff) vs q4_gemv_t1.
+// Grid:  threadgroups = ((M + 7) / 8, 1, 1), threadsPerThreadgroup = (64, 1, 1)
+kernel void q4_gemv_t1_shortk(
+    const device bfloat* x  [[buffer(0)]],
+    const device uchar*  q  [[buffer(1)]],
+    const device half*   s  [[buffer(2)]],
+    device bfloat*       y  [[buffer(3)]],
+    constant Q46GemvParams& p [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint row0 = (tg_id * 2u + sg) * 4u;
+    if (row0 >= p.M) {
+        return;
+    }
+    const uint max_r = p.M - 1u;
+    const uint r1 = metal::min(row0 + 1u, max_r);
+    const uint r2 = metal::min(row0 + 2u, max_r);
+    const uint r3 = metal::min(row0 + 3u, max_r);
+    const uint n_groups = p.N >> 7;
+    const uint n_chunks512 = p.N >> 9;
+    const uint row_u2 = p.N >> 4;
+    const uint grp_in_iter = lane >> 3;
+
+    const device uint2* q2_base = reinterpret_cast<const device uint2*>(q);
+    const device uint2* q2_0 = q2_base + ulong(row0) * ulong(row_u2);
+    const device uint2* q2_1 = q2_base + ulong(r1)   * ulong(row_u2);
+    const device uint2* q2_2 = q2_base + ulong(r2)   * ulong(row_u2);
+    const device uint2* q2_3 = q2_base + ulong(r3)   * ulong(row_u2);
+    const device half*  s0   = s + ulong(row0) * ulong(n_groups);
+    const device half*  s1   = s + ulong(r1)   * ulong(n_groups);
+    const device half*  s2   = s + ulong(r2)   * ulong(n_groups);
+    const device half*  s3   = s + ulong(r3)   * ulong(n_groups);
+    const device uint4* x4   = reinterpret_cast<const device uint4*>(x);
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    for (uint ch = 0u; ch < n_chunks512; ++ch) {
+        const uint g = ch * 4u + grp_in_iter;
+        const uint idx = ch * 32u + lane;
+        const ulong xb = ulong(idx) * 2ul;
+        const uint2 v0 = q2_0[idx], v1 = q2_1[idx], v2 = q2_2[idx], v3 = q2_3[idx];
+        half2 d0 = half2(0.0h), d1 = half2(0.0h), d2 = half2(0.0h), d3 = half2(0.0h);
+        half2 x04, x15, x26, x37;
+        q46_bf8_to_swar_h2(x4[xb + 0ul], x04, x15, x26, x37);
+        d0 = q46_dot_q4_u32_swar(v0.x, x04, x15, x26, x37, d0);
+        d1 = q46_dot_q4_u32_swar(v1.x, x04, x15, x26, x37, d1);
+        d2 = q46_dot_q4_u32_swar(v2.x, x04, x15, x26, x37, d2);
+        d3 = q46_dot_q4_u32_swar(v3.x, x04, x15, x26, x37, d3);
+        q46_bf8_to_swar_h2(x4[xb + 1ul], x04, x15, x26, x37);
+        d0 = q46_dot_q4_u32_swar(v0.y, x04, x15, x26, x37, d0);
+        d1 = q46_dot_q4_u32_swar(v1.y, x04, x15, x26, x37, d1);
+        d2 = q46_dot_q4_u32_swar(v2.y, x04, x15, x26, x37, d2);
+        d3 = q46_dot_q4_u32_swar(v3.y, x04, x15, x26, x37, d3);
+        acc0 = metal::fma(float(s0[g]), float(d0.x) + float(d0.y), acc0);
+        acc1 = metal::fma(float(s1[g]), float(d1.x) + float(d1.y), acc1);
+        acc2 = metal::fma(float(s2[g]), float(d2.x) + float(d2.y), acc2);
+        acc3 = metal::fma(float(s3[g]), float(d3.x) + float(d3.y), acc3);
+    }
+
+    const uint g_rem_start = n_chunks512 * 4u;
+    if (g_rem_start < n_groups) {
+        const uint row_u16 = p.N >> 2;
+        const device ushort* q16_base = reinterpret_cast<const device ushort*>(q);
+        const device ushort* q16_0 = q16_base + ulong(row0) * ulong(row_u16);
+        const device ushort* q16_1 = q16_base + ulong(r1)   * ulong(row_u16);
+        const device ushort* q16_2 = q16_base + ulong(r2)   * ulong(row_u16);
+        const device ushort* q16_3 = q16_base + ulong(r3)   * ulong(row_u16);
+        const device uint2*  x2    = reinterpret_cast<const device uint2*>(x);
+        for (uint g = g_rem_start; g < n_groups; ++g) {
+            const uint idx = g * 32u + lane;
+            const float4 xf = q46_bf4_to_f4(x2[idx]);
+            acc0 = metal::fma(float(s0[g]), q46_sdot_q4_u16(q16_0[idx], xf, 0.0f), acc0);
+            acc1 = metal::fma(float(s1[g]), q46_sdot_q4_u16(q16_1[idx], xf, 0.0f), acc1);
+            acc2 = metal::fma(float(s2[g]), q46_sdot_q4_u16(q16_2[idx], xf, 0.0f), acc2);
+            acc3 = metal::fma(float(s3[g]), q46_sdot_q4_u16(q16_3[idx], xf, 0.0f), acc3);
+        }
+    }
+
+    acc0 = metal::simd_sum(acc0);
+    acc1 = metal::simd_sum(acc1);
+    acc2 = metal::simd_sum(acc2);
+    acc3 = metal::simd_sum(acc3);
+    if (lane == 0u) {
+        y[row0] = bfloat(acc0);
+        if (row0 + 1u < p.M) y[row0 + 1u] = bfloat(acc1);
+        if (row0 + 2u < p.M) y[row0 + 2u] = bfloat(acc2);
+        if (row0 + 3u < p.M) y[row0 + 3u] = bfloat(acc3);
+    }
+}
+
 kernel void q4_gemv_smallb(
     const device bfloat* x  [[buffer(0)]],
     const device uchar*  q  [[buffer(1)]],
@@ -679,14 +789,14 @@ kernel void q6_gemv_t1(
     }
     const bool has_r1 = (row0 + 1u) < p.M;
     const uint n_groups = p.N >> 7;
-    const uint n_chunks1024 = p.N >> 10;
-    const uint row_u = p.N >> 5;
-    const uint grp_in_iter = lane >> 2;
+    const uint n_chunks512 = p.N >> 9;
+    const uint row_u16 = p.N >> 4;
+    const uint grp_in_iter = lane >> 3;
 
-    const device uint4* ql4_0 = reinterpret_cast<const device uint4*>(ql) + ulong(row0) * ulong(row_u);
-    const device uint4* ql4_1 = ql4_0 + ulong(row_u);
-    const device uint2* qh2_0 = reinterpret_cast<const device uint2*>(qh) + ulong(row0) * ulong(row_u);
-    const device uint2* qh2_1 = qh2_0 + ulong(row_u);
+    const device uint2* ql2_0 = reinterpret_cast<const device uint2*>(ql) + ulong(row0) * ulong(row_u16);
+    const device uint2* ql2_1 = ql2_0 + ulong(row_u16);
+    const device uint*  qh1_0 = reinterpret_cast<const device uint*>(qh)  + ulong(row0) * ulong(row_u16);
+    const device uint*  qh1_1 = qh1_0 + ulong(row_u16);
     const device half*  s0    = s + ulong(row0) * ulong(n_groups);
     const device half*  s1    = s0 + ulong(n_groups);
     const device uint4* x4    = reinterpret_cast<const device uint4*>(x);
@@ -695,51 +805,51 @@ kernel void q6_gemv_t1(
     float acc1 = 0.0f;
 
     if (has_r1) {
-        for (uint ch = 0u; ch < n_chunks1024; ++ch) {
-            const uint g = ch * 8u + grp_in_iter;
+        for (uint ch = 0u; ch < n_chunks512; ++ch) {
+            const uint g = ch * 4u + grp_in_iter;
             const uint idx = ch * 32u + lane;
-            const ulong xb = ulong(idx) * 4ul;
-            const uint4 l0 = ql4_0[idx], l1 = ql4_1[idx];
-            const uint2 h0 = qh2_0[idx], h1 = qh2_1[idx];
-            half2 d0 = half2(0.0h), d1 = half2(0.0h);
-            half2 x04, x15, x26, x37;
-            q46_bf8_to_swar_h2(x4[xb + 0ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.x, h0.x & 0xFFFFu, x04, x15, x26, x37, d0);
-            d1 = q46_dot_q6_u32_swar(l1.x, h1.x & 0xFFFFu, x04, x15, x26, x37, d1);
-            q46_bf8_to_swar_h2(x4[xb + 1ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.y, h0.x >> 16,     x04, x15, x26, x37, d0);
-            d1 = q46_dot_q6_u32_swar(l1.y, h1.x >> 16,     x04, x15, x26, x37, d1);
-            q46_bf8_to_swar_h2(x4[xb + 2ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.z, h0.y & 0xFFFFu, x04, x15, x26, x37, d0);
-            d1 = q46_dot_q6_u32_swar(l1.z, h1.y & 0xFFFFu, x04, x15, x26, x37, d1);
-            q46_bf8_to_swar_h2(x4[xb + 3ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.w, h0.y >> 16,     x04, x15, x26, x37, d0);
-            d1 = q46_dot_q6_u32_swar(l1.w, h1.y >> 16,     x04, x15, x26, x37, d1);
-            acc0 = metal::fma(float(s0[g]), float(d0.x) + float(d0.y), acc0);
-            acc1 = metal::fma(float(s1[g]), float(d1.x) + float(d1.y), acc1);
+            const ulong xb = ulong(idx) * 2ul;
+            const uint2 l0 = ql2_0[idx], l1 = ql2_1[idx];
+            const uint  h0 = qh1_0[idx], h1 = qh1_1[idx];
+            float d0 = 0.0f, d1 = 0.0f;
+            {
+                const uint4 xv = x4[xb + 0ul];
+                const float4 xa = q46_bf4_to_f4(xv.xy);
+                const float4 xb4 = q46_bf4_to_f4(xv.zw);
+                d0 = q46_dot_q6_u32_swar_f32(l0.x, h0 & 0xFFFFu, xa, xb4, d0);
+                d1 = q46_dot_q6_u32_swar_f32(l1.x, h1 & 0xFFFFu, xa, xb4, d1);
+            }
+            {
+                const uint4 xv = x4[xb + 1ul];
+                const float4 xa = q46_bf4_to_f4(xv.xy);
+                const float4 xb4 = q46_bf4_to_f4(xv.zw);
+                d0 = q46_dot_q6_u32_swar_f32(l0.y, h0 >> 16, xa, xb4, d0);
+                d1 = q46_dot_q6_u32_swar_f32(l1.y, h1 >> 16, xa, xb4, d1);
+            }
+            acc0 = metal::fma(float(s0[g]), d0, acc0);
+            acc1 = metal::fma(float(s1[g]), d1, acc1);
         }
     } else {
-        for (uint ch = 0u; ch < n_chunks1024; ++ch) {
-            const uint g = ch * 8u + grp_in_iter;
+        for (uint ch = 0u; ch < n_chunks512; ++ch) {
+            const uint g = ch * 4u + grp_in_iter;
             const uint idx = ch * 32u + lane;
-            const ulong xb = ulong(idx) * 4ul;
-            const uint4 l0 = ql4_0[idx];
-            const uint2 h0 = qh2_0[idx];
-            half2 d0 = half2(0.0h);
-            half2 x04, x15, x26, x37;
-            q46_bf8_to_swar_h2(x4[xb + 0ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.x, h0.x & 0xFFFFu, x04, x15, x26, x37, d0);
-            q46_bf8_to_swar_h2(x4[xb + 1ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.y, h0.x >> 16,     x04, x15, x26, x37, d0);
-            q46_bf8_to_swar_h2(x4[xb + 2ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.z, h0.y & 0xFFFFu, x04, x15, x26, x37, d0);
-            q46_bf8_to_swar_h2(x4[xb + 3ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.w, h0.y >> 16,     x04, x15, x26, x37, d0);
-            acc0 = metal::fma(float(s0[g]), float(d0.x) + float(d0.y), acc0);
+            const ulong xb = ulong(idx) * 2ul;
+            const uint2 l0 = ql2_0[idx];
+            const uint  h0 = qh1_0[idx];
+            float d0 = 0.0f;
+            {
+                const uint4 xv = x4[xb + 0ul];
+                d0 = q46_dot_q6_u32_swar_f32(l0.x, h0 & 0xFFFFu, q46_bf4_to_f4(xv.xy), q46_bf4_to_f4(xv.zw), d0);
+            }
+            {
+                const uint4 xv = x4[xb + 1ul];
+                d0 = q46_dot_q6_u32_swar_f32(l0.y, h0 >> 16, q46_bf4_to_f4(xv.xy), q46_bf4_to_f4(xv.zw), d0);
+            }
+            acc0 = metal::fma(float(s0[g]), d0, acc0);
         }
     }
 
-    const uint g_rem_start = n_chunks1024 * 8u;
+    const uint g_rem_start = n_chunks512 * 4u;
     if (g_rem_start < n_groups) {
         const uint row_q4 = p.N >> 2;
         const device ushort* ql16_0 = reinterpret_cast<const device ushort*>(ql) + ulong(row0) * ulong(row_q4);
@@ -762,6 +872,129 @@ kernel void q6_gemv_t1(
         acc1 = metal::simd_sum(acc1);
     }
     if (lane == 0u) {
+        y[row0] = bfloat(acc0);
+        if (has_r1) {
+            y[row0 + 1u] = bfloat(acc1);
+        }
+    }
+}
+
+// Short-K Zero-Barrier Q6_0 GEMV (NSG=2, 16 lanes/row x 2 rows/half-SG = 8 rows/TG, TG=64).
+// 256-element SWAR-F32 chunks + 4-stage simd_shuffle_xor, MaxTG=1024, 0 TG SRAM.
+// Grid:  threadgroups = ((M + 7) / 8, 1, 1), threadsPerThreadgroup = (64, 1, 1)
+kernel void q6_gemv_t1_shortk(
+    const device bfloat* x  [[buffer(0)]],
+    const device uchar*  ql [[buffer(1)]],
+    const device uchar*  qh [[buffer(2)]],
+    const device half*   s  [[buffer(3)]],
+    device bfloat*       y  [[buffer(4)]],
+    constant Q46GemvParams& p [[buffer(5)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint half_id = lane >> 4;  // 0..1
+    const uint hl      = lane & 15u; // 0..15 (16 lanes x 16 weights = 256 elems/iter)
+    const uint row0 = ((tg_id * 2u + sg) * 2u + half_id) * 2u;
+    if (row0 >= p.M) {
+        return;
+    }
+    const bool has_r1 = (row0 + 1u) < p.M;
+    const uint n_groups = p.N >> 7;
+    const uint n_chunks256 = p.N >> 8;
+    const uint row_u16 = p.N >> 4;
+    const uint grp_in_iter = hl >> 3;
+
+    const device uint2* ql2_0 = reinterpret_cast<const device uint2*>(ql) + ulong(row0) * ulong(row_u16);
+    const device uint2* ql2_1 = ql2_0 + ulong(row_u16);
+    const device uint*  qh1_0 = reinterpret_cast<const device uint*>(qh)  + ulong(row0) * ulong(row_u16);
+    const device uint*  qh1_1 = qh1_0 + ulong(row_u16);
+    const device half*  s0    = s + ulong(row0) * ulong(n_groups);
+    const device half*  s1    = s0 + ulong(n_groups);
+    const device uint4* x4    = reinterpret_cast<const device uint4*>(x);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    if (has_r1) {
+        for (uint ch = 0u; ch < n_chunks256; ++ch) {
+            const uint g = ch * 2u + grp_in_iter;
+            const uint idx = ch * 16u + hl;
+            const ulong xb = ulong(idx) * 2ul;
+            const uint2 l0 = ql2_0[idx], l1 = ql2_1[idx];
+            const uint  h0 = qh1_0[idx], h1 = qh1_1[idx];
+            float d0 = 0.0f, d1 = 0.0f;
+            {
+                const uint4 xv = x4[xb + 0ul];
+                const float4 xa = q46_bf4_to_f4(xv.xy);
+                const float4 xb4 = q46_bf4_to_f4(xv.zw);
+                d0 = q46_dot_q6_u32_swar_f32(l0.x, h0 & 0xFFFFu, xa, xb4, d0);
+                d1 = q46_dot_q6_u32_swar_f32(l1.x, h1 & 0xFFFFu, xa, xb4, d1);
+            }
+            {
+                const uint4 xv = x4[xb + 1ul];
+                const float4 xa = q46_bf4_to_f4(xv.xy);
+                const float4 xb4 = q46_bf4_to_f4(xv.zw);
+                d0 = q46_dot_q6_u32_swar_f32(l0.y, h0 >> 16, xa, xb4, d0);
+                d1 = q46_dot_q6_u32_swar_f32(l1.y, h1 >> 16, xa, xb4, d1);
+            }
+            acc0 = metal::fma(float(s0[g]), d0, acc0);
+            acc1 = metal::fma(float(s1[g]), d1, acc1);
+        }
+    } else {
+        for (uint ch = 0u; ch < n_chunks256; ++ch) {
+            const uint g = ch * 2u + grp_in_iter;
+            const uint idx = ch * 16u + hl;
+            const ulong xb = ulong(idx) * 2ul;
+            const uint2 l0 = ql2_0[idx];
+            const uint  h0 = qh1_0[idx];
+            float d0 = 0.0f;
+            {
+                const uint4 xv = x4[xb + 0ul];
+                d0 = q46_dot_q6_u32_swar_f32(l0.x, h0 & 0xFFFFu, q46_bf4_to_f4(xv.xy), q46_bf4_to_f4(xv.zw), d0);
+            }
+            {
+                const uint4 xv = x4[xb + 1ul];
+                d0 = q46_dot_q6_u32_swar_f32(l0.y, h0 >> 16, q46_bf4_to_f4(xv.xy), q46_bf4_to_f4(xv.zw), d0);
+            }
+            acc0 = metal::fma(float(s0[g]), d0, acc0);
+        }
+    }
+
+    // Handle trailing odd 128-element group (when N % 256 != 0).
+    const uint g_rem = n_chunks256 * 2u;
+    if (g_rem < n_groups && hl < 8u) {
+        const uint idx = g_rem * 8u + hl;
+        const ulong xb = ulong(idx) * 2ul;
+        const uint4 xv0 = x4[xb + 0ul];
+        const uint4 xv1 = x4[xb + 1ul];
+        const float4 xa0 = q46_bf4_to_f4(xv0.xy), xb0 = q46_bf4_to_f4(xv0.zw);
+        const float4 xa1 = q46_bf4_to_f4(xv1.xy), xb1 = q46_bf4_to_f4(xv1.zw);
+        const uint2 l0 = ql2_0[idx];
+        const uint  h0 = qh1_0[idx];
+        float d0 = q46_dot_q6_u32_swar_f32(l0.x, h0 & 0xFFFFu, xa0, xb0, 0.0f);
+        d0 = q46_dot_q6_u32_swar_f32(l0.y, h0 >> 16, xa1, xb1, d0);
+        acc0 = metal::fma(float(s0[g_rem]), d0, acc0);
+        if (has_r1) {
+            const uint2 l1 = ql2_1[idx];
+            const uint  h1 = qh1_1[idx];
+            float d1 = q46_dot_q6_u32_swar_f32(l1.x, h1 & 0xFFFFu, xa0, xb0, 0.0f);
+            d1 = q46_dot_q6_u32_swar_f32(l1.y, h1 >> 16, xa1, xb1, d1);
+            acc1 = metal::fma(float(s1[g_rem]), d1, acc1);
+        }
+    }
+
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(1));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(2));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(4));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(8));
+    if (has_r1) {
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(1));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(2));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(4));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(8));
+    }
+    if (hl == 0u) {
         y[row0] = bfloat(acc0);
         if (has_r1) {
             y[row0 + 1u] = bfloat(acc1);
@@ -792,34 +1025,33 @@ kernel void q6_gemv_smallb(
             return;
         }
         const uint n_groups = p.N >> 7;
-        const uint n_chunks1024 = p.N >> 10;
-        const uint row_u = p.N >> 5;
-        const uint grp_in_iter = lane >> 2;
-        const device uint4* ql4 = reinterpret_cast<const device uint4*>(ql) + ulong(row) * ulong(row_u);
-        const device uint2* qh2 = reinterpret_cast<const device uint2*>(qh) + ulong(row) * ulong(row_u);
+        const uint n_chunks512 = p.N >> 9;
+        const uint row_u16 = p.N >> 4;
+        const uint grp_in_iter = lane >> 3;
+        const device uint2* ql2 = reinterpret_cast<const device uint2*>(ql) + ulong(row) * ulong(row_u16);
+        const device uint*  qh1 = reinterpret_cast<const device uint*>(qh)  + ulong(row) * ulong(row_u16);
         const device half*  sp  = s + ulong(row) * ulong(n_groups);
         const device uint4* x4  = reinterpret_cast<const device uint4*>(x);
 
         float acc = 0.0f;
-        for (uint ch = 0u; ch < n_chunks1024; ++ch) {
-            const uint g = ch * 8u + grp_in_iter;
+        for (uint ch = 0u; ch < n_chunks512; ++ch) {
+            const uint g = ch * 4u + grp_in_iter;
             const uint idx = ch * 32u + lane;
-            const ulong xb = ulong(idx) * 4ul;
-            const uint4 l = ql4[idx];
-            const uint2 h = qh2[idx];
-            half2 d = half2(0.0h);
-            half2 x04, x15, x26, x37;
-            q46_bf8_to_swar_h2(x4[xb + 0ul], x04, x15, x26, x37);
-            d = q46_dot_q6_u32_swar(l.x, h.x & 0xFFFFu, x04, x15, x26, x37, d);
-            q46_bf8_to_swar_h2(x4[xb + 1ul], x04, x15, x26, x37);
-            d = q46_dot_q6_u32_swar(l.y, h.x >> 16,     x04, x15, x26, x37, d);
-            q46_bf8_to_swar_h2(x4[xb + 2ul], x04, x15, x26, x37);
-            d = q46_dot_q6_u32_swar(l.z, h.y & 0xFFFFu, x04, x15, x26, x37, d);
-            q46_bf8_to_swar_h2(x4[xb + 3ul], x04, x15, x26, x37);
-            d = q46_dot_q6_u32_swar(l.w, h.y >> 16,     x04, x15, x26, x37, d);
-            acc = metal::fma(float(sp[g]), float(d.x) + float(d.y), acc);
+            const ulong xb = ulong(idx) * 2ul;
+            const uint2 l = ql2[idx];
+            const uint  h = qh1[idx];
+            float d = 0.0f;
+            {
+                const uint4 xv = x4[xb + 0ul];
+                d = q46_dot_q6_u32_swar_f32(l.x, h & 0xFFFFu, q46_bf4_to_f4(xv.xy), q46_bf4_to_f4(xv.zw), d);
+            }
+            {
+                const uint4 xv = x4[xb + 1ul];
+                d = q46_dot_q6_u32_swar_f32(l.y, h >> 16, q46_bf4_to_f4(xv.xy), q46_bf4_to_f4(xv.zw), d);
+            }
+            acc = metal::fma(float(sp[g]), d, acc);
         }
-        const uint g_rem_start = n_chunks1024 * 8u;
+        const uint g_rem_start = n_chunks512 * 4u;
         if (g_rem_start < n_groups) {
             const uint row_q4 = p.N >> 2;
             const device ushort* ql16 = reinterpret_cast<const device ushort*>(ql) + ulong(row) * ulong(row_q4);
@@ -1046,14 +1278,14 @@ kernel void q6_lm_head_t1(
     }
     const bool has_r1 = (row0 + 1u) < p.M;
     const uint n_groups = p.N >> 7;
-    const uint n_chunks1024 = p.N >> 10;
-    const uint row_u = p.N >> 5;
-    const uint grp_in_iter = lane >> 2;
+    const uint n_chunks512 = p.N >> 9;
+    const uint row_u16 = p.N >> 4;
+    const uint grp_in_iter = lane >> 3;
 
-    const device uint4* ql4_0 = reinterpret_cast<const device uint4*>(ql) + ulong(row0) * ulong(row_u);
-    const device uint4* ql4_1 = ql4_0 + ulong(row_u);
-    const device uint2* qh2_0 = reinterpret_cast<const device uint2*>(qh) + ulong(row0) * ulong(row_u);
-    const device uint2* qh2_1 = qh2_0 + ulong(row_u);
+    const device uint2* ql2_0 = reinterpret_cast<const device uint2*>(ql) + ulong(row0) * ulong(row_u16);
+    const device uint2* ql2_1 = ql2_0 + ulong(row_u16);
+    const device uint*  qh1_0 = reinterpret_cast<const device uint*>(qh)  + ulong(row0) * ulong(row_u16);
+    const device uint*  qh1_1 = qh1_0 + ulong(row_u16);
     const device half*  s0    = s + ulong(row0) * ulong(n_groups);
     const device half*  s1    = s0 + ulong(n_groups);
     const device uint4* x4    = reinterpret_cast<const device uint4*>(x);
@@ -1062,51 +1294,51 @@ kernel void q6_lm_head_t1(
     float acc1 = 0.0f;
 
     if (has_r1) {
-        for (uint ch = 0u; ch < n_chunks1024; ++ch) {
-            const uint g = ch * 8u + grp_in_iter;
+        for (uint ch = 0u; ch < n_chunks512; ++ch) {
+            const uint g = ch * 4u + grp_in_iter;
             const uint idx = ch * 32u + lane;
-            const ulong xb = ulong(idx) * 4ul;
-            const uint4 l0 = ql4_0[idx], l1 = ql4_1[idx];
-            const uint2 h0 = qh2_0[idx], h1 = qh2_1[idx];
-            half2 d0 = half2(0.0h), d1 = half2(0.0h);
-            half2 x04, x15, x26, x37;
-            q46_bf8_to_swar_h2(x4[xb + 0ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.x, h0.x & 0xFFFFu, x04, x15, x26, x37, d0);
-            d1 = q46_dot_q6_u32_swar(l1.x, h1.x & 0xFFFFu, x04, x15, x26, x37, d1);
-            q46_bf8_to_swar_h2(x4[xb + 1ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.y, h0.x >> 16,     x04, x15, x26, x37, d0);
-            d1 = q46_dot_q6_u32_swar(l1.y, h1.x >> 16,     x04, x15, x26, x37, d1);
-            q46_bf8_to_swar_h2(x4[xb + 2ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.z, h0.y & 0xFFFFu, x04, x15, x26, x37, d0);
-            d1 = q46_dot_q6_u32_swar(l1.z, h1.y & 0xFFFFu, x04, x15, x26, x37, d1);
-            q46_bf8_to_swar_h2(x4[xb + 3ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.w, h0.y >> 16,     x04, x15, x26, x37, d0);
-            d1 = q46_dot_q6_u32_swar(l1.w, h1.y >> 16,     x04, x15, x26, x37, d1);
-            acc0 = metal::fma(float(s0[g]), float(d0.x) + float(d0.y), acc0);
-            acc1 = metal::fma(float(s1[g]), float(d1.x) + float(d1.y), acc1);
+            const ulong xb = ulong(idx) * 2ul;
+            const uint2 l0 = ql2_0[idx], l1 = ql2_1[idx];
+            const uint  h0 = qh1_0[idx], h1 = qh1_1[idx];
+            float d0 = 0.0f, d1 = 0.0f;
+            {
+                const uint4 xv = x4[xb + 0ul];
+                const float4 xa = q46_bf4_to_f4(xv.xy);
+                const float4 xb4 = q46_bf4_to_f4(xv.zw);
+                d0 = q46_dot_q6_u32_swar_f32(l0.x, h0 & 0xFFFFu, xa, xb4, d0);
+                d1 = q46_dot_q6_u32_swar_f32(l1.x, h1 & 0xFFFFu, xa, xb4, d1);
+            }
+            {
+                const uint4 xv = x4[xb + 1ul];
+                const float4 xa = q46_bf4_to_f4(xv.xy);
+                const float4 xb4 = q46_bf4_to_f4(xv.zw);
+                d0 = q46_dot_q6_u32_swar_f32(l0.y, h0 >> 16, xa, xb4, d0);
+                d1 = q46_dot_q6_u32_swar_f32(l1.y, h1 >> 16, xa, xb4, d1);
+            }
+            acc0 = metal::fma(float(s0[g]), d0, acc0);
+            acc1 = metal::fma(float(s1[g]), d1, acc1);
         }
     } else {
-        for (uint ch = 0u; ch < n_chunks1024; ++ch) {
-            const uint g = ch * 8u + grp_in_iter;
+        for (uint ch = 0u; ch < n_chunks512; ++ch) {
+            const uint g = ch * 4u + grp_in_iter;
             const uint idx = ch * 32u + lane;
-            const ulong xb = ulong(idx) * 4ul;
-            const uint4 l0 = ql4_0[idx];
-            const uint2 h0 = qh2_0[idx];
-            half2 d0 = half2(0.0h);
-            half2 x04, x15, x26, x37;
-            q46_bf8_to_swar_h2(x4[xb + 0ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.x, h0.x & 0xFFFFu, x04, x15, x26, x37, d0);
-            q46_bf8_to_swar_h2(x4[xb + 1ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.y, h0.x >> 16,     x04, x15, x26, x37, d0);
-            q46_bf8_to_swar_h2(x4[xb + 2ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.z, h0.y & 0xFFFFu, x04, x15, x26, x37, d0);
-            q46_bf8_to_swar_h2(x4[xb + 3ul], x04, x15, x26, x37);
-            d0 = q46_dot_q6_u32_swar(l0.w, h0.y >> 16,     x04, x15, x26, x37, d0);
-            acc0 = metal::fma(float(s0[g]), float(d0.x) + float(d0.y), acc0);
+            const ulong xb = ulong(idx) * 2ul;
+            const uint2 l0 = ql2_0[idx];
+            const uint  h0 = qh1_0[idx];
+            float d0 = 0.0f;
+            {
+                const uint4 xv = x4[xb + 0ul];
+                d0 = q46_dot_q6_u32_swar_f32(l0.x, h0 & 0xFFFFu, q46_bf4_to_f4(xv.xy), q46_bf4_to_f4(xv.zw), d0);
+            }
+            {
+                const uint4 xv = x4[xb + 1ul];
+                d0 = q46_dot_q6_u32_swar_f32(l0.y, h0 >> 16, q46_bf4_to_f4(xv.xy), q46_bf4_to_f4(xv.zw), d0);
+            }
+            acc0 = metal::fma(float(s0[g]), d0, acc0);
         }
     }
 
-    const uint g_rem_start = n_chunks1024 * 8u;
+    const uint g_rem_start = n_chunks512 * 4u;
     if (g_rem_start < n_groups) {
         const uint row_q4 = p.N >> 2;
         const device ushort* ql16_0 = reinterpret_cast<const device ushort*>(ql) + ulong(row0) * ulong(row_q4);
@@ -1159,34 +1391,33 @@ kernel void q6_lm_head_batch(
             return;
         }
         const uint n_groups = p.N >> 7;
-        const uint n_chunks1024 = p.N >> 10;
-        const uint row_u = p.N >> 5;
-        const uint grp_in_iter = lane >> 2;
-        const device uint4* ql4 = reinterpret_cast<const device uint4*>(ql) + ulong(row) * ulong(row_u);
-        const device uint2* qh2 = reinterpret_cast<const device uint2*>(qh) + ulong(row) * ulong(row_u);
+        const uint n_chunks512 = p.N >> 9;
+        const uint row_u16 = p.N >> 4;
+        const uint grp_in_iter = lane >> 3;
+        const device uint2* ql2 = reinterpret_cast<const device uint2*>(ql) + ulong(row) * ulong(row_u16);
+        const device uint*  qh1 = reinterpret_cast<const device uint*>(qh)  + ulong(row) * ulong(row_u16);
         const device half*  sp  = s + ulong(row) * ulong(n_groups);
         const device uint4* x4  = reinterpret_cast<const device uint4*>(x);
 
         float acc = 0.0f;
-        for (uint ch = 0u; ch < n_chunks1024; ++ch) {
-            const uint g = ch * 8u + grp_in_iter;
+        for (uint ch = 0u; ch < n_chunks512; ++ch) {
+            const uint g = ch * 4u + grp_in_iter;
             const uint idx = ch * 32u + lane;
-            const ulong xb = ulong(idx) * 4ul;
-            const uint4 l = ql4[idx];
-            const uint2 h = qh2[idx];
-            half2 d = half2(0.0h);
-            half2 x04, x15, x26, x37;
-            q46_bf8_to_swar_h2(x4[xb + 0ul], x04, x15, x26, x37);
-            d = q46_dot_q6_u32_swar(l.x, h.x & 0xFFFFu, x04, x15, x26, x37, d);
-            q46_bf8_to_swar_h2(x4[xb + 1ul], x04, x15, x26, x37);
-            d = q46_dot_q6_u32_swar(l.y, h.x >> 16,     x04, x15, x26, x37, d);
-            q46_bf8_to_swar_h2(x4[xb + 2ul], x04, x15, x26, x37);
-            d = q46_dot_q6_u32_swar(l.z, h.y & 0xFFFFu, x04, x15, x26, x37, d);
-            q46_bf8_to_swar_h2(x4[xb + 3ul], x04, x15, x26, x37);
-            d = q46_dot_q6_u32_swar(l.w, h.y >> 16,     x04, x15, x26, x37, d);
-            acc = metal::fma(float(sp[g]), float(d.x) + float(d.y), acc);
+            const ulong xb = ulong(idx) * 2ul;
+            const uint2 l = ql2[idx];
+            const uint  h = qh1[idx];
+            float d = 0.0f;
+            {
+                const uint4 xv = x4[xb + 0ul];
+                d = q46_dot_q6_u32_swar_f32(l.x, h & 0xFFFFu, q46_bf4_to_f4(xv.xy), q46_bf4_to_f4(xv.zw), d);
+            }
+            {
+                const uint4 xv = x4[xb + 1ul];
+                d = q46_dot_q6_u32_swar_f32(l.y, h >> 16, q46_bf4_to_f4(xv.xy), q46_bf4_to_f4(xv.zw), d);
+            }
+            acc = metal::fma(float(sp[g]), d, acc);
         }
-        const uint g_rem_start = n_chunks1024 * 8u;
+        const uint g_rem_start = n_chunks512 * 4u;
         if (g_rem_start < n_groups) {
             const uint row_q4 = p.N >> 2;
             const device ushort* ql16 = reinterpret_cast<const device ushort*>(ql) + ulong(row) * ulong(row_q4);
@@ -1307,34 +1538,33 @@ kernel void q6_lm_head_shortlist(
             return;
         }
         const uint n_groups = p.N >> 7;
-        const uint n_chunks1024 = p.N >> 10;
-        const uint row_u = p.N >> 5;
-        const uint grp_in_iter = lane >> 2;
-        const device uint4* ql4 = reinterpret_cast<const device uint4*>(ql) + ulong(src_row) * ulong(row_u);
-        const device uint2* qh2 = reinterpret_cast<const device uint2*>(qh) + ulong(src_row) * ulong(row_u);
+        const uint n_chunks512 = p.N >> 9;
+        const uint row_u16 = p.N >> 4;
+        const uint grp_in_iter = lane >> 3;
+        const device uint2* ql2 = reinterpret_cast<const device uint2*>(ql) + ulong(src_row) * ulong(row_u16);
+        const device uint*  qh1 = reinterpret_cast<const device uint*>(qh)  + ulong(src_row) * ulong(row_u16);
         const device half*  sp  = s + ulong(src_row) * ulong(n_groups);
         const device uint4* x4  = reinterpret_cast<const device uint4*>(x);
 
         float acc = 0.0f;
-        for (uint ch = 0u; ch < n_chunks1024; ++ch) {
-            const uint g = ch * 8u + grp_in_iter;
+        for (uint ch = 0u; ch < n_chunks512; ++ch) {
+            const uint g = ch * 4u + grp_in_iter;
             const uint idx = ch * 32u + lane;
-            const ulong xb = ulong(idx) * 4ul;
-            const uint4 l = ql4[idx];
-            const uint2 h = qh2[idx];
-            half2 d = half2(0.0h);
-            half2 x04, x15, x26, x37;
-            q46_bf8_to_swar_h2(x4[xb + 0ul], x04, x15, x26, x37);
-            d = q46_dot_q6_u32_swar(l.x, h.x & 0xFFFFu, x04, x15, x26, x37, d);
-            q46_bf8_to_swar_h2(x4[xb + 1ul], x04, x15, x26, x37);
-            d = q46_dot_q6_u32_swar(l.y, h.x >> 16,     x04, x15, x26, x37, d);
-            q46_bf8_to_swar_h2(x4[xb + 2ul], x04, x15, x26, x37);
-            d = q46_dot_q6_u32_swar(l.z, h.y & 0xFFFFu, x04, x15, x26, x37, d);
-            q46_bf8_to_swar_h2(x4[xb + 3ul], x04, x15, x26, x37);
-            d = q46_dot_q6_u32_swar(l.w, h.y >> 16,     x04, x15, x26, x37, d);
-            acc = metal::fma(float(sp[g]), float(d.x) + float(d.y), acc);
+            const ulong xb = ulong(idx) * 2ul;
+            const uint2 l = ql2[idx];
+            const uint  h = qh1[idx];
+            float d = 0.0f;
+            {
+                const uint4 xv = x4[xb + 0ul];
+                d = q46_dot_q6_u32_swar_f32(l.x, h & 0xFFFFu, q46_bf4_to_f4(xv.xy), q46_bf4_to_f4(xv.zw), d);
+            }
+            {
+                const uint4 xv = x4[xb + 1ul];
+                d = q46_dot_q6_u32_swar_f32(l.y, h >> 16, q46_bf4_to_f4(xv.xy), q46_bf4_to_f4(xv.zw), d);
+            }
+            acc = metal::fma(float(sp[g]), d, acc);
         }
-        const uint g_rem_start = n_chunks1024 * 8u;
+        const uint g_rem_start = n_chunks512 * 4u;
         if (g_rem_start < n_groups) {
             const uint row_q4 = p.N >> 2;
             const device ushort* ql16 = reinterpret_cast<const device ushort*>(ql) + ulong(src_row) * ulong(row_q4);

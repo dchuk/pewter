@@ -3,11 +3,12 @@
 //! Backend-agnostic server exposing:
 //! - `GET  /health`
 //! - `GET  /v1/models`
+//! - `GET  /v1/result-cache/stats`
 //! - `POST /v1/chat/completions` (`stream: true` SSE and `stream: false` JSON, including
 //!   `tools`, `tool_choice`, `stop`, `enable_thinking`, `chat_template_kwargs.enable_thinking`,
 //!   Qwen4 `<tool_call>` parsing, `reasoning_content`, `usage`, and `timings`)
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -616,6 +617,8 @@ struct ChatCompletionsRequest {
     stop: Option<Value>,
     #[serde(default)]
     response_format: Option<Value>,
+    #[serde(default)]
+    pub cache_salt: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1548,6 +1551,450 @@ pub fn detect_stuck_loop(raw_messages: &[Value], cfg: &StuckDetectorConfig) -> O
 }
 
 // =============================================================================
+// Deterministic Greedy Result Dedup Cache (SandRunes SV-10)
+// =============================================================================
+
+pub const DEFAULT_RESULT_CACHE_MAX_ENTRIES: usize = 256;
+pub const DEFAULT_RESULT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_RESULT_CACHE_MAX_VALUE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Configuration for the opt-in server-side deterministic greedy result cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultCacheConfig {
+    pub enabled: bool,
+    pub max_entries: usize,
+    pub max_bytes: usize,
+    pub max_value_bytes: usize,
+}
+
+impl Default for ResultCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_entries: DEFAULT_RESULT_CACHE_MAX_ENTRIES,
+            max_bytes: DEFAULT_RESULT_CACHE_MAX_BYTES,
+            max_value_bytes: DEFAULT_RESULT_CACHE_MAX_VALUE_BYTES,
+        }
+    }
+}
+
+impl ResultCacheConfig {
+    /// Build a [`ResultCacheConfig`] from environment variables (defaults to disabled).
+    ///
+    /// - `PUPS_RESULT_CACHE=1|true|yes|on` enables the cache.
+    /// - `PUPS_RESULT_CACHE_MAX_ENTRIES` overrides `max_entries`.
+    /// - `PUPS_RESULT_CACHE_MAX_BYTES` overrides `max_bytes`.
+    /// - `PUPS_RESULT_CACHE_MAX_VALUE_BYTES` overrides `max_value_bytes`.
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(raw) = std::env::var("PUPS_RESULT_CACHE") {
+            let v = raw.trim().to_ascii_lowercase();
+            cfg.enabled = matches!(v.as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Ok(raw) = std::env::var("PUPS_RESULT_CACHE_MAX_ENTRIES")
+            && let Ok(parsed) = raw.trim().parse::<usize>()
+        {
+            cfg.max_entries = parsed;
+        }
+        if let Ok(raw) = std::env::var("PUPS_RESULT_CACHE_MAX_BYTES")
+            && let Ok(parsed) = raw.trim().parse::<usize>()
+        {
+            cfg.max_bytes = parsed;
+        }
+        if let Ok(raw) = std::env::var("PUPS_RESULT_CACHE_MAX_VALUE_BYTES")
+            && let Ok(parsed) = raw.trim().parse::<usize>()
+        {
+            cfg.max_value_bytes = parsed;
+        }
+        cfg
+    }
+}
+
+/// Snapshot of result-cache counters exposed on `GET /v1/result-cache/stats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultCacheStats {
+    pub enabled: bool,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub entries: usize,
+    pub bytes: usize,
+    pub max_entries: usize,
+    pub max_bytes: usize,
+}
+
+/// Deterministic 256-bit SHA-256 cache key for a canonicalized greedy inference request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResultCacheKey([u8; 32]);
+
+impl ResultCacheKey {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn to_hex(self) -> String {
+        let mut out = String::with_capacity(64);
+        for b in self.0 {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 implementation (zero external dependencies).
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const H0: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut state = H0;
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    let mut digest = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+fn write_canonical_json(out: &mut String, val: &Value) {
+    match val {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            if let Ok(escaped) = serde_json::to_string(s) {
+                out.push_str(&escaped);
+            }
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(out, item);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if let Ok(escaped_k) = serde_json::to_string(k) {
+                    out.push_str(&escaped_k);
+                }
+                out.push(':');
+                if let Some(v) = map.get(k) {
+                    write_canonical_json(out, v);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn canonical_json_string(val: &Value) -> String {
+    let mut out = String::new();
+    write_canonical_json(&mut out, val);
+    out
+}
+
+/// Strict fail-closed eligibility predicate (SandRunes SV-10).
+///
+/// Only non-streaming, exact-greedy (`temperature == 0.0`) requests without a non-empty
+/// `cache_salt` bypass may read or write the result cache when enabled.
+pub fn is_result_cache_eligible(
+    enabled: bool,
+    stream: bool,
+    temperature: f32,
+    cache_salt: Option<&str>,
+) -> bool {
+    enabled && !stream && temperature == 0.0 && cache_salt.is_none_or(str::is_empty)
+}
+
+/// Compute a deterministic 256-bit SHA-256 key over the canonicalized request fields.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_result_cache_key(
+    endpoint: &str,
+    model_id: &str,
+    response_model: &str,
+    raw_messages: &[Value],
+    tools: Option<&[Value]>,
+    tool_choice: Option<&Value>,
+    stop: &[String],
+    max_tokens: usize,
+    enable_thinking: bool,
+    response_format: Option<&Value>,
+) -> ResultCacheKey {
+    let envelope = json!({
+        "v": 1,
+        "endpoint": endpoint,
+        "model_id": model_id,
+        "response_model": response_model,
+        "raw_messages": raw_messages,
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "stop": stop,
+        "max_tokens": max_tokens,
+        "enable_thinking": enable_thinking,
+        "response_format": response_format,
+    });
+    let canonical = canonical_json_string(&envelope);
+    ResultCacheKey(sha256(canonical.as_bytes()))
+}
+
+struct LruEntry {
+    value: Arc<[u8]>,
+    prev: Option<ResultCacheKey>,
+    next: Option<ResultCacheKey>,
+}
+
+struct ResultCacheInner {
+    entries: HashMap<ResultCacheKey, LruEntry>,
+    head: Option<ResultCacheKey>,
+    tail: Option<ResultCacheKey>,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl ResultCacheInner {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            head: None,
+            tail: None,
+            bytes: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn detach(&mut self, key: ResultCacheKey) {
+        let Some((prev, next)) = self.entries.get(&key).map(|e| (e.prev, e.next)) else {
+            return;
+        };
+        if let Some(p) = prev {
+            if let Some(pe) = self.entries.get_mut(&p) {
+                pe.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(ne) = self.entries.get_mut(&n) {
+                ne.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.prev = None;
+            e.next = None;
+        }
+    }
+
+    fn attach_front(&mut self, key: ResultCacheKey) {
+        let old_head = self.head;
+        if let Some(h) = old_head {
+            if let Some(he) = self.entries.get_mut(&h) {
+                he.prev = Some(key);
+            }
+        } else {
+            self.tail = Some(key);
+        }
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.prev = None;
+            e.next = old_head;
+        }
+        self.head = Some(key);
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(lru_key) = self.tail else {
+            return false;
+        };
+        self.detach(lru_key);
+        if let Some(removed) = self.entries.remove(&lru_key) {
+            self.bytes = self.bytes.saturating_sub(removed.value.len());
+            self.evictions += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Thread-safe bounded LRU cache for deterministic greedy inference responses.
+pub struct ResultCache {
+    cfg: ResultCacheConfig,
+    inner: std::sync::Mutex<ResultCacheInner>,
+}
+
+impl ResultCache {
+    pub fn new(cfg: ResultCacheConfig) -> Self {
+        Self {
+            cfg,
+            inner: std::sync::Mutex::new(ResultCacheInner::new()),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.cfg.enabled
+    }
+
+    pub fn config(&self) -> &ResultCacheConfig {
+        &self.cfg
+    }
+
+    /// Look up `key`, promoting it to MRU on hit and updating exact hit/miss counters.
+    pub fn get(&self, key: ResultCacheKey) -> Option<Arc<[u8]>> {
+        if !self.cfg.enabled {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.entries.contains_key(&key) {
+            inner.detach(key);
+            inner.attach_front(key);
+            inner.hits += 1;
+            inner.entries.get(&key).map(|e| Arc::clone(&e.value))
+        } else {
+            inner.misses += 1;
+            None
+        }
+    }
+
+    /// Insert `value` under `key`, rejecting values exceeding `max_value_bytes` or `max_bytes`,
+    /// and evicting LRU entries until both `entries <= max_entries` and `bytes <= max_bytes`.
+    pub fn insert(&self, key: ResultCacheKey, value: Vec<u8>) -> bool {
+        if !self.cfg.enabled {
+            return false;
+        }
+        let val_len = value.len();
+        if self.cfg.max_entries == 0
+            || self.cfg.max_bytes == 0
+            || self.cfg.max_value_bytes == 0
+            || val_len > self.cfg.max_value_bytes
+            || val_len > self.cfg.max_bytes
+        {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.entries.contains_key(&key) {
+            inner.detach(key);
+            if let Some(old) = inner.entries.remove(&key) {
+                inner.bytes = inner.bytes.saturating_sub(old.value.len());
+            }
+        }
+        while inner.entries.len() >= self.cfg.max_entries
+            || inner.bytes.saturating_add(val_len) > self.cfg.max_bytes
+        {
+            if !inner.evict_lru() {
+                break;
+            }
+        }
+        let arc_val: Arc<[u8]> = Arc::from(value.into_boxed_slice());
+        inner.entries.insert(
+            key,
+            LruEntry {
+                value: arc_val,
+                prev: None,
+                next: None,
+            },
+        );
+        inner.attach_front(key);
+        inner.bytes += val_len;
+        true
+    }
+
+    /// Snapshot exact cache statistics.
+    pub fn stats(&self) -> ResultCacheStats {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        ResultCacheStats {
+            enabled: self.cfg.enabled,
+            hits: inner.hits,
+            misses: inner.misses,
+            evictions: inner.evictions,
+            entries: inner.entries.len(),
+            bytes: inner.bytes,
+            max_entries: self.cfg.max_entries,
+            max_bytes: self.cfg.max_bytes,
+        }
+    }
+}
+
+// =============================================================================
 // Router & Handlers
 // =============================================================================
 
@@ -1557,6 +2004,7 @@ struct ServerState {
     started_unix: u64,
     stuck_cfg: StuckDetectorConfig,
     stuck_stats: Arc<StuckStats>,
+    result_cache: Arc<ResultCache>,
     telemetry: Option<TelemetryStore>,
     sysmon: Arc<std::sync::Mutex<SysMonitor>>,
     quiet_stderr: bool,
@@ -1603,17 +2051,37 @@ pub fn build_router_with_config(
 }
 
 /// Build the OpenAI-compatible `axum::Router` with stuck-loop protection and live `/v1/metrics` telemetry.
+///
+/// Respects `PUPS_RESULT_CACHE=1` (opt-in, default OFF) via [`ResultCacheConfig::from_env`].
 pub fn build_router_with_telemetry(
     backend: Arc<dyn InferenceBackend>,
     stuck_cfg: StuckDetectorConfig,
     telemetry: Option<TelemetryStore>,
     quiet_stderr: bool,
 ) -> Router {
+    build_router_with_options(
+        backend,
+        stuck_cfg,
+        telemetry,
+        quiet_stderr,
+        ResultCacheConfig::from_env(),
+    )
+}
+
+/// Build the OpenAI-compatible `axum::Router` with explicit [`ResultCacheConfig`].
+pub fn build_router_with_options(
+    backend: Arc<dyn InferenceBackend>,
+    stuck_cfg: StuckDetectorConfig,
+    telemetry: Option<TelemetryStore>,
+    quiet_stderr: bool,
+    result_cache_cfg: ResultCacheConfig,
+) -> Router {
     let state = ServerState {
         backend,
         started_unix: unix_timestamp(),
         stuck_cfg,
         stuck_stats: Arc::new(StuckStats::default()),
+        result_cache: Arc::new(ResultCache::new(result_cache_cfg)),
         telemetry,
         sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
         quiet_stderr,
@@ -1622,6 +2090,7 @@ pub fn build_router_with_telemetry(
         .route("/health", get(handle_health))
         .route("/v1/models", get(handle_models))
         .route("/v1/metrics", get(handle_metrics))
+        .route("/v1/result-cache/stats", get(handle_result_cache_stats))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/messages", post(handle_anthropic_messages))
         .with_state(state)
@@ -1642,6 +2111,8 @@ pub async fn serve_openai_with_config(
 }
 
 /// Bind `addr` and serve the OpenAI-compatible API with optional live telemetry store and graceful shutdown.
+///
+/// Respects `PUPS_RESULT_CACHE=1` (opt-in, default OFF) via [`ResultCacheConfig::from_env`].
 pub async fn serve_openai_with_telemetry(
     addr: &str,
     backend: Arc<dyn InferenceBackend>,
@@ -1650,7 +2121,36 @@ pub async fn serve_openai_with_telemetry(
     quiet_stderr: bool,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<()> {
-    let app = build_router_with_telemetry(backend, stuck_cfg, telemetry, quiet_stderr);
+    serve_openai_with_options(
+        addr,
+        backend,
+        stuck_cfg,
+        telemetry,
+        quiet_stderr,
+        shutdown,
+        ResultCacheConfig::from_env(),
+    )
+    .await
+}
+
+/// Bind `addr` and serve the OpenAI-compatible API with explicit [`ResultCacheConfig`].
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_openai_with_options(
+    addr: &str,
+    backend: Arc<dyn InferenceBackend>,
+    stuck_cfg: StuckDetectorConfig,
+    telemetry: Option<TelemetryStore>,
+    quiet_stderr: bool,
+    shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+    result_cache_cfg: ResultCacheConfig,
+) -> Result<()> {
+    let app = build_router_with_options(
+        backend,
+        stuck_cfg,
+        telemetry,
+        quiet_stderr,
+        result_cache_cfg,
+    );
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("Failed to bind OpenAI HTTP server on '{addr}'"))?;
@@ -1667,6 +2167,19 @@ pub async fn serve_openai_with_telemetry(
             .context("OpenAI HTTP server exited with error")?;
     }
     Ok(())
+}
+
+fn json_bytes_response(bytes: Vec<u8>) -> Response {
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn handle_result_cache_stats(State(state): State<ServerState>) -> Json<ResultCacheStats> {
+    Json(state.result_cache.stats())
 }
 
 async fn handle_metrics(State(state): State<ServerState>) -> Response {
@@ -1821,6 +2334,11 @@ async fn handle_chat_completions(
         }
     }
 
+    let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let is_stream = req.stream.unwrap_or(false);
+    let raw_response_format = req.response_format;
+    let cache_salt = req.cache_salt;
+
     let gen_req = GenRequest {
         messages,
         raw_messages,
@@ -1828,16 +2346,43 @@ async fn handle_chat_completions(
         tool_choice: req.tool_choice,
         stop,
         max_tokens,
-        temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
+        temperature,
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
         enable_thinking,
         use_dflash: req.use_dflash.unwrap_or(true),
-        response_format: ResponseFormatSpec::from_openai_value(req.response_format.as_ref()),
+        response_format: ResponseFormatSpec::from_openai_value(raw_response_format.as_ref()),
     };
+
+    let cache_key = if is_result_cache_eligible(
+        state.result_cache.is_enabled(),
+        is_stream,
+        temperature,
+        cache_salt.as_deref(),
+    ) {
+        Some(compute_result_cache_key(
+            "openai_chat",
+            state.backend.model_id(),
+            &model_name,
+            &gen_req.raw_messages,
+            gen_req.tools.as_deref(),
+            gen_req.tool_choice.as_ref(),
+            &gen_req.stop,
+            gen_req.max_tokens,
+            gen_req.enable_thinking,
+            raw_response_format.as_ref(),
+        ))
+    } else {
+        None
+    };
+
+    if let Some(key) = cache_key
+        && let Some(cached_bytes) = state.result_cache.get(key)
+    {
+        return json_bytes_response(cached_bytes.to_vec());
+    }
 
     let req_id = next_completion_id();
     let created = unix_timestamp();
-    let is_stream = req.stream.unwrap_or(false);
     let include_usage = req
         .stream_options
         .as_ref()
@@ -2019,7 +2564,19 @@ async fn handle_chat_completions(
                 elapsed_ms: elapsed_s * 1000.0,
             },
         };
-        Json(resp).into_response()
+        match serde_json::to_vec(&resp) {
+            Ok(bytes) => {
+                if let Some(key) = cache_key {
+                    state.result_cache.insert(key, bytes.clone());
+                }
+                json_bytes_response(bytes)
+            }
+            Err(err) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                format!("Failed to serialize response: {err}"),
+            ),
+        }
     }
 }
 
@@ -2050,6 +2607,8 @@ struct AnthropicMessagesRequest {
     stream: Option<bool>,
     #[serde(default)]
     thinking: Option<AnthropicThinkingCfg>,
+    #[serde(default)]
+    pub cache_salt: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2414,6 +2973,10 @@ async fn handle_anthropic_messages(
         }
     }
 
+    let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let is_stream = req.stream.unwrap_or(false);
+    let cache_salt = req.cache_salt;
+
     let gen_req = GenRequest {
         messages,
         raw_messages,
@@ -2421,15 +2984,42 @@ async fn handle_anthropic_messages(
         tool_choice: req.tool_choice,
         stop: req.stop_sequences.unwrap_or_default(),
         max_tokens,
-        temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
+        temperature,
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
         enable_thinking,
         use_dflash: true,
         response_format: None,
     };
 
+    let cache_key = if is_result_cache_eligible(
+        state.result_cache.is_enabled(),
+        is_stream,
+        temperature,
+        cache_salt.as_deref(),
+    ) {
+        Some(compute_result_cache_key(
+            "anthropic_messages",
+            state.backend.model_id(),
+            &model_name,
+            &gen_req.raw_messages,
+            gen_req.tools.as_deref(),
+            gen_req.tool_choice.as_ref(),
+            &gen_req.stop,
+            gen_req.max_tokens,
+            gen_req.enable_thinking,
+            None,
+        ))
+    } else {
+        None
+    };
+
+    if let Some(key) = cache_key
+        && let Some(cached_bytes) = state.result_cache.get(key)
+    {
+        return json_bytes_response(cached_bytes.to_vec());
+    }
+
     let msg_id = next_anthropic_msg_id();
-    let is_stream = req.stream.unwrap_or(false);
     let (tx, mut rx) = mpsc::unbounded_channel::<Result<GenChunk>>();
     let backend = Arc::clone(&state.backend);
 
@@ -2520,7 +3110,19 @@ async fn handle_anthropic_messages(
                 "output_tokens": completion_tokens,
             }
         });
-        return Json(body).into_response();
+        return match serde_json::to_vec(&body) {
+            Ok(bytes) => {
+                if let Some(key) = cache_key {
+                    state.result_cache.insert(key, bytes.clone());
+                }
+                json_bytes_response(bytes)
+            }
+            Err(err) => anthropic_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                format!("Failed to serialize response: {err}"),
+            ),
+        };
     }
 
     // Streaming Anthropic SSE (`message_start` -> `content_block_*` -> `message_delta` -> `message_stop`)
@@ -3045,6 +3647,7 @@ mod tests {
             started_unix: 1_700_000_000,
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -3163,6 +3766,7 @@ mod tests {
             started_unix: 1_700_000_000,
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -3255,6 +3859,7 @@ mod tests {
             started_unix: 1_700_000_000,
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -3348,6 +3953,7 @@ mod tests {
             started_unix: 1_700_000_000,
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -3498,6 +4104,7 @@ mod tests {
             started_unix: 1_700_000_000,
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -3532,6 +4139,7 @@ mod tests {
             started_unix: 1_700_000_000,
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
             quiet_stderr: true,
@@ -3606,5 +4214,561 @@ mod tests {
         assert!(sse_text.contains("\"type\":\"input_json_delta\""), "SSE:\n{sse_text}");
         assert!(sse_text.contains("\"stop_reason\":\"tool_use\""), "SSE:\n{sse_text}");
         assert!(sse_text.contains("event: message_stop"), "SSE:\n{sse_text}");
+    }
+
+    #[test]
+    fn sha256_matches_nist_test_vectors() {
+        let to_hex = |d: [u8; 32]| -> String { ResultCacheKey(d).to_hex() };
+        assert_eq!(
+            to_hex(sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            to_hex(sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            to_hex(sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn result_cache_key_distinguishes_tools_response_format_thinking_and_endpoint() {
+        let msgs = vec![json!({"role": "user", "content": "Hello"})];
+        let base = compute_result_cache_key(
+            "openai_chat",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            None,
+            None,
+            &[],
+            256,
+            false,
+            None,
+        );
+
+        // Equivalent nested JSON objects with different key order MUST produce the identical key.
+        let rf_a = json!({"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "integer"}}}}});
+        let rf_b = json!({"json_schema": {"schema": {"properties": {"b": {"type": "integer"}, "a": {"type": "string"}}, "type": "object"}, "name": "out"}, "type": "json_schema"});
+        let key_rf_a = compute_result_cache_key(
+            "openai_chat",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            None,
+            None,
+            &[],
+            256,
+            false,
+            Some(&rf_a),
+        );
+        let key_rf_b = compute_result_cache_key(
+            "openai_chat",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            None,
+            None,
+            &[],
+            256,
+            false,
+            Some(&rf_b),
+        );
+        assert_eq!(key_rf_a, key_rf_b);
+        assert_ne!(base, key_rf_a);
+
+        // Different response_format schema
+        let rf_obj = json!({"type": "json_object"});
+        let key_rf_obj = compute_result_cache_key(
+            "openai_chat",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            None,
+            None,
+            &[],
+            256,
+            false,
+            Some(&rf_obj),
+        );
+        assert_ne!(key_rf_a, key_rf_obj);
+
+        // Different tools
+        let tools_a = vec![json!({"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}})];
+        let tools_b = vec![json!({"type": "function", "function": {"name": "write", "parameters": {"type": "object"}}})];
+        let key_tools_a = compute_result_cache_key(
+            "openai_chat",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            Some(&tools_a),
+            None,
+            &[],
+            256,
+            false,
+            None,
+        );
+        let key_tools_b = compute_result_cache_key(
+            "openai_chat",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            Some(&tools_b),
+            None,
+            &[],
+            256,
+            false,
+            None,
+        );
+        assert_ne!(base, key_tools_a);
+        assert_ne!(key_tools_a, key_tools_b);
+
+        // Different enable_thinking
+        let key_thinking = compute_result_cache_key(
+            "openai_chat",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            None,
+            None,
+            &[],
+            256,
+            true,
+            None,
+        );
+        assert_ne!(base, key_thinking);
+
+        // Different endpoint tag
+        let key_anthropic = compute_result_cache_key(
+            "anthropic_messages",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            None,
+            None,
+            &[],
+            256,
+            false,
+            None,
+        );
+        assert_ne!(base, key_anthropic);
+
+        // Different max_tokens / stop / tool_choice
+        let key_max = compute_result_cache_key(
+            "openai_chat",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            None,
+            None,
+            &[],
+            512,
+            false,
+            None,
+        );
+        let key_stop = compute_result_cache_key(
+            "openai_chat",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            None,
+            None,
+            &["STOP".to_string()],
+            256,
+            false,
+            None,
+        );
+        let tc = json!("required");
+        let key_tc = compute_result_cache_key(
+            "openai_chat",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            None,
+            Some(&tc),
+            &[],
+            256,
+            false,
+            None,
+        );
+        assert_ne!(base, key_max);
+        assert_ne!(base, key_stop);
+        assert_ne!(base, key_tc);
+    }
+
+    #[test]
+    fn result_cache_lru_eviction_entries_bytes_and_oversized_rejection() {
+        let mk_key = |tag: &str| ResultCacheKey(sha256(tag.as_bytes()));
+
+        // 1. LRU eviction under max_entries cap (verifying touch promotes to MRU)
+        let cache = ResultCache::new(ResultCacheConfig {
+            enabled: true,
+            max_entries: 2,
+            max_bytes: 1024,
+            max_value_bytes: 512,
+        });
+        let k1 = mk_key("k1");
+        let k2 = mk_key("k2");
+        let k3 = mk_key("k3");
+
+        assert!(cache.insert(k1, b"aaaa".to_vec()));
+        assert!(cache.insert(k2, b"bbbb".to_vec()));
+        // Touch k1 so k2 becomes the LRU entry
+        assert_eq!(cache.get(k1).as_deref(), Some(&b"aaaa"[..]));
+        // Inserting k3 must evict k2 (not k1)
+        assert!(cache.insert(k3, b"cccc".to_vec()));
+        assert_eq!(cache.get(k1).as_deref(), Some(&b"aaaa"[..]));
+        assert_eq!(cache.get(k3).as_deref(), Some(&b"cccc"[..]));
+        assert!(cache.get(k2).is_none());
+
+        let st = cache.stats();
+        assert!(st.enabled);
+        assert_eq!(st.entries, 2);
+        assert_eq!(st.bytes, 8);
+        assert_eq!(st.evictions, 1);
+        assert_eq!(st.hits, 3);
+        assert_eq!(st.misses, 1);
+        assert_eq!(st.max_entries, 2);
+        assert_eq!(st.max_bytes, 1024);
+
+        // 2. LRU eviction under max_bytes cap + oversized value rejection
+        let byte_cache = ResultCache::new(ResultCacheConfig {
+            enabled: true,
+            max_entries: 16,
+            max_bytes: 10,
+            max_value_bytes: 8,
+        });
+        let b1 = mk_key("b1");
+        let b2 = mk_key("b2");
+        let b3 = mk_key("b3");
+        let b_big = mk_key("b_big");
+
+        assert!(byte_cache.insert(b1, vec![1u8; 5]));
+        assert!(byte_cache.insert(b2, vec![2u8; 5]));
+        assert_eq!(byte_cache.stats().bytes, 10);
+        assert_eq!(byte_cache.stats().entries, 2);
+
+        // Oversized (> max_value_bytes = 8) MUST be rejected cleanly without evicting b1/b2
+        assert!(!byte_cache.insert(b_big, vec![9u8; 9]));
+        assert_eq!(byte_cache.stats().entries, 2);
+        assert_eq!(byte_cache.stats().bytes, 10);
+        assert_eq!(byte_cache.stats().evictions, 0);
+
+        // Touch b1 so b2 is LRU; inserting 6 bytes requires evicting b2 (leaving 5+6=11 > 10),
+        // so BOTH b2 and b1 must be evicted to fit 6 bytes? Wait: 5 + 6 = 11 > 10 -> evicts b2 (rem 5),
+        // still 5 + 6 = 11 > 10 -> evicts b1 (rem 0), then inserts 6 bytes!
+        assert!(byte_cache.get(b1).is_some());
+        assert!(byte_cache.insert(b3, vec![3u8; 6]));
+        assert_eq!(byte_cache.stats().entries, 1);
+        assert_eq!(byte_cache.stats().bytes, 6);
+        assert_eq!(byte_cache.stats().evictions, 2);
+        assert!(byte_cache.get(b1).is_none());
+        assert!(byte_cache.get(b2).is_none());
+        assert_eq!(byte_cache.get(b3).as_deref(), Some(&[3u8; 6][..]));
+    }
+
+    #[tokio::test]
+    async fn result_cache_openai_hit_miss_byte_identical_replay_and_bypass_rules() {
+        struct CountingBackend {
+            calls: Arc<AtomicU64>,
+            fail_next: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl InferenceBackend for CountingBackend {
+            fn model_id(&self) -> &str {
+                "LoyalAI/Pack-of-Pups"
+            }
+
+            fn generate_stream(
+                &self,
+                _req: GenRequest,
+                tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    anyhow::bail!("simulated backend failure");
+                }
+                let _ = tx.send(Ok(GenChunk {
+                    text: format!("answer-{n}"),
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: 12,
+                    completion_tokens: 3,
+                    tok_per_sec: 100.0,
+                }));
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = Arc::new(CountingBackend {
+            calls: Arc::clone(&calls),
+            fail_next: Arc::clone(&fail_next),
+        });
+        let state = ServerState {
+            backend,
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig {
+                enabled: true,
+                max_entries: 16,
+                max_bytes: 1024 * 1024,
+                max_value_bytes: 256 * 1024,
+            })),
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        let base_json = json!({
+            "stream": false,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "What is 2+2?"}]
+        });
+
+        // 1. First greedy request: cache MISS, calls backend once
+        let req1: ChatCompletionsRequest = serde_json::from_value(base_json.clone()).unwrap();
+        let resp1 = handle_chat_completions(State(state.clone()), Json(req1)).await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let bytes1 = axum::body::to_bytes(resp1.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Identical greedy request: cache HIT, byte-identical replay, backend NOT called again
+        let req2: ChatCompletionsRequest = serde_json::from_value(base_json.clone()).unwrap();
+        let resp2 = handle_chat_completions(State(state.clone()), Json(req2)).await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes2 = axum::body::to_bytes(resp2.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes1, bytes2, "Cached replay must be byte-for-byte identical");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let Json(stats_after_hit) = handle_result_cache_stats(State(state.clone())).await;
+        assert!(stats_after_hit.enabled);
+        assert_eq!(stats_after_hit.hits, 1);
+        assert_eq!(stats_after_hit.misses, 1);
+        assert_eq!(stats_after_hit.entries, 1);
+        assert_eq!(stats_after_hit.bytes, bytes1.len());
+
+        // 3. Non-greedy (temperature > 0.0) MUST strictly bypass cache (neither hit nor miss)
+        let req_temp: ChatCompletionsRequest = serde_json::from_value(json!({
+            "stream": false,
+            "temperature": 0.7,
+            "messages": [{"role": "user", "content": "What is 2+2?"}]
+        }))
+        .unwrap();
+        let resp_temp = handle_chat_completions(State(state.clone()), Json(req_temp)).await;
+        assert_eq!(resp_temp.status(), StatusCode::OK);
+        let body_temp: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp_temp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body_temp["choices"][0]["message"]["content"], "answer-2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let Json(stats_after_temp) = handle_result_cache_stats(State(state.clone())).await;
+        assert_eq!(stats_after_temp.hits, 1);
+        assert_eq!(stats_after_temp.misses, 1);
+
+        // 4. Non-empty `cache_salt` MUST strictly bypass cache
+        let req_salt: ChatCompletionsRequest = serde_json::from_value(json!({
+            "stream": false,
+            "temperature": 0.0,
+            "cache_salt": "fresh-run-1",
+            "messages": [{"role": "user", "content": "What is 2+2?"}]
+        }))
+        .unwrap();
+        let resp_salt = handle_chat_completions(State(state.clone()), Json(req_salt)).await;
+        assert_eq!(resp_salt.status(), StatusCode::OK);
+        let body_salt: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp_salt.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body_salt["choices"][0]["message"]["content"], "answer-3");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let Json(stats_after_salt) = handle_result_cache_stats(State(state.clone())).await;
+        assert_eq!(stats_after_salt.hits, 1);
+        assert_eq!(stats_after_salt.misses, 1);
+
+        // 5. Empty `cache_salt: ""` is treated as unset and hits the cached entry
+        let req_empty_salt: ChatCompletionsRequest = serde_json::from_value(json!({
+            "stream": false,
+            "temperature": 0.0,
+            "cache_salt": "",
+            "messages": [{"role": "user", "content": "What is 2+2?"}]
+        }))
+        .unwrap();
+        let resp_empty_salt =
+            handle_chat_completions(State(state.clone()), Json(req_empty_salt)).await;
+        let bytes_empty_salt = axum::body::to_bytes(resp_empty_salt.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes_empty_salt, bytes1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 6. Streaming request (`stream: true`) MUST bypass cache
+        let req_stream: ChatCompletionsRequest = serde_json::from_value(json!({
+            "stream": true,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "What is 2+2?"}]
+        }))
+        .unwrap();
+        let resp_stream = handle_chat_completions(State(state.clone()), Json(req_stream)).await;
+        assert_eq!(resp_stream.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(resp_stream.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // 7. Backend error MUST NOT be cached; retry succeeds and caches cleanly
+        fail_next.store(true, Ordering::SeqCst);
+        let err_json = json!({
+            "stream": false,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "Flaky prompt"}]
+        });
+        let req_err: ChatCompletionsRequest = serde_json::from_value(err_json.clone()).unwrap();
+        let resp_err = handle_chat_completions(State(state.clone()), Json(req_err)).await;
+        assert_eq!(resp_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(state.result_cache.stats().entries, 1);
+
+        let req_retry: ChatCompletionsRequest = serde_json::from_value(err_json).unwrap();
+        let resp_retry = handle_chat_completions(State(state.clone()), Json(req_retry)).await;
+        assert_eq!(resp_retry.status(), StatusCode::OK);
+        assert_eq!(state.result_cache.stats().entries, 2);
+    }
+
+    #[tokio::test]
+    async fn result_cache_anthropic_replay_and_salt_bypass_and_disabled_default() {
+        struct CountingAnthropicBackend {
+            calls: Arc<AtomicU64>,
+        }
+
+        impl InferenceBackend for CountingAnthropicBackend {
+            fn model_id(&self) -> &str {
+                "LoyalAI/Pack-of-Pups"
+            }
+
+            fn generate_stream(
+                &self,
+                _req: GenRequest,
+                tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = tx.send(Ok(GenChunk {
+                    text: format!("anth-{n}"),
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: 10,
+                    completion_tokens: 2,
+                    tok_per_sec: 80.0,
+                }));
+                Ok(())
+            }
+        }
+
+        // Default config MUST have result cache disabled (opt-in)
+        assert!(!ResultCacheConfig::default().enabled);
+
+        // Strict fail-closed predicate checks
+        assert!(is_result_cache_eligible(true, false, 0.0, None));
+        assert!(is_result_cache_eligible(true, false, 0.0, Some("")));
+        assert!(!is_result_cache_eligible(false, false, 0.0, None));
+        assert!(!is_result_cache_eligible(true, true, 0.0, None));
+        assert!(!is_result_cache_eligible(true, false, 0.01, None));
+        assert!(!is_result_cache_eligible(true, false, -0.1, None));
+        assert!(!is_result_cache_eligible(true, false, f32::NAN, None));
+        assert!(!is_result_cache_eligible(true, false, 0.0, Some("salt")));
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let backend = Arc::new(CountingAnthropicBackend {
+            calls: Arc::clone(&calls),
+        });
+        let state = ServerState {
+            backend,
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig {
+                enabled: true,
+                max_entries: 8,
+                max_bytes: 1024 * 1024,
+                max_value_bytes: 256 * 1024,
+            })),
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        let anth_payload = json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 128,
+            "temperature": 0.0,
+            "stream": false,
+            "messages": [{"role": "user", "content": "Say hi"}]
+        });
+
+        let r1 = handle_anthropic_messages(
+            State(state.clone()),
+            Json(serde_json::from_value(anth_payload.clone()).unwrap()),
+        )
+        .await;
+        let b1 = axum::body::to_bytes(r1.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Identical Anthropic request -> byte-identical replay
+        let r2 = handle_anthropic_messages(
+            State(state.clone()),
+            Json(serde_json::from_value(anth_payload.clone()).unwrap()),
+        )
+        .await;
+        let b2 = axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(b1, b2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // cache_salt bypass on Anthropic
+        let mut salted = anth_payload;
+        salted["cache_salt"] = json!("bypass-me");
+        let r3 = handle_anthropic_messages(
+            State(state.clone()),
+            Json(serde_json::from_value(salted).unwrap()),
+        )
+        .await;
+        let b3 = axum::body::to_bytes(r3.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_ne!(b1, b3);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Same message on OpenAI endpoint MUST NOT collide with Anthropic cached entry
+        let oai_req: ChatCompletionsRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 128,
+            "temperature": 0.0,
+            "stream": false,
+            "messages": [{"role": "user", "content": "Say hi"}]
+        }))
+        .unwrap();
+        let r_oai = handle_chat_completions(State(state.clone()), Json(oai_req)).await;
+        assert_eq!(r_oai.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let stats = state.result_cache.stats();
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 2);
+        assert_eq!(stats.entries, 2);
     }
 }

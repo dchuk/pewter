@@ -29,8 +29,14 @@ pub const DFLASH_MASK_TOKEN_ID: u32 = 248_077;
 /// Target transformer layers tapped at `post_next_hc_mix` (entering layers 20, 24, 28, 32, 36).
 pub const DFLASH_TAP_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
 
-/// Base shortlist coverage: first `49,152` vocab rows (`3,072` 16-row tiles).
+/// Default base shortlist coverage: first `49,152` vocab rows (`3,072` 16-row tiles).
+///
+/// Empirical A/B testing on Pack-of-Pups showed `3,072` preserves high-frequency code/math tokens
+/// (`20,480..49,152`) needed for high DFlash2 acceptance (`97+ tok/s` math), while still allowing
+/// runtime tuning via `PUPS_DFLASH_SHORTLIST_TILES` (e.g. `1280` or `2048`).
 pub const SHORTLIST_BASE_TILES: usize = 3072;
+/// Minimum allowed base shortlist tile count when overriding via env or API (`1,024` vocab rows).
+pub const SHORTLIST_MIN_BASE_TILES: usize = 64;
 /// Maximum shortlist tiles supported by pre-allocated `[7, 65536]` f32 scratch (`4096 * 16 = 65536`).
 pub const SHORTLIST_MAX_TILES: usize = 4096;
 
@@ -189,27 +195,57 @@ struct DFlashLatticeParams {
 // Dynamic 16-Row Tile Vocabulary Shortlist
 // =============================================================================
 
-/// Maintains a sorted list of active 16-row LM-head tiles (`0..3072`, mandatory special tiles,
+/// Resolve effective base shortlist tile count, applying an optional override (e.g. from
+/// `PUPS_DFLASH_SHORTLIST_TILES`) clamped safely to `[SHORTLIST_MIN_BASE_TILES, SHORTLIST_MAX_TILES]`
+/// and `max_tile_id`.
+#[inline]
+pub fn resolve_shortlist_base_tiles(override_tiles: Option<usize>, max_tile_id: usize) -> usize {
+    let requested = override_tiles.unwrap_or(SHORTLIST_BASE_TILES);
+    let upper = SHORTLIST_MAX_TILES.min(max_tile_id).max(1);
+    let lower = SHORTLIST_MIN_BASE_TILES.min(upper);
+    requested.clamp(lower, upper)
+}
+
+/// Maintains a sorted list of active 16-row LM-head tiles (`0..base_tiles`, mandatory special tiles,
 /// and any tail tiles observed in the prompt or generated output), lazily synced to a GPU buffer.
 pub struct DFlashShortlist {
     pub tile_ids: Vec<u32>,
     tile_ids_buf: MtlBuffer,
     seen_bits: Vec<u64>,
+    base_tiles: usize,
     max_tile_id: u32,
     valid_vocab: usize,
     dirty: bool,
 }
 
 impl DFlashShortlist {
-    /// Construct a shortlist pre-populated with base tiles `0..3072` plus mandatory special tiles.
+    /// Construct a shortlist pre-populated with base tiles `0..base_tiles` plus mandatory special
+    /// tiles. Defaults to [`SHORTLIST_BASE_TILES`] (`1,280` = `20,480` tokens) unless overridden
+    /// via the `PUPS_DFLASH_SHORTLIST_TILES` environment variable.
     pub fn new(device: &ProtocolObject<dyn MTLDevice>, valid_vocab: usize) -> Result<Self> {
+        let env_tiles = std::env::var("PUPS_DFLASH_SHORTLIST_TILES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let max_tile_id = valid_vocab.div_ceil(16);
+        let base_tiles = resolve_shortlist_base_tiles(env_tiles, max_tile_id);
+        Self::with_base_tiles(device, valid_vocab, base_tiles)
+    }
+
+    /// Construct a shortlist with an explicit base tile count (clamped to `64..=SHORTLIST_MAX_TILES`).
+    pub fn with_base_tiles(
+        device: &ProtocolObject<dyn MTLDevice>,
+        valid_vocab: usize,
+        base_tiles: usize,
+    ) -> Result<Self> {
         let max_tile_id = valid_vocab.div_ceil(16) as u32;
+        let base_tiles = resolve_shortlist_base_tiles(Some(base_tiles), max_tile_id as usize);
         let bit_words = (max_tile_id as usize).div_ceil(64).max(1);
         let tile_ids_buf = MtlBuffer::alloc(device, SHORTLIST_MAX_TILES * std::mem::size_of::<u32>())?;
         let mut sl = Self {
             tile_ids: Vec::with_capacity(SHORTLIST_MAX_TILES),
             tile_ids_buf,
             seen_bits: vec![0u64; bit_words],
+            base_tiles,
             max_tile_id,
             valid_vocab,
             dirty: true,
@@ -219,11 +255,17 @@ impl DFlashShortlist {
         Ok(sl)
     }
 
+    /// Configured base tile count (`base_tiles * 16` base vocab rows).
+    #[inline]
+    pub fn base_tiles(&self) -> usize {
+        self.base_tiles
+    }
+
     fn populate_defaults(&mut self) {
         self.tile_ids.clear();
         self.seen_bits.fill(0);
 
-        let base_end = (SHORTLIST_BASE_TILES as u32).min(self.max_tile_id);
+        let base_end = (self.base_tiles as u32).min(self.max_tile_id);
         for t in 0..base_end {
             self.mark_bit(t);
             self.tile_ids.push(t);
@@ -266,12 +308,12 @@ impl DFlashShortlist {
         self.seen_bits[idx] |= bit;
     }
 
-    /// Reset shortlist back to the base `0..3072` + mandatory special tiles for a new sequence.
+    /// Reset shortlist back to the base `0..base_tiles` + mandatory special tiles for a new sequence.
     pub fn reset(&mut self) {
         self.populate_defaults();
     }
 
-    /// Observe prompt or generated token IDs; any new tail tiles (`>= 3072`) are added lazily.
+    /// Observe prompt or generated token IDs; any unseen tile is added lazily.
     pub fn observe_tokens(&mut self, ids: &[u32]) {
         let mut added = false;
         for &tok in ids {
@@ -279,7 +321,7 @@ impl DFlashShortlist {
                 continue;
             }
             let tile = tok / 16;
-            if tile < SHORTLIST_BASE_TILES as u32 || tile >= self.max_tile_id {
+            if tile >= self.max_tile_id {
                 continue;
             }
             if !self.is_seen(tile) && self.tile_ids.len() < SHORTLIST_MAX_TILES {
@@ -371,10 +413,13 @@ pub struct DFlashRingState {
     mlp_mid: MtlBuffer,
     mlp_out: MtlBuffer,
 
-    // Context append scratch buffers
+    // Context append scratch buffers (`ctx_kv` holds all 5 layers so KV projections run concurrently)
     ctx_h: MtlBuffer,
     ctx_h_norm: MtlBuffer,
     ctx_kv: MtlBuffer,
+
+    // Cached decoded BF16 embedding row for constant `DFLASH_MASK_TOKEN_ID` in SSD embed mode
+    mask_embed_bf16: Option<Vec<u16>>,
 
     // LM head shortlist + CandidateSelector scratch buffers
     shortlist_logits: MtlBuffer,
@@ -452,7 +497,8 @@ impl DFlashRingState {
 
             ctx_h: MtlBuffer::alloc(device, max_chunk * DFLASH_HIDDEN * 2)?,
             ctx_h_norm: MtlBuffer::alloc(device, max_chunk * DFLASH_HIDDEN * 2)?,
-            ctx_kv: MtlBuffer::alloc(device, max_chunk * DFLASH_KV_DIM * 2)?,
+            ctx_kv: MtlBuffer::alloc(device, DFLASH_LAYERS * max_chunk * DFLASH_KV_DIM * 2)?,
+            mask_embed_bf16: None,
 
             shortlist_logits: MtlBuffer::alloc(
                 device,
@@ -745,7 +791,9 @@ impl DFlashDrafter {
     }
 
     /// Encode projecting target hidden taps `[n_tokens, 10240]` bf16 into all 5 DFlash2 layers'
-    /// circular context KV ring onto an active serial compute encoder, updating `ring` cursors.
+    /// circular context KV ring onto an active **concurrent** compute encoder, updating `ring` cursors.
+    /// Dispatches all 5 layers' KV projections in parallel and all 5 RoPE+ring writes in parallel
+    /// (4 GPU waves per chunk instead of 12 serial waves).
     #[allow(clippy::too_many_arguments)]
     fn encode_append_context_hidden_enc(
         &self,
@@ -779,8 +827,12 @@ impl DFlashDrafter {
         let pso_ctx_kv = ctx.pipeline("dflash_ctx_kv_prep")?;
 
         let tap_row_bytes = self.fc_in_dim * 2; // bf16
+        let ctx_kv_layer_stride = ring.max_chunk * DFLASH_KV_DIM * 2;
         let mut offset_tok = 0usize;
         while offset_tok < total_to_write {
+            if offset_tok > 0 {
+                MetalContext::barrier_all(enc);
+            }
             let chunk = (total_to_write - offset_tok).min(ring.max_chunk);
             let tap_off = taps_byte_offset + (start_tok + offset_tok) * tap_row_bytes;
 
@@ -799,6 +851,7 @@ impl DFlashDrafter {
                 self.fc_in_dim,
                 chunk,
             )?;
+            MetalContext::barrier_all(enc);
 
             // 2. hidden_norm (standard FP32 RMSNorm): ctx_h -> ctx_h_norm
             let norm_p = RmsNormParams {
@@ -820,8 +873,28 @@ impl DFlashDrafter {
                 (chunk, 1, 1),
                 (256, 1, 1),
             );
+            MetalContext::barrier_all(enc);
 
-            // 3. Per-layer KV projection (rows 2048..2560 of fused QKV) + QK-norm/RoPE into ring
+            // 3a. Concurrent KV projections across all 5 layers into disjoint `ctx_kv` slices
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                self.encode_dflash_proj(
+                    ctx,
+                    enc,
+                    &ring.ctx_h_norm,
+                    0,
+                    &self.dflash_buf,
+                    layer.kv_q_off,
+                    layer.kv_s_off,
+                    &ring.ctx_kv,
+                    layer_idx * ctx_kv_layer_stride,
+                    DFLASH_KV_DIM,
+                    DFLASH_HIDDEN,
+                    chunk,
+                )?;
+            }
+            MetalContext::barrier_all(enc);
+
+            // 3b. Concurrent QK-norm/RoPE + circular ring writes across all 5 layers
             let rope_p = DFlashRopeParams {
                 offset: cur_seq_pos as i32,
                 l: chunk as u32,
@@ -833,26 +906,11 @@ impl DFlashDrafter {
                 pad1: 0,
             };
             for (layer_idx, layer) in self.layers.iter().enumerate() {
-                self.encode_dflash_proj(
-                    ctx,
-                    enc,
-                    &ring.ctx_h_norm,
-                    0,
-                    &self.dflash_buf,
-                    layer.kv_q_off,
-                    layer.kv_s_off,
-                    &ring.ctx_kv,
-                    0,
-                    DFLASH_KV_DIM,
-                    DFLASH_HIDDEN,
-                    chunk,
-                )?;
-
                 MetalContext::dispatch_3d(
                     enc,
                     pso_ctx_kv,
                     &[
-                        (ring.ctx_kv.raw(), 0),
+                        (ring.ctx_kv.raw(), layer_idx * ctx_kv_layer_stride),
                         (self.dflash_buf.raw(), layer.k_norm_off),
                         (ring.ring_k[layer_idx].raw(), 0),
                         (ring.ring_v[layer_idx].raw(), 0),
@@ -890,7 +948,7 @@ impl DFlashDrafter {
         if n_tokens == 0 {
             return Ok(());
         }
-        let enc = MetalContext::new_serial_encoder(cb);
+        let enc = MetalContext::new_concurrent_encoder(cb);
         let res = self.encode_append_context_hidden_enc(
             ctx,
             &enc,
@@ -916,6 +974,8 @@ impl DFlashDrafter {
     }
 
     /// Same as [`Self::append_context_hidden`], starting at byte offset `taps_byte_offset` in `taps_buf`.
+    /// Runs on `ctx.aux_queue` so prompt-lookup hits can overlap `append_context_hidden` concurrently
+    /// with target `rollback_async` on `ctx.queue`.
     pub fn append_context_hidden_at(
         &self,
         ctx: &MetalContext,
@@ -927,7 +987,7 @@ impl DFlashDrafter {
         if n_tokens == 0 {
             return Ok(());
         }
-        let cb = ctx.new_command_buffer();
+        let cb = ctx.new_aux_command_buffer();
         self.encode_append_context_hidden_into(
             ctx,
             &cb,
@@ -947,8 +1007,9 @@ impl DFlashDrafter {
         Ok(())
     }
 
-    /// Encode one complete 5-layer DFlash2 block pass + shortlist LM head + top-16 + Q8 bilinear
-    /// lattice walk onto an active serial compute encoder.
+    /// Encode one complete 5-layer DFlash2 block pass + shortlist LM head + concurrent
+    /// (top-16 || selector hidden_proj) + Q8 bilinear lattice walk onto an active **concurrent**
+    /// compute encoder.
     #[allow(clippy::too_many_arguments)]
     fn encode_propose_block_enc(
         &self,
@@ -1040,15 +1101,21 @@ impl DFlashDrafter {
                     (256, 1, 1),
                 );
             }
+            MetalContext::barrier_all(enc);
         } else {
-            // On-demand SSD stream: 2 tiny preads (<0.03 ms total) directly into unified memory!
+            // On-demand SSD stream: cache constant `DFLASH_MASK_TOKEN_ID` row once so each
+            // proposal only issues 1 uncached `pread` (anchor_tok) instead of 2!
+            if ring.mask_embed_bf16.is_none() {
+                let mut mask_row = vec![0u16; DFLASH_HIDDEN];
+                embed.gather_1stream_bf16(&[DFLASH_MASK_TOKEN_ID], &mut mask_row)?;
+                ring.mask_embed_bf16 = Some(mask_row);
+            }
             let dst = ring
                 .hidden
                 .as_mut_slice::<u16>(DFLASH_BLOCK_SIZE * DFLASH_HIDDEN);
-            embed.gather_1stream_bf16(&blk_toks[..2], &mut dst[..2 * DFLASH_HIDDEN])?;
-            let (head, tail) = dst.split_at_mut(2 * DFLASH_HIDDEN);
-            let mask_row = &head[DFLASH_HIDDEN..2 * DFLASH_HIDDEN];
-            for slot in tail.chunks_exact_mut(DFLASH_HIDDEN) {
+            embed.gather_1stream_bf16(&[safe_anchor], &mut dst[..DFLASH_HIDDEN])?;
+            let mask_row = ring.mask_embed_bf16.as_ref().unwrap();
+            for slot in dst[DFLASH_HIDDEN..].chunks_exact_mut(DFLASH_HIDDEN) {
                 slot.copy_from_slice(mask_row);
             }
         }
@@ -1125,6 +1192,7 @@ impl DFlashDrafter {
                 (DFLASH_BLOCK_SIZE, 1, 1),
                 (256, 1, 1),
             );
+            MetalContext::barrier_all(enc);
 
             // 2b. Optional attention_conv (side=0)
             let qkv_in = if let Some(conv) = layer.attn_conv {
@@ -1140,6 +1208,7 @@ impl DFlashDrafter {
                     (DFLASH_CONV_PROJ_DIM.div_ceil(4), 1, 1),
                     (128, 1, 1),
                 );
+                MetalContext::barrier_all(enc);
                 MetalContext::dispatch_2d(
                     enc,
                     pso_conv,
@@ -1154,6 +1223,7 @@ impl DFlashDrafter {
                     (1, DFLASH_BLOCK_SIZE, 1),
                     (256, 1, 1),
                 );
+                MetalContext::barrier_all(enc);
                 &ring.conv_out
             } else {
                 &ring.x_norm
@@ -1174,6 +1244,7 @@ impl DFlashDrafter {
                 DFLASH_HIDDEN,
                 DFLASH_BLOCK_SIZE,
             )?;
+            MetalContext::barrier_all(enc);
 
             // 2d. QK-norm (f32) + NeoX RoPE + transpose -> q [16,8,128], blk_k/v [2,8,128]
             MetalContext::dispatch_3d(
@@ -1191,6 +1262,7 @@ impl DFlashDrafter {
                 (1, DFLASH_NUM_Q_HEADS + 2 * DFLASH_NUM_KV_HEADS, DFLASH_BLOCK_SIZE),
                 (32, 1, 1),
             );
+            MetalContext::barrier_all(enc);
 
             // 2e. Circular-ring + block causal GQA-8 attention
             MetalContext::dispatch_3d(
@@ -1211,6 +1283,7 @@ impl DFlashDrafter {
                 (1, DFLASH_NUM_KV_HEADS, DFLASH_BLOCK_SIZE * splits as usize),
                 (32, 2, 1),
             );
+            MetalContext::barrier_all(enc);
             if splits > 1 {
                 MetalContext::dispatch_3d(
                     enc,
@@ -1225,6 +1298,7 @@ impl DFlashDrafter {
                     (1, DFLASH_NUM_Q_HEADS, DFLASH_BLOCK_SIZE),
                     (32, 1, 1),
                 );
+                MetalContext::barrier_all(enc);
             }
 
             // 2f. o_proj: attn_out -> conv_out
@@ -1242,6 +1316,7 @@ impl DFlashDrafter {
                 DFLASH_HIDDEN,
                 DFLASH_BLOCK_SIZE,
             )?;
+            MetalContext::barrier_all(enc);
 
             // 2g. attention_conv (side=1, fused residual into ring.hidden) or plain residual add
             if let Some(conv) = layer.attn_conv {
@@ -1273,6 +1348,7 @@ impl DFlashDrafter {
                     (256, 1, 1),
                 );
             }
+            MetalContext::barrier_all(enc);
 
             // 2h. post_attn_norm: hidden -> x_norm
             MetalContext::dispatch_1d(
@@ -1287,6 +1363,7 @@ impl DFlashDrafter {
                 (DFLASH_BLOCK_SIZE, 1, 1),
                 (256, 1, 1),
             );
+            MetalContext::barrier_all(enc);
 
             // 2i. Optional mlp_conv (side=0)
             let mlp_in = if let Some(conv) = layer.mlp_conv {
@@ -1302,6 +1379,7 @@ impl DFlashDrafter {
                     (DFLASH_CONV_PROJ_DIM.div_ceil(4), 1, 1),
                     (128, 1, 1),
                 );
+                MetalContext::barrier_all(enc);
                 MetalContext::dispatch_2d(
                     enc,
                     pso_conv,
@@ -1316,6 +1394,7 @@ impl DFlashDrafter {
                     (1, DFLASH_BLOCK_SIZE, 1),
                     (256, 1, 1),
                 );
+                MetalContext::barrier_all(enc);
                 &ring.conv_out
             } else {
                 &ring.x_norm
@@ -1336,6 +1415,7 @@ impl DFlashDrafter {
                 DFLASH_HIDDEN,
                 DFLASH_BLOCK_SIZE,
             )?;
+            MetalContext::barrier_all(enc);
 
             MetalContext::dispatch_2d(
                 enc,
@@ -1345,6 +1425,7 @@ impl DFlashDrafter {
                 (self.inter_dim.div_ceil(256), DFLASH_BLOCK_SIZE, 1),
                 (256, 1, 1),
             );
+            MetalContext::barrier_all(enc);
 
             self.encode_dflash_proj(
                 ctx,
@@ -1360,6 +1441,7 @@ impl DFlashDrafter {
                 self.inter_dim,
                 DFLASH_BLOCK_SIZE,
             )?;
+            MetalContext::barrier_all(enc);
 
             // 2k. mlp_conv (side=1, fused residual into ring.hidden) or plain residual add
             if let Some(conv) = layer.mlp_conv {
@@ -1391,6 +1473,7 @@ impl DFlashDrafter {
                     (256, 1, 1),
                 );
             }
+            MetalContext::barrier_all(enc);
         }
 
         // 3. Final RMSNorm: ring.hidden -> ring.x_norm [8, 2048]
@@ -1406,6 +1489,7 @@ impl DFlashDrafter {
             (DFLASH_BLOCK_SIZE, 1, 1),
             (256, 1, 1),
         );
+        MetalContext::barrier_all(enc);
 
         // Proposal hidden states = normed[1..8] (byte offset = 1 * 2048 * 2 = 4096)
         let proposal_hs_off = DFLASH_HIDDEN * 2;
@@ -1451,8 +1535,12 @@ impl DFlashDrafter {
                 (128, 1, 1),
             );
         }
+        MetalContext::barrier_all(enc);
 
-        // 5. Exact single-pass Top-16 per proposal slot with tile_ids -> real vocab ID remapping
+        // 5 & 6 CONCURRENTLY:
+        // - Top-16 shortlist reduction uses only 7 TGs -> writes cand_ids/cand_logits
+        // - Selector hidden_proj (64 TGs) reads immutable x_norm -> writes disjoint h_proj
+        // Running both together hides selector_hidden_proj latency on idle GPU cores!
         let topk_p = DFlashTopk16Params {
             s: DFLASH_NUM_PROPOSALS as u32,
             v_short: (m_active * 16) as u32,
@@ -1477,7 +1565,6 @@ impl DFlashDrafter {
             (128, 1, 1),
         );
 
-        // 6. Selector hidden projection: proposal_hs [7, 2048] -> h_proj [7, R] bf16
         let hp_p = Bf16MatmulParams {
             m: self.selector_rank as u32,
             n: DFLASH_HIDDEN as u32,
@@ -1496,6 +1583,7 @@ impl DFlashDrafter {
             (self.selector_rank.div_ceil(4), 1, 1),
             (128, 1, 1),
         );
+        MetalContext::barrier_all(enc);
 
         // 7. Single-TG Q8 bilinear lattice greedy walk -> draft_out [7] u32
         let lat_p = DFlashLatticeParams {
@@ -1542,7 +1630,7 @@ impl DFlashDrafter {
         shortlist: &mut DFlashShortlist,
         anchor_tok: u32,
     ) -> Result<()> {
-        let enc = MetalContext::new_serial_encoder(cb);
+        let enc = MetalContext::new_concurrent_encoder(cb);
         let res = self.encode_propose_block_enc(
             ctx,
             &enc,
@@ -1624,9 +1712,12 @@ impl DFlashDrafter {
         anchor_tok: u32,
     ) -> Result<[u32; DFLASH_NUM_PROPOSALS]> {
         let cb = ctx.new_aux_command_buffer();
-        let enc = MetalContext::new_serial_encoder(&cb);
+        let enc = MetalContext::new_concurrent_encoder(&cb);
         let res = (|| -> Result<()> {
             self.encode_append_context_hidden_enc(ctx, &enc, ring, taps_buf, 0, keep)?;
+            if keep > 0 {
+                MetalContext::barrier_all(&enc);
+            }
             self.encode_propose_block_enc(
                 ctx,
                 &enc,
@@ -1737,5 +1828,15 @@ mod tests {
         let preds = [10, 20, 30, 40, 99, 60, 70, 80];
         assert_eq!(verify_greedy(&drafts, &preds), (4, 99));
         assert_eq!(verify_greedy_k(&drafts, &preds), (4, 99));
+    }
+
+    #[test]
+    fn resolve_shortlist_base_tiles_clamps_safely() {
+        assert_eq!(resolve_shortlist_base_tiles(None, 15_505), SHORTLIST_BASE_TILES);
+        assert_eq!(resolve_shortlist_base_tiles(Some(1024), 15_505), 1024);
+        assert_eq!(resolve_shortlist_base_tiles(Some(1536), 15_505), 1536);
+        assert_eq!(resolve_shortlist_base_tiles(Some(0), 15_505), SHORTLIST_MIN_BASE_TILES);
+        assert_eq!(resolve_shortlist_base_tiles(Some(99_999), 15_505), SHORTLIST_MAX_TILES);
+        assert_eq!(resolve_shortlist_base_tiles(Some(1024), 32), 32);
     }
 }

@@ -128,6 +128,127 @@ enum EngramBacking {
     SsdStream(SsdFdGuard),
 }
 
+/// Default initial power-of-2 slot count for `EpochDedupIndexer` (`16384 * 12 = 192 KB`).
+const DEFAULT_DEDUP_SLOTS: usize = 16_384;
+
+#[derive(Clone, Copy, Default)]
+struct EpochSlot {
+    epoch: u32,
+    key: u32,
+    unique_idx: u32,
+}
+
+/// SandRunes MO-07: `O(1)` zero-allocation flat epoch-stamped open-addressed deduplicator.
+///
+/// Reuses a power-of-2 flat slot table and scratch buffers across calls by incrementing
+/// `cur_epoch` instead of clearing or reallocating the table on every lookup batch.
+pub(crate) struct EpochDedupIndexer {
+    slots: Vec<EpochSlot>,
+    cur_epoch: u32,
+    unique_keys: Vec<u32>,
+    pos_to_unique: Vec<u32>,
+    unique_decoded: Vec<u16>,
+    by_shard: Vec<Vec<(u32, u32)>>,
+}
+
+impl EpochDedupIndexer {
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(DEFAULT_DEDUP_SLOTS)
+    }
+
+    pub(crate) fn with_capacity(min_slots: usize) -> Self {
+        let cap = min_slots.max(16).next_power_of_two();
+        Self {
+            slots: vec![EpochSlot::default(); cap],
+            cur_epoch: 0,
+            unique_keys: Vec::with_capacity(cap / 2),
+            pos_to_unique: Vec::with_capacity(cap / 2),
+            unique_decoded: Vec::new(),
+            by_shard: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn hash_u32(mut x: u32) -> usize {
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x7feb_352d);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x846c_a68b);
+        x ^= x >> 16;
+        x as usize
+    }
+
+    /// Deduplicate `indices` in `O(N)` time with zero per-call `memset` or heap allocation
+    /// once warmed up. Populates `unique_keys` (first-seen order) and `pos_to_unique`.
+    pub(crate) fn dedup(&mut self, indices: &[u32]) {
+        self.unique_keys.clear();
+        self.pos_to_unique.clear();
+        if indices.is_empty() {
+            return;
+        }
+
+        // Maintain load factor <= 0.5 for short O(1) linear-probe chains.
+        let required_slots = indices.len().saturating_mul(2).next_power_of_two();
+        if required_slots > self.slots.len() {
+            self.slots.resize(required_slots, EpochSlot::default());
+            for slot in &mut self.slots {
+                slot.epoch = 0;
+            }
+            self.cur_epoch = 0;
+        }
+
+        // Advance epoch; on u32 wraparound clear epochs once so stale entries never collide.
+        self.cur_epoch = self.cur_epoch.wrapping_add(1);
+        if self.cur_epoch == 0 {
+            for slot in &mut self.slots {
+                slot.epoch = 0;
+            }
+            self.cur_epoch = 1;
+        }
+
+        let epoch = self.cur_epoch;
+        let mask = self.slots.len() - 1;
+        self.pos_to_unique.reserve(indices.len());
+
+        for &key in indices {
+            let mut slot_idx = Self::hash_u32(key) & mask;
+            loop {
+                // SAFETY: `slot_idx` is masked by `slots.len() - 1` where `slots.len()` is a power of two.
+                let slot = unsafe { self.slots.get_unchecked_mut(slot_idx) };
+                if slot.epoch != epoch {
+                    let u_idx = self.unique_keys.len() as u32;
+                    slot.epoch = epoch;
+                    slot.key = key;
+                    slot.unique_idx = u_idx;
+                    self.unique_keys.push(key);
+                    self.pos_to_unique.push(u_idx);
+                    break;
+                }
+                if slot.key == key {
+                    self.pos_to_unique.push(slot.unique_idx);
+                    break;
+                }
+                slot_idx = (slot_idx + 1) & mask;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unique_keys(&self) -> &[u32] {
+        &self.unique_keys
+    }
+
+    #[inline]
+    pub(crate) fn pos_to_unique(&self) -> &[u32] {
+        &self.pos_to_unique
+    }
+
+    #[inline]
+    pub(crate) fn has_duplicates(&self) -> bool {
+        self.unique_keys.len() < self.pos_to_unique.len()
+    }
+}
+
 /// Layer-2 ternary Engram lookup table (`128` shards x `[rows_per_shard, 128]`).
 pub struct EngramTable {
     pub mode: EngramMode,
@@ -136,6 +257,7 @@ pub struct EngramTable {
     pub trits_bytes_per_shard: usize,
     pub scale_bytes_per_shard: usize,
     backing: EngramBacking,
+    dedup: Mutex<EpochDedupIndexer>,
 }
 
 impl EngramTable {
@@ -233,6 +355,10 @@ impl EngramTable {
                             mm.len()
                         );
                     }
+                    // Random n-gram hash lookups should not trigger wasteful sequential OS
+                    // readahead, while still keeping hot pages warm in the OS page cache.
+                    #[cfg(unix)]
+                    let _ = mm.advise(memmap2::Advice::Random);
                     mmaps.push(mm);
                     files.push(f);
                 }
@@ -271,6 +397,7 @@ impl EngramTable {
             trits_bytes_per_shard,
             scale_bytes_per_shard,
             backing,
+            dedup: Mutex::new(EpochDedupIndexer::new()),
         })
     }
 
@@ -350,8 +477,14 @@ impl EngramTable {
 
     /// Decode `indices.len()` rows (each 128 elements) into `out_bf16` (`u16` RNE BF16 bit patterns).
     ///
+    /// Deduplicates `indices` in `O(N)` via `EpochDedupIndexer`, decodes each unique row once,
+    /// and scatters duplicates directly to all matching output rows (bit-exact with naive gather).
+    ///
     /// For 1 token (`16` indices), writes `2048` BF16 values directly into `out_bf16[..2048]`.
     pub fn gather_cpu_bf16(&self, indices: &[u32], out_bf16: &mut [u16]) -> Result<()> {
+        if indices.is_empty() {
+            return Ok(());
+        }
         let needed = indices.len() * self.width;
         if out_bf16.len() < needed {
             bail!(
@@ -381,6 +514,29 @@ impl EngramTable {
             }
         };
 
+        let mut dedup = self.dedup.lock().unwrap();
+        dedup.dedup(indices);
+        let has_dups = dedup.has_duplicates();
+        let EpochDedupIndexer {
+            unique_keys,
+            pos_to_unique,
+            unique_decoded,
+            by_shard,
+            ..
+        } = &mut *dedup;
+        let u_len = unique_keys.len();
+        let u_needed = u_len * 128;
+        if has_dups {
+            unique_decoded.resize(u_needed, 0);
+        }
+        // When there are no duplicates, unique_keys[u] == indices[u] so we decode directly
+        // into `out_bf16[..needed]` with zero intermediate buffer and zero scatter copy.
+        let target_buf: &mut [u16] = if has_dups {
+            &mut unique_decoded[..u_needed]
+        } else {
+            &mut out_bf16[..needed]
+        };
+
         match &self.backing {
             EngramBacking::CpuMmap { mmaps, .. } => {
                 let read_mmap = |idx: u32, dst: &mut [u16]| -> Result<()> {
@@ -399,14 +555,14 @@ impl EngramTable {
                     decode_row(&mm[b0..b0 + n_bytes], d0, sc, dst);
                     Ok(())
                 };
-                if indices.len() >= 64 {
-                    out_bf16[..needed]
+                if u_len >= 64 {
+                    target_buf
                         .par_chunks_exact_mut(128)
-                        .zip(indices.par_iter())
+                        .zip(unique_keys.par_iter())
                         .try_for_each(|(dst, &idx)| read_mmap(idx, dst))?;
                 } else {
-                    for (i, &idx) in indices.iter().enumerate() {
-                        read_mmap(idx, &mut out_bf16[i * 128..(i + 1) * 128])?;
+                    for (u, &idx) in unique_keys.iter().enumerate() {
+                        read_mmap(idx, &mut target_buf[u * 128..(u + 1) * 128])?;
                     }
                 }
             }
@@ -432,41 +588,44 @@ impl EngramTable {
                     Ok(())
                 };
 
-                if indices.len() >= 128 {
-                    // Prefill path: deduplicate + sort by (shard, row) for NVMe locality and
-                    // coalesce same-page 4KB scale reads within each shard.
-                    let mut uniq: Vec<u32> = indices.to_vec();
-                    uniq.sort_unstable();
-                    uniq.dedup();
-
-                    // Group unique indices by shard so each shard's reads run sequentially in
-                    // ascending offset order, parallelized across shards with rayon.
-                    let mut by_shard: Vec<Vec<(usize, usize)>> = vec![Vec::new(); fds.len()];
-                    for (u_pos, &idx) in uniq.iter().enumerate() {
+                if u_len >= 64 {
+                    // Batched path: group deduplicated indices by shard, sort per-shard in
+                    // parallel for ascending NVMe offset locality, and coalesce 4KB scale reads.
+                    if by_shard.len() != fds.len() {
+                        by_shard.resize_with(fds.len(), Vec::new);
+                    }
+                    for shard_vec in by_shard.iter_mut() {
+                        shard_vec.clear();
+                    }
+                    for (u_pos, &idx) in unique_keys.iter().enumerate() {
                         let sh = (idx as usize) / rows_per_shard;
                         let rw = (idx as usize) - sh * rows_per_shard;
                         if sh >= fds.len() {
                             bail!("Engram index {idx} out of bounds (shard {sh})");
                         }
-                        by_shard[sh].push((u_pos, rw));
+                        by_shard[sh].push((rw as u32, u_pos as u32));
                     }
 
-                    let mut uniq_decoded = vec![0u16; uniq.len() * 128];
-                    let uniq_ptr = uniq_decoded.as_mut_ptr() as usize;
+                    let target_ptr = target_buf.as_mut_ptr() as usize;
 
                     by_shard
-                        .par_iter()
+                        .par_iter_mut()
                         .enumerate()
                         .try_for_each(|(sh, items)| -> Result<()> {
                             if items.is_empty() {
                                 return Ok(());
+                            }
+                            if items.len() > 1 {
+                                items.sort_unstable_by_key(|&(rw, _)| rw);
                             }
                             let fd = fds[sh];
                             let mut sc_page = [0u8; 4098];
                             let mut sc_page_off: isize = -1;
                             let mut raw_buf = [0u8; 32];
                             let shard_end_sc = trits_bps + self.scale_bytes_per_shard;
-                            for &(u_pos, rw) in items {
+                            for &(rw_u32, u_pos_u32) in items.iter() {
+                                let rw = rw_u32 as usize;
+                                let u_pos = u_pos_u32 as usize;
                                 let e0 = rw * 128;
                                 let b0 = e0 / 5;
                                 let d0 = e0 - b0 * 5;
@@ -488,7 +647,7 @@ impl EngramTable {
                                 .to_f32();
                                 let dst = unsafe {
                                     std::slice::from_raw_parts_mut(
-                                        (uniq_ptr as *mut u16).add(u_pos * 128),
+                                        (target_ptr as *mut u16).add(u_pos * 128),
                                         128,
                                     )
                                 };
@@ -496,20 +655,14 @@ impl EngramTable {
                             }
                             Ok(())
                         })?;
-
-                    for (i, &idx) in indices.iter().enumerate() {
-                        let u_pos = uniq.binary_search(&idx).expect("deduped index missing");
-                        out_bf16[i * 128..(i + 1) * 128]
-                            .copy_from_slice(&uniq_decoded[u_pos * 128..(u_pos + 1) * 128]);
-                    }
-                } else if indices.len() >= 8 {
-                    out_bf16[..needed]
+                } else if u_len >= 8 {
+                    target_buf
                         .par_chunks_exact_mut(128)
-                        .zip(indices.par_iter())
+                        .zip(unique_keys.par_iter())
                         .try_for_each(|(dst, &idx)| read_one(idx, dst))?;
                 } else {
-                    for (i, &idx) in indices.iter().enumerate() {
-                        read_one(idx, &mut out_bf16[i * 128..(i + 1) * 128])?;
+                    for (u, &idx) in unique_keys.iter().enumerate() {
+                        read_one(idx, &mut target_buf[u * 128..(u + 1) * 128])?;
                     }
                 }
             }
@@ -521,7 +674,7 @@ impl EngramTable {
                 let lo = trits_lo.as_slice::<u8>(64 * trits_bps);
                 let hi = trits_hi.as_slice::<u8>(64 * trits_bps);
                 let sc_all = scales_f16.as_slice::<u8>(ENGRAM_NUM_SHARDS * self.scale_bytes_per_shard);
-                for (i, &idx) in indices.iter().enumerate() {
+                for (u, &idx) in unique_keys.iter().enumerate() {
                     let sh = (idx as usize) / rows_per_shard;
                     let rw = (idx as usize) - sh * rows_per_shard;
                     if sh >= ENGRAM_NUM_SHARDS {
@@ -542,11 +695,20 @@ impl EngramTable {
                         &shard_trits[b0..b0 + n_bytes],
                         d0,
                         sc,
-                        &mut out_bf16[i * 128..(i + 1) * 128],
+                        &mut target_buf[u * 128..(u + 1) * 128],
                     );
                 }
             }
         }
+
+        if has_dups {
+            for (i, &u_pos) in pos_to_unique.iter().enumerate() {
+                let u = u_pos as usize;
+                out_bf16[i * 128..(i + 1) * 128]
+                    .copy_from_slice(&unique_decoded[u * 128..(u + 1) * 128]);
+            }
+        }
+
         Ok(())
     }
 }
@@ -723,5 +885,165 @@ mod tests {
         let expected_mix3 = expected_mix2 ^ (ENGRAM_EOS_ID * 7);
         assert_eq!(ids[3 * 16], expected_mix2.rem_euclid(1009) as u32);
         assert_eq!(ids[3 * 16 + 8], expected_mix3.rem_euclid(1009) as u32);
+    }
+
+    struct ScratchDirGuard(PathBuf);
+
+    impl Drop for ScratchDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn epoch_dedup_fanout_growth_and_wraparound() {
+        let mut idx = EpochDedupIndexer::with_capacity(16);
+
+        // First call (epoch = 1): heavy duplicates + fan-out verification.
+        let batch1 = [42u32, 7, 42, 99, 7, 42, 100_000_001, 99];
+        idx.dedup(&batch1);
+        assert!(idx.has_duplicates());
+        assert_eq!(idx.unique_keys(), &[42, 7, 99, 100_000_001]);
+        assert_eq!(idx.pos_to_unique(), &[0, 1, 0, 2, 1, 0, 3, 2]);
+        for (i, &k) in batch1.iter().enumerate() {
+            assert_eq!(idx.unique_keys()[idx.pos_to_unique()[i] as usize], k);
+        }
+
+        // Steady-state call with all unique keys: zero allocations & no stale hits from epoch 1.
+        let slots_ptr = idx.slots.as_ptr();
+        let batch2 = [1u32, 2, 3, 4];
+        idx.dedup(&batch2);
+        assert!(!idx.has_duplicates());
+        assert_eq!(idx.slots.as_ptr(), slots_ptr);
+        assert_eq!(idx.unique_keys(), &[1, 2, 3, 4]);
+        assert_eq!(idx.pos_to_unique(), &[0, 1, 2, 3]);
+
+        // Force epoch wraparound: insert 42 at epoch 1 above, now jump near u32::MAX,
+        // wrap across 0 back to epoch 1, and ensure 42 does NOT falsely match stale slot data.
+        idx.cur_epoch = u32::MAX - 1;
+        idx.dedup(&[500, 501, 500]);
+        assert_eq!(idx.cur_epoch, u32::MAX);
+        assert_eq!(idx.unique_keys(), &[500, 501]);
+
+        idx.dedup(&[777, 42, 777]);
+        assert_eq!(idx.cur_epoch, 1);
+        assert_eq!(idx.unique_keys(), &[777, 42]);
+        assert_eq!(idx.pos_to_unique(), &[0, 1, 0]);
+
+        // Verify automatic table growth when batch exceeds 50% load factor of 16 slots.
+        let big: Vec<u32> = (0..200u32).map(|i| (i * 13) % 64).collect();
+        idx.dedup(&big);
+        assert!(idx.slots.len() >= 512);
+        assert_eq!(idx.unique_keys().len(), 64);
+        for (i, &k) in big.iter().enumerate() {
+            assert_eq!(idx.unique_keys()[idx.pos_to_unique()[i] as usize], k);
+        }
+    }
+
+    fn naive_decode_synthetic(
+        shards: &[Vec<u8>],
+        rows_per_shard: usize,
+        trits_bps: usize,
+        indices: &[u32],
+    ) -> Vec<u16> {
+        let lut = base3_lut_i8();
+        let mut out = vec![0u16; indices.len() * 128];
+        for (i, &idx) in indices.iter().enumerate() {
+            let sh = (idx as usize) / rows_per_shard;
+            let rw = (idx as usize) - sh * rows_per_shard;
+            let data = &shards[sh];
+            let e0 = rw * 128;
+            let b0 = e0 / 5;
+            let d0 = e0 - b0 * 5;
+            let n_bytes = (d0 + 128 + 4) / 5;
+            let sc_off = trits_bps + rw * 2;
+            let sc = f16::from_le_bytes([data[sc_off], data[sc_off + 1]])
+                .to_f32()
+                .max(1e-8);
+            let val_tbl = [f32_to_bf16_rne(-sc), 0u16, f32_to_bf16_rne(sc)];
+            let dst = &mut out[i * 128..(i + 1) * 128];
+            let mut written = 0usize;
+            let mut start_d = d0;
+            for &b in &data[b0..b0 + n_bytes] {
+                let trits = &lut[b as usize];
+                for &t in &trits[start_d..5] {
+                    dst[written] = val_tbl[(t + 1) as usize];
+                    written += 1;
+                    if written == 128 {
+                        break;
+                    }
+                }
+                if written == 128 {
+                    break;
+                }
+                start_d = 0;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn gather_cpu_bf16_bit_exact_with_heavy_duplicates() {
+        let rows_per_shard = 64usize;
+        let width = ENGRAM_DEFAULT_WIDTH;
+        let trits_bps = (rows_per_shard * width).div_ceil(5);
+        let scale_bps = rows_per_shard * 2;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("scratch")
+            .join(format!("engram_dedup_parity_{}", std::process::id()));
+        let lookup_dir = dir.join("lookup");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&lookup_dir).unwrap();
+        let _guard = ScratchDirGuard(dir.clone());
+
+        let mut shard_bytes = Vec::with_capacity(ENGRAM_NUM_SHARDS);
+        for s in 0..ENGRAM_NUM_SHARDS {
+            let mut buf = vec![0u8; trits_bps + scale_bps];
+            // Valid base-3 packed bytes are in 0..243.
+            for (j, byte) in buf[..trits_bps].iter_mut().enumerate() {
+                *byte = ((s * 37 + j * 13 + 7) % 243) as u8;
+            }
+            for r in 0..rows_per_shard {
+                let sc_val = 0.05f32 + ((s * 7 + r * 3) % 29) as f32 * 0.03125;
+                let bits = f16::from_f32(sc_val).to_le_bytes();
+                buf[trits_bps + r * 2] = bits[0];
+                buf[trits_bps + r * 2 + 1] = bits[1];
+            }
+            std::fs::write(lookup_dir.join(format!("{s:03}.tern")), &buf).unwrap();
+            shard_bytes.push(buf);
+        }
+
+        let mmap_tbl = EngramTable::open(&dir, rows_per_shard, width, EngramMode::CpuMmap, None)
+            .expect("open CpuMmap");
+        let ssd_tbl = EngramTable::open(&dir, rows_per_shard, width, EngramMode::SsdStream, None)
+            .expect("open SsdStream");
+
+        let total_rows = (ENGRAM_NUM_SHARDS * rows_per_shard) as u32;
+        // 1) Small batch with duplicates (T=1, 16 lookups)
+        let small_dups: Vec<u32> = vec![5, 5, 130, 5, 8191, 130, 0, 0, 4097, 5, 63, 64, 64, 1, 2, 5];
+        // 2) Heavy-duplicate prefill batch (512 lookups, 80 unique keys across many shards, unsorted)
+        let heavy_dups: Vec<u32> = (0..512u32)
+            .map(|i| ((i.wrapping_mul(17) % 80).wrapping_mul(97) + 11) % total_rows)
+            .collect();
+        // 3) All-unique large batch (256 unique keys across shards)
+        let all_unique: Vec<u32> = (0..256u32)
+            .map(|i| (i * 31 + 3) % total_rows)
+            .collect();
+        // 4) Extreme fan-out: 256 copies of a single row
+        let all_same = vec![(73 * rows_per_shard + 41) as u32; 256];
+
+        for batch in [&small_dups, &heavy_dups, &all_unique, &all_same] {
+            let expected = naive_decode_synthetic(&shard_bytes, rows_per_shard, trits_bps, batch);
+
+            let mut got_mmap = vec![0xBEEFu16; batch.len() * width];
+            mmap_tbl.gather_cpu_bf16(batch, &mut got_mmap).unwrap();
+            assert_eq!(got_mmap, expected, "CpuMmap mismatch for len={}", batch.len());
+
+            let mut got_ssd = vec![0xCAFEu16; batch.len() * width];
+            ssd_tbl.gather_cpu_bf16(batch, &mut got_ssd).unwrap();
+            assert_eq!(got_ssd, expected, "SsdStream mismatch for len={}", batch.len());
+        }
     }
 }
