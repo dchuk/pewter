@@ -758,6 +758,7 @@ impl RuntimeBundle {
         )?;
         // Start in decode-only scratch capacity (`two_scratch_` reclamation: saves ~72.7 MB idle/decode!).
         let _ = state.reclaim_prefill_scratch(&engine.ctx.device)?;
+        let _ = sysmon::release_free_host_memory();
         let tok_dir = PathBuf::from(&engine.manifest.engram_dir);
         let tokenizer = Arc::new(
             PupTokenizer::from_dir(&tok_dir)
@@ -1070,6 +1071,27 @@ impl RuntimeBundle {
         grammar: Option<&mut JsonGrammarState>,
     ) -> Result<(u32, f64, usize)> {
         let t0 = Instant::now();
+        // Live macOS memory-pressure defense (inspired by `haseebeqx/mist`): proactively park/trim
+        // idle RAM Session Bank checkpoints and release malloc arenas under OS Warn/Critical pressure.
+        let pressure_lvl = sysmon::macos_memory_pressure_level();
+        if pressure_lvl >= 1 && self.checkpoint_bank.is_enabled() {
+            let (evicted, freed) = self
+                .checkpoint_bank
+                .trim_for_memory_pressure(pressure_lvl >= 2);
+            if evicted > 0
+                && let Some(ref store) = self.telemetry
+            {
+                store.log_event(
+                    "MEM",
+                    format!(
+                        "macOS pressure={} — trimmed {evicted} RAM checkpoint(s) ({:.1} MB)",
+                        sysmon::memory_pressure_label(pressure_lvl),
+                        freed as f64 / (1024.0 * 1024.0)
+                    ),
+                    "warn",
+                );
+            }
+        }
         let mut restored_from_bank = false;
         let mut restored_from_disk = false;
         let reused = if reuse_prefix
@@ -1899,7 +1921,9 @@ impl InferenceBackend for PupsServerBackend {
             Some(ref e) if matches!(e.as_str(), "low" | "medium" | "high" | "xhigh" | "max") => true,
             _ => req.enable_thinking,
         };
-        let prompt_str = if !req.raw_messages.is_empty() {
+        let prompt_str = if let Some(ref raw) = req.raw_prompt {
+            raw.clone()
+        } else if !req.raw_messages.is_empty() {
             guard.tokenizer.apply_chat_template_json(
                 &req.raw_messages,
                 req.tools.as_deref(),

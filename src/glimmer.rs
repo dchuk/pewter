@@ -7052,7 +7052,9 @@ impl InferenceBackend for GlimmerBundle {
             let kv_gb = kv_bytes as f64 / 1e9;
             store.update_memory_breakdown(weights_gb, kv_gb);
         }
-        let rendered = if !req.raw_messages.is_empty() {
+        let rendered = if let Some(ref raw) = req.raw_prompt {
+            raw.clone()
+        } else if !req.raw_messages.is_empty() {
             self.tokenizer
                 .apply_chat_template_json(&req.raw_messages, effort, req.tools.as_deref())?
         } else {

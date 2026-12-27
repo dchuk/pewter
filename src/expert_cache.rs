@@ -1636,7 +1636,10 @@ impl PrefetchEngine {
         let handle = thread::Builder::new()
             .name("pup-expert-prefetch".to_string())
             .spawn(move || {
-                let spin_pool = SpinPool::new(4);
+                // Pin SpinPool worker count to Apple Silicon P-cores (`hw.perflevel0.physicalcpu`)
+                // capped at 4 so router lookahead never spills onto slower E-cores.
+                let p_threads = crate::sysmon::apple_perf_core_count().clamp(2, 4);
+                let spin_pool = SpinPool::new(p_threads);
                 loop {
                     let req = {
                         let mut st = worker_shared.job_mu.lock().unwrap();

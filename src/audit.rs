@@ -480,20 +480,25 @@ pub fn run_audit() -> Result<AuditReport> {
         ))
     }));
 
-    // 5. macOS QoS, VM MADV_FREE_REUSABLE, and zero-sudo telemetry.
+    // 5. macOS QoS, VM MADV_FREE_REUSABLE, P-core detection, malloc pressure relief & telemetry.
     checks.push(run_check("macOS QoS, VM reclaim & zero-sudo telemetry", || {
         let qos_ok = crate::sysmon::elevate_inference_qos();
         let mut big = vec![0x5Au8; 64 * 1024];
         let vm_ok = advise_reusable_vec(&mut big);
+        let p_cores = crate::sysmon::apple_perf_core_count();
+        let pressure = crate::sysmon::memory_pressure_label(
+            crate::sysmon::macos_memory_pressure_level(),
+        );
+        let _ = crate::sysmon::release_free_host_memory();
         if hw.sys_ram_total_gb < 1.0 {
             bail!("SysMonitor reported invalid system RAM: {:.2} GB", hw.sys_ram_total_gb);
         }
         Ok(format!(
-            "QoS={} | MADV_FREE_REUSABLE={} | {:.0} GB RAM | GPU {}% | Thermal={}",
+            "QoS={} | MADV={} | {p_cores}P | {:.1}/{:.0} GB avail | Pressure={pressure} | Thermal={}",
             if qos_ok { "ok" } else { "n/a" },
             if vm_ok { "ok" } else { "n/a" },
+            hw.sys_ram_avail_gb,
             hw.sys_ram_total_gb,
-            hw.gpu_device_util_pct,
             if hw.thermal_state.is_empty() {
                 "Nominal"
             } else {

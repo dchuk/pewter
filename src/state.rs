@@ -829,6 +829,7 @@ impl ScratchArena {
             ChunkScratchBuffers::alloc(device, MAX_VERIFY_LEN, self.max_seq, self.smallb_verify)?;
         self.apply_chunk_buffers(chunk);
         let after = self.resident_bytes();
+        let _ = crate::sysmon::release_free_host_memory();
         Ok(before.saturating_sub(after))
     }
 

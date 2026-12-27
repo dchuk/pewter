@@ -52,6 +52,8 @@ static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub struct GenRequest {
     pub messages: Vec<(String, String)>,
     pub raw_messages: Vec<Value>,
+    /// Optional raw completion / FIM prompt (used by `POST /v1/completions`, skips chat template).
+    pub raw_prompt: Option<String>,
     pub tools: Option<Vec<Value>>,
     pub tool_choice: Option<Value>,
     pub stop: Vec<String>,
@@ -2648,6 +2650,7 @@ pub fn build_router_with_options(
         .route("/v1/metrics", get(handle_metrics))
         .route("/v1/result-cache/stats", get(handle_result_cache_stats))
         .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/completions", post(handle_completions))
         .route("/v1/messages", post(handle_anthropic_messages))
         .route("/api/version", get(handle_ollama_version))
         .route("/api/tags", get(handle_ollama_tags))
@@ -2959,6 +2962,7 @@ async fn handle_chat_completions(
     let gen_req = GenRequest {
         messages,
         raw_messages,
+        raw_prompt: None,
         tools: effective_tools.clone(),
         tool_choice: req.tool_choice,
         stop,
@@ -3266,6 +3270,288 @@ async fn handle_chat_completions(
                 format!("Failed to serialize response: {err}"),
             ),
         }
+    }
+}
+
+// =============================================================================
+// OpenAI Legacy & Fill-In-The-Middle Completions (`POST /v1/completions`)
+// (inspired by `haseebeqx/mist`, MIT)
+// =============================================================================
+
+#[derive(Debug, Deserialize)]
+struct CompletionsRequest {
+    #[serde(default)]
+    model: Option<String>,
+    prompt: Value,
+    #[serde(default)]
+    suffix: Option<String>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    echo: Option<bool>,
+    #[serde(default)]
+    stop: Option<Value>,
+    #[serde(default)]
+    use_dflash: Option<bool>,
+    #[serde(default)]
+    logprobs: Option<usize>,
+}
+
+/// Format an OpenAI `/v1/completions` prompt + optional FIM `suffix` into a raw prompt string.
+pub fn format_fim_prompt(prompt: &str, suffix: Option<&str>) -> String {
+    match suffix {
+        Some(suf) if !suf.is_empty() => {
+            format!("<|fim_prefix|>{prompt}<|fim_suffix|>{suf}<|fim_middle|>")
+        }
+        _ => prompt.to_string(),
+    }
+}
+
+async fn handle_completions(
+    State(state): State<ServerState>,
+    Json(req): Json<CompletionsRequest>,
+) -> Response {
+    let prompt_str = match &req.prompt {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .first()
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    };
+    if prompt_str.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "prompt must be a non-empty string",
+        );
+    }
+
+    let raw_prompt = format_fim_prompt(&prompt_str, req.suffix.as_deref());
+    let model_name = req
+        .model
+        .unwrap_or_else(|| state.backend.model_id().to_string());
+    let max_tokens = req.max_tokens.unwrap_or(512).clamp(1, 32768);
+    let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let top_p = req.top_p.unwrap_or(DEFAULT_TOP_P);
+    let is_stream = req.stream.unwrap_or(false);
+    let echo = req.echo.unwrap_or(false);
+    let mut stop = match req.stop {
+        Some(Value::String(s)) if !s.is_empty() => vec![s],
+        Some(Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    if req.suffix.is_some() && !stop.iter().any(|s| s == "<|file_sep|>") {
+        stop.push("<|file_sep|>".to_string());
+    }
+    let want_logprobs = req.logprobs.is_some();
+    let top_logprobs_k = req.logprobs.unwrap_or(0).min(20);
+
+    let gen_req = GenRequest {
+        messages: vec![("user".to_string(), raw_prompt.clone())],
+        raw_messages: Vec::new(),
+        raw_prompt: Some(raw_prompt),
+        tools: None,
+        tool_choice: None,
+        stop,
+        max_tokens,
+        temperature,
+        top_p,
+        enable_thinking: false,
+        reasoning_effort: None,
+        think_leash: false,
+        logprobs: want_logprobs,
+        top_logprobs: top_logprobs_k,
+        is_aux_request: false,
+        use_dflash: req.use_dflash.unwrap_or(true),
+        response_format: None,
+    };
+
+    let req_id = format!(
+        "cmpl-pewter-{}-{}",
+        unix_timestamp(),
+        REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let created = unix_timestamp();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Result<GenChunk>>();
+    let backend = Arc::clone(&state.backend);
+    let t0 = Instant::now();
+
+    tokio::task::spawn_blocking(move || {
+        let _ = crate::sysmon::elevate_inference_qos();
+        let tx_err = tx.clone();
+        if let Err(err) = backend.generate_stream(gen_req, tx) {
+            let _ = tx_err.send(Err(err));
+        }
+    });
+
+    if is_stream {
+        let first_peek = peek_first_chunk(&mut rx).await;
+        if let FirstChunkPeek::Err(err) = first_peek {
+            if is_context_overflow_error(&err) {
+                return error_response_with_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    Some("context_length_exceeded"),
+                    format!("{err:#}"),
+                );
+            }
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                format!("{err:#}"),
+            );
+        }
+
+        let mut initial_events: VecDeque<Event> = VecDeque::new();
+        if echo {
+            let payload = json!({
+                "id": req_id,
+                "object": "text_completion",
+                "created": created,
+                "model": model_name,
+                "choices": [{ "text": prompt_str, "index": 0, "logprobs": Value::Null, "finish_reason": Value::Null }]
+            });
+            initial_events.push_back(Event::default().data(payload.to_string()));
+        }
+        let mut initially_done = false;
+        match first_peek {
+            FirstChunkPeek::Chunk(chunk) => {
+                let payload = json!({
+                    "id": req_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{ "text": chunk.text, "index": 0, "logprobs": Value::Null, "finish_reason": chunk.finish_reason }]
+                });
+                initial_events.push_back(Event::default().data(payload.to_string()));
+            }
+            FirstChunkPeek::Closed => {
+                initially_done = true;
+                initial_events.push_back(Event::default().data("[DONE]"));
+            }
+            FirstChunkPeek::Pending | FirstChunkPeek::Err(_) => {}
+        }
+
+        let sse_stream = stream::unfold(
+            (rx, req_id, created, model_name, initial_events, initially_done),
+            |(mut rx, id, created, model, mut pending, mut done)| async move {
+                loop {
+                    if let Some(ev) = pending.pop_front() {
+                        return Some((
+                            Ok::<Event, Infallible>(ev),
+                            (rx, id, created, model, pending, done),
+                        ));
+                    }
+                    if done {
+                        return None;
+                    }
+                    match rx.recv().await {
+                        Some(Ok(chunk)) => {
+                            let payload = json!({
+                                "id": id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model,
+                                "choices": [{ "text": chunk.text, "index": 0, "logprobs": Value::Null, "finish_reason": chunk.finish_reason }]
+                            });
+                            pending.push_back(Event::default().data(payload.to_string()));
+                        }
+                        Some(Err(err)) => {
+                            done = true;
+                            let payload = json!({ "error": { "message": format!("{err:#}"), "type": "server_error" } });
+                            return Some((
+                                Ok::<Event, Infallible>(Event::default().data(payload.to_string())),
+                                (rx, id, created, model, pending, done),
+                            ));
+                        }
+                        None => {
+                            done = true;
+                            pending.push_back(Event::default().data("[DONE]"));
+                        }
+                    }
+                }
+            },
+        );
+        proxy_safe_sse_response(sse_stream)
+    } else {
+        let mut full_text = if echo { prompt_str } else { String::new() };
+        let mut finish_reason: Option<String> = None;
+        let mut prompt_tokens = 0usize;
+        let mut completion_tokens = 0usize;
+        let mut tok_per_sec = 0.0f64;
+
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok(chunk) => {
+                    full_text.push_str(&chunk.text);
+                    if chunk.finish_reason.is_some() {
+                        finish_reason = chunk.finish_reason;
+                    }
+                    if chunk.prompt_tokens > 0 {
+                        prompt_tokens = chunk.prompt_tokens;
+                    }
+                    if chunk.completion_tokens > 0 {
+                        completion_tokens = chunk.completion_tokens;
+                    }
+                    if chunk.tok_per_sec > 0.0 {
+                        tok_per_sec = chunk.tok_per_sec;
+                    }
+                }
+                Err(err) => {
+                    if is_context_overflow_error(&err) {
+                        return error_response_with_code(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            Some("context_length_exceeded"),
+                            format!("{err:#}"),
+                        );
+                    }
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        format!("{err:#}"),
+                    );
+                }
+            }
+        }
+
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        let body = json!({
+            "id": req_id,
+            "object": "text_completion",
+            "created": created,
+            "model": model_name,
+            "choices": [{
+                "text": full_text,
+                "index": 0,
+                "logprobs": Value::Null,
+                "finish_reason": finish_reason.unwrap_or_else(|| "stop".to_string()),
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+            "timings": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "predicted_per_second": tok_per_sec,
+                "elapsed_ms": elapsed_s * 1000.0,
+            }
+        });
+        (StatusCode::OK, Json(body)).into_response()
     }
 }
 
@@ -3699,6 +3985,7 @@ async fn handle_anthropic_messages(
     let gen_req = GenRequest {
         messages,
         raw_messages,
+        raw_prompt: None,
         tools: effective_tools.clone(),
         tool_choice: req.tool_choice,
         stop: req.stop_sequences.unwrap_or_default(),
@@ -4515,6 +4802,7 @@ async fn handle_ollama_chat(
     let gen_req = GenRequest {
         messages,
         raw_messages,
+        raw_prompt: None,
         tools: effective_tools.clone(),
         tool_choice: None,
         stop,
@@ -4967,6 +5255,7 @@ async fn handle_ollama_generate(
     let gen_req = GenRequest {
         messages,
         raw_messages,
+        raw_prompt: None,
         tools: None,
         tool_choice: None,
         stop,
@@ -7241,5 +7530,70 @@ mod tests {
         let sbytes = axum::body::to_bytes(sresp.into_body(), 1024 * 1024).await.unwrap();
         let sse = String::from_utf8_lossy(&sbytes);
         assert!(sse.contains("\"logprobs\":{\"content\":[{\"token\":\"Yes\""));
+    }
+
+    #[tokio::test]
+    async fn openai_completions_and_fim_suffix_endpoint() {
+        struct FimCaptureBackend;
+        impl InferenceBackend for FimCaptureBackend {
+            fn model_id(&self) -> &str {
+                "LoyalAI/Pack-of-Pups"
+            }
+            fn generate_stream(
+                &self,
+                req: GenRequest,
+                tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                let raw = req.raw_prompt.expect("raw_prompt must be set on /v1/completions");
+                assert!(raw.contains("<|fim_prefix|>fn add(a: i32, b: i32) -> i32 {\n"));
+                assert!(raw.contains("<|fim_suffix|>\n}<|fim_middle|>"));
+                let _ = tx.send(Ok(GenChunk {
+                    text: "    a + b".to_string(),
+                    finish_reason: None,
+                    prompt_tokens: 12,
+                    completion_tokens: 3,
+                    tok_per_sec: 65.0,
+                    token_logprobs: None,
+                }));
+                let _ = tx.send(Ok(GenChunk {
+                    text: String::new(),
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: 12,
+                    completion_tokens: 3,
+                    tok_per_sec: 65.0,
+                    token_logprobs: None,
+                }));
+                Ok(())
+            }
+        }
+
+        let state = ServerState {
+            backend: Arc::new(FimCaptureBackend),
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        let req: CompletionsRequest = serde_json::from_value(json!({
+            "prompt": "fn add(a: i32, b: i32) -> i32 {\n",
+            "suffix": "\n}",
+            "max_tokens": 32,
+            "stream": false
+        }))
+        .unwrap();
+        let resp = handle_completions(State(state), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["object"], "text_completion");
+        assert_eq!(body["choices"][0]["text"], "    a + b");
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
     }
 }

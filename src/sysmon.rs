@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::Instant;
 
@@ -50,6 +51,149 @@ pub fn elevate_inference_qos() -> bool {
 }
 
 // =============================================================================
+// macOS Allocator Pressure Relief, P-Core Detection & Live Memory Pressure
+// (clean-room Rust FFI inspired by `haseebeqx/mist`, MIT)
+// =============================================================================
+
+/// Ask macOS's default `malloc` zone to immediately return freed/dirty pages to the OS,
+/// lowering `phys_footprint` after model load or ephemeral scratch reclamation.
+#[cfg(target_os = "macos")]
+pub fn release_free_host_memory() -> usize {
+    unsafe extern "C" {
+        fn malloc_default_zone() -> *mut c_void;
+        fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
+    }
+    unsafe {
+        let zone = malloc_default_zone();
+        if zone.is_null() {
+            0
+        } else {
+            malloc_zone_pressure_relief(zone, 0)
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn release_free_host_memory() -> usize {
+    0
+}
+
+/// Detect Apple Silicon Performance-core count (`hw.perflevel0.physicalcpu`), falling back to 4.
+#[cfg(target_os = "macos")]
+pub fn apple_perf_core_count() -> usize {
+    static PERF_CORES: OnceLock<usize> = OnceLock::new();
+    *PERF_CORES.get_or_init(|| {
+        let mut n: i32 = 0;
+        let mut sz = std::mem::size_of::<i32>();
+        let name = CString::new("hw.perflevel0.physicalcpu").unwrap();
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&mut n as *mut i32) as *mut c_void,
+                &mut sz,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && n > 0 {
+            n as usize
+        } else {
+            4
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn apple_perf_core_count() -> usize {
+    4
+}
+
+static MEM_PRESSURE_LEVEL: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_macos_memory_pressure(ctx: *mut c_void) {
+    const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x2;
+    const DISPATCH_MEMORYPRESSURE_CRITICAL: usize = 0x4;
+    unsafe extern "C" {
+        fn dispatch_source_get_data(source: *mut c_void) -> usize;
+    }
+    if ctx.is_null() {
+        return;
+    }
+    let flags = unsafe { dispatch_source_get_data(ctx) };
+    let level = if (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0 {
+        2
+    } else if (flags & DISPATCH_MEMORYPRESSURE_WARN) != 0 {
+        1
+    } else {
+        0
+    };
+    MEM_PRESSURE_LEVEL.store(level, Ordering::Relaxed);
+}
+
+/// Ensure the live macOS GCD `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` watcher is registered
+/// and return the current pressure level: `0 = Normal`, `1 = Warn`, `2 = Critical`.
+#[cfg(target_os = "macos")]
+pub fn macos_memory_pressure_level() -> u32 {
+    static WATCHER_ONCE: Once = Once::new();
+    WATCHER_ONCE.call_once(|| {
+        const QOS_CLASS_UTILITY: isize = 0x11;
+        const DISPATCH_MEMORYPRESSURE_NORMAL: usize = 0x1;
+        const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x2;
+        const DISPATCH_MEMORYPRESSURE_CRITICAL: usize = 0x4;
+        unsafe extern "C" {
+            static _dispatch_source_type_memorypressure: c_void;
+            fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut c_void;
+            fn dispatch_source_create(
+                kind: *const c_void,
+                handle: usize,
+                mask: usize,
+                queue: *mut c_void,
+            ) -> *mut c_void;
+            fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
+            fn dispatch_source_set_event_handler_f(
+                source: *mut c_void,
+                handler: extern "C" fn(*mut c_void),
+            );
+            fn dispatch_resume(object: *mut c_void);
+        }
+        unsafe {
+            let q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+            if q.is_null() {
+                return;
+            }
+            let src = dispatch_source_create(
+                &_dispatch_source_type_memorypressure as *const c_void,
+                0,
+                DISPATCH_MEMORYPRESSURE_NORMAL
+                    | DISPATCH_MEMORYPRESSURE_WARN
+                    | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                q,
+            );
+            if !src.is_null() {
+                dispatch_set_context(src, src);
+                dispatch_source_set_event_handler_f(src, on_macos_memory_pressure);
+                dispatch_resume(src);
+            }
+        }
+    });
+    MEM_PRESSURE_LEVEL.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn macos_memory_pressure_level() -> u32 {
+    0
+}
+
+pub fn memory_pressure_label(level: u32) -> &'static str {
+    match level {
+        2 => "Critical",
+        1 => "Warn",
+        _ => "Normal",
+    }
+}
+
+// =============================================================================
 // Public Snapshot Types
 // =============================================================================
 
@@ -72,6 +216,10 @@ pub struct HwMetrics {
     pub swap_used_gb: f64,
     pub swap_total_gb: f64,
     pub thermal_state: String,
+    #[serde(default)]
+    pub mem_pressure: String,
+    #[serde(default)]
+    pub sys_ram_avail_gb: f64,
     #[serde(default)]
     pub nvme_read_mbs: f64,
     #[serde(default)]
@@ -485,8 +633,10 @@ pub fn process_memory_gb() -> (f64, f64) {
     }
 }
 
-/// System unified memory `(used_gb, total_gb)` via `sysctl hw.memsize` + Mach `host_statistics64`.
-fn system_ram_gb() -> (f64, f64) {
+/// System unified memory `(used_gb, total_gb, avail_gb)` via `sysctl hw.memsize` + Mach `host_statistics64`.
+/// `avail_gb` uses macOS 16 KiB compressor-aware accounting:
+/// `free + purgeable + max(speculative + inactive / 2, external_page_count)`.
+fn system_ram_gb() -> (f64, f64, f64) {
     let mut total_bytes: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
     let name = CString::new("hw.memsize").unwrap();
@@ -500,7 +650,7 @@ fn system_ram_gb() -> (f64, f64) {
         )
     };
     if rc != 0 || total_bytes == 0 {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     }
 
     let mut page_size: u64 = 16384;
@@ -564,10 +714,21 @@ fn system_ram_gb() -> (f64, f64) {
         let app_pages = (stat.internal_page_count as u64).saturating_sub(stat.purgeable_count as u64);
         let used_pages = app_pages + stat.wire_count as u64 + stat.compressor_page_count as u64;
         let used_gb = (used_pages * page_size) as f64 / 1_073_741_824.0;
-        (used_gb.min(total_gb), total_gb)
+        let inactive_plus_spec =
+            ((stat.inactive_count as u64) >> 1) + (stat.speculative_count as u64);
+        let reclaimable = inactive_plus_spec.max(stat.external_page_count as u64);
+        let avail_pages =
+            (stat.free_count as u64) + (stat.purgeable_count as u64) + reclaimable;
+        let avail_gb = ((avail_pages * page_size) as f64 / 1_073_741_824.0).min(total_gb);
+        (used_gb.min(total_gb), total_gb, avail_gb)
     } else {
-        (0.0, total_gb)
+        (0.0, total_gb, 0.0)
     }
+}
+
+/// Live compressor-aware available Unified RAM in GiB on macOS.
+pub fn macos_available_ram_gb() -> f64 {
+    system_ram_gb().2
 }
 
 /// System swap `(used_gb, total_gb)` via `sysctl vm.swapusage`.
@@ -797,9 +958,10 @@ impl SysMonitor {
         let (chip_model, gpu_cores, gpu_device_util_pct, gpu_renderer_util_pct, gpu_tiler_util_pct, gpu_in_use_mem_gb, gpu_alloc_mem_gb) =
             sample_io_accelerator();
         let (proc_phys_gb, proc_rss_gb) = process_memory_gb();
-        let (sys_ram_used_gb, sys_ram_total_gb) = system_ram_gb();
+        let (sys_ram_used_gb, sys_ram_total_gb, sys_ram_avail_gb) = system_ram_gb();
         let (swap_used_gb, swap_total_gb) = system_swap_gb();
         let thermal_state = thermal_state_label();
+        let mem_pressure = memory_pressure_label(macos_memory_pressure_level()).to_string();
 
         if let Some((curr_r, curr_w)) = process_diskio_bytes() {
             let now = Instant::now();
@@ -847,6 +1009,8 @@ impl SysMonitor {
             swap_used_gb,
             swap_total_gb,
             thermal_state,
+            mem_pressure,
+            sys_ram_avail_gb,
             nvme_read_mbs: self.last_nvme_read_mbs,
             nvme_write_mbs: self.last_nvme_write_mbs,
         }
@@ -895,5 +1059,17 @@ mod tests {
     fn elevate_inference_qos_succeeds_on_macos() {
         #[cfg(target_os = "macos")]
         assert!(elevate_inference_qos());
+    }
+
+    #[test]
+    fn macos_pressure_relief_pcores_and_avail_ram_work() {
+        let pcores = apple_perf_core_count();
+        assert!((1..=64).contains(&pcores));
+        let lvl = macos_memory_pressure_level();
+        assert!(lvl <= 2);
+        assert!(matches!(memory_pressure_label(lvl), "Normal" | "Warn" | "Critical"));
+        let _reclaimed = release_free_host_memory();
+        let avail = macos_available_ram_gb();
+        assert!(avail >= 0.0 && avail.is_finite());
     }
 }

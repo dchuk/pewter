@@ -928,6 +928,44 @@ impl PrefixCheckpointBank {
         self.slots.iter().any(|s| s.tokens.as_slice() == tokens)
     }
 
+    /// Proactively trim in-RAM Session Bank checkpoints when macOS signals memory pressure
+    /// (`Warn` -> keep at most 1 pinned/hottest slot; `Critical` -> clear all RAM slots),
+    /// parking evicted entries to NVMe first when disk parking is enabled and immediately
+    /// returning freed heap pages to the OS via `malloc_zone_pressure_relief`.
+    /// Returns `(evicted_slots, freed_bytes)`.
+    pub fn trim_for_memory_pressure(&mut self, critical: bool) -> (usize, usize) {
+        let target_len = if critical { 0 } else { 1 };
+        let mut evicted = 0usize;
+        let mut freed_bytes = 0usize;
+        while self.slots.len() > target_len {
+            let victim_idx = if critical {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.last_used_tick)
+                    .map(|(i, _)| i)
+            } else {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.pinned)
+                    .min_by_key(|(_, s)| s.last_used_tick)
+                    .map(|(i, _)| i)
+            };
+            let Some(idx) = victim_idx else {
+                break;
+            };
+            let removed = self.slots.remove(idx);
+            self.park_to_disk(&removed);
+            freed_bytes += removed.byte_size;
+            evicted += 1;
+        }
+        if evicted > 0 {
+            let _ = crate::sysmon::release_free_host_memory();
+        }
+        (evicted, freed_bytes)
+    }
+
     fn park_to_disk(&mut self, cp: &PrefixCheckpoint) {
         let Some(ref dir) = self.disk_dir else {
             return;

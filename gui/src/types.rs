@@ -183,6 +183,10 @@ pub struct HwMetrics {
     #[serde(default)]
     pub thermal_state: String,
     #[serde(default)]
+    pub mem_pressure: String,
+    #[serde(default)]
+    pub sys_ram_avail_gb: f64,
+    #[serde(default)]
     pub nvme_read_mbs: f64,
     #[serde(default)]
     pub nvme_write_mbs: f64,

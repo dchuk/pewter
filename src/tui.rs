@@ -468,10 +468,23 @@ fn render_memory_panel(f: &mut Frame<'_>, area: Rect, snap: &TelemetrySnapshot) 
                     C_GREEN
                 }),
             ),
-            Span::styled("   GPU In-Use ", Style::default().fg(C_MUTED)),
+            Span::styled("   Avail ", Style::default().fg(C_MUTED)),
             Span::styled(
-                format!("{:.2} GB", snap.hw.gpu_in_use_mem_gb),
+                format!("{:.1} GiB", snap.hw.sys_ram_avail_gb),
                 Style::default().fg(C_TEXT),
+            ),
+            Span::styled("   Press:", Style::default().fg(C_MUTED)),
+            Span::styled(
+                if snap.hw.mem_pressure.is_empty() {
+                    "Normal"
+                } else {
+                    snap.hw.mem_pressure.as_str()
+                },
+                Style::default().fg(match snap.hw.mem_pressure.as_str() {
+                    "Critical" => C_RED,
+                    "Warn" => C_AMBER,
+                    _ => C_GREEN,
+                }),
             ),
         ]),
         {
@@ -946,6 +959,8 @@ mod tests {
                 swap_used_gb: 0.0,
                 swap_total_gb: 0.0,
                 thermal_state: "Nominal".into(),
+                mem_pressure: "Normal".into(),
+                sys_ram_avail_gb: 13.6,
                 nvme_read_mbs: 245.6,
                 nvme_write_mbs: 12.3,
             },

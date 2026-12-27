@@ -13,10 +13,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    App, Application, Bounds, ClipboardItem, Context, FocusHandle, KeyBinding, KeyDownEvent,
-    SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*,
-    px, relative, rgb, size,
+    App, Bounds, ClipboardItem, Context, FocusHandle, KeyBinding, KeyDownEvent, SharedString,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, relative,
+    rgb, size,
 };
+use gpui_platform::application;
 
 use crate::api::{
     ManagedServer, StreamEvent, connect_host_port, discover_pewter_binary, fetch_metrics,
@@ -632,7 +633,7 @@ impl PewterApp {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.active_tab = tab;
                     if tab == ActiveTab::Chat {
-                        this.focus_handle.focus(window);
+                        this.focus_handle.focus(window, cx);
                     }
                     cx.notify();
                 }))
@@ -1248,7 +1249,7 @@ impl PewterApp {
                                         .text_color(rgb(ACCENT_CYAN))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.active_tab = ActiveTab::Chat;
-                                            this.focus_handle.focus(window);
+                                            this.focus_handle.focus(window, cx);
                                             cx.notify();
                                         }))
                                         .child("Open Chat →"),
@@ -1511,7 +1512,7 @@ impl PewterApp {
                                         rgb(TEXT_PRIMARY)
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.focus_handle.focus(window);
+                                        this.focus_handle.focus(window, cx);
                                         cx.notify();
                                     }))
                                     .child(composer_display),
@@ -2168,17 +2169,28 @@ impl PewterApp {
                                 ACCENT_CYAN,
                             ))
                             .child(kv_line(
-                                "Swap / Breakdown",
+                                "Swap / Avail / Pressure",
                                 format!(
-                                    "{:.2} / {:.2} GiB  ·  {wts_kv_str}",
-                                    snap.hw.swap_used_gb, snap.hw.swap_total_gb
+                                    "{:.2}/{:.2} GiB · {:.1} GiB avail · {}",
+                                    snap.hw.swap_used_gb,
+                                    snap.hw.swap_total_gb,
+                                    snap.hw.sys_ram_avail_gb,
+                                    if snap.hw.mem_pressure.is_empty() {
+                                        "Normal"
+                                    } else {
+                                        snap.hw.mem_pressure.as_str()
+                                    }
                                 ),
-                                TEXT_PRIMARY,
+                                match snap.hw.mem_pressure.as_str() {
+                                    "Critical" => ACCENT_RED,
+                                    "Warn" => ACCENT_AMBER,
+                                    _ => TEXT_PRIMARY,
+                                },
                             ))
                             .child(kv_line(
-                                "NVMe Disk I/O",
+                                "NVMe I/O / Breakdown",
                                 format!(
-                                    "↓{:>5.1} MB/s  ·  ↑{:>4.1} MB/s",
+                                    "↓{:>5.1} ↑{:>4.1} MB/s · {wts_kv_str}",
                                     snap.hw.nvme_read_mbs, snap.hw.nvme_write_mbs
                                 ),
                                 ACCENT_AMBER,
@@ -2373,14 +2385,14 @@ fn main() {
     let app_cleanup = Arc::clone(&shared);
     let final_cleanup = Arc::clone(&shared);
 
-    Application::new().run(move |cx: &mut App| {
+    application().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-q", QuitApp, None),
         ]);
 
         let close_shared = Arc::clone(&app_cleanup);
-        cx.on_window_closed(move |cx| {
+        cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
                 close_shared.stop_server();
                 cx.quit();
@@ -2393,7 +2405,7 @@ fn main() {
         let init_bin = pewter_bin.clone();
         let init_cat = catalog.clone();
 
-        let _ = cx.open_window(
+        cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -2406,11 +2418,12 @@ fn main() {
             move |window, cx| {
                 cx.new(|cx| {
                     let focus_handle = cx.focus_handle();
-                    focus_handle.focus(window);
+                    focus_handle.focus(window, cx);
                     PewterApp::new(init_bin, init_cat, init_shared, focus_handle, cx)
                 })
             },
-        );
+        )
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 

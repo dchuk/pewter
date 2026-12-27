@@ -4295,12 +4295,16 @@ impl InferenceBackend for NeutrinoBundle {
                 .collect()
         };
 
-        let (prompt_ids, sys_prefix_len) = self.tokenizer.encode_chat_with_prefix_and_effort(
-            &raw_msgs,
-            req.tools.as_deref(),
-            req.enable_thinking,
-            req.reasoning_effort.as_deref(),
-        )?;
+        let (prompt_ids, sys_prefix_len) = if let Some(ref raw) = req.raw_prompt {
+            (self.tokenizer.encode(raw, false)?, 0)
+        } else {
+            self.tokenizer.encode_chat_with_prefix_and_effort(
+                &raw_msgs,
+                req.tools.as_deref(),
+                req.enable_thinking,
+                req.reasoning_effort.as_deref(),
+            )?
+        };
         let prompt_len = prompt_ids.len();
 
         let sampling = SamplingParams {
