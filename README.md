@@ -4,7 +4,7 @@ A standalone, zero-Python, zero-MLX **Rust + direct Apple Metal 3.1** inference 
 
 Designed to maximize **decode throughput**, **prompt processing speed**, and **cold-start latency** while minimizing **Apple Silicon unified memory usage**:
 - **Lossless target (`Q8` + `Q4` DFlash2 + SSD Embed/Engram):** **`67.1 tok/s`** 3-domain mean (**`101.1 tok/s`** on math), **`404 tok/s`** prefill, **`11.87–12.17 GB`** active Metal RAM (`0.35 GB` dirty phys), **`0.33 s`** cold load, and **3/3 pass in `84.2 s`** (**100% multi-turn prefix-cache hit rate**) on live [`pi`](https://github.com/badlogic/pi-mono) agentic coding tasks.
-- **Ultra-low RAM mode (`Hadamard-Q4` + `SLRU 4 GB`):** **`45.2 tok/s`** DFlash2 in **`6.15 GB`** active Metal RAM.
+- **Tunable low-RAM SLRU modes (`Hadamard-Q4` + `--expert-cache-mib`):** **`45.2 tok/s`** in **`6.15 GB`**, **`14.4 tok/s`** in **`3.46 GB`** (matching Loyal's 3.4 GB active-params-in-RAM tier), or down to **`2.63 GB`** active Metal RAM (**`11.0 tok/s`**, **`246 tok/s`** prefill).
 - **Realtime TUI Dashboard (`--tui` / `pups monitor`):** Zero-`sudo` Apple Silicon GPU utilization & `IOReport` power (W), Metal/Unified RAM gauges, live `tok/s` sparklines, DFlash2 acceptance, TQ4 KV context fill, SLRU hit rates, and stuck-loop telemetry.
 
 ---
@@ -19,7 +19,7 @@ Launch with `--tui` (alias `--dashboard`) on `pups serve` or `pups bench`, or at
 
 ---
 
-## Benchmarks (Apple M1 Pro, 16-Core GPU, 32 GiB Unified RAM, `kv=tq4`, `max_seq=4096`)
+## Benchmarks (Apple M1 Pro, 14-Core GPU, 32 GiB Unified RAM, `kv=tq4`, `max_seq=4096`)
 
 All runs use `--engram ssd --embed ssd` (zero-bloat `F_NOCACHE` NVMe streaming) unless noted.
 
@@ -28,8 +28,12 @@ All runs use `--engram ssd --embed ssd` (zero-bloat `F_NOCACHE` NVMe streaming) 
 | **`Q8` target + `Q4` DFlash2** *(Recommended Default)* | **11.87 / 12.17 GB** | **0.30–0.35 GB** | **0.33 s** | **404.3 tok/s** | **39.02 tok/s** | 53.7 / **101.1** / 46.4 → **67.07 tok/s** |
 | **`Q6_0` dense + `Q6` LM + `Q4` DFlash2** | **11.31 / 11.61 GB** | **0.30–0.34 GB** | **0.32 s** | **392.5 tok/s** | **42.90 tok/s** | **60.1** / 95.9 / 41.5 → **65.83 tok/s** |
 | **`Hadamard-Q4` dense + `Q6` LM + `Q4` DFlash2** | **10.86 / 11.16 GB** | **0.30–0.35 GB** | **0.34 s** | **396.4 tok/s** | **46.43 tok/s** | 59.6 / 81.8 / 43.2 → **61.54 tok/s** |
-| **`Hadamard-Q4` + `--expert-cache-mib 4096`** *(Ultra-Low RAM)* | **~5.85 / 6.15 GB** | 4.65 GB | **0.33 s** | **305.9 tok/s** | — | 43.3 / 61.7 / 30.8 → **45.24 tok/s** (`82.3%` hit) |
+| **`Hadamard-Q4` + `--expert-cache-mib 4096`** *(Low RAM)* | **~5.85 / 6.15 GB** | 4.65 GB | **0.33 s** | **305.9 tok/s** | — | 43.3 / 61.7 / 30.8 → **45.24 tok/s** (`82.3%` hit) |
+| **`Hadamard-Q4` + `--expert-cache-mib 1536`** *(3.4 GB Tier)* | **~3.16 / 3.46 GB** | **2.04 GB** | **0.26 s** | **244.9 tok/s** | — | 12.1 / 17.8 / 13.3 → **14.38 tok/s** (`30.5%` hit) |
+| **`Hadamard-Q4` + `--expert-cache-mib 1024`** *(Ultra-Low RAM)* | **2.63 / 2.93 GB** | **1.46–1.50 GB** | **0.24 s** | **245.9 tok/s** | **10.99 tok/s** (`61.7%` hit) | 11.9 / 17.2 / 9.4 → **12.83 tok/s** (`13.1%` hit) |
 | **`Q8` target + `--engram metal`** *(All-Resident)* | 16.81 / 17.23 GB | 4.72–4.78 GB | 1.73 s | **385 tok/s** | 36.90 tok/s | 50.8 / 98.5 / 38.4 → **62.5 tok/s** |
+
+- **Why `12.17 GB` vs. `2.63–3.46 GB`:** Pack-of-Pups has `9.31 GB` of routed ternary experts (256 experts × 40 layers) plus `4.42 GB` of Layer-2 Engram. Keeping all experts in RAM (`12.17 GB`) eliminates SSD reads during decode (`67–101 tok/s`); capping the SLRU expert cache (`--expert-cache-mib 1024..4096`) streams cold experts from NVMe on demand down to **`2.63 GB`** active Metal RAM.
 
 - **Exact parity:** 16/16 greedy token match against the reference runtime across all three packs (`Q8`, `Q6_0`, and `Hadamard-Q4` — `Hadamard-Q4` top-1 prefill logit diff is just `0.0246` on `17.125`), plus exact byte-for-byte `chat_template.jinja` rendering.
 - **Peak GPU efficiency:** `q4_gemv_t1` hits **181.4 GB/s** (`1.99×` faster than Q8), `q6_gemv_t1` hits **191.1 GB/s** (95% of M1 Pro's 200 GB/s bus), `q6_lm_head_t1` hits **187.4 GB/s** (`2.08 ms`), and `q4/q8_gemm_prefill` reach **3.49–3.51 TFLOPS** (near M1 Pro G13 TG+MMA hardware peak).
