@@ -27,6 +27,9 @@ const F_NOCACHE: libc::c_int = 48;
 #[cfg(target_os = "macos")]
 const F_RDAHEAD: libc::c_int = 45;
 
+/// Maximum bytes per single `libc::pread` syscall (`1 GiB`) to avoid Darwin's `> INT_MAX` `EINVAL`.
+const MAX_PREAD_CHUNK_BYTES: usize = 1024 * 1024 * 1024;
+
 /// Backing storage mode for the `[vocab_size, hidden_size]` token embedding table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbedMode {
@@ -567,13 +570,19 @@ fn decode_q6_row_bf16(
     }
 }
 
+#[inline]
+fn pread_chunk_len(remaining: usize) -> usize {
+    remaining.min(MAX_PREAD_CHUNK_BYTES)
+}
+
 fn pread_exact(fd: libc::c_int, mut buf: &mut [u8], mut offset: libc::off_t) -> Result<()> {
     while !buf.is_empty() {
+        let to_read = pread_chunk_len(buf.len());
         let n = unsafe {
             libc::pread(
                 fd,
                 buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
+                to_read,
                 offset,
             )
         };
@@ -735,5 +744,15 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn pread_chunk_len_caps_at_1gib() {
+        let gib = 1024 * 1024 * 1024usize;
+        assert_eq!(pread_chunk_len(0), 0);
+        assert_eq!(pread_chunk_len(2048), 2048);
+        assert_eq!(pread_chunk_len(gib), gib);
+        assert_eq!(pread_chunk_len(gib + 64), gib);
+        assert_eq!(pread_chunk_len(4 * gib), gib);
     }
 }

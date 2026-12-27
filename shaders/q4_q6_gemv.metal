@@ -527,6 +527,110 @@ kernel void q4_gemv_t1_shortk(
     }
 }
 
+// 1-Row/Quarter-SG Cooperative M=2..3 Q4_0 QMV (Apple7 Zero-Spill)
+// 8 lanes/row, 4 rows/SG, 16 rows/TG (TG=128), 1.5 KB (<=2 KB) FP32 TG-staged X.
+// Unpacks each Q4 uint2 ONCE via SWAR 0x64006400u and reuses across all B=2..3 tokens.
+// Grid:  threadgroups = ((M + 15) / 16, 1, 1), threadsPerThreadgroup = (128, 1, 1)
+kernel void q4_gemv_m23(
+    const device bfloat* x  [[buffer(0)]],
+    const device uchar*  q  [[buffer(1)]],
+    const device half*   s  [[buffer(2)]],
+    device bfloat*       y  [[buffer(3)]],
+    constant Q46GemvParams& p [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint B = p.B;
+    const uint r0 = tg_id * 16u;
+    if (r0 >= p.M || B == 0u) {
+        return;
+    }
+
+    const uint sub_id = lane >> 3;  // 0..3 (4 rows/SG)
+    const uint sub_l  = lane & 7u;  // 0..7 (8 lanes/row x 16 weights = 128-group)
+    const uint row    = r0 + sg * 4u + sub_id;
+    const uint safe_r = metal::min(row, p.M - 1u);
+
+    const uint n_groups = p.N >> 7;
+    const uint row_u2   = p.N >> 4; // (N / 2) bytes / 8 bytes per uint2
+    const uint x_row_u2 = p.N >> 2;
+    const bool is_b2    = (B >= 2u);
+    const bool is_b3    = (B >= 3u);
+
+    const device uint2* q2_row = reinterpret_cast<const device uint2*>(q) + ulong(safe_r) * ulong(row_u2);
+    const device half*  s_row  = s + ulong(safe_r) * ulong(n_groups);
+    const device uint2* x2     = reinterpret_cast<const device uint2*>(x);
+
+    alignas(16) threadgroup float sX[3 * 128]; // 1,536 B (<= 2 KB)
+    const uint load_b = tid >> 5;   // 0..3
+    const uint load_l = tid & 31u;  // 0..31
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+
+    const threadgroup float4* x0  = reinterpret_cast<const threadgroup float4*>(sX + 0u * 128u + sub_l * 16u);
+    const threadgroup float4* x1  = reinterpret_cast<const threadgroup float4*>(sX + 1u * 128u + sub_l * 16u);
+    const threadgroup float4* x2p = reinterpret_cast<const threadgroup float4*>(sX + 2u * 128u + sub_l * 16u);
+    const half2 bias = half2(1032.0h);
+
+    for (uint g = 0u; g < n_groups; ++g) {
+        if (load_b < B && load_b < 3u) {
+            const uint2 u2 = x2[ulong(load_b) * ulong(x_row_u2) + ulong(g * 32u + load_l)];
+            *reinterpret_cast<threadgroup float4*>(sX + load_b * 128u + load_l * 4u) = q46_bf4_to_f4(u2);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint2 v = q2_row[g * 8u + sub_l];
+        const float sc = float(s_row[g]);
+        float d0 = 0.0f;
+        float d1 = 0.0f;
+        float d2 = 0.0f;
+
+        #define Q4_M23_STEP(PQ, IDX_A, IDX_B) {                                               \
+            const half2 w04 = as_type<half2>(( (PQ)        & 0x000F000Fu) | 0x64006400u) - bias; \
+            const half2 w15 = as_type<half2>((((PQ) >>  4) & 0x000F000Fu) | 0x64006400u) - bias; \
+            const half2 w26 = as_type<half2>((((PQ) >>  8) & 0x000F000Fu) | 0x64006400u) - bias; \
+            const half2 w37 = as_type<half2>((((PQ) >> 12) & 0x000F000Fu) | 0x64006400u) - bias; \
+            const float4 wa = float4(w04.x, w15.x, w26.x, w37.x);                             \
+            const float4 wb = float4(w04.y, w15.y, w26.y, w37.y);                             \
+            d0 += metal::dot(wa, x0[IDX_A]) + metal::dot(wb, x0[IDX_B]);                      \
+            if (is_b2) d1 += metal::dot(wa, x1[IDX_A]) + metal::dot(wb, x1[IDX_B]);           \
+            if (is_b3) d2 += metal::dot(wa, x2p[IDX_A]) + metal::dot(wb, x2p[IDX_B]);         \
+        }
+        Q4_M23_STEP(v.x, 0, 1);
+        Q4_M23_STEP(v.y, 2, 3);
+        #undef Q4_M23_STEP
+
+        acc0 = metal::fma(sc, d0, acc0);
+        if (is_b2) acc1 = metal::fma(sc, d1, acc1);
+        if (is_b3) acc2 = metal::fma(sc, d2, acc2);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(1));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(2));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(4));
+    if (is_b2) {
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(1));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(2));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(4));
+    }
+    if (is_b3) {
+        acc2 += metal::simd_shuffle_xor(acc2, ushort(1));
+        acc2 += metal::simd_shuffle_xor(acc2, ushort(2));
+        acc2 += metal::simd_shuffle_xor(acc2, ushort(4));
+    }
+
+    if (sub_l == 0u && row < p.M) {
+        y[0ul * ulong(p.M) + ulong(row)] = bfloat(acc0);
+        if (is_b2) y[1ul * ulong(p.M) + ulong(row)] = bfloat(acc1);
+        if (is_b3) y[2ul * ulong(p.M) + ulong(row)] = bfloat(acc2);
+    }
+}
+
 kernel void q4_gemv_smallb(
     const device bfloat* x  [[buffer(0)]],
     const device uchar*  q  [[buffer(1)]],
@@ -999,6 +1103,115 @@ kernel void q6_gemv_t1_shortk(
         if (has_r1) {
             y[row0 + 1u] = bfloat(acc1);
         }
+    }
+}
+
+// 1-Row/Quarter-SG Cooperative M=2..3 Q6_0 QMV (Apple7 Zero-Spill)
+// 8 lanes/row, 4 rows/SG, 16 rows/TG (TG=128), 1.5 KB (<=2 KB) FP32 TG-staged X.
+// Unpacks each Q6 (ql2, qh1) ONCE via SWAR 0x64006400u and reuses across all B=2..3 tokens.
+// Grid:  threadgroups = ((M + 15) / 16, 1, 1), threadsPerThreadgroup = (128, 1, 1)
+kernel void q6_gemv_m23(
+    const device bfloat* x  [[buffer(0)]],
+    const device uchar*  ql [[buffer(1)]],
+    const device uchar*  qh [[buffer(2)]],
+    const device half*   s  [[buffer(3)]],
+    device bfloat*       y  [[buffer(4)]],
+    constant Q46GemvParams& p [[buffer(5)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint B = p.B;
+    const uint r0 = tg_id * 16u;
+    if (r0 >= p.M || B == 0u) {
+        return;
+    }
+
+    const uint sub_id = lane >> 3;  // 0..3 (4 rows/SG)
+    const uint sub_l  = lane & 7u;  // 0..7 (8 lanes/row x 16 weights = 128-group)
+    const uint row    = r0 + sg * 4u + sub_id;
+    const uint safe_r = metal::min(row, p.M - 1u);
+
+    const uint n_groups = p.N >> 7;
+    const uint row_u16  = p.N >> 4;
+    const uint x_row_u2 = p.N >> 2;
+    const bool is_b2    = (B >= 2u);
+    const bool is_b3    = (B >= 3u);
+
+    const device uint2* ql2_row = reinterpret_cast<const device uint2*>(ql) + ulong(safe_r) * ulong(row_u16);
+    const device uint*  qh1_row = reinterpret_cast<const device uint*>(qh)  + ulong(safe_r) * ulong(row_u16);
+    const device half*  s_row   = s + ulong(safe_r) * ulong(n_groups);
+    const device uint2* x2      = reinterpret_cast<const device uint2*>(x);
+
+    alignas(16) threadgroup float sX[3 * 128]; // 1,536 B (<= 2 KB)
+    const uint load_b = tid >> 5;   // 0..3
+    const uint load_l = tid & 31u;  // 0..31
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+
+    const threadgroup float4* x0  = reinterpret_cast<const threadgroup float4*>(sX + 0u * 128u + sub_l * 16u);
+    const threadgroup float4* x1  = reinterpret_cast<const threadgroup float4*>(sX + 1u * 128u + sub_l * 16u);
+    const threadgroup float4* x2p = reinterpret_cast<const threadgroup float4*>(sX + 2u * 128u + sub_l * 16u);
+    const half2 bias = half2(1056.0h);
+
+    for (uint g = 0u; g < n_groups; ++g) {
+        if (load_b < B && load_b < 3u) {
+            const uint2 u2 = x2[ulong(load_b) * ulong(x_row_u2) + ulong(g * 32u + load_l)];
+            *reinterpret_cast<threadgroup float4*>(sX + load_b * 128u + load_l * 4u) = q46_bf4_to_f4(u2);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint idx = g * 8u + sub_l;
+        const uint2 l = ql2_row[idx];
+        const uint  h = qh1_row[idx];
+        const float sc = float(s_row[g]);
+        float d0 = 0.0f;
+        float d1 = 0.0f;
+        float d2 = 0.0f;
+
+        #define Q6_M23_STEP(QL, QH16, IDX_A, IDX_B) {                                                                 \
+            const uint qhv = ((QH16) & 0x00FFu) | (((QH16) & 0xFF00u) << 8);                                          \
+            const half2 w04 = as_type<half2>(( (QL)        & 0x000F000Fu) | ((qhv & 0x00030003u) << 4) | 0x64006400u) - bias; \
+            const half2 w15 = as_type<half2>((((QL) >>  4) & 0x000F000Fu) | ((qhv & 0x000C000Cu) << 2) | 0x64006400u) - bias; \
+            const half2 w26 = as_type<half2>((((QL) >>  8) & 0x000F000Fu) | ( qhv & 0x00300030u      ) | 0x64006400u) - bias; \
+            const half2 w37 = as_type<half2>((((QL) >> 12) & 0x000F000Fu) | ((qhv & 0x00C000C0u) >> 2) | 0x64006400u) - bias; \
+            const float4 wa = float4(w04.x, w15.x, w26.x, w37.x);                                                     \
+            const float4 wb = float4(w04.y, w15.y, w26.y, w37.y);                                                     \
+            d0 += metal::dot(wa, x0[IDX_A]) + metal::dot(wb, x0[IDX_B]);                                              \
+            if (is_b2) d1 += metal::dot(wa, x1[IDX_A]) + metal::dot(wb, x1[IDX_B]);                                   \
+            if (is_b3) d2 += metal::dot(wa, x2p[IDX_A]) + metal::dot(wb, x2p[IDX_B]);                                 \
+        }
+        Q6_M23_STEP(l.x, h & 0xFFFFu, 0, 1);
+        Q6_M23_STEP(l.y, h >> 16,     2, 3);
+        #undef Q6_M23_STEP
+
+        acc0 = metal::fma(sc, d0, acc0);
+        if (is_b2) acc1 = metal::fma(sc, d1, acc1);
+        if (is_b3) acc2 = metal::fma(sc, d2, acc2);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(1));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(2));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(4));
+    if (is_b2) {
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(1));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(2));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(4));
+    }
+    if (is_b3) {
+        acc2 += metal::simd_shuffle_xor(acc2, ushort(1));
+        acc2 += metal::simd_shuffle_xor(acc2, ushort(2));
+        acc2 += metal::simd_shuffle_xor(acc2, ushort(4));
+    }
+
+    if (sub_l == 0u && row < p.M) {
+        y[0ul * ulong(p.M) + ulong(row)] = bfloat(acc0);
+        if (is_b2) y[1ul * ulong(p.M) + ulong(row)] = bfloat(acc1);
+        if (is_b3) y[2ul * ulong(p.M) + ulong(row)] = bfloat(acc2);
     }
 }
 

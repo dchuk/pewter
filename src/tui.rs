@@ -117,6 +117,18 @@ fn pct_color(pct: f64) -> Color {
     }
 }
 
+fn nvme_mbs_color(mbs: f64) -> Color {
+    if mbs >= 1000.0 {
+        C_RED
+    } else if mbs >= 100.0 {
+        C_AMBER
+    } else if mbs >= 10.0 {
+        C_TEXT
+    } else {
+        C_MUTED
+    }
+}
+
 fn panel_block<'a>(title: &'a str, accent: Color) -> Block<'a> {
     Block::default()
         .borders(Borders::ALL)
@@ -462,6 +474,33 @@ fn render_memory_panel(f: &mut Frame<'_>, area: Rect, snap: &TelemetrySnapshot) 
                 Style::default().fg(C_TEXT),
             ),
         ]),
+        {
+            let mut spans = vec![
+                Span::styled("NVMe ", Style::default().fg(C_MUTED)),
+                Span::styled(
+                    format!("↓{:>5.1} MB/s", snap.hw.nvme_read_mbs),
+                    Style::default().fg(nvme_mbs_color(snap.hw.nvme_read_mbs)),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    format!("↑{:>4.1} MB/s", snap.hw.nvme_write_mbs),
+                    Style::default().fg(nvme_mbs_color(snap.hw.nvme_write_mbs)),
+                ),
+            ];
+            if snap.weights_gb > 0.0 || snap.kv_cache_gb > 0.0 {
+                spans.push(Span::styled("   Wts ", Style::default().fg(C_MUTED)));
+                spans.push(Span::styled(
+                    format!("{:.2}G", snap.weights_gb),
+                    Style::default().fg(C_PURPLE),
+                ));
+                spans.push(Span::styled(" KV ", Style::default().fg(C_MUTED)));
+                spans.push(Span::styled(
+                    format!("{:.2}G", snap.kv_cache_gb),
+                    Style::default().fg(C_CYAN),
+                ));
+            }
+            Line::from(spans)
+        },
     ];
     f.render_widget(Paragraph::new(detail), chunks[4]);
 }
@@ -907,7 +946,11 @@ mod tests {
                 swap_used_gb: 0.0,
                 swap_total_gb: 0.0,
                 thermal_state: "Nominal".into(),
+                nvme_read_mbs: 245.6,
+                nvme_write_mbs: 12.3,
             },
+            weights_gb: 11.4,
+            kv_cache_gb: 0.8,
             decode_tps_hist: vec![450, 520, 610, 674, 710, 660],
             gpu_util_hist: vec![12, 85, 94, 96, 94],
             gpu_power_hist: vec![21, 134, 148, 151],
@@ -942,6 +985,12 @@ mod tests {
         assert!(rendered.contains("67.4 tok/s"));
         assert!(rendered.contains("14.8W"));
         assert!(rendered.contains("100.0%"));
+        assert!(rendered.contains("NVMe ↓245.6 MB/s  ↑12.3 MB/s"));
+        assert_eq!(nvme_mbs_color(0.0), C_MUTED);
+        assert_eq!(nvme_mbs_color(9.9), C_MUTED);
+        assert_eq!(nvme_mbs_color(10.0), C_TEXT);
+        assert_eq!(nvme_mbs_color(100.0), C_AMBER);
+        assert_eq!(nvme_mbs_color(1000.0), C_RED);
     }
 
     #[test]

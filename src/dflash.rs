@@ -71,7 +71,8 @@ const DFLASH_CONV_GROUP_SIZE: usize = 16;
 const DFLASH_CONV_PROJ_DIM: usize = 2 * DFLASH_CONV_TAPS * DFLASH_CONV_GROUPS; // 512
 const DFLASH_SELECTOR_TOPK: usize = 16;
 const DFLASH_MAX_SPLITS: usize = 4;
-const DFLASH_DEFAULT_MAX_CHUNK: usize = 256;
+const DFLASH_DEFAULT_MAX_CHUNK: usize = 128;
+const DFLASH_MAX_UBATCH_CHUNK: usize = 128;
 const DFLASH_RMS_EPS: f32 = 1e-6;
 const DFLASH_ROPE_THETA: f64 = 10_000_000.0;
 const DFLASH_ATTN_SCALE: f32 = 0.088_388_35; // 1.0 / sqrt(128.0)
@@ -440,14 +441,15 @@ pub struct DFlashRingState {
 }
 
 impl DFlashRingState {
-    /// Allocate a new DFlash2 ring + scratch state with default `max_chunk = 256`.
+    /// Allocate a new DFlash2 ring + scratch state with default `max_chunk = 128`.
     pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
         Self::with_max_chunk(device, DFLASH_DEFAULT_MAX_CHUNK)
     }
 
-    /// Allocate a new DFlash2 ring + scratch state with a custom context-append chunk size.
+    /// Allocate a new DFlash2 ring + scratch state with a custom context-append chunk size
+    /// (capped at `128` tokens to bound draft scratch RAM; larger appends auto-chunk in 128-token slices).
     pub fn with_max_chunk(device: &ProtocolObject<dyn MTLDevice>, max_chunk: usize) -> Result<Self> {
-        let max_chunk = max_chunk.max(1);
+        let max_chunk = max_chunk.clamp(1, DFLASH_MAX_UBATCH_CHUNK);
         let ring_bytes = DFLASH_NUM_KV_HEADS * DFLASH_RING_CAP * DFLASH_HEAD_DIM * 2;
         let mut rk_vec = Vec::with_capacity(DFLASH_LAYERS);
         let mut rv_vec = Vec::with_capacity(DFLASH_LAYERS);

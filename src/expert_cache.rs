@@ -39,6 +39,61 @@ const F_NOCACHE: libc::c_int = 48;
 #[cfg(target_os = "macos")]
 const F_RDAHEAD: libc::c_int = 45;
 
+/// Maximum bytes per single `libc::pread` syscall (`1 GiB`) to avoid Darwin's `> INT_MAX` `EINVAL`.
+const MAX_PREAD_CHUNK_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Advise macOS VM that a retired/reclaimed host byte range can be lazily reclaimed
+/// (`MADV_FREE_REUSABLE`) without unmapping or forcing immediate zero-fill page faults.
+///
+/// Only operates on full OS pages strictly contained inside `[ptr .. ptr + len)` so adjacent
+/// live heap allocations sharing a boundary page are never touched.
+#[inline]
+pub(crate) fn advise_reusable_host_bytes(ptr: *mut u8, len: usize) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if ptr.is_null() || len == 0 {
+            return false;
+        }
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return false;
+        }
+        let ps = page_size as usize;
+        let addr = ptr as usize;
+        let aligned_start = addr.next_multiple_of(ps);
+        let end = addr.saturating_add(len);
+        let aligned_end = end & !(ps - 1);
+        if aligned_end <= aligned_start {
+            return false;
+        }
+        let aligned_len = aligned_end - aligned_start;
+        let ret = unsafe {
+            libc::madvise(
+                aligned_start as *mut libc::c_void,
+                aligned_len,
+                libc::MADV_FREE_REUSABLE,
+            )
+        };
+        ret == 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (ptr, len);
+        false
+    }
+}
+
+/// Mark the interior full pages of a retired/reclaimed host `Vec<T>` as `MADV_FREE_REUSABLE`.
+#[inline]
+pub(crate) fn advise_reusable_vec<T>(buf: &mut Vec<T>) -> bool {
+    let cap_bytes = buf.capacity().saturating_mul(std::mem::size_of::<T>());
+    buf.clear();
+    if cap_bytes == 0 {
+        return false;
+    }
+    advise_reusable_host_bytes(buf.as_mut_ptr() as *mut u8, cap_bytes)
+}
+
 /// Default number of transformer layers when `BoundedExpertCache::open` is called without layer count.
 const DEFAULT_NUM_LAYERS: usize = 40;
 
@@ -150,11 +205,12 @@ fn pread_expert_run(
         + (start_expert as u64) * (EXPERT_STRIDE_BYTES as u64);
     let mut done = 0usize;
     while done < total_bytes {
+        let to_read = (total_bytes - done).min(MAX_PREAD_CHUNK_BYTES);
         let n = unsafe {
             libc::pread(
                 fd,
                 dst.as_mut_ptr().add(done) as *mut libc::c_void,
-                total_bytes - done,
+                to_read,
                 (file_off as libc::off_t) + (done as libc::off_t),
             )
         };
@@ -487,7 +543,9 @@ impl ExpertFreqProfile {
         let mut f = fs::File::open(path).ok()?;
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).ok()?;
-        Self::from_bytes(&buf, expected_layers, expected_fingerprint)
+        let parsed = Self::from_bytes(&buf, expected_layers, expected_fingerprint);
+        advise_reusable_vec(&mut buf);
+        parsed
     }
 
     fn save_atomic(&self, path: &Path) -> Result<()> {
@@ -502,7 +560,7 @@ impl ExpertFreqProfile {
             std::process::id()
         );
         let tmp_path = path.with_file_name(tmp_name);
-        let data = self.to_bytes();
+        let mut data = self.to_bytes();
         {
             let mut f = OpenOptions::new()
                 .create(true)
@@ -512,6 +570,7 @@ impl ExpertFreqProfile {
             f.write_all(&data)?;
             f.flush()?;
         }
+        advise_reusable_vec(&mut data);
         fs::rename(&tmp_path, path)?;
         Ok(())
     }
@@ -701,6 +760,110 @@ impl PartitionPolicy {
             }
         }
         assignments
+    }
+
+    /// Two-stage warm-start seeding from a persisted `slow_ema` profile:
+    /// - Populates `slow_ema` and `fast_ema` scores for all layers.
+    /// - Marks ONLY the hottest core slots (`p_slot >= PREFILL_STREAM_SLOTS`) resident immediately
+    ///   (returned in `sync_core`), cutting synchronous startup load time in half while keeping
+    ///   100% of prefill-surviving hot experts ready on token #1.
+    /// - Leaves the remaining `< PREFILL_STREAM_SLOTS` slots unmapped (returned in `bg_tail`) so a
+    ///   background thread can stream them into `slab_buf` and [`Self::commit_warm_slots`] marks
+    ///   them resident only once loaded, guaranteeing zero data races with `ensure_experts`!
+    fn seed_from_profile_split(
+        &mut self,
+        loaded_slow: &[f32],
+    ) -> (Vec<(u16, u16, u32)>, Vec<(u16, u16, u32)>) {
+        let mut sync_core = Vec::with_capacity(self.persist_cap);
+        let mut bg_tail = Vec::with_capacity(PREFILL_STREAM_SLOTS as usize);
+        for l in 0..self.num_layers {
+            let base = l * 256;
+            if base + 256 > loaded_slow.len() {
+                break;
+            }
+            let layer_slice = &loaded_slow[base..base + 256];
+            let max_v = layer_slice
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .fold(0.0f32, f32::max);
+            if max_v <= 0.0 {
+                continue;
+            }
+            let scale = if max_v > PROFILE_LOAD_LAYER_CAP {
+                PROFILE_LOAD_LAYER_CAP / max_v
+            } else {
+                1.0
+            };
+
+            let mut ranked: Vec<(u16, f32)> = Vec::with_capacity(256);
+            for (e, &raw_v) in layer_slice.iter().enumerate() {
+                let v = if raw_v.is_finite() && raw_v > 0.0 {
+                    raw_v * scale
+                } else {
+                    0.0
+                };
+                self.slow_ema[base + e] = v;
+                self.fast_ema[base + e] = 0.5 * v;
+                if v > 0.0 {
+                    ranked.push((e as u16, v));
+                }
+            }
+            ranked.sort_unstable_by(|a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+
+            let cap_l = self.layer_slots[l].len();
+            let take = ranked.len().min(cap_l);
+            for (rank_i, &(e, _)) in ranked.iter().take(take).enumerate() {
+                let local_idx = cap_l - 1 - rank_i;
+                let eu = e as usize;
+                let p_slot = self.layer_slots[l][local_idx].slot;
+                if p_slot >= PREFILL_STREAM_SLOTS {
+                    self.epoch += 1;
+                    self.layer_slots[l][local_idx].expert = e;
+                    self.layer_slots[l][local_idx].last_epoch = self.epoch;
+                    self.layer_exp_to_slot[l][eu] = p_slot;
+                    self.layer_cached_mask[l][eu >> 6] |= 1u64 << (eu & 63);
+                    sync_core.push((l as u16, e, p_slot));
+                } else {
+                    // Leave unmapped until background warm-start finishes loading bytes into `p_slot`.
+                    bg_tail.push((l as u16, e, p_slot));
+                }
+            }
+        }
+        (sync_core, bg_tail)
+    }
+
+    /// Commit background-warmed `(layer, expert, p_slot)` entries once their bytes are safely
+    /// resident in `slab_buf`. Returns the number of newly committed slots.
+    fn commit_warm_slots(&mut self, loaded: &[(u16, u16, u32)]) -> usize {
+        let mut committed = 0usize;
+        for &(layer, expert, p_slot) in loaded {
+            let l = layer as usize;
+            let eu = expert as usize;
+            if l >= self.num_layers || eu >= 256 || (p_slot as usize) >= self.persist_cap {
+                continue;
+            }
+            let local_idx = (p_slot as usize) / self.num_layers;
+            if local_idx >= self.layer_slots[l].len() {
+                continue;
+            }
+            let ent = &mut self.layer_slots[l][local_idx];
+            if ent.slot != p_slot || ent.expert != u16::MAX {
+                continue;
+            }
+            if self.layer_exp_to_slot[l][eu] != UNMAPPED_SLOT {
+                continue;
+            }
+            self.epoch += 1;
+            ent.expert = expert;
+            ent.last_epoch = self.epoch;
+            self.layer_exp_to_slot[l][eu] = p_slot;
+            self.layer_cached_mask[l][eu >> 6] |= 1u64 << (eu & 63);
+            committed += 1;
+        }
+        committed
     }
 
     #[inline]
@@ -1131,6 +1294,7 @@ fn score_router_lookahead_batch(
     for (dst, &(_, _, e)) in out.iter_mut().zip(ranked.iter().take(count)) {
         *dst = e;
     }
+    advise_reusable_vec(&mut x_f32);
     (out, count)
 }
 
@@ -1209,7 +1373,7 @@ impl PrefetchEngine {
                     let (experts, count) = match req.kind {
                         PrefetchKind::Explicit { experts, count } => (experts, count),
                         PrefetchKind::RouterLookahead {
-                            x_bf16,
+                            mut x_bf16,
                             rows,
                             router_buf,
                             router_byte_off,
@@ -1217,6 +1381,7 @@ impl PrefetchEngine {
                         } => {
                             let need_bytes = 256 * ROUTER_HIDDEN_DIM * 2;
                             if router_byte_off + need_bytes > router_buf.len() {
+                                advise_reusable_vec(&mut x_bf16);
                                 continue;
                             }
                             let router_w = unsafe {
@@ -1226,13 +1391,15 @@ impl PrefetchEngine {
                                     256 * ROUTER_HIDDEN_DIM,
                                 )
                             };
-                            score_router_lookahead_batch(
+                            let res = score_router_lookahead_batch(
                                 &x_bf16,
                                 rows,
                                 router_w,
                                 &cached_mask,
                                 &io_pool,
-                            )
+                            );
+                            advise_reusable_vec(&mut x_bf16);
+                            res
                         }
                     };
 
@@ -1483,6 +1650,74 @@ struct InflightPrefill {
     handle: JoinHandle<Result<()>>,
 }
 
+/// Non-blocking background warm-start worker streaming secondary `< PREFILL_STREAM_SLOTS`
+/// profile slots while engine startup continues. Always joined before `ensure_experts`,
+/// `begin_prefill_stream`, or `Drop` so there is zero data race on `slab_buf` or `fd`.
+struct BackgroundWarmStart {
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    handle: JoinHandle<Vec<(u16, u16, u32)>>,
+}
+
+impl BackgroundWarmStart {
+    fn spawn(
+        fd: libc::c_int,
+        experts_base_offset: u64,
+        slab: Arc<SlabBacking>,
+        io_pool: Arc<rayon::ThreadPool>,
+        mut bg_tail: Vec<(u16, u16, u32)>,
+    ) -> Self {
+        bg_tail.sort_unstable_by_key(|&(l, e, _)| (l, e));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let w_cancel = Arc::clone(&cancel);
+        let w_done = Arc::clone(&done);
+
+        let handle = thread::Builder::new()
+            .name("pup-warm-bg".to_string())
+            .spawn(move || {
+                let loaded_mu: Mutex<Vec<(u16, u16, u32)>> =
+                    Mutex::new(Vec::with_capacity(bg_tail.len()));
+                let base_addr = slab.base_ptr() as usize;
+                io_pool.install(|| {
+                    bg_tail.par_iter().for_each(|&(layer, expert, p_slot)| {
+                        if w_cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (base_addr + (p_slot as usize) * EXPERT_STRIDE_BYTES) as *mut u8,
+                                EXPERT_STRIDE_BYTES,
+                            )
+                        };
+                        if pread_expert_run(fd, experts_base_offset, layer, expert, 1, dst).is_ok()
+                        {
+                            loaded_mu.lock().unwrap().push((layer, expert, p_slot));
+                        }
+                    });
+                });
+                w_done.store(true, Ordering::Release);
+                loaded_mu.into_inner().unwrap()
+            })
+            .expect("Failed to spawn pup-warm-bg thread");
+
+        Self {
+            cancel,
+            done,
+            handle,
+        }
+    }
+
+    fn finish(self) -> Vec<(u16, u16, u32)> {
+        self.handle.join().unwrap_or_default()
+    }
+
+    fn cancel_and_join(self) {
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.handle.join();
+    }
+}
+
 // =============================================================================
 // Bounded Per-Layer W-TinyLFU + Ping-Pong Bypass + Prefetch + Async Prefill Cache
 // =============================================================================
@@ -1505,6 +1740,7 @@ pub struct BoundedExpertCache {
     has_router_lookahead: AtomicBool,
     io_pool: Arc<rayon::ThreadPool>,
     prefetch: Option<PrefetchEngine>,
+    bg_warm: Option<BackgroundWarmStart>,
     prefill_stream_active: bool,
     inflight_prefill: Option<InflightPrefill>,
     model_fingerprint: u64,
@@ -1585,18 +1821,20 @@ impl BoundedExpertCache {
         };
 
         let mut warm_started_slots = 0usize;
+        let mut bg_warm: Option<BackgroundWarmStart> = None;
         if let Some(ref ppath) = profile_path
             && let Some(prof) =
                 ExpertFreqProfile::load_from_path(ppath, num_layers.max(1), model_fingerprint)
         {
             let t0 = Instant::now();
-            let mut assignments = policy.seed_from_profile(&prof.slow_ema);
-            if !assignments.is_empty() {
+            let (mut sync_core, bg_tail) = policy.seed_from_profile_split(&prof.slow_ema);
+            let mut sync_ok = true;
+            if !sync_core.is_empty() {
                 // Sort by `(layer, expert)` so NVMe sequential locality is maximized across QD=4 workers.
-                assignments.sort_unstable_by_key(|&(l, e, _)| (l, e));
+                sync_core.sort_unstable_by_key(|&(l, e, _)| (l, e));
                 let base_addr = slab_backing.base_ptr() as usize;
                 let warm_res: Result<()> = io_pool.install(|| {
-                    assignments
+                    sync_core
                         .par_iter()
                         .try_for_each(|&(layer, expert, p_slot)| -> Result<()> {
                             let dst = unsafe {
@@ -1610,12 +1848,13 @@ impl BoundedExpertCache {
                         })
                 });
                 if warm_res.is_ok() {
-                    warm_started_slots = assignments.len();
+                    warm_started_slots = sync_core.len();
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     eprintln!(
-                        "[pewter] Warm-started SLRU cache: {}/{} slots from {} in {:.1} ms",
+                        "[pewter] Warm-started SLRU core: {}/{} slots (+{} async bg) from {} in {:.1} ms",
                         warm_started_slots,
                         policy.persist_cap,
+                        bg_tail.len(),
                         ppath
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -1625,7 +1864,17 @@ impl BoundedExpertCache {
                 } else {
                     // Roll back policy cleanly if disk read failed for any reason.
                     policy = PartitionPolicy::new(num_layers, max_slots);
+                    sync_ok = false;
                 }
+            }
+            if sync_ok && !bg_tail.is_empty() {
+                bg_warm = Some(BackgroundWarmStart::spawn(
+                    fd,
+                    experts_base_offset,
+                    Arc::clone(&slab_backing),
+                    Arc::clone(&io_pool),
+                    bg_tail,
+                ));
             }
         }
 
@@ -1652,6 +1901,7 @@ impl BoundedExpertCache {
             has_router_lookahead: AtomicBool::new(false),
             io_pool,
             prefetch,
+            bg_warm,
             prefill_stream_active: false,
             inflight_prefill: None,
             model_fingerprint,
@@ -1777,6 +2027,32 @@ impl BoundedExpertCache {
         self.ensure_experts(layer, unique_experts, slot_map)
     }
 
+    /// Join any in-flight non-blocking `< 512` background warm-start and commit its loaded slots
+    /// into `self.policy` so subsequent `ensure_experts` calls see 100% consistent metadata with
+    /// zero data races.
+    fn finish_bg_warm_start(&mut self) {
+        if let Some(bg) = self.bg_warm.take() {
+            let loaded = bg.finish();
+            let committed = self.policy.commit_warm_slots(&loaded);
+            self.warm_started_slots += committed;
+        }
+    }
+
+    /// Preempt and join any in-flight `< 512` background warm-start (used before prefill streaming
+    /// overwrites `[0..512)` or before `Drop` closes `self.fd`).
+    fn cancel_bg_warm_start(&mut self) {
+        if let Some(bg) = self.bg_warm.take() {
+            bg.cancel_and_join();
+        }
+    }
+
+    /// Returns `true` while the non-blocking `< 512` background warm-start thread is still running.
+    pub fn is_bg_warm_start_pending(&self) -> bool {
+        self.bg_warm
+            .as_ref()
+            .is_some_and(|bg| !bg.done.load(Ordering::Acquire))
+    }
+
     fn ensure_experts_inner(
         &mut self,
         layer: u16,
@@ -1787,6 +2063,8 @@ impl BoundedExpertCache {
         if self.prefill_stream_active {
             self.end_prefill_stream();
         }
+        // Join & commit any background `< 512` warm-start before touching persistent slots.
+        self.finish_bg_warm_start();
 
         // 1. Preempt any unstarted prefetch reads so workers stop claiming new slots in `bank`.
         if let Some(ref pf) = self.prefetch {
@@ -2125,6 +2403,9 @@ impl BoundedExpertCache {
     /// - Invalidates persistent metadata pointing into `[0..512)` while preserving all persistent
     ///   slots `>= 512` untouched!
     pub fn begin_prefill_stream(&mut self) {
+        // Cancel `< 512` background warm-start immediately since `[0..512)` is about to become
+        // the double-buffered prefill streaming window.
+        self.cancel_bg_warm_start();
         if let Some(prev) = self.inflight_prefill.take() {
             let _ = prev.handle.join();
         }
@@ -2340,9 +2621,15 @@ impl Drop for BoundedExpertCache {
         if total_ops >= PROFILE_MIN_ACCESSES_TO_SAVE {
             let _ = self.save_profile();
         }
-        // Join async prefill stream and background prefetch workers BEFORE closing `self.fd`.
+        // Join background warm-start, async prefill stream, and background prefetch workers BEFORE closing `self.fd`.
+        self.cancel_bg_warm_start();
         self.end_prefill_stream();
         self.prefetch.take();
+        // Advise macOS VM that retired host metadata buffers can be lazily reclaimed.
+        advise_reusable_vec(&mut self.policy.fast_ema);
+        advise_reusable_vec(&mut self.policy.slow_ema);
+        advise_reusable_vec(&mut self.policy.raw_hits);
+        advise_reusable_vec(&mut self.predictor.co_next);
         if self.fd >= 0 {
             unsafe {
                 libc::close(self.fd);
@@ -2732,5 +3019,132 @@ mod tests {
                 "Universally hot expert (0, {e}) must stay resident across shift"
             );
         }
+    }
+
+    #[test]
+    fn split_profile_warm_start_streams_bg_tail_and_commits_cleanly() {
+        let num_layers = 40usize;
+        let max_slots = (1024 * 1024 * 1024) / EXPERT_STRIDE_BYTES; // 1,180 slots -> 1,084 persist
+        let mut policy = PartitionPolicy::new(num_layers, max_slots);
+
+        let mut slow = vec![0.0f32; num_layers * 256];
+        for l in 0..num_layers {
+            for e in 0..27usize {
+                slow[l * 256 + e] = 100.0 - (e as f32);
+            }
+        }
+        let (sync_core, bg_tail) = policy.seed_from_profile_split(&slow);
+        assert!(!sync_core.is_empty(), "expected sync core slots >= 512");
+        assert!(!bg_tail.is_empty(), "expected bg tail slots < 512");
+        assert_eq!(
+            sync_core.len() + bg_tail.len(),
+            policy.persist_cap.min(num_layers * 27)
+        );
+
+        // Sync core (>= 512) is already resident; bg_tail (< 512) MUST remain unmapped until loaded!
+        for &(l, e, slot) in &sync_core {
+            assert!(slot >= PREFILL_STREAM_SLOTS);
+            assert!(policy.is_cached(l, e));
+        }
+        for &(l, e, slot) in &bg_tail {
+            assert!(slot < PREFILL_STREAM_SLOTS);
+            assert!(
+                !policy.is_cached(l, e),
+                "bg slot ({l}, {e}) must not be marked cached before background load finishes"
+            );
+        }
+
+        // Run a real BackgroundWarmStart worker over a small subset of bg_tail on a synthetic sparse file.
+        let sample_bg: Vec<(u16, u16, u32)> = bg_tail
+            .iter()
+            .copied()
+            .filter(|&(l, _, _)| l < 2)
+            .take(4)
+            .collect();
+        assert!(!sample_bg.is_empty());
+
+        let scratch_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let tmp = scratch_dir.join(format!("bg_warm_test_{}.bin", std::process::id()));
+        let mut expected_pats: Vec<(u16, u16, u32, Vec<u8>)> = Vec::new();
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .unwrap();
+            for (idx, &(l, e, slot)) in sample_bg.iter().enumerate() {
+                let off = (l as u64) * (LAYER_EXPERTS_BYTES as u64)
+                    + (e as u64) * (EXPERT_STRIDE_BYTES as u64);
+                let pat = vec![((idx * 37 + 11) & 0xFF) as u8; EXPERT_STRIDE_BYTES];
+                f.seek(SeekFrom::Start(off)).unwrap();
+                f.write_all(&pat).unwrap();
+                expected_pats.push((l, e, slot, pat));
+            }
+            f.flush().unwrap();
+        }
+
+        let c_path = CString::new(tmp.as_os_str().as_bytes()).unwrap();
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
+        assert!(fd >= 0);
+
+        let max_slot_used = sample_bg.iter().map(|&(_, _, s)| s as usize).max().unwrap() + 1;
+        let slab = Arc::new(SlabBacking::Host(UnsafeCell::new(vec![
+            0u8;
+            max_slot_used * EXPERT_STRIDE_BYTES
+        ])));
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap(),
+        );
+        let bg = BackgroundWarmStart::spawn(fd, 0, Arc::clone(&slab), pool, sample_bg.clone());
+        let loaded = bg.finish();
+        assert_eq!(loaded.len(), sample_bg.len());
+
+        let committed = policy.commit_warm_slots(&loaded);
+        assert_eq!(committed, sample_bg.len());
+        // Re-committing the same entries is idempotent (0 new commits).
+        assert_eq!(policy.commit_warm_slots(&loaded), 0);
+
+        let base_ptr = slab.base_ptr();
+        for (l, e, slot, pat) in &expected_pats {
+            assert!(policy.is_cached(*l, *e));
+            assert_eq!(policy.persistent_slot_of(*l, *e), *slot);
+            let got = unsafe {
+                std::slice::from_raw_parts(
+                    base_ptr.add((*slot as usize) * EXPERT_STRIDE_BYTES),
+                    EXPERT_STRIDE_BYTES,
+                )
+            };
+            assert_eq!(got, pat.as_slice());
+        }
+
+        unsafe {
+            libc::close(fd);
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn madvise_free_reusable_succeeds_on_multipage_host_buffer_and_ignores_tiny() {
+        let mut tiny = vec![1u8; 16];
+        assert!(
+            !advise_reusable_vec(&mut tiny),
+            "sub-page buffer must safely no-op without touching neighboring heap objects"
+        );
+        assert!(tiny.is_empty());
+
+        // 64 KiB spans multiple 16 KiB Apple Silicon pages -> interior full pages succeed on macOS.
+        let mut big = vec![0xABu8; 64 * 1024];
+        let ok = advise_reusable_vec(&mut big);
+        assert!(big.is_empty());
+        #[cfg(target_os = "macos")]
+        assert!(ok, "MADV_FREE_REUSABLE should succeed on 64 KiB host buffer on macOS");
+        #[cfg(not(target_os = "macos"))]
+        let _ = ok;
     }
 }

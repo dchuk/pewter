@@ -215,7 +215,7 @@ enum Command {
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
         #[arg(long)]
         dflash_p_min: Option<f32>,
-        #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
+        #[arg(long, default_value_t = DEFAULT_MAX_SEQ, value_parser = parse_max_seq)]
         max_seq: usize,
     },
     /// Generate text from a prompt
@@ -241,7 +241,7 @@ enum Command {
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
         #[arg(long)]
         dflash_p_min: Option<f32>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_max_seq)]
         max_seq: Option<usize>,
         #[arg(long)]
         thinking: bool,
@@ -293,7 +293,7 @@ enum Command {
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
         #[arg(long)]
         dflash_p_min: Option<f32>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_max_seq)]
         max_seq: Option<usize>,
         #[arg(long)]
         thinking: bool,
@@ -345,7 +345,7 @@ enum Command {
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
         #[arg(long)]
         dflash_p_min: Option<f32>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_max_seq)]
         max_seq: Option<usize>,
         /// Launch the realtime Ratatui dashboard TUI during the benchmark
         #[arg(long, alias = "dashboard")]
@@ -376,7 +376,7 @@ enum Command {
     Profile {
         #[arg(default_value_os_t = default_pupbin_path())]
         pupbin: PathBuf,
-        #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
+        #[arg(long, default_value_t = DEFAULT_MAX_SEQ, value_parser = parse_max_seq)]
         max_seq: usize,
         /// Optional DFlash-2 GGUF path for Muse Glimmer 1.5
         #[arg(long)]
@@ -406,7 +406,7 @@ enum Command {
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
         #[arg(long)]
         dflash_p_min: Option<f32>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_max_seq)]
         max_seq: Option<usize>,
         /// Launch the realtime Ratatui dashboard TUI alongside the HTTP server
         #[arg(long, alias = "dashboard")]
@@ -479,7 +479,7 @@ enum Command {
     Tune {
         #[arg(default_value_os_t = default_pupbin_path())]
         pupbin: PathBuf,
-        #[arg(long, default_value_t = DEFAULT_MAX_SEQ)]
+        #[arg(long, default_value_t = DEFAULT_MAX_SEQ, value_parser = parse_max_seq)]
         max_seq: usize,
     },
     /// List all named model + RAM presets (`--pups-low-ram`, `--glimmer-low-ram`, etc.) and local install status
@@ -512,7 +512,7 @@ enum Command {
         no_adaptive_draft: bool,
         #[arg(long)]
         dflash_p_min: Option<f32>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_max_seq)]
         max_seq: Option<usize>,
         #[arg(long)]
         kv_mode: Option<String>,
@@ -603,6 +603,31 @@ fn build_neutrino_config(
     }
     cfg.quiet = quiet;
     cfg
+}
+
+fn parse_max_seq(s: &str) -> std::result::Result<usize, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("max_seq cannot be empty".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_str, mult) = if let Some(n) = lower.strip_suffix('k') {
+        (n, 1024usize)
+    } else if let Some(n) = lower.strip_suffix('m') {
+        (n, 1024usize * 1024usize)
+    } else {
+        (lower.as_str(), 1usize)
+    };
+    let base: usize = num_str
+        .parse()
+        .map_err(|_| format!("Invalid --max-seq '{s}' (expected integer or suffix like 4k, 8k, 32k, 128k, 1m)"))?;
+    let val = base
+        .checked_mul(mult)
+        .ok_or_else(|| format!("--max-seq '{s}' overflows usize"))?;
+    if val == 0 {
+        return Err("--max-seq must be > 0".to_string());
+    }
+    Ok(val)
 }
 
 fn parse_engram_mode(s: &str) -> Result<EngramMode> {
@@ -828,6 +853,13 @@ impl RuntimeBundle {
                 self.checkpoint_bank.total_restores(),
                 self.checkpoint_bank.total_bytes() as f64 / (1024.0 * 1024.0),
             );
+            let weights_gb = (self.engine.shared_buf.len()
+                + self.engine.expert_store.resident_bytes()
+                + self.engine.dflash_buf.as_ref().map(|b| b.len()).unwrap_or(0))
+                as f64
+                / 1e9;
+            let kv_gb = (self.state.scratch.max_seq as f64) * 6.08 / (1024.0 * 1024.0);
+            store.update_memory_breakdown(weights_gb, kv_gb);
         }
     }
 
@@ -1023,6 +1055,7 @@ impl RuntimeBundle {
         } else if reuse_prefix && self.checkpoint_bank.is_enabled() {
             // Save the outgoing live session before switching contexts so returning to it is instant.
             if self.fed_tokens.len() >= 128 && !self.checkpoint_bank.has_exact(&self.fed_tokens) {
+                self.engine.flush_pending_gdn(&mut self.state)?;
                 self.checkpoint_bank.capture_and_store(
                     &self.fed_tokens,
                     false,
@@ -1089,6 +1122,7 @@ impl RuntimeBundle {
                 rng,
                 None,
             )?;
+            self.engine.flush_pending_gdn(&mut self.state)?;
             self.checkpoint_bank.capture_and_store(
                 &self.fed_tokens,
                 true,
@@ -1615,27 +1649,36 @@ impl InferenceBackend for PupsServerBackend {
             .bundle
             .lock()
             .map_err(|_| anyhow!("Runtime mutex poisoned"))?;
+        let effective_thinking = match req.reasoning_effort.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+            Some(ref e) if matches!(e.as_str(), "none" | "off" | "0" | "false") => false,
+            Some(ref e) if matches!(e.as_str(), "low" | "medium" | "high" | "xhigh" | "max") => true,
+            _ => req.enable_thinking,
+        };
         let prompt_str = if !req.raw_messages.is_empty() {
             guard.tokenizer.apply_chat_template_json(
                 &req.raw_messages,
                 req.tools.as_deref(),
-                req.enable_thinking,
+                effective_thinking,
             )?
         } else {
             guard
                 .tokenizer
-                .apply_chat_template(&req.messages, req.enable_thinking)?
+                .apply_chat_template(&req.messages, effective_thinking)?
         };
         let prompt_ids = guard.tokenizer.encode(&prompt_str, false)?;
         let prompt_len = prompt_ids.len();
-        let sys_prefix_len = find_system_block_byte_end(&prompt_str).and_then(|byte_end| {
-            let sys_ids = guard.tokenizer.encode(&prompt_str[..byte_end], false).ok()?;
-            if prompt_ids.starts_with(&sys_ids) {
-                Some(sys_ids.len())
-            } else {
-                None
-            }
-        });
+        let sys_prefix_len = if req.is_aux_request {
+            None
+        } else {
+            find_system_block_byte_end(&prompt_str).and_then(|byte_end| {
+                let sys_ids = guard.tokenizer.encode(&prompt_str[..byte_end], false).ok()?;
+                if prompt_ids.starts_with(&sys_ids) {
+                    Some(sys_ids.len())
+                } else {
+                    None
+                }
+            })
+        };
         let mut grammar_st = req.response_format.as_ref().map(JsonGrammarState::new);
         let use_df = req.use_dflash && guard.drafter.is_some() && grammar_st.is_none();
         let sampling = SamplingParams {
@@ -1644,16 +1687,17 @@ impl InferenceBackend for PupsServerBackend {
         };
         let mut rng = Rng64::from_entropy();
 
-        let (first_tok, pp_sec, reused_toks) = guard.prefill_cached_with_sampling(
+        let (first_tok, pp_sec, reused_toks) = guard.prefill_impl(
             &prompt_ids,
             use_df,
+            !req.is_aux_request,
             sys_prefix_len,
             sampling,
             &mut rng,
             grammar_st.as_mut(),
         )?;
         let preserve_special =
-            req.tools.as_ref().is_some_and(|t| !t.is_empty()) || req.enable_thinking;
+            req.tools.as_ref().is_some_and(|t| !t.is_empty()) || effective_thinking;
         let mut all_ids = Vec::with_capacity(req.max_tokens);
         let mut prev_text = String::new();
         let t_dec = Instant::now();
@@ -2238,6 +2282,7 @@ fn main() -> Result<()> {
 }
 
 fn dispatch_command(cmd: Command) -> Result<()> {
+    let _ = sysmon::elevate_inference_qos();
     match cmd {
         Command::Pack {
             hf_dir,

@@ -383,13 +383,28 @@ fn read_u64(r: &mut impl Read) -> std::io::Result<u64> {
     r.read_exact(&mut buf)?;
     Ok(u64::from_le_bytes(buf))
 }
-fn read_bytes(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
+fn read_bytes_into(r: &mut impl Read, dst: &mut [u8]) -> std::io::Result<usize> {
     let n = read_u64(r)? as usize;
-    let mut v = vec![0u8; n];
-    r.read_exact(&mut v)?;
-    Ok(v)
+    if n > dst.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "pupcp field length {n} exceeds target buffer capacity {}",
+                dst.len()
+            ),
+        ));
+    }
+    if n > 0 {
+        r.read_exact(&mut dst[..n])?;
+    }
+    Ok(n)
 }
-fn read_u16_le_bytes(r: &mut impl Read) -> std::io::Result<Vec<u16>> {
+
+fn stream_bf16_into_f32(
+    r: &mut impl Read,
+    dst: &mut [f32],
+    chunk: &mut [u8],
+) -> std::io::Result<()> {
     let n_bytes = read_u64(r)? as usize;
     if !n_bytes.is_multiple_of(2) {
         return Err(std::io::Error::new(
@@ -397,22 +412,35 @@ fn read_u16_le_bytes(r: &mut impl Read) -> std::io::Result<Vec<u16>> {
             "odd byte length for BF16 ssm_state",
         ));
     }
-    let mut v = vec![0u16; n_bytes / 2];
-    #[cfg(target_endian = "little")]
-    {
-        r.read_exact(bytemuck::cast_slice_mut(&mut v))?;
+    let n_elems = n_bytes / 2;
+    if n_elems > dst.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("pupcp BF16 ssm_state ({n_elems} elems) exceeds target ({})", dst.len()),
+        ));
     }
-    #[cfg(not(target_endian = "little"))]
-    {
-        for slot in &mut v {
-            let mut b = [0u8; 2];
-            r.read_exact(&mut b)?;
-            *slot = u16::from_le_bytes(b);
+    let chunk_cap = (chunk.len() & !1usize).max(2);
+    let mut elem_off = 0usize;
+    let mut rem_bytes = n_bytes;
+    while rem_bytes > 0 {
+        let take = rem_bytes.min(chunk_cap);
+        let slice = &mut chunk[..take];
+        r.read_exact(slice)?;
+        for pair in slice.chunks_exact(2) {
+            let bits = u16::from_le_bytes([pair[0], pair[1]]);
+            dst[elem_off] = bf16_to_f32(bits);
+            elem_off += 1;
         }
+        rem_bytes -= take;
     }
-    Ok(v)
+    Ok(())
 }
-fn read_f32_le_as_bf16(r: &mut impl Read) -> std::io::Result<Vec<u16>> {
+
+fn stream_f32_into_f32(
+    r: &mut impl Read,
+    dst_bytes: &mut [u8],
+    chunk: &mut [u8],
+) -> std::io::Result<()> {
     let n_bytes = read_u64(r)? as usize;
     if !n_bytes.is_multiple_of(4) {
         return Err(std::io::Error::new(
@@ -420,12 +448,66 @@ fn read_f32_le_as_bf16(r: &mut impl Read) -> std::io::Result<Vec<u16>> {
             "misaligned byte length for legacy FP32 ssm_state",
         ));
     }
-    let mut raw = vec![0u8; n_bytes];
-    r.read_exact(&mut raw)?;
-    Ok(raw
-        .chunks_exact(4)
-        .map(|c| f32_to_bf16_rne(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
-        .collect())
+    if n_bytes > dst_bytes.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "pupcp FP32 ssm_state ({n_bytes} B) exceeds target ({} B)",
+                dst_bytes.len()
+            ),
+        ));
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let _ = chunk;
+        if n_bytes > 0 {
+            r.read_exact(&mut dst_bytes[..n_bytes])?;
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let chunk_cap = (chunk.len() & !3usize).max(4);
+        let mut off = 0usize;
+        let mut rem = n_bytes;
+        while rem > 0 {
+            let take = rem.min(chunk_cap);
+            let slice = &mut chunk[..take];
+            r.read_exact(slice)?;
+            for quad in slice.chunks_exact(4) {
+                let v = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                dst_bytes[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+                off += 4;
+            }
+            rem -= take;
+        }
+    }
+    Ok(())
+}
+
+fn read_split_ring_into(
+    r: &mut impl Read,
+    dst: &mut [u8],
+    head_stride: usize,
+) -> std::io::Result<()> {
+    let total = read_u64(r)? as usize;
+    if !total.is_multiple_of(2) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "odd byte length for split DFlash ring",
+        ));
+    }
+    let half = total / 2;
+    if half > head_stride || head_stride.saturating_add(half) > dst.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "split DFlash ring exceeds target buffer capacity",
+        ));
+    }
+    if half > 0 {
+        r.read_exact(&mut dst[..half])?;
+        r.read_exact(&mut dst[head_stride..head_stride + half])?;
+    }
+    Ok(())
 }
 
 fn fnv1a_tokens(tokens: &[u32]) -> u64 {
@@ -522,7 +604,30 @@ fn read_checkpoint_header(path: &Path) -> std::io::Result<(Vec<u32>, usize)> {
     Ok((tokens, meta.len() as usize))
 }
 
-fn load_checkpoint_file(path: &Path, tick: u64) -> std::io::Result<PrefixCheckpoint> {
+/// Stream a `.pupcp` (`PUPCP002` BF16 or legacy `PUPCP001` FP32) checkpoint file directly
+/// layer-by-layer from a `BufReader` into target `ModelState` (+ optional DFlash2 ring/shortlist)
+/// Metal buffers without allocating a full-checkpoint heap copy.
+///
+/// On any I/O or format validation failure, resets `state` cleanly so partial bytes never leak.
+pub fn restore_disk_streamed(
+    path: &Path,
+    state: &mut ModelState,
+    df_ring: Option<&mut DFlashRingState>,
+    df_shortlist: Option<&mut DFlashShortlist>,
+) -> std::io::Result<Vec<u32>> {
+    let res = restore_disk_streamed_inner(path, state, df_ring, df_shortlist);
+    if res.is_err() {
+        state.reset();
+    }
+    res
+}
+
+fn restore_disk_streamed_inner(
+    path: &Path,
+    state: &mut ModelState,
+    df_ring: Option<&mut DFlashRingState>,
+    df_shortlist: Option<&mut DFlashShortlist>,
+) -> std::io::Result<Vec<u32>> {
     let mut f = std::io::BufReader::with_capacity(1 << 20, fs::File::open(path)?);
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)?;
@@ -536,90 +641,160 @@ fn load_checkpoint_file(path: &Path, tick: u64) -> std::io::Result<PrefixCheckpo
             "invalid pupcp magic",
         ));
     };
+
     let n_tok = read_u32(&mut f)? as usize;
     let mut tokens = Vec::with_capacity(n_tok);
     for _ in 0..n_tok {
         tokens.push(read_u32(&mut f)?);
     }
+
     let seq_pos = read_u64(&mut f)? as usize;
     let n_gdn = read_u32(&mut f)? as usize;
-    let mut gdn = Vec::with_capacity(n_gdn);
-    let mut byte_size = n_tok * 4;
-    for _ in 0..n_gdn {
-        let conv_state = read_bytes(&mut f)?;
-        let ssm_state_bf16 = if ssm_is_bf16 {
-            read_u16_le_bytes(&mut f)?
-        } else {
-            read_f32_le_as_bf16(&mut f)?
-        };
-        byte_size += conv_state.len() + ssm_state_bf16.len() * std::mem::size_of::<u16>();
-        gdn.push(GdnLayerSnap {
-            conv_state,
-            ssm_state_bf16,
-        });
+    if n_gdn != state.gdn.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "pupcp GDN layer count {n_gdn} != state GDN layers {}",
+                state.gdn.len()
+            ),
+        ));
     }
+
+    // Single reusable 64 KiB conversion buffer shared across all GDN layers (zero per-layer heap alloc).
+    let mut chunk = vec![0u8; 64 * 1024];
+    for dst in &mut state.gdn {
+        let conv_dst = dst.conv_state.as_mut_slice::<u8>(dst.conv_state.len());
+        read_bytes_into(&mut f, conv_dst)?;
+        if ssm_is_bf16 {
+            let n_elems = dst.ssm_state.len() / std::mem::size_of::<f32>();
+            let ssm_dst = dst.ssm_state.as_mut_slice::<f32>(n_elems);
+            stream_bf16_into_f32(&mut f, ssm_dst, &mut chunk)?;
+        } else {
+            let ssm_dst = dst.ssm_state.as_mut_slice::<u8>(dst.ssm_state.len());
+            stream_f32_into_f32(&mut f, ssm_dst, &mut chunk)?;
+        }
+    }
+
     let n_qsa = read_u32(&mut f)? as usize;
-    let mut qsa = Vec::with_capacity(n_qsa);
-    for _ in 0..n_qsa {
+    if n_qsa != state.qsa.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "pupcp QSA layer count {n_qsa} != state QSA layers {}",
+                state.qsa.len()
+            ),
+        ));
+    }
+
+    for dst in &mut state.qsa {
         let offset = read_u64(&mut f)? as usize;
         let n_pooled = read_u64(&mut f)? as usize;
         let tail_len = read_u64(&mut f)? as usize;
-        let k_codes_h0 = read_bytes(&mut f)?;
-        let k_codes_h1 = read_bytes(&mut f)?;
-        let v_codes_h0 = read_bytes(&mut f)?;
-        let v_codes_h1 = read_bytes(&mut f)?;
-        let k_scales_h0 = read_bytes(&mut f)?;
-        let k_scales_h1 = read_bytes(&mut f)?;
-        let v_scales_h0 = read_bytes(&mut f)?;
-        let v_scales_h1 = read_bytes(&mut f)?;
-        let idx_pooled_k = read_bytes(&mut f)?;
-        let idx_raw_tail = read_bytes(&mut f)?;
-        byte_size += k_codes_h0.len()
-            + k_codes_h1.len()
-            + v_codes_h0.len()
-            + v_codes_h1.len()
-            + k_scales_h0.len()
-            + k_scales_h1.len()
-            + v_scales_h0.len()
-            + v_scales_h1.len()
-            + idx_pooled_k.len()
-            + idx_raw_tail.len();
-        qsa.push(QsaLayerSnap {
-            offset,
-            n_pooled,
-            tail_len,
-            k_codes_h0,
-            k_codes_h1,
-            v_codes_h0,
-            v_codes_h1,
-            k_scales_h0,
-            k_scales_h1,
-            v_scales_h0,
-            v_scales_h1,
-            idx_pooled_k,
-            idx_raw_tail,
-        });
+        if offset > dst.max_seq {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("pupcp QSA offset {offset} exceeds max_seq {}", dst.max_seq),
+            ));
+        }
+
+        let code_stride = dst.max_seq * 128;
+        let scale_stride = dst.max_seq * 4 * 2;
+
+        let kc = dst.k_codes.as_mut_slice::<u8>(dst.k_codes.len());
+        if kc.len() < code_stride * 2 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "QSA k_codes buffer smaller than 2 * code_stride",
+            ));
+        }
+        let (kc_h0, kc_h1) = kc.split_at_mut(code_stride);
+        read_bytes_into(&mut f, kc_h0)?;
+        read_bytes_into(&mut f, kc_h1)?;
+
+        let vc = dst.v_codes.as_mut_slice::<u8>(dst.v_codes.len());
+        if vc.len() < code_stride * 2 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "QSA v_codes buffer smaller than 2 * code_stride",
+            ));
+        }
+        let (vc_h0, vc_h1) = vc.split_at_mut(code_stride);
+        read_bytes_into(&mut f, vc_h0)?;
+        read_bytes_into(&mut f, vc_h1)?;
+
+        let ks = dst.k_scales.as_mut_slice::<u8>(dst.k_scales.len());
+        if ks.len() < scale_stride * 2 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "QSA k_scales buffer smaller than 2 * scale_stride",
+            ));
+        }
+        let (ks_h0, ks_h1) = ks.split_at_mut(scale_stride);
+        read_bytes_into(&mut f, ks_h0)?;
+        read_bytes_into(&mut f, ks_h1)?;
+
+        let vs = dst.v_scales.as_mut_slice::<u8>(dst.v_scales.len());
+        if vs.len() < scale_stride * 2 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "QSA v_scales buffer smaller than 2 * scale_stride",
+            ));
+        }
+        let (vs_h0, vs_h1) = vs.split_at_mut(scale_stride);
+        read_bytes_into(&mut f, vs_h0)?;
+        read_bytes_into(&mut f, vs_h1)?;
+
+        let pooled_dst = dst.idx_pooled_k.as_mut_slice::<u8>(dst.idx_pooled_k.len());
+        read_bytes_into(&mut f, pooled_dst)?;
+
+        let tail_dst = dst.idx_raw_tail.as_mut_slice::<u8>(dst.idx_raw_tail.len());
+        read_bytes_into(&mut f, tail_dst)?;
+
+        dst.offset = offset;
+        dst.n_pooled = n_pooled;
+        dst.tail_len = tail_len;
+        dst.snap_offset = offset;
+        dst.snap_n_pooled = n_pooled;
+        dst.snap_tail_len = tail_len;
+        dst.snap_raw_tail_backup.clear();
     }
+
     let ng0 = read_u64(&mut f)? as i64;
     let ng1 = read_u64(&mut f)? as i64;
-    let ple_conv = read_bytes(&mut f)?;
-    byte_size += ple_conv.len();
+    let ple_dst = state
+        .ple
+        .conv_state
+        .as_mut_slice::<u8>(state.ple.conv_state.len());
+    read_bytes_into(&mut f, ple_dst)?;
+    state.ple.ngram_ctx = [ng0, ng1];
+    state.ple.snap_ngram_hist.clear();
 
     let has_df = read_u32(&mut f)? != 0;
-    let dflash = if has_df {
+    if has_df
+        && let (Some(ring), Some(sl)) = (df_ring, df_shortlist)
+    {
         let ctx_len = read_u64(&mut f)? as usize;
         let write_head = read_u64(&mut f)? as usize;
         let df_seq_pos = read_u64(&mut f)? as usize;
         let full_ring = read_u32(&mut f)? != 0;
         let nl = read_u32(&mut f)? as usize;
-        let mut ring_k = Vec::with_capacity(nl);
-        let mut ring_v = Vec::with_capacity(nl);
-        for _ in 0..nl {
-            let rk = read_bytes(&mut f)?;
-            let rv = read_bytes(&mut f)?;
-            byte_size += rk.len() + rv.len();
-            ring_k.push(rk);
-            ring_v.push(rv);
+        if nl != DFLASH_LAYERS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("pupcp DFlash layer count {nl} != {DFLASH_LAYERS}"),
+            ));
+        }
+        let head_stride = DFLASH_RING_CAP * 128 * 2;
+        for l in 0..nl {
+            let k_dst = ring.ring_k[l].as_mut_slice::<u8>(ring.ring_k[l].len());
+            let v_dst = ring.ring_v[l].as_mut_slice::<u8>(ring.ring_v[l].len());
+            if full_ring {
+                read_bytes_into(&mut f, k_dst)?;
+                read_bytes_into(&mut f, v_dst)?;
+            } else {
+                read_split_ring_into(&mut f, k_dst, head_stride)?;
+                read_split_ring_into(&mut f, v_dst, head_stride)?;
+            }
         }
         let nt = read_u32(&mut f)? as usize;
         let mut shortlist_tiles = Vec::with_capacity(nt);
@@ -631,38 +806,15 @@ fn load_checkpoint_file(path: &Path, tick: u64) -> std::io::Result<PrefixCheckpo
         for _ in 0..nb {
             shortlist_bits.push(read_u64(&mut f)?);
         }
-        byte_size += nt * 4 + nb * 8;
-        Some(DFlashSnap {
-            ctx_len,
-            write_head,
-            seq_pos: df_seq_pos,
-            ring_k,
-            ring_v,
-            full_ring,
-            shortlist_tiles,
-            shortlist_bits,
-        })
-    } else {
-        None
-    };
+        ring.ctx_len = ctx_len;
+        ring.write_head = write_head;
+        ring.seq_pos = df_seq_pos;
+        sl.restore(&shortlist_tiles, &shortlist_bits);
+    }
 
-    Ok(PrefixCheckpoint {
-        tokens,
-        pinned: false,
-        last_used_tick: tick,
-        hits: 0,
-        byte_size,
-        model: ModelStateSnap {
-            seq_pos,
-            gdn,
-            qsa,
-            ple: PleSnap {
-                ngram_ctx: [ng0, ng1],
-                conv_state: ple_conv,
-            },
-        },
-        dflash,
-    })
+    state.seq_pos = seq_pos;
+    state.snap_seq_pos = seq_pos;
+    Ok(tokens)
 }
 
 struct DiskEntry {
@@ -853,20 +1005,13 @@ impl PrefixCheckpointBank {
                 let path = self.disk_entries[di].path.clone();
                 self.tick += 1;
                 let tick = self.tick;
-                if let Ok(cp) = load_checkpoint_file(&path, tick) {
+                // Stream directly from NVMe into target Metal buffers without double-allocating
+                // the entire ~43 MB checkpoint payload on CPU heap!
+                if let Ok(toks) = restore_disk_streamed(&path, state, df_ring, df_shortlist) {
                     self.disk_entries[di].last_used_tick = tick;
-                    cp.model.restore(state);
-                    if let (Some(snap_df), Some(ring), Some(sl)) =
-                        (cp.dflash.as_ref(), df_ring, df_shortlist)
-                    {
-                        snap_df.restore(ring, sl);
-                    }
-                    let toks = cp.tokens.clone();
                     self.total_restores += 1;
                     self.disk_restores += 1;
                     self.total_saved_tokens += toks.len() as u64;
-                    // Promote loaded checkpoint into RAM slots
-                    self.insert_ram_slot(cp);
                     Some((toks, true))
                 } else {
                     None
@@ -1001,6 +1146,26 @@ pub fn find_system_block_byte_end(rendered_prompt: &str) -> Option<usize> {
         pos += rel_end + END_MARK.len();
     }
     if pos > 0 { Some(pos) } else { None }
+}
+
+/// Returns `true` when partial prefill made enough forward progress to justify rescuing a
+/// prefix checkpoint on client disconnect (`warpgrid` `59ca4b81`).
+///
+/// Requires:
+/// - `completed_pos > cached_tokens` (strict forward progress beyond any restored prefix),
+/// - `completed_pos < prompt_len` (strict prefix so a retry of the same prompt hits the
+///   rescued checkpoint with at least one trailing token remaining for logits), and
+/// - `completed_pos - cached_tokens >= min_progress` (enough new prefill work saved).
+#[inline]
+pub fn rescue_checkpoint_allowed(
+    completed_pos: usize,
+    cached_tokens: usize,
+    prompt_len: usize,
+    min_progress: usize,
+) -> bool {
+    completed_pos > cached_tokens
+        && completed_pos < prompt_len
+        && (completed_pos - cached_tokens) >= min_progress
 }
 
 #[cfg(test)]
@@ -1315,5 +1480,100 @@ mod tests {
         assert_eq!(bank.total_bytes(), expected_bf16_slot_bytes);
         let saved_bytes = expected_fp32_slot_bytes - bank.total_bytes();
         assert_eq!(saved_bytes, 30 * 32 * 128 * 128 * 2); // 31,457,280 B (~31.46 MB)
+    }
+
+    #[test]
+    fn restore_disk_streamed_roundtrips_and_resets_on_truncation() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state.seq_pos = 10;
+        state.ple.ngram_ctx = [123, 456];
+        state.ple.conv_state.as_mut_slice::<u16>(8)[2] = 0x4120;
+        state.gdn[0].conv_state.as_mut_slice::<u16>(8)[4] = 0x3E00;
+        {
+            let ssm = state.gdn[0].ssm_state.as_mut_slice::<f32>(32);
+            ssm[0] = -2.5;
+            ssm[15] = 6.25;
+            ssm[31] = 0.25;
+        }
+        state.qsa[0].offset = 10;
+        state.qsa[0].n_pooled = 2;
+        state.qsa[0].tail_len = 2;
+        let code_stride = state.qsa[0].max_seq * 128;
+        state.qsa[0].k_codes.as_mut_slice::<u8>(code_stride * 2)[23] = 0xA5;
+        state.qsa[0].k_codes.as_mut_slice::<u8>(code_stride * 2)[code_stride + 23] = 0x5A;
+        state.qsa[0].v_codes.as_mut_slice::<u8>(code_stride * 2)[41] = 0x3C;
+        state.qsa[0].idx_raw_tail.as_mut_slice::<u8>(2 * 128 * 2)[7] = 0x77;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_pupcp_streamed");
+        let _ = fs::remove_dir_all(&dir);
+
+        let toks = vec![11u32, 22, 33, 44, 55];
+        let path = {
+            let mut bank = PrefixCheckpointBank::with_disk_parking(1, Some(dir.clone()), 64);
+            bank.capture_and_store(&toks, true, &state, None, None);
+            bank.disk_entries[0].path.clone()
+        };
+
+        // Streamed restore directly into a zeroed ModelState (no RAM double-allocation).
+        state.reset();
+        let restored = restore_disk_streamed(&path, &mut state, None, None)
+            .expect("streamed disk restore must succeed");
+        assert_eq!(restored, toks);
+        assert_eq!(state.seq_pos, 10);
+        assert_eq!(state.snap_seq_pos, 10);
+        assert_eq!(state.ple.ngram_ctx, [123, 456]);
+        assert_eq!(state.ple.conv_state.as_slice::<u16>(8)[2], 0x4120);
+        assert_eq!(state.gdn[0].conv_state.as_slice::<u16>(8)[4], 0x3E00);
+        let ssm = state.gdn[0].ssm_state.as_slice::<f32>(32);
+        assert_eq!(ssm[0], -2.5);
+        assert_eq!(ssm[15], 6.25);
+        assert_eq!(ssm[31], 0.25);
+        assert_eq!(state.qsa[0].offset, 10);
+        assert_eq!(state.qsa[0].n_pooled, 2);
+        assert_eq!(state.qsa[0].tail_len, 2);
+        assert_eq!(state.qsa[0].k_codes.as_slice::<u8>(code_stride * 2)[23], 0xA5);
+        assert_eq!(
+            state.qsa[0].k_codes.as_slice::<u8>(code_stride * 2)[code_stride + 23],
+            0x5A
+        );
+        assert_eq!(state.qsa[0].v_codes.as_slice::<u8>(code_stride * 2)[41], 0x3C);
+        assert_eq!(state.qsa[0].idx_raw_tail.as_slice::<u8>(2 * 128 * 2)[7], 0x77);
+
+        // Truncated file must return Err AND cleanly reset state.
+        let trunc_path = dir.join("truncated.pupcp");
+        let full_bytes = fs::read(&path).unwrap();
+        fs::write(&trunc_path, &full_bytes[..full_bytes.len() / 2]).unwrap();
+        assert!(restore_disk_streamed(&trunc_path, &mut state, None, None).is_err());
+        assert_eq!(state.seq_pos, 0);
+        assert_eq!(state.gdn[0].ssm_state.as_slice::<f32>(32)[15], 0.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rescue_checkpoint_allowed_enforces_progress_and_prefix_bounds() {
+        // Sufficient strict-prefix progress beyond cached_tokens -> allowed.
+        assert!(rescue_checkpoint_allowed(1024, 512, 2048, 512));
+        assert!(rescue_checkpoint_allowed(1024, 0, 2048, 256));
+        assert!(rescue_checkpoint_allowed(1, 0, 2, 1));
+        assert!(rescue_checkpoint_allowed(513, 512, 1000, 0));
+
+        // Insufficient progress (< min_progress) -> denied.
+        assert!(!rescue_checkpoint_allowed(768, 512, 2048, 512));
+        assert!(!rescue_checkpoint_allowed(511, 0, 2048, 512));
+
+        // Zero or negative forward progress -> denied.
+        assert!(!rescue_checkpoint_allowed(0, 0, 2048, 0));
+        assert!(!rescue_checkpoint_allowed(512, 512, 2048, 0));
+        assert!(!rescue_checkpoint_allowed(256, 512, 2048, 0));
+
+        // Must be a strict prefix (< prompt_len) so retrying the same prompt hits the checkpoint.
+        assert!(!rescue_checkpoint_allowed(2048, 512, 2048, 512));
+        assert!(!rescue_checkpoint_allowed(3000, 512, 2048, 512));
+        assert!(!rescue_checkpoint_allowed(0, 0, 0, 0));
     }
 }

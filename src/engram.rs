@@ -28,6 +28,15 @@ pub const ENGRAM_DEFAULT_WIDTH: usize = 128;
 /// Qwen4 EOS reset token ID used by `shift_right_ignore_eos`.
 pub const ENGRAM_EOS_ID: i64 = 248_044;
 
+/// Maximum bytes per single `libc::pread` syscall (`1 GiB`) to avoid Darwin's `> INT_MAX` `EINVAL`.
+const MAX_PREAD_CHUNK_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Default macOS WindowServer/IOGPU working-set reserve (MiB) on `< 64 GiB` Macs.
+pub const DEFAULT_MACOS_VRAM_RESERVE_MIB: usize = 2048;
+
+/// Physical RAM threshold (`64 GiB`) below which the default macOS IOGPU reserve is applied.
+pub const MACOS_VRAM_RESERVE_CUTOFF_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
 /// Backing storage mode for the 4.42 GB Layer-2 ternary Engram table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngramMode {
@@ -46,16 +55,9 @@ impl EngramMode {
             "metal_nocopy" => Ok(Self::MetalNocopy),
             "cpu_mmap" => Ok(Self::CpuMmap),
             "ssd_stream" => Ok(Self::SsdStream),
-            "auto" => {
-                let ram_gib = host_memory_gib();
-                if ram_gib >= 24.0 {
-                    Ok(Self::MetalNocopy)
-                } else if ram_gib >= 19.0 {
-                    Ok(Self::CpuMmap)
-                } else {
-                    Ok(Self::SsdStream)
-                }
-            }
+            "auto" => Ok(resolve_auto_for_available_bytes(
+                macos_available_working_set_bytes(None),
+            )),
             other => bail!(
                 "Unsupported engram mode '{other}'; expected 'auto', 'metal_nocopy', 'cpu_mmap', or 'ssd_stream'"
             ),
@@ -63,7 +65,19 @@ impl EngramMode {
     }
 }
 
-fn host_memory_gib() -> f64 {
+#[inline]
+fn resolve_auto_for_available_bytes(avail_bytes: u64) -> EngramMode {
+    let avail_gib = (avail_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    if avail_gib >= 24.0 {
+        EngramMode::MetalNocopy
+    } else if avail_gib >= 19.0 {
+        EngramMode::CpuMmap
+    } else {
+        EngramMode::SsdStream
+    }
+}
+
+fn host_memory_bytes() -> u64 {
     let mut memsize: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
     let name = c"hw.memsize";
@@ -77,10 +91,42 @@ fn host_memory_gib() -> f64 {
         )
     };
     if ret == 0 && memsize > 0 {
-        (memsize as f64) / (1024.0 * 1024.0 * 1024.0)
+        memsize
     } else {
-        16.0
+        16 * 1024 * 1024 * 1024
     }
+}
+
+#[inline]
+fn compute_working_set_bytes(total_bytes: u64, explicit_reserve_mib: Option<usize>) -> u64 {
+    let reserve_mib = match explicit_reserve_mib {
+        Some(mib) => mib,
+        None => {
+            if total_bytes < MACOS_VRAM_RESERVE_CUTOFF_BYTES {
+                DEFAULT_MACOS_VRAM_RESERVE_MIB
+            } else {
+                0
+            }
+        }
+    };
+    let reserve_bytes = (reserve_mib as u64).saturating_mul(1024 * 1024);
+    total_bytes.saturating_sub(reserve_bytes)
+}
+
+/// Compute available macOS unified-memory working-set bytes after subtracting the
+/// WindowServer / IOGPU reserve (`2048 MiB` by default on `< 64 GiB` Macs, `0` on `>= 64 GiB`).
+///
+/// Precedence:
+/// 1. Explicit `vram_reserve_mib` argument (`Some(mib)`),
+/// 2. `PEWTER_VRAM_RESERVE_MIB` environment variable (integer MiB),
+/// 3. Default `2048 MiB` on `< 64 GiB` Macs (`0` on `>= 64 GiB`).
+pub fn macos_available_working_set_bytes(vram_reserve_mib: Option<usize>) -> u64 {
+    let effective_override = vram_reserve_mib.or_else(|| {
+        std::env::var("PEWTER_VRAM_RESERVE_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    });
+    compute_working_set_bytes(host_memory_bytes(), effective_override)
 }
 
 /// Precomputed `[256][5]` signed trit table (`-1, 0, +1`) for fast base-3 decoding.
@@ -713,13 +759,19 @@ impl EngramTable {
     }
 }
 
+#[inline]
+fn pread_chunk_len(remaining: usize) -> usize {
+    remaining.min(MAX_PREAD_CHUNK_BYTES)
+}
+
 fn pread_exact(fd: libc::c_int, mut buf: &mut [u8], mut offset: libc::off_t) -> Result<()> {
     while !buf.is_empty() {
+        let to_read = pread_chunk_len(buf.len());
         let n = unsafe {
             libc::pread(
                 fd,
                 buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
+                to_read,
                 offset,
             )
         };
@@ -1045,5 +1097,58 @@ mod tests {
             ssd_tbl.gather_cpu_bf16(batch, &mut got_ssd).unwrap();
             assert_eq!(got_ssd, expected, "SsdStream mismatch for len={}", batch.len());
         }
+    }
+
+    #[test]
+    fn pread_chunk_len_caps_at_1gib() {
+        let gib = 1024 * 1024 * 1024usize;
+        assert_eq!(pread_chunk_len(0), 0);
+        assert_eq!(pread_chunk_len(4096), 4096);
+        assert_eq!(pread_chunk_len(gib), gib);
+        assert_eq!(pread_chunk_len(gib + 1), gib);
+        assert_eq!(pread_chunk_len(3 * gib), gib);
+    }
+
+    #[test]
+    fn macos_working_set_reserve_and_auto_mode_selection() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+
+        // < 64 GiB Macs default to 2048 MiB WindowServer/IOGPU reserve.
+        let ws_16 = compute_working_set_bytes(16 * gib, None);
+        assert_eq!(ws_16, 16 * gib - 2048 * mib);
+        assert_eq!(resolve_auto_for_available_bytes(ws_16), EngramMode::SsdStream);
+
+        let ws_24 = compute_working_set_bytes(24 * gib, None);
+        assert_eq!(ws_24, 24 * gib - 2048 * mib); // 22 GiB -> CpuMmap (safe under WindowServer)
+        assert_eq!(resolve_auto_for_available_bytes(ws_24), EngramMode::CpuMmap);
+
+        // Explicit 0 MiB override on 24 GiB restores full 24 GiB -> MetalNocopy.
+        let ws_24_no_res = compute_working_set_bytes(24 * gib, Some(0));
+        assert_eq!(ws_24_no_res, 24 * gib);
+        assert_eq!(
+            resolve_auto_for_available_bytes(ws_24_no_res),
+            EngramMode::MetalNocopy
+        );
+
+        let ws_32 = compute_working_set_bytes(32 * gib, None);
+        assert_eq!(ws_32, 32 * gib - 2048 * mib); // 30 GiB -> MetalNocopy
+        assert_eq!(resolve_auto_for_available_bytes(ws_32), EngramMode::MetalNocopy);
+
+        // >= 64 GiB Macs apply 0 default reserve unless explicitly overridden.
+        assert_eq!(compute_working_set_bytes(64 * gib, None), 64 * gib);
+        assert_eq!(
+            compute_working_set_bytes(64 * gib, Some(4096)),
+            64 * gib - 4096 * mib
+        );
+
+        // Oversized reserve saturates cleanly at 0.
+        assert_eq!(compute_working_set_bytes(16 * gib, Some(32_768)), 0);
+
+        // Live host check: explicit 2048 MiB reserve yields <= explicit 0 MiB reserve.
+        let live_full = macos_available_working_set_bytes(Some(0));
+        let live_res = macos_available_working_set_bytes(Some(2048));
+        assert!(live_full >= live_res);
+        assert_eq!(live_full.saturating_sub(live_res), 2048 * mib);
     }
 }

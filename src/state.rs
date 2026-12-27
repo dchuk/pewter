@@ -55,17 +55,46 @@ pub struct GdnLayerState {
     pub conv_history: MtlBuffer,
     /// `[32, 128, 128]` FP32 recurrent delta-rule state (`2 MiB`).
     pub ssm_state: MtlBuffer,
-    /// `[8, 16, 128]` BF16 saved L2-normed K for exact `gdn_replay_ssm(keep)` rollback.
+    /// `[2 * 8, 16, 128]` BF16 double-buffered (banks 0/1) saved L2-normed K for lazy/replay GDN commit.
     pub replay_k: MtlBuffer,
-    /// `[8, 32, 128]` BF16 saved V for exact `gdn_replay_ssm(keep)` rollback.
+    /// `[2 * 8, 32, 128]` BF16 double-buffered (banks 0/1) saved V for lazy/replay GDN commit.
     pub replay_v: MtlBuffer,
-    /// `[8, 32]` FP32 saved decay gate `g` for exact `gdn_replay_ssm(keep)` rollback.
+    /// `[2 * 8, 32]` FP32 double-buffered (banks 0/1) saved decay gate `g` for lazy/replay GDN commit.
     pub replay_g: MtlBuffer,
-    /// `[8, 32]` FP32 saved update rate `beta` for exact `gdn_replay_ssm(keep)` rollback.
+    /// `[2 * 8, 32]` FP32 double-buffered (banks 0/1) saved update rate `beta` for lazy/replay GDN commit.
     pub replay_beta: MtlBuffer,
 }
 
 impl GdnLayerState {
+    /// Byte size of one replay log bank (`MAX_VERIFY_LEN` tokens) for `replay_k`.
+    pub const REPLAY_K_BANK_BYTES: usize = MAX_VERIFY_LEN * 16 * 128 * 2;
+    /// Byte size of one replay log bank (`MAX_VERIFY_LEN` tokens) for `replay_v`.
+    pub const REPLAY_V_BANK_BYTES: usize = MAX_VERIFY_LEN * 32 * 128 * 2;
+    /// Byte size of one replay log bank (`MAX_VERIFY_LEN` tokens) for `replay_g`.
+    pub const REPLAY_G_BANK_BYTES: usize = MAX_VERIFY_LEN * 32 * 4;
+    /// Byte size of one replay log bank (`MAX_VERIFY_LEN` tokens) for `replay_beta`.
+    pub const REPLAY_BETA_BANK_BYTES: usize = MAX_VERIFY_LEN * 32 * 4;
+
+    #[inline]
+    pub const fn replay_k_bank_offset(bank: usize) -> usize {
+        (bank & 1) * Self::REPLAY_K_BANK_BYTES
+    }
+
+    #[inline]
+    pub const fn replay_v_bank_offset(bank: usize) -> usize {
+        (bank & 1) * Self::REPLAY_V_BANK_BYTES
+    }
+
+    #[inline]
+    pub const fn replay_g_bank_offset(bank: usize) -> usize {
+        (bank & 1) * Self::REPLAY_G_BANK_BYTES
+    }
+
+    #[inline]
+    pub const fn replay_beta_bank_offset(bank: usize) -> usize {
+        (bank & 1) * Self::REPLAY_BETA_BANK_BYTES
+    }
+
     pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
         Self::new_with_options(device, true)
     }
@@ -77,10 +106,10 @@ impl GdnLayerState {
         let (conv_history, replay_k, replay_v, replay_g, replay_beta) = if enable_dflash {
             (
                 MtlBuffer::alloc(device, (3 + MAX_VERIFY_LEN) * 8192 * 2)?,
-                MtlBuffer::alloc(device, MAX_VERIFY_LEN * 16 * 128 * 2)?,
-                MtlBuffer::alloc(device, MAX_VERIFY_LEN * 32 * 128 * 2)?,
-                MtlBuffer::alloc(device, MAX_VERIFY_LEN * 32 * 4)?,
-                MtlBuffer::alloc(device, MAX_VERIFY_LEN * 32 * 4)?,
+                MtlBuffer::alloc(device, 2 * Self::REPLAY_K_BANK_BYTES)?,
+                MtlBuffer::alloc(device, 2 * Self::REPLAY_V_BANK_BYTES)?,
+                MtlBuffer::alloc(device, 2 * Self::REPLAY_G_BANK_BYTES)?,
+                MtlBuffer::alloc(device, 2 * Self::REPLAY_BETA_BANK_BYTES)?,
             )
         } else {
             (
@@ -887,6 +916,10 @@ pub struct ModelState {
     pub scratch: ScratchArena,
     pub seq_pos: usize,
     pub snap_seq_pos: usize,
+    /// Active double-buffered GDN replay log bank (`0` or `1`) for lazy speculative state commit.
+    pub gdn_log_bank: usize,
+    /// Deferred GDN speculative acceptance `(log_bank, n_keep)` awaiting fold into `ssm_state`.
+    pub pending_gdn_accept: Option<(usize, usize)>,
 }
 
 impl ModelState {
@@ -948,6 +981,8 @@ impl ModelState {
             scratch,
             seq_pos: 0,
             snap_seq_pos: 0,
+            gdn_log_bank: 0,
+            pending_gdn_accept: None,
         })
     }
 
@@ -962,6 +997,8 @@ impl ModelState {
         self.ple.reset();
         self.seq_pos = 0;
         self.snap_seq_pos = 0;
+        self.gdn_log_bank = 0;
+        self.pending_gdn_accept = None;
     }
 
     /// Ensure `self.scratch` has prefill buffer capacity for at least `chunk_len` tokens

@@ -6,9 +6,22 @@
 //! from the exact same `(temperature, top_p)` target distribution over `0..valid_vocab`.
 
 use crate::dflash::DFLASH_NUM_PROPOSALS;
+use std::cell::RefCell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DFLASH_TOPK: usize = 16;
+
+/// Logit threshold below `max_l` (after `/ temperature`) beyond which `exp(scaled)` is `< 1.5e-8`
+/// (below FP32 significance relative to `exp(0) = 1.0`).
+const LOGIT_EXP_CUTOFF: f32 = -18.0;
+
+/// Slightly wider margin used during the single-pass online collector so FP32 rounding never
+/// drops any candidate that passes the exact `(x - max_l) * inv_t > LOGIT_EXP_CUTOFF` test.
+const COLLECT_MARGIN_MULT: f32 = 18.0625;
+
+thread_local! {
+    static SPARSE_SCRATCH: RefCell<Vec<(u32, f32)>> = RefCell::new(Vec::with_capacity(512));
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SamplingParams {
@@ -69,84 +82,221 @@ impl Rng64 {
     }
 }
 
-/// Compute exact `(temperature, top_p)` probability distribution over `logits[0..valid_vocab]`.
+/// Compact sparse probability distribution over active vocabulary entries `(token_id, prob)`.
 ///
-/// Optimized for 248K-vocab models: only tokens with probability > `1e-7` are sorted when
-/// applying `top_p` nucleus filtering (typically < 300 tokens), keeping full-vocab sampling
-/// under ~0.35 ms on Apple Silicon CPU.
-pub fn compute_probs_top_p(logits: &[f32], params: SamplingParams) -> Vec<f32> {
+/// Built via a single scan over `logits` using an online running-max threshold filter
+/// (`(logit - max_l) * inv_t > -18.0`), running `exp`, softmax normalization, and `top_p`
+/// nucleus truncation strictly on the tiny active set (typically 50–300 entries out of 248K)
+/// with zero `O(V)` dense buffer allocation.
+#[derive(Debug, Clone)]
+pub struct SparseProbs {
+    entries: Vec<(u32, f32)>,
+}
+
+impl SparseProbs {
+    /// Compute the exact sparse `(temperature, top_p)` distribution over `logits[0..valid_vocab]`.
+    pub fn from_logits(logits: &[f32], params: SamplingParams) -> Self {
+        let mut entries = Vec::with_capacity(256);
+        compute_sparse_probs_into(logits, params, &mut entries);
+        Self { entries }
+    }
+
+    /// Active `(token_id, probability)` pairs summing to `1.0`.
+    #[inline]
+    pub fn entries(&self) -> &[(u32, f32)] {
+        &self.entries
+    }
+
+    /// Number of active tokens with non-zero probability.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Look up the probability of `token_id` in the compact active support (`0.0` if pruned).
+    #[inline]
+    pub fn prob_of(&self, token_id: u32) -> f32 {
+        sparse_prob_of(&self.entries, token_id)
+    }
+
+    /// Sample one token ID directly from the compact active support.
+    #[inline]
+    pub fn sample(&self, rng: &mut Rng64) -> u32 {
+        sample_sparse(&self.entries, rng)
+    }
+
+    /// Materialize a dense `[vocab_size]` probability vector (mostly for tests / diagnostics).
+    pub fn to_dense(&self, vocab_size: usize) -> Vec<f32> {
+        let mut probs = vec![0.0f32; vocab_size];
+        for &(idx, p) in &self.entries {
+            let i = idx as usize;
+            if i < vocab_size {
+                probs[i] = p;
+            }
+        }
+        probs
+    }
+}
+
+#[inline]
+fn sparse_prob_of(entries: &[(u32, f32)], token_id: u32) -> f32 {
+    for &(id, p) in entries {
+        if id == token_id {
+            return p;
+        }
+    }
+    0.0
+}
+
+#[inline]
+fn sample_sparse(entries: &[(u32, f32)], rng: &mut Rng64) -> u32 {
+    if entries.is_empty() {
+        return 0;
+    }
+    let u = rng.next_f32();
+    let mut cum = 0.0f32;
+    let mut last_nz = entries[0].0;
+    for &(id, p) in entries {
+        if p > 0.0 {
+            last_nz = id;
+            cum += p;
+            if u < cum {
+                return id;
+            }
+        }
+    }
+    last_nz
+}
+
+/// Single-pass online threshold filter + compact `exp` / softmax / `top_p` into reusable `out`.
+fn compute_sparse_probs_into(
+    logits: &[f32],
+    params: SamplingParams,
+    out: &mut Vec<(u32, f32)>,
+) {
+    out.clear();
     let n = logits.len();
     if n == 0 {
-        return Vec::new();
+        return;
     }
-    let inv_t = 1.0f32 / params.temperature.max(1e-5);
+
+    let temp = params.temperature.max(1e-5);
+    let inv_t = 1.0f32 / temp;
+    let margin = COLLECT_MARGIN_MULT * temp;
+
+    // Single scan over `logits` to track global `max_l` while collecting all entries that
+    // could possibly satisfy `(x - max_l) * inv_t > -18.0`. Because `max_l` only increases,
+    // `running_cutoff <= final_cutoff`, so no qualifying entry can ever be missed.
     let mut max_l = f32::NEG_INFINITY;
-    for &x in logits {
+    let mut cutoff = f32::NEG_INFINITY;
+    let mut prune_at = 8192usize;
+    for (i, &x) in logits.iter().enumerate() {
         if x > max_l {
             max_l = x;
+            let c = max_l - margin;
+            cutoff = if c.is_finite() { c } else { f32::NEG_INFINITY };
+            out.push((i as u32, x));
+            if out.len() >= prune_at {
+                out.retain(|&(_, l)| l >= cutoff);
+                prune_at = (out.len().saturating_mul(2)).max(8192);
+            }
+        } else if x >= cutoff && x.is_finite() {
+            out.push((i as u32, x));
         }
     }
 
-    let mut probs = vec![0.0f32; n];
+    if !max_l.is_finite() || out.is_empty() {
+        out.clear();
+        out.push((0, 1.0));
+        return;
+    }
+
+    // Exact threshold check + `exp` + sum strictly over the compact active candidate set.
     let mut sum = 0.0f64;
-    for (p, &x) in probs.iter_mut().zip(logits.iter()) {
+    let mut write = 0usize;
+    let mut best_idx = 0u32;
+    let mut best_l = f32::NEG_INFINITY;
+    for read in 0..out.len() {
+        let (idx, x) = out[read];
+        if x > best_l {
+            best_l = x;
+            best_idx = idx;
+        }
         let scaled = (x - max_l) * inv_t;
-        // exp(-18.0) ≈ 1.5e-8 is below FP32 significance relative to exp(0) = 1.0;
-        // skipping tail `exp()` avoids ~99.5% of transcendental calls on 248K vocab.
-        if scaled > -18.0 {
+        if scaled > LOGIT_EXP_CUTOFF {
             let v = scaled.exp();
-            *p = v;
+            out[write] = (idx, v);
+            write += 1;
             sum += v as f64;
         }
     }
-    if sum <= 0.0 || !sum.is_finite() {
-        probs[0] = 1.0;
-        return probs;
+    out.truncate(write);
+
+    if sum <= 0.0 || !sum.is_finite() || out.is_empty() {
+        out.clear();
+        out.push((best_idx, 1.0));
+        return;
     }
+
     let inv_sum = (1.0 / sum) as f32;
-    for p in &mut probs {
+    for (_, p) in out.iter_mut() {
         *p *= inv_sum;
     }
 
     let top_p = params.top_p.clamp(0.0, 1.0);
     if top_p < 0.9999 {
-        // Collect significant support (captures > 99.99% of mass in O(V), sorts only tiny active set).
-        let mut active: Vec<(usize, f32)> = probs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &p)| if p > 1e-7 { Some((i, p)) } else { None })
-            .collect();
-        if active.is_empty() {
-            // Fallback to argmax token
-            let best = probs
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            probs.fill(0.0);
-            probs[best] = 1.0;
-            return probs;
+        // Keep significant support (`p > 1e-7`) and sort only the compact active set.
+        out.retain(|&(_, p)| p > 1e-7);
+        if out.is_empty() {
+            out.push((best_idx, 1.0));
+            return;
         }
-        active.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
 
         let mut cum = 0.0f32;
         let mut keep_n = 0usize;
-        for &(_, p) in &active {
+        for &(_, p) in out.iter() {
             cum += p;
             keep_n += 1;
             if cum >= top_p {
                 break;
             }
         }
-        probs.fill(0.0);
+        out.truncate(keep_n);
         let norm = 1.0 / cum.max(1e-12);
-        for &(idx, p) in &active[..keep_n] {
-            probs[idx] = p * norm;
+        for (_, p) in out.iter_mut() {
+            *p *= norm;
         }
     }
+}
 
-    probs
+/// Compute exact `(temperature, top_p)` probability distribution over `logits[0..valid_vocab]`.
+///
+/// Optimized for 248K-vocab models: performs a single threshold-filtered scan into a reusable
+/// thread-local compact active set (typically 50–300 entries), runs `exp` / softmax / `top_p`
+/// solely on that compact set, and scatters only active entries into the returned dense vector.
+pub fn compute_probs_top_p(logits: &[f32], params: SamplingParams) -> Vec<f32> {
+    let n = logits.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    SPARSE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        compute_sparse_probs_into(logits, params, &mut scratch);
+        let mut probs = vec![0.0f32; n];
+        for &(idx, p) in scratch.iter() {
+            let i = idx as usize;
+            if i < n {
+                probs[i] = p;
+            }
+        }
+        probs
+    })
 }
 
 /// Sample one token index from a normalized probability slice.
@@ -166,18 +316,29 @@ pub fn sample_categorical(probs: &[f32], rng: &mut Rng64) -> usize {
     last_nz
 }
 
+#[inline]
+fn argmax_token(logits: &[f32]) -> u32 {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i as u32)
+        .unwrap_or(0)
+}
+
 /// Sample one token ID directly from FP32 target logits using `(temperature, top_p)`.
+///
+/// Zero per-token heap allocation: reuses a thread-local sparse active buffer rather than
+/// allocating a full `O(V)` (`~1 MB`) probability vector.
 pub fn sample_from_logits(logits: &[f32], params: SamplingParams, rng: &mut Rng64) -> u32 {
     if params.is_greedy() {
-        return logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i as u32)
-            .unwrap_or(0);
+        return argmax_token(logits);
     }
-    let probs = compute_probs_top_p(logits, params);
-    sample_categorical(&probs, rng) as u32
+    SPARSE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        compute_sparse_probs_into(logits, params, &mut scratch);
+        sample_sparse(&scratch, rng)
+    })
 }
 
 /// Draft `k` speculative tokens (`<= 7`) by sampling each slot from DFlash2's top-16 candidate
@@ -195,16 +356,28 @@ pub fn sample_dflash_drafts(
     let mut q_probs = [[0.0f32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
     let k = k.min(DFLASH_NUM_PROPOSALS);
 
-    for j in 0..k {
-        let q = compute_probs_top_p(&cand_logits[j], params);
-        q_probs[j].copy_from_slice(&q[..DFLASH_TOPK]);
-        let choice = sample_categorical(&q_probs[j], rng);
-        drafts[j] = cand_ids[j][choice];
-    }
+    SPARSE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        for j in 0..k {
+            compute_sparse_probs_into(&cand_logits[j], params, &mut scratch);
+            for &(idx, p) in scratch.iter() {
+                let c = idx as usize;
+                if c < DFLASH_TOPK {
+                    q_probs[j][c] = p;
+                }
+            }
+            let choice = sample_categorical(&q_probs[j], rng);
+            drafts[j] = cand_ids[j][choice];
+        }
+    });
     (drafts, q_probs)
 }
 
 /// Mathematically lossless Leviathan-Chen rejection sampling with residual correction `(p - q)_+`.
+///
+/// Zero `O(V)` allocation per verify slot: computes `p_j` and the exact residual distribution
+/// `norm(max(0, p_j - q_j))` strictly over the compact sparse support of `p_j` (since any token
+/// with `p_j(t) == 0` has `max(0, p_j(t) - q_j(t)) == 0`).
 ///
 /// - `drafts[0..k]` were drawn from `q_j` supported on `cand_ids[j][0..16]` with probabilities `q_probs[j]`.
 /// - `target_logits_all` holds `[k + 1, vocab_stride]` FP32 target logits (valid rows `0..valid_vocab`).
@@ -225,56 +398,74 @@ pub fn verify_speculative_exact(
     let k = drafts.len().min(DFLASH_NUM_PROPOSALS);
     let mut n_accepted = 0usize;
 
-    for j in 0..k {
-        let row = &target_logits_all[j * vocab_stride..j * vocab_stride + valid_vocab];
-        let mut p = compute_probs_top_p(row, params);
+    SPARSE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
 
-        let x = drafts[j] as usize;
-        let p_x = p.get(x).copied().unwrap_or(0.0);
-        // Find q_j(x) in the 16-candidate draft support.
-        let mut q_x = 0.0f32;
-        for c in 0..DFLASH_TOPK {
-            if cand_ids[j][c] as usize == x {
-                q_x += q_probs[j][c];
+        for j in 0..k {
+            let row = &target_logits_all[j * vocab_stride..j * vocab_stride + valid_vocab];
+            compute_sparse_probs_into(row, params, &mut scratch);
+
+            let x = drafts[j];
+            let p_x = sparse_prob_of(&scratch, x);
+            // Find q_j(x) in the 16-candidate draft support.
+            let mut q_x = 0.0f32;
+            for c in 0..DFLASH_TOPK {
+                if cand_ids[j][c] == x {
+                    q_x += q_probs[j][c];
+                }
             }
+
+            let accept_prob = if q_x <= 0.0 {
+                if p_x > 0.0 { 1.0 } else { 0.0 }
+            } else {
+                (p_x / q_x).min(1.0)
+            };
+
+            if rng.next_f32() <= accept_prob {
+                n_accepted += 1;
+                continue;
+            }
+
+            // Rejected at position j -> sample exact residual distribution norm(max(0, p_j - q_j))
+            // strictly over the compact active support of p_j (zero dense vocab allocation).
+            let mut res_sum = 0.0f64;
+            for &mut (tid, ref mut p_val) in scratch.iter_mut() {
+                let mut v = *p_val;
+                for c in 0..DFLASH_TOPK {
+                    if cand_ids[j][c] == tid {
+                        v = (v - q_probs[j][c]).max(0.0);
+                    }
+                }
+                *p_val = v;
+                res_sum += v as f64;
+            }
+
+            let corrected = if res_sum > 1e-12 {
+                let inv = (1.0 / res_sum) as f32;
+                for (_, v) in scratch.iter_mut() {
+                    *v *= inv;
+                }
+                sample_sparse(&scratch, rng)
+            } else if params.is_greedy() {
+                argmax_token(row)
+            } else {
+                // Degenerate numerical fallback: resample directly from target p_j.
+                compute_sparse_probs_into(row, params, &mut scratch);
+                sample_sparse(&scratch, rng)
+            };
+            return (n_accepted, corrected);
         }
 
-        let accept_prob = if q_x <= 0.0 {
-            if p_x > 0.0 { 1.0 } else { 0.0 }
+        // All k drafts accepted -> sample bonus token from target distribution p_k.
+        let bonus_row = &target_logits_all[k * vocab_stride..k * vocab_stride + valid_vocab];
+        let bonus = if params.is_greedy() {
+            argmax_token(bonus_row)
         } else {
-            (p_x / q_x).min(1.0)
+            compute_sparse_probs_into(bonus_row, params, &mut scratch);
+            sample_sparse(&scratch, rng)
         };
-
-        if rng.next_f32() <= accept_prob {
-            n_accepted += 1;
-            continue;
-        }
-
-        // Rejected at position j -> sample exact residual distribution norm(max(0, p_j - q_j)).
-        for c in 0..DFLASH_TOPK {
-            let cid = cand_ids[j][c] as usize;
-            if cid < valid_vocab {
-                p[cid] = (p[cid] - q_probs[j][c]).max(0.0);
-            }
-        }
-        let res_sum: f64 = p.iter().map(|&v| v as f64).sum();
-        let corrected = if res_sum > 1e-12 {
-            let inv = (1.0 / res_sum) as f32;
-            for v in &mut p {
-                *v *= inv;
-            }
-            sample_categorical(&p, rng) as u32
-        } else {
-            // Degenerate numerical fallback: resample directly from target p_j.
-            sample_from_logits(row, params, rng)
-        };
-        return (n_accepted, corrected);
-    }
-
-    // All k drafts accepted -> sample bonus token from target distribution p_k.
-    let bonus_row = &target_logits_all[k * vocab_stride..k * vocab_stride + valid_vocab];
-    let bonus = sample_from_logits(bonus_row, params, rng);
-    (n_accepted, bonus)
+        (n_accepted, bonus)
+    })
 }
 
 /// Default per-token confidence truncation threshold in Resident (all-experts-in-RAM) mode
@@ -747,5 +938,185 @@ mod tests {
             adaptive_slru_p_min(0.0, true, f64::NAN),
             DFLASH_RESIDENT_DEFAULT_P_MIN
         );
+    }
+
+    fn reference_dense_probs_top_p(logits: &[f32], params: SamplingParams) -> Vec<f32> {
+        let n = logits.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let inv_t = 1.0f32 / params.temperature.max(1e-5);
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs = vec![0.0f32; n];
+        let mut sum = 0.0f64;
+        for (p, &x) in probs.iter_mut().zip(logits.iter()) {
+            let scaled = (x - max_l) * inv_t;
+            if scaled > LOGIT_EXP_CUTOFF {
+                let v = scaled.exp();
+                *p = v;
+                sum += v as f64;
+            }
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            probs[0] = 1.0;
+            return probs;
+        }
+        let inv_sum = (1.0 / sum) as f32;
+        for p in &mut probs {
+            *p *= inv_sum;
+        }
+        let top_p = params.top_p.clamp(0.0, 1.0);
+        if top_p < 0.9999 {
+            let mut active: Vec<(usize, f32)> = probs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &p)| if p > 1e-7 { Some((i, p)) } else { None })
+                .collect();
+            if active.is_empty() {
+                let best = probs
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                probs.fill(0.0);
+                probs[best] = 1.0;
+                return probs;
+            }
+            active.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            let mut cum = 0.0f32;
+            let mut keep_n = 0usize;
+            for &(_, p) in &active {
+                cum += p;
+                keep_n += 1;
+                if cum >= top_p {
+                    break;
+                }
+            }
+            probs.fill(0.0);
+            let norm = 1.0 / cum.max(1e-12);
+            for &(idx, p) in &active[..keep_n] {
+                probs[idx] = p * norm;
+            }
+        }
+        probs
+    }
+
+    #[test]
+    fn sparse_probs_matches_dense_reference_on_large_vocab() {
+        let vocab = 65_536usize;
+        let mut logits = vec![-25.0f32; vocab];
+        // Realistic peaked LLM logit tail scattered across a large vocab.
+        let hot = [
+            (17usize, 14.2f32),
+            (1024, 13.8),
+            (9999, 13.1),
+            (32768, 12.6),
+            (65530, 11.9),
+            (4096, 10.5),
+            (55555, 8.2),
+            (12345, 5.0),
+        ];
+        for &(idx, val) in &hot {
+            logits[idx] = val;
+        }
+
+        for params in [
+            SamplingParams { temperature: 0.7, top_p: 0.9 },
+            SamplingParams { temperature: 0.7, top_p: 1.0 },
+            SamplingParams { temperature: 1.2, top_p: 0.95 },
+            SamplingParams { temperature: 0.2, top_p: 0.8 },
+        ] {
+            let sp = SparseProbs::from_logits(&logits, params);
+            assert!(
+                sp.len() <= hot.len(),
+                "expected compact sparse support <= {}, got {}",
+                hot.len(),
+                sp.len()
+            );
+            let expected = reference_dense_probs_top_p(&logits, params);
+            let dense_from_sp = sp.to_dense(vocab);
+            let dense_direct = compute_probs_top_p(&logits, params);
+
+            let max_err_sp = expected
+                .iter()
+                .zip(dense_from_sp.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_err_direct = expected
+                .iter()
+                .zip(dense_direct.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err_sp < 1e-6, "SparseProbs mismatch: {max_err_sp}");
+            assert!(max_err_direct < 1e-6, "compute_probs_top_p mismatch: {max_err_direct}");
+
+            for &(idx, _) in &hot {
+                assert!(
+                    (sp.prob_of(idx as u32) - expected[idx]).abs() < 1e-6,
+                    "prob_of({idx}) mismatch"
+                );
+            }
+            assert_eq!(sp.prob_of(0), 0.0);
+        }
+    }
+
+    #[test]
+    fn sparse_probs_handles_monotonic_increase_and_degenerate_logits() {
+        // Monotonically increasing logits trigger online pruning in the single-pass collector.
+        let mono: Vec<f32> = (0..20_000usize).map(|i| (i as f32) * 0.01).collect();
+        let params = SamplingParams {
+            temperature: 0.8,
+            top_p: 0.92,
+        };
+        let expected = reference_dense_probs_top_p(&mono, params);
+        let sp = SparseProbs::from_logits(&mono, params);
+        let got = sp.to_dense(mono.len());
+        let max_err = expected
+            .iter()
+            .zip(got.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-6, "monotonic logits max_err={max_err}");
+
+        // Degenerate all-NaN and all -inf inputs safely fall back to token 0 with prob 1.0.
+        let nans = vec![f32::NAN; 16];
+        let sp_nan = SparseProbs::from_logits(&nans, params);
+        assert_eq!(sp_nan.entries(), &[(0, 1.0)]);
+
+        let neg_infs = vec![f32::NEG_INFINITY; 16];
+        let sp_inf = SparseProbs::from_logits(&neg_infs, params);
+        assert_eq!(sp_inf.entries(), &[(0, 1.0)]);
+
+        // Empty slice produces empty sparse distribution.
+        assert!(SparseProbs::from_logits(&[], params).is_empty());
+    }
+
+    #[test]
+    fn sample_from_logits_sparse_matches_exact_distribution() {
+        let vocab = 1024usize;
+        let mut logits = vec![-30.0f32; vocab];
+        logits[10] = 3.0;
+        logits[250] = 2.5;
+        logits[999] = 2.0;
+        let params = SamplingParams {
+            temperature: 0.8,
+            top_p: 0.95,
+        };
+        let expected = reference_dense_probs_top_p(&logits, params);
+
+        let mut rng = Rng64::new(777_888);
+        let mut counts = vec![0usize; vocab];
+        let trials = 20_000usize;
+        for _ in 0..trials {
+            let tok = sample_from_logits(&logits, params, &mut rng) as usize;
+            counts[tok] += 1;
+        }
+        let l1: f32 = expected
+            .iter()
+            .zip(counts.iter())
+            .map(|(&p, &c)| (p - (c as f32 / trials as f32)).abs())
+            .sum();
+        assert!(l1 < 0.02, "sparse sample_from_logits L1 error too large: {l1:.4}");
     }
 }

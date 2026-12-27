@@ -367,7 +367,9 @@ kernel void dflash_ring_gqa_attn(
             const float new_m = metal::max(old_m, tmax);
             const float alpha = (old_m == -INFINITY) ? 0.0f : metal::exp(old_m - new_m);
             const float pv = (!valid || sc == -INFINITY) ? 0.0f : metal::exp(sc - new_m);
-            const half ph = half(pv);
+            // Prescale by 1024.0f before FP16 cast to preserve 10 bits of subnormal softmax range
+            // on Apple7/8 (FTZ on FP16 subnormals); 1024.0f cancels identically in O / l!
+            const half ph = half(pv * 1024.0f);
             float tsum = float(ph);
             tsum += metal::simd_shuffle_xor(tsum, ushort(8));
             tsum += metal::simd_shuffle_xor(tsum, ushort(4));

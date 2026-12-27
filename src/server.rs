@@ -59,6 +59,8 @@ pub struct GenRequest {
     pub temperature: f32,
     pub top_p: f32,
     pub enable_thinking: bool,
+    pub reasoning_effort: Option<String>,
+    pub is_aux_request: bool,
     pub use_dflash: bool,
     pub response_format: Option<ResponseFormatSpec>,
 }
@@ -124,6 +126,14 @@ pub fn parse_qwen4_tool_calls_with_tools(
     (parsed.content, parsed.tool_calls)
 }
 
+/// Returns `true` iff `args_json` parses as a valid JSON object (`{ ... }`).
+pub fn is_valid_tool_call_arguments(args_json: &str) -> bool {
+    matches!(
+        serde_json::from_str::<Value>(args_json.trim()),
+        Ok(Value::Object(_))
+    )
+}
+
 /// Extract optional `<think>...</think>` reasoning, visible content, and Qwen4 XML / JSON
 /// tool calls from an assistant completion.
 pub fn parse_assistant_output(
@@ -131,8 +141,22 @@ pub fn parse_assistant_output(
     tools: Option<&[Value]>,
     enable_thinking: bool,
 ) -> ParsedAssistantOutput {
+    parse_assistant_output_with_finish(text, tools, enable_thinking, None)
+}
+
+/// Variant of [`parse_assistant_output`] that enforces strict truncated tool-call guards
+/// when `finish_reason == Some("length")`: every parsed tool call must come from a complete
+/// closed `<tool_call>...</tool_call>` block with valid JSON-object `arguments`, otherwise
+/// truncated tool calls are demoted to plain visible `content`.
+pub fn parse_assistant_output_with_finish(
+    text: &str,
+    tools: Option<&[Value]>,
+    enable_thinking: bool,
+    finish_reason: Option<&str>,
+) -> ParsedAssistantOutput {
+    let strict_length = finish_reason == Some("length");
     let (reasoning_content, body) = extract_thinking(text, enable_thinking);
-    let (content, tool_calls) = extract_tool_calls_from_body(body, tools);
+    let (content, tool_calls) = extract_tool_calls_from_body_strict(body, tools, strict_length);
     ParsedAssistantOutput {
         content,
         reasoning_content,
@@ -396,23 +420,26 @@ fn find_closing_function(block: &str, start: usize) -> Option<usize> {
     last_match
 }
 
-fn parse_qwen4_xml_block(block: &str, tools: Option<&[Value]>) -> Vec<(String, String)> {
+fn parse_qwen4_xml_block_checked(block: &str, tools: Option<&[Value]>) -> (Vec<(String, String)>, bool) {
     const FN_OPEN: &str = "<function=";
     const FN_CLOSE: &str = "</function>";
     const PARAM_OPEN: &str = "<parameter=";
     const PARAM_CLOSE: &str = "</parameter>";
 
     let mut parsed = Vec::new();
+    let mut truncated = false;
     let mut cursor = 0usize;
 
     while let Some(rel_fn) = block[cursor..].find(FN_OPEN) {
         let fn_start = cursor + rel_fn + FN_OPEN.len();
         let Some(rel_gt) = block[fn_start..].find('>') else {
+            truncated = true;
             break;
         };
         let fn_name = block[fn_start..fn_start + rel_gt].trim();
         let body_start = fn_start + rel_gt + 1;
         let Some(fn_end) = find_closing_function(block, body_start) else {
+            truncated = true;
             break;
         };
         let fn_body = &block[body_start..fn_end];
@@ -427,11 +454,13 @@ fn parse_qwen4_xml_block(block: &str, tools: Option<&[Value]>) -> Vec<(String, S
         while let Some(rel_p) = fn_body[p_cursor..].find(PARAM_OPEN) {
             let p_name_start = p_cursor + rel_p + PARAM_OPEN.len();
             let Some(rel_p_gt) = fn_body[p_name_start..].find('>') else {
+                truncated = true;
                 break;
             };
             let param_name = fn_body[p_name_start..p_name_start + rel_p_gt].trim();
             let val_start = p_name_start + rel_p_gt + 1;
             let Some(val_end) = find_closing_parameter(fn_body, val_start) else {
+                truncated = true;
                 break;
             };
             let raw_val = strip_single_boundary_newlines(&fn_body[val_start..val_end]);
@@ -449,7 +478,7 @@ fn parse_qwen4_xml_block(block: &str, tools: Option<&[Value]>) -> Vec<(String, S
         parsed.push((fn_name.to_string(), args_json));
     }
 
-    parsed
+    (parsed, truncated)
 }
 
 fn parse_json_tool_call_block(block: &str) -> Vec<(String, String)> {
@@ -502,17 +531,25 @@ fn parse_json_tool_call_block(block: &str) -> Vec<(String, String)> {
     out
 }
 
-fn parse_tool_call_inner(inner: &str, tools: Option<&[Value]>) -> Vec<(String, String)> {
-    let xml_calls = parse_qwen4_xml_block(inner, tools);
-    if !xml_calls.is_empty() {
-        return xml_calls;
+fn parse_tool_call_inner_checked(
+    inner: &str,
+    tools: Option<&[Value]>,
+) -> (Vec<(String, String)>, bool) {
+    let (xml_calls, xml_truncated) = parse_qwen4_xml_block_checked(inner, tools);
+    if !xml_calls.is_empty() || xml_truncated {
+        return (xml_calls, xml_truncated);
     }
-    parse_json_tool_call_block(inner)
+    let json_calls = parse_json_tool_call_block(inner);
+    let json_invalid_args = json_calls
+        .iter()
+        .any(|(_, args)| !is_valid_tool_call_arguments(args));
+    (json_calls, json_invalid_args)
 }
 
-fn extract_tool_calls_from_body(
+fn extract_tool_calls_from_body_strict(
     body: &str,
     tools: Option<&[Value]>,
+    strict_length: bool,
 ) -> (String, Vec<ParsedToolCall>) {
     let mut parsed_calls: Vec<ParsedToolCall> = Vec::new();
     let mut stripped_ranges: Vec<(usize, usize)> = Vec::new();
@@ -526,8 +563,12 @@ fn extract_tool_calls_from_body(
             let close_pos = inner_start + rel_close;
             let block_end = close_pos + TOOL_CALL_CLOSE.len();
             let inner = &body[inner_start..close_pos];
-            let calls = parse_tool_call_inner(inner, tools);
-            if !calls.is_empty() {
+            let (calls, truncated) = parse_tool_call_inner_checked(inner, tools);
+            let args_valid = calls
+                .iter()
+                .all(|(_, args)| is_valid_tool_call_arguments(args));
+            let accept = !calls.is_empty() && (!strict_length || (!truncated && args_valid));
+            if accept {
                 for (name, arguments) in calls {
                     let id = format!("call_pups_{}", parsed_calls.len() + 1);
                     parsed_calls.push(ParsedToolCall {
@@ -540,23 +581,30 @@ fn extract_tool_calls_from_body(
             }
             cursor = block_end;
         } else {
-            // Unclosed `<tool_call>` at EOF: only accept if it contains a complete `</function>`
-            // followed only by whitespace.
-            let tail = &body[inner_start..];
-            if let Some(fn_end) = tail.rfind("</function>") {
-                let after = tail[fn_end + "</function>".len()..].trim();
-                if after.is_empty() {
-                    let calls = parse_tool_call_inner(tail, tools);
-                    if !calls.is_empty() {
-                        for (name, arguments) in calls {
-                            let id = format!("call_pups_{}", parsed_calls.len() + 1);
-                            parsed_calls.push(ParsedToolCall {
-                                id,
-                                name,
-                                arguments,
-                            });
+            // When `finish_reason == "length"`, NEVER accept an unclosed `<tool_call>` block:
+            // demote it to plain content so agent harnesses never execute a truncated call.
+            if !strict_length {
+                // Unclosed `<tool_call>` at normal stop EOF: only accept if it contains a complete
+                // `</function>` followed only by whitespace and valid JSON arguments.
+                let tail = &body[inner_start..];
+                if let Some(fn_end) = tail.rfind("</function>") {
+                    let after = tail[fn_end + "</function>".len()..].trim();
+                    if after.is_empty() {
+                        let (calls, truncated) = parse_tool_call_inner_checked(tail, tools);
+                        if !truncated
+                            && !calls.is_empty()
+                            && calls.iter().all(|(_, a)| is_valid_tool_call_arguments(a))
+                        {
+                            for (name, arguments) in calls {
+                                let id = format!("call_pups_{}", parsed_calls.len() + 1);
+                                parsed_calls.push(ParsedToolCall {
+                                    id,
+                                    name,
+                                    arguments,
+                                });
+                            }
+                            stripped_ranges.push((open_pos, body.len()));
                         }
-                        stripped_ranges.push((open_pos, body.len()));
                     }
                 }
             }
@@ -607,6 +655,8 @@ struct ChatCompletionsRequest {
     #[serde(default)]
     enable_thinking: Option<bool>,
     #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
     chat_template_kwargs: Option<ChatTemplateKwargs>,
     #[serde(default)]
     use_dflash: Option<bool>,
@@ -626,6 +676,69 @@ struct ChatCompletionsRequest {
 struct ChatTemplateKwargs {
     #[serde(default)]
     enable_thinking: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+/// Normalize per-request `reasoning_effort` (`none|low|medium|high|xhigh`, plus common
+/// aliases `off`/`0` -> `none`, `minimal` -> `low`, `med` -> `medium`, `max` -> `xhigh`).
+pub fn normalize_reasoning_effort(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "none" | "off" | "0" => Some("none".to_string()),
+        "low" | "minimal" => Some("low".to_string()),
+        "medium" | "med" => Some("medium".to_string()),
+        "high" => Some("high".to_string()),
+        "xhigh" | "max" | "extra_high" => Some("xhigh".to_string()),
+        _ => None,
+    }
+}
+
+/// Map Anthropic `thinking` (`{type, budget_tokens, effort}`) and optional top-level /
+/// `output_config` effort into canonical `(enable_thinking, reasoning_effort)`.
+pub fn anthropic_thinking_to_reasoning_effort(
+    thinking_type: Option<&str>,
+    thinking_effort: Option<&str>,
+    budget_tokens: Option<usize>,
+    top_level_effort: Option<&str>,
+    output_effort: Option<&str>,
+) -> (bool, Option<String>) {
+    let explicit_effort = normalize_reasoning_effort(
+        thinking_effort
+            .or(top_level_effort)
+            .or(output_effort),
+    );
+    let kind = thinking_type
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if kind == "disabled" {
+        return (false, Some("none".to_string()));
+    }
+
+    let enabled_kind = kind == "enabled" || kind == "adaptive";
+    if let Some(eff) = explicit_effort {
+        let enable = if kind.is_empty() || enabled_kind {
+            eff != "none"
+        } else {
+            false
+        };
+        return (enable, Some(eff));
+    }
+
+    if enabled_kind {
+        let budget_eff = budget_tokens.map(|b| match b {
+            0 => "none".to_string(),
+            1..=2048 => "low".to_string(),
+            2049..=8192 => "medium".to_string(),
+            8193..=16384 => "high".to_string(),
+            _ => "xhigh".to_string(),
+        });
+        let enable = budget_eff.as_deref() != Some("none");
+        return (enable, budget_eff);
+    }
+
+    (false, None)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1140,12 +1253,16 @@ impl SseState {
                         let block_end = close_pos + TOOL_CALL_CLOSE.len();
                         let inner_start = TOOL_CALL_OPEN.len();
                         let inner = &self.tool_buf[inner_start..close_pos];
-                        let parsed = parse_tool_call_inner(inner, self.tools.as_deref());
+                        let (parsed, truncated) =
+                            parse_tool_call_inner_checked(inner, self.tools.as_deref());
                         let full_block = self.tool_buf[..block_end].to_string();
                         let remaining = self.tool_buf[block_end..].to_string();
                         self.tool_buf.clear();
 
-                        if !parsed.is_empty() {
+                        if !truncated
+                            && !parsed.is_empty()
+                            && parsed.iter().all(|(_, a)| is_valid_tool_call_arguments(a))
+                        {
                             self.emit_tool_calls(parsed);
                         } else {
                             self.emit_content(full_block);
@@ -1188,6 +1305,8 @@ impl SseState {
             self.last_tok_per_sec
         };
 
+        let hit_length = backend_finish_reason.as_deref() == Some("length");
+
         if self.tools_active {
             match self.mode {
                 StreamMode::Thinking => {
@@ -1206,16 +1325,24 @@ impl SseState {
                 }
                 StreamMode::InToolCall => {
                     let rem = std::mem::take(&mut self.tool_buf);
-                    if let Some(inner) = rem.strip_prefix(TOOL_CALL_OPEN) {
-                        let parsed = if inner
+                    if hit_length {
+                        // Truncated tool call on `length`: demote raw block to plain content.
+                        if !rem.is_empty() {
+                            self.emit_content(rem);
+                        }
+                    } else if let Some(inner) = rem.strip_prefix(TOOL_CALL_OPEN) {
+                        let (parsed, truncated) = if inner
                             .rfind("</function>")
                             .is_some_and(|i| inner[i + "</function>".len()..].trim().is_empty())
                         {
-                            parse_tool_call_inner(inner, self.tools.as_deref())
+                            parse_tool_call_inner_checked(inner, self.tools.as_deref())
                         } else {
-                            Vec::new()
+                            (Vec::new(), true)
                         };
-                        if !parsed.is_empty() {
+                        if !truncated
+                            && !parsed.is_empty()
+                            && parsed.iter().all(|(_, a)| is_valid_tool_call_arguments(a))
+                        {
                             self.emit_tool_calls(parsed);
                         } else if !rem.is_empty() {
                             self.emit_content(rem);
@@ -1227,7 +1354,9 @@ impl SseState {
             }
         }
 
-        let final_reason = if self.emitted_tool_calls > 0 {
+        let final_reason = if hit_length {
+            "length".to_string()
+        } else if self.emitted_tool_calls > 0 {
             "tool_calls".to_string()
         } else {
             backend_finish_reason.unwrap_or_else(|| "stop".to_string())
@@ -1794,10 +1923,11 @@ pub fn compute_result_cache_key(
     stop: &[String],
     max_tokens: usize,
     enable_thinking: bool,
+    reasoning_effort: Option<&str>,
     response_format: Option<&Value>,
 ) -> ResultCacheKey {
     let envelope = json!({
-        "v": 1,
+        "v": 2,
         "endpoint": endpoint,
         "model_id": model_id,
         "response_model": response_model,
@@ -1807,6 +1937,7 @@ pub fn compute_result_cache_key(
         "stop": stop,
         "max_tokens": max_tokens,
         "enable_thinking": enable_thinking,
+        "reasoning_effort": reasoning_effort,
         "response_format": response_format,
     });
     let canonical = canonical_json_string(&envelope);
@@ -1996,6 +2127,225 @@ impl ResultCache {
 }
 
 // =============================================================================
+// BPE-Safe Multi-Turn Reply Token Cache (`incoai/splash` 905f8b49) &
+// Claude Code Auxiliary Side-Request Isolation (`youssofal/MTPLX` 6923c073)
+// =============================================================================
+
+pub const DEFAULT_GENERATED_TURNS_CACHE_MAX_ENTRIES: usize = 64;
+
+/// Canonicalize assistant reply text before hashing so CRLF vs LF or minor outer
+/// whitespace differences still match the exact generated BPE token IDs.
+pub fn canonicalize_turn_text(text: &str) -> String {
+    text.replace("\r\n", "\n").trim().to_string()
+}
+
+/// Detect short non-streaming, tool-less auxiliary side-requests (such as Claude Code's
+/// conversation title generator, command-safety classifier, or warmup probes) so backends
+/// do not evict or overwrite the active 8K–32K conversation KV slot.
+pub fn is_auxiliary_side_request(
+    is_stream: bool,
+    tools_active: bool,
+    messages_len: usize,
+) -> bool {
+    !is_stream && !tools_active && messages_len <= 2
+}
+
+struct TurnLruEntry {
+    tokens: Vec<u32>,
+    prev: Option<[u8; 32]>,
+    next: Option<[u8; 32]>,
+}
+
+struct GeneratedTurnsCacheInner {
+    entries: HashMap<[u8; 32], TurnLruEntry>,
+    head: Option<[u8; 32]>,
+    tail: Option<[u8; 32]>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl GeneratedTurnsCacheInner {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            head: None,
+            tail: None,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn detach(&mut self, key: [u8; 32]) {
+        let Some((prev, next)) = self.entries.get(&key).map(|e| (e.prev, e.next)) else {
+            return;
+        };
+        if let Some(p) = prev {
+            if let Some(pe) = self.entries.get_mut(&p) {
+                pe.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(ne) = self.entries.get_mut(&n) {
+                ne.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.prev = None;
+            e.next = None;
+        }
+    }
+
+    fn attach_front(&mut self, key: [u8; 32]) {
+        let old_head = self.head;
+        if let Some(h) = old_head {
+            if let Some(he) = self.entries.get_mut(&h) {
+                he.prev = Some(key);
+            }
+        } else {
+            self.tail = Some(key);
+        }
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.prev = None;
+            e.next = old_head;
+        }
+        self.head = Some(key);
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(lru_key) = self.tail else {
+            return false;
+        };
+        self.detach(lru_key);
+        if self.entries.remove(&lru_key).is_some() {
+            self.evictions += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Thread-safe bounded LRU cache mapping SHA-256 of canonicalized assistant reply text
+/// to the exact `Vec<u32>` token IDs emitted by the model.
+///
+/// Prevents BPE re-tokenization boundary drift across multi-turn agent conversations
+/// from breaking KV prefix cache hits.
+pub struct GeneratedTurnsCache {
+    max_entries: usize,
+    inner: std::sync::Mutex<GeneratedTurnsCacheInner>,
+}
+
+impl Default for GeneratedTurnsCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_GENERATED_TURNS_CACHE_MAX_ENTRIES)
+    }
+}
+
+impl GeneratedTurnsCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            inner: std::sync::Mutex::new(GeneratedTurnsCacheInner::new()),
+        }
+    }
+
+    fn key_for(reply_text: &str) -> Option<[u8; 32]> {
+        let canon = canonicalize_turn_text(reply_text);
+        if canon.is_empty() {
+            return None;
+        }
+        Some(sha256(canon.as_bytes()))
+    }
+
+    /// Record exact generated `token_ids` for `reply_text`, evicting the LRU entry when full.
+    pub fn insert(&self, reply_text: &str, token_ids: Vec<u32>) -> bool {
+        if self.max_entries == 0 || token_ids.is_empty() {
+            return false;
+        }
+        let Some(key) = Self::key_for(reply_text) else {
+            return false;
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.entries.contains_key(&key) {
+            inner.detach(key);
+            inner.entries.remove(&key);
+        }
+        while inner.entries.len() >= self.max_entries {
+            if !inner.evict_lru() {
+                break;
+            }
+        }
+        inner.entries.insert(
+            key,
+            TurnLruEntry {
+                tokens: token_ids,
+                prev: None,
+                next: None,
+            },
+        );
+        inner.attach_front(key);
+        true
+    }
+
+    /// Look up the exact generated token IDs for `reply_text`, promoting hits to MRU.
+    pub fn get(&self, reply_text: &str) -> Option<Vec<u32>> {
+        let Some(key) = Self::key_for(reply_text) else {
+            return None;
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.entries.contains_key(&key) {
+            inner.detach(key);
+            inner.attach_front(key);
+            inner.hits += 1;
+            inner.entries.get(&key).map(|e| e.tokens.clone())
+        } else {
+            inner.misses += 1;
+            None
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.clear();
+        inner.head = None;
+        inner.tail = None;
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).misses
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evictions
+    }
+}
+
+// =============================================================================
 // Router & Handlers
 // =============================================================================
 
@@ -2028,14 +2378,76 @@ fn next_tool_call_id() -> String {
     format!("call_pups_{seq}")
 }
 
+/// Returns `true` when `err` indicates the prompt or sequence exceeded the engine's
+/// active context window (`max_seq`), allowing HTTP handlers to return structured
+/// `400 Bad Request` (`code: "context_length_exceeded"`) so agent harnesses auto-compact.
+pub fn is_context_overflow_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("exceeds active context window")
+        || msg.contains("context_length")
+        || msg.contains("exceeds max_seq")
+        || (msg.contains("exceeds") && msg.contains("max_seq"))
+}
+
 fn error_response(status: StatusCode, err_type: &str, message: impl Into<String>) -> Response {
-    let body = json!({
-        "error": {
-            "message": message.into(),
-            "type": err_type,
-        }
-    });
-    (status, Json(body)).into_response()
+    error_response_with_code(status, err_type, None, message)
+}
+
+fn error_response_with_code(
+    status: StatusCode,
+    err_type: &str,
+    code: Option<&str>,
+    message: impl Into<String>,
+) -> Response {
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("message".to_string(), Value::String(message.into()));
+    err_obj.insert("type".to_string(), Value::String(err_type.to_string()));
+    if let Some(c) = code {
+        err_obj.insert("code".to_string(), Value::String(c.to_string()));
+    }
+    (status, Json(json!({ "error": Value::Object(err_obj) }))).into_response()
+}
+
+fn proxy_safe_sse_response<S>(sse_stream: S) -> Response
+where
+    S: futures::Stream<Item = std::result::Result<Event, Infallible>> + Send + 'static,
+{
+    let mut resp = Sse::new(sse_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(std::time::Duration::from_secs(5))
+                .text("keep-alive"),
+        )
+        .into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    headers.insert(
+        axum::http::header::HeaderName::from_static("x-accel-buffering"),
+        axum::http::HeaderValue::from_static("no"),
+    );
+    resp
+}
+
+enum FirstChunkPeek {
+    Pending,
+    Chunk(GenChunk),
+    Closed,
+    Err(anyhow::Error),
+}
+
+/// Briefly wait up to 100 ms for an immediate backend validation error (e.g. context
+/// overflow) before committing to a `200 OK` SSE/NDJSON stream, while keeping long
+/// prefills streaming with 5 s keepalive heartbeats.
+async fn peek_first_chunk(rx: &mut mpsc::UnboundedReceiver<Result<GenChunk>>) -> FirstChunkPeek {
+    match tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await {
+        Ok(Some(Ok(chunk))) => FirstChunkPeek::Chunk(chunk),
+        Ok(Some(Err(err))) => FirstChunkPeek::Err(err),
+        Ok(None) => FirstChunkPeek::Closed,
+        Err(_) => FirstChunkPeek::Pending,
+    }
 }
 
 /// Build the OpenAI-compatible `axum::Router` with default stuck-loop protection.
@@ -2277,6 +2689,14 @@ async fn handle_chat_completions(
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| state.backend.model_id().to_string());
 
+    let reasoning_effort = normalize_reasoning_effort(
+        req.reasoning_effort.as_deref().or_else(|| {
+            req.chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.reasoning_effort.as_deref())
+        }),
+    );
+
     let enable_thinking = req
         .enable_thinking
         .or_else(|| {
@@ -2284,7 +2704,11 @@ async fn handle_chat_completions(
                 .as_ref()
                 .and_then(|k| k.enable_thinking)
         })
-        .unwrap_or(false);
+        .unwrap_or_else(|| {
+            reasoning_effort
+                .as_deref()
+                .is_some_and(|e| e != "none")
+        });
 
     let max_tokens = req
         .max_tokens
@@ -2366,6 +2790,7 @@ async fn handle_chat_completions(
     let is_stream = req.stream.unwrap_or(false);
     let raw_response_format = req.response_format;
     let cache_salt = req.cache_salt;
+    let is_aux_request = is_auxiliary_side_request(is_stream, tools_active, messages.len());
 
     let gen_req = GenRequest {
         messages,
@@ -2377,6 +2802,8 @@ async fn handle_chat_completions(
         temperature,
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
         enable_thinking,
+        reasoning_effort,
+        is_aux_request,
         use_dflash: req.use_dflash.unwrap_or(true),
         response_format: ResponseFormatSpec::from_openai_value(raw_response_format.as_ref()),
     };
@@ -2397,6 +2824,7 @@ async fn handle_chat_completions(
             &gen_req.stop,
             gen_req.max_tokens,
             gen_req.enable_thinking,
+            gen_req.reasoning_effort.as_deref(),
             raw_response_format.as_ref(),
         ))
     } else {
@@ -2422,6 +2850,7 @@ async fn handle_chat_completions(
     let t0 = Instant::now();
 
     tokio::task::spawn_blocking(move || {
+        let _ = crate::sysmon::elevate_inference_qos();
         let tx_err = tx.clone();
         if let Err(err) = backend.generate_stream(gen_req, tx) {
             let _ = tx_err.send(Err(err));
@@ -2429,7 +2858,24 @@ async fn handle_chat_completions(
     });
 
     if is_stream {
-        let init = SseState::new(
+        let first_peek = peek_first_chunk(&mut rx).await;
+        if let FirstChunkPeek::Err(err) = first_peek {
+            if is_context_overflow_error(&err) {
+                return error_response_with_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    Some("context_length_exceeded"),
+                    format!("{err:#}"),
+                );
+            }
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                format!("{err:#}"),
+            );
+        }
+
+        let mut init = SseState::new(
             rx,
             req_id,
             created,
@@ -2440,6 +2886,17 @@ async fn handle_chat_completions(
             enable_thinking,
             t0,
         );
+        match first_peek {
+            FirstChunkPeek::Chunk(chunk) => init.push_chunk(chunk),
+            FirstChunkPeek::Closed => {
+                if !init.finished && init.tools_active {
+                    init.finish_tool_stream(None, 0, 0, 0.0);
+                }
+                init.done = true;
+                init.pending_events.push_back(Event::default().data("[DONE]"));
+            }
+            FirstChunkPeek::Pending | FirstChunkPeek::Err(_) => {}
+        }
 
         let sse_stream = stream::unfold(init, |mut st| async move {
             loop {
@@ -2455,13 +2912,24 @@ async fn handle_chat_completions(
                     }
                     Some(Err(err)) => {
                         st.done = true;
-                        let data = json!({
-                            "error": {
-                                "message": format!("{err:#}"),
-                                "type": "server_error",
-                            }
-                        })
-                        .to_string();
+                        let data = if is_context_overflow_error(&err) {
+                            json!({
+                                "error": {
+                                    "message": format!("{err:#}"),
+                                    "type": "invalid_request_error",
+                                    "code": "context_length_exceeded",
+                                }
+                            })
+                            .to_string()
+                        } else {
+                            json!({
+                                "error": {
+                                    "message": format!("{err:#}"),
+                                    "type": "server_error",
+                                }
+                            })
+                            .to_string()
+                        };
                         return Some((Ok::<Event, Infallible>(Event::default().data(data)), st));
                     }
                     None => {
@@ -2475,9 +2943,7 @@ async fn handle_chat_completions(
             }
         });
 
-        Sse::new(sse_stream)
-            .keep_alive(KeepAlive::default())
-            .into_response()
+        proxy_safe_sse_response(sse_stream)
     } else {
         let mut full_text = String::new();
         let mut finish_reason: Option<String> = None;
@@ -2503,6 +2969,14 @@ async fn handle_chat_completions(
                     }
                 }
                 Err(err) => {
+                    if is_context_overflow_error(&err) {
+                        return error_response_with_code(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            Some("context_length_exceeded"),
+                            format!("{err:#}"),
+                        );
+                    }
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "server_error",
@@ -2517,11 +2991,13 @@ async fn handle_chat_completions(
             tok_per_sec = completion_tokens as f64 / elapsed_s;
         }
 
+        let hit_length = finish_reason.as_deref() == Some("length");
         let (content_out, reasoning_out, tool_calls_out, final_finish) = if tools_active {
-            let parsed = parse_assistant_output(
+            let parsed = parse_assistant_output_with_finish(
                 &full_text,
                 effective_tools.as_deref(),
                 enable_thinking,
+                finish_reason.as_deref(),
             );
             if !parsed.tool_calls.is_empty() {
                 let wire_calls: Vec<OpenAiToolCall> = parsed
@@ -2541,11 +3017,16 @@ async fn handle_chat_completions(
                 } else {
                     Some(parsed.content)
                 };
+                let reason = if hit_length {
+                    "length".to_string()
+                } else {
+                    "tool_calls".to_string()
+                };
                 (
                     content,
                     parsed.reasoning_content,
                     Some(wire_calls),
-                    "tool_calls".to_string(),
+                    reason,
                 )
             } else {
                 (
@@ -2636,6 +3117,10 @@ struct AnthropicMessagesRequest {
     #[serde(default)]
     thinking: Option<AnthropicThinkingCfg>,
     #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    output_config: Option<AnthropicOutputConfig>,
+    #[serde(default)]
     pub cache_salt: Option<String>,
 }
 
@@ -2643,6 +3128,16 @@ struct AnthropicMessagesRequest {
 struct AnthropicThinkingCfg {
     #[serde(rename = "type", default)]
     kind: String,
+    #[serde(default)]
+    budget_tokens: Option<usize>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicOutputConfig {
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2652,12 +3147,24 @@ struct AnthropicMessageIn {
 }
 
 fn anthropic_error_response(status: StatusCode, err_type: &str, message: impl Into<String>) -> Response {
+    anthropic_error_response_with_code(status, err_type, None, message)
+}
+
+fn anthropic_error_response_with_code(
+    status: StatusCode,
+    err_type: &str,
+    code: Option<&str>,
+    message: impl Into<String>,
+) -> Response {
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("type".to_string(), Value::String(err_type.to_string()));
+    if let Some(c) = code {
+        err_obj.insert("code".to_string(), Value::String(c.to_string()));
+    }
+    err_obj.insert("message".to_string(), Value::String(message.into()));
     let body = json!({
         "type": "error",
-        "error": {
-            "type": err_type,
-            "message": message.into(),
-        }
+        "error": Value::Object(err_obj),
     });
     (status, Json(body)).into_response()
 }
@@ -2899,10 +3406,10 @@ fn next_anthropic_msg_id() -> String {
 }
 
 fn anthropic_stop_reason(finish: &str, has_tools: bool) -> &'static str {
-    if has_tools {
-        "tool_use"
-    } else if finish == "length" {
+    if finish == "length" {
         "max_tokens"
+    } else if has_tools {
+        "tool_use"
     } else {
         "end_turn"
     }
@@ -2932,10 +3439,13 @@ async fn handle_anthropic_messages(
         .unwrap_or_else(|| state.backend.model_id().to_string());
 
     let max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).max(1);
-    let enable_thinking = req
-        .thinking
-        .as_ref()
-        .is_some_and(|t| t.kind.eq_ignore_ascii_case("enabled"));
+    let (enable_thinking, reasoning_effort) = anthropic_thinking_to_reasoning_effort(
+        req.thinking.as_ref().map(|t| t.kind.as_str()),
+        req.thinking.as_ref().and_then(|t| t.effort.as_deref()),
+        req.thinking.as_ref().and_then(|t| t.budget_tokens),
+        req.reasoning_effort.as_deref(),
+        req.output_config.as_ref().and_then(|o| o.effort.as_deref()),
+    );
 
     let mut effective_tools = convert_anthropic_tools(req.tools.as_deref());
     let mut tools_active = effective_tools.is_some()
@@ -3004,6 +3514,7 @@ async fn handle_anthropic_messages(
     let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
     let is_stream = req.stream.unwrap_or(false);
     let cache_salt = req.cache_salt;
+    let is_aux_request = is_auxiliary_side_request(is_stream, tools_active, messages.len());
 
     let gen_req = GenRequest {
         messages,
@@ -3015,6 +3526,8 @@ async fn handle_anthropic_messages(
         temperature,
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
         enable_thinking,
+        reasoning_effort,
+        is_aux_request,
         use_dflash: true,
         response_format: None,
     };
@@ -3035,6 +3548,7 @@ async fn handle_anthropic_messages(
             &gen_req.stop,
             gen_req.max_tokens,
             gen_req.enable_thinking,
+            gen_req.reasoning_effort.as_deref(),
             None,
         ))
     } else {
@@ -3052,6 +3566,7 @@ async fn handle_anthropic_messages(
     let backend = Arc::clone(&state.backend);
 
     tokio::task::spawn_blocking(move || {
+        let _ = crate::sysmon::elevate_inference_qos();
         if let Err(err) = backend.generate_stream(gen_req, tx.clone()) {
             let _ = tx.send(Err(err));
         }
@@ -3078,6 +3593,14 @@ async fn handle_anthropic_messages(
                     }
                 }
                 Err(err) => {
+                    if is_context_overflow_error(&err) {
+                        return anthropic_error_response_with_code(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            Some("context_length_exceeded"),
+                            format!("{err:#}"),
+                        );
+                    }
                     return anthropic_error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "api_error",
@@ -3088,7 +3611,12 @@ async fn handle_anthropic_messages(
         }
 
         let parsed = if tools_active {
-            parse_assistant_output(&full_text, effective_tools.as_deref(), enable_thinking)
+            parse_assistant_output_with_finish(
+                &full_text,
+                effective_tools.as_deref(),
+                enable_thinking,
+                Some(finish_reason.as_str()),
+            )
         } else {
             let (reasoning, body) = extract_thinking(&full_text, enable_thinking);
             ParsedAssistantOutput {
@@ -3372,8 +3900,12 @@ async fn handle_anthropic_messages(
                             let inner = self.tool_buf[..pos].to_string();
                             let rest = self.tool_buf[pos + TOOL_CALL_CLOSE.len()..].to_string();
                             self.tool_buf.clear();
-                            let calls = parse_tool_call_inner(&inner, self.tools.as_deref());
-                            if !calls.is_empty() {
+                            let (calls, truncated) =
+                                parse_tool_call_inner_checked(&inner, self.tools.as_deref());
+                            if !truncated
+                                && !calls.is_empty()
+                                && calls.iter().all(|(_, a)| is_valid_tool_call_arguments(a))
+                            {
                                 self.emit_tool_calls(calls);
                             } else {
                                 self.emit_text(&format!(
@@ -3409,11 +3941,27 @@ async fn handle_anthropic_messages(
                 StreamMode::InToolCall => {
                     let mut rem = std::mem::take(&mut self.tool_buf);
                     rem.push_str(&std::mem::take(&mut self.pending_text));
-                    let calls = parse_tool_call_inner(&rem, self.tools.as_deref());
-                    if !calls.is_empty() {
-                        self.emit_tool_calls(calls);
-                    } else if !rem.trim().is_empty() {
-                        self.emit_text(&format!("{TOOL_CALL_OPEN}{rem}"));
+                    if self.finish_reason == "length" {
+                        if !rem.trim().is_empty() {
+                            self.emit_text(&format!("{TOOL_CALL_OPEN}{rem}"));
+                        }
+                    } else {
+                        let (calls, truncated) = if rem
+                            .rfind("</function>")
+                            .is_some_and(|i| rem[i + "</function>".len()..].trim().is_empty())
+                        {
+                            parse_tool_call_inner_checked(&rem, self.tools.as_deref())
+                        } else {
+                            (Vec::new(), true)
+                        };
+                        if !truncated
+                            && !calls.is_empty()
+                            && calls.iter().all(|(_, a)| is_valid_tool_call_arguments(a))
+                        {
+                            self.emit_tool_calls(calls);
+                        } else if !rem.trim().is_empty() {
+                            self.emit_text(&format!("{TOOL_CALL_OPEN}{rem}"));
+                        }
                     }
                 }
             }
@@ -3441,7 +3989,24 @@ async fn handle_anthropic_messages(
         }
     }
 
-    let init = AnthSseState {
+    let first_peek = peek_first_chunk(&mut rx).await;
+    if let FirstChunkPeek::Err(err) = first_peek {
+        if is_context_overflow_error(&err) {
+            return anthropic_error_response_with_code(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                Some("context_length_exceeded"),
+                format!("{err:#}"),
+            );
+        }
+        return anthropic_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "api_error",
+            format!("{err:#}"),
+        );
+    }
+
+    let mut init = AnthSseState {
         rx,
         msg_id,
         model: model_name,
@@ -3465,6 +4030,22 @@ async fn handle_anthropic_messages(
         finish_reason: "stop".to_string(),
         queue: VecDeque::new(),
     };
+    match first_peek {
+        FirstChunkPeek::Chunk(chunk) => {
+            if chunk.prompt_tokens > 0 {
+                init.prompt_tokens = chunk.prompt_tokens;
+            }
+            if chunk.completion_tokens > 0 {
+                init.completion_tokens = chunk.completion_tokens;
+            }
+            if let Some(fr) = chunk.finish_reason {
+                init.finish_reason = fr;
+            }
+            init.process_delta(&chunk.text);
+        }
+        FirstChunkPeek::Closed => init.finish(),
+        FirstChunkPeek::Pending | FirstChunkPeek::Err(_) => {}
+    }
 
     let sse_stream = stream::unfold(init, |mut st| async move {
         loop {
@@ -3486,23 +4067,29 @@ async fn handle_anthropic_messages(
                         st.finish_reason = fr;
                     }
                     st.process_delta(&chunk.text);
-                    if st.finish_reason != "stop" || chunk.text.is_empty() && st.completion_tokens > 0 {
-                        // Continue until channel closes or explicit final chunk
-                    }
                 }
                 Some(Err(err)) => {
                     st.done = true;
+                    let payload = if is_context_overflow_error(&err) {
+                        json!({
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": "context_length_exceeded",
+                                "message": format!("{err:#}")
+                            }
+                        })
+                    } else {
+                        json!({
+                            "type": "error",
+                            "error": {
+                                "type": "api_error",
+                                "message": format!("{err:#}")
+                            }
+                        })
+                    };
                     return Some((
-                        Ok::<Event, Infallible>(anthropic_sse_event(
-                            "error",
-                            json!({
-                                "type": "error",
-                                "error": {
-                                    "type": "api_error",
-                                    "message": format!("{err:#}")
-                                }
-                            }),
-                        )),
+                        Ok::<Event, Infallible>(anthropic_sse_event("error", payload)),
                         st,
                     ));
                 }
@@ -3513,9 +4100,7 @@ async fn handle_anthropic_messages(
         }
     });
 
-    Sse::new(sse_stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    proxy_safe_sse_response(sse_stream)
 }
 
 // =============================================================================
@@ -3625,16 +4210,38 @@ fn ollama_error_response(status: StatusCode, message: impl Into<String>) -> Resp
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
+fn ollama_context_overflow_response(message: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": message.into(),
+            "type": "invalid_request_error",
+            "code": "context_length_exceeded",
+        })),
+    )
+        .into_response()
+}
+
 fn ndjson_stream_response<S>(s: S) -> Response
 where
     S: futures::Stream<Item = std::result::Result<String, Infallible>> + Send + 'static,
 {
-    (
+    let mut resp = (
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
         Body::from_stream(s),
     )
-        .into_response()
+        .into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    headers.insert(
+        axum::http::header::HeaderName::from_static("x-accel-buffering"),
+        axum::http::HeaderValue::from_static("no"),
+    );
+    resp
 }
 
 async fn handle_ollama_version() -> Json<Value> {
@@ -3721,6 +4328,7 @@ async fn handle_ollama_chat(
         }
     }
 
+    let is_aux_request = is_auxiliary_side_request(is_stream, tools_active, messages.len());
     let gen_req = GenRequest {
         messages,
         raw_messages,
@@ -3731,6 +4339,8 @@ async fn handle_ollama_chat(
         temperature,
         top_p,
         enable_thinking,
+        reasoning_effort: None,
+        is_aux_request,
         use_dflash: true,
         response_format: ollama_response_format(req.format.as_ref()),
     };
@@ -3739,6 +4349,7 @@ async fn handle_ollama_chat(
     let backend = Arc::clone(&state.backend);
     let t0 = Instant::now();
     tokio::task::spawn_blocking(move || {
+        let _ = crate::sysmon::elevate_inference_qos();
         let tx_err = tx.clone();
         if let Err(err) = backend.generate_stream(gen_req, tx) {
             let _ = tx_err.send(Err(err));
@@ -3766,6 +4377,9 @@ async fn handle_ollama_chat(
                     }
                 }
                 Err(err) => {
+                    if is_context_overflow_error(&err) {
+                        return ollama_context_overflow_response(format!("{err:#}"));
+                    }
                     return ollama_error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("{err:#}"),
@@ -3782,14 +4396,22 @@ async fn handle_ollama_chat(
         });
         let done_reason;
         if tools_active {
-            let parsed =
-                parse_assistant_output(&full_text, effective_tools.as_deref(), enable_thinking);
+            let parsed = parse_assistant_output_with_finish(
+                &full_text,
+                effective_tools.as_deref(),
+                enable_thinking,
+                finish_reason.as_deref(),
+            );
             msg["content"] = Value::String(parsed.content);
             if let Some(thinking) = parsed.reasoning_content {
                 msg["thinking"] = Value::String(thinking);
             }
             if !parsed.tool_calls.is_empty() {
                 msg["tool_calls"] = ollama_tool_calls_value(&parsed.tool_calls);
+            }
+            if finish_reason.as_deref() == Some("length") {
+                done_reason = "length".to_string();
+            } else if !parsed.tool_calls.is_empty() {
                 done_reason = "stop".to_string();
             } else {
                 done_reason = finish_reason.unwrap_or_else(|| "stop".to_string());
@@ -3953,8 +4575,12 @@ async fn handle_ollama_chat(
                             let inner = self.tool_buf[..pos].to_string();
                             let rest = self.tool_buf[pos + TOOL_CALL_CLOSE.len()..].to_string();
                             self.tool_buf.clear();
-                            let calls = parse_tool_call_inner(&inner, self.tools.as_deref());
-                            if !calls.is_empty() {
+                            let (calls, truncated) =
+                                parse_tool_call_inner_checked(&inner, self.tools.as_deref());
+                            if !truncated
+                                && !calls.is_empty()
+                                && calls.iter().all(|(_, a)| is_valid_tool_call_arguments(a))
+                            {
                                 self.push_tool_calls(calls);
                             } else {
                                 self.push_delta(&format!("{TOOL_CALL_OPEN}{inner}{TOOL_CALL_CLOSE}"), None);
@@ -3974,20 +4600,36 @@ async fn handle_ollama_chat(
                 return;
             }
             self.done = true;
-            if !self.pending_text.is_empty() {
+            if self.mode == StreamMode::InToolCall {
+                let mut buf = std::mem::take(&mut self.tool_buf);
+                buf.push_str(&std::mem::take(&mut self.pending_text));
+                if self.finish_reason == "length" {
+                    if !buf.is_empty() {
+                        self.push_delta(&format!("{TOOL_CALL_OPEN}{buf}"), None);
+                    }
+                } else {
+                    let (calls, truncated) = if buf
+                        .rfind("</function>")
+                        .is_some_and(|i| buf[i + "</function>".len()..].trim().is_empty())
+                    {
+                        parse_tool_call_inner_checked(&buf, self.tools.as_deref())
+                    } else {
+                        (Vec::new(), true)
+                    };
+                    if !truncated
+                        && !calls.is_empty()
+                        && calls.iter().all(|(_, a)| is_valid_tool_call_arguments(a))
+                    {
+                        self.push_tool_calls(calls);
+                    } else if !buf.is_empty() {
+                        self.push_delta(&format!("{TOOL_CALL_OPEN}{buf}"), None);
+                    }
+                }
+            } else if !self.pending_text.is_empty() {
                 let tail = std::mem::take(&mut self.pending_text);
                 match self.mode {
                     StreamMode::Thinking => self.push_delta("", Some(&tail)),
                     StreamMode::Normal | StreamMode::InToolCall => self.push_delta(&tail, None),
-                }
-            }
-            if !self.tool_buf.is_empty() {
-                let buf = std::mem::take(&mut self.tool_buf);
-                let calls = parse_tool_call_inner(&buf, self.tools.as_deref());
-                if !calls.is_empty() {
-                    self.push_tool_calls(calls);
-                } else {
-                    self.push_delta(&format!("{TOOL_CALL_OPEN}{buf}"), None);
                 }
             }
             let elapsed_ns = self.t0.elapsed().as_nanos() as u64;
@@ -4014,7 +4656,15 @@ async fn handle_ollama_chat(
         }
     }
 
-    let init = OllamaChatStreamState {
+    let first_peek = peek_first_chunk(&mut rx).await;
+    if let FirstChunkPeek::Err(err) = first_peek {
+        if is_context_overflow_error(&err) {
+            return ollama_context_overflow_response(format!("{err:#}"));
+        }
+        return ollama_error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"));
+    }
+
+    let mut init = OllamaChatStreamState {
         rx,
         model: model_name,
         tools_active,
@@ -4034,6 +4684,22 @@ async fn handle_ollama_chat(
         done: false,
         queue: VecDeque::new(),
     };
+    match first_peek {
+        FirstChunkPeek::Chunk(chunk) => {
+            if chunk.prompt_tokens > 0 {
+                init.prompt_tokens = chunk.prompt_tokens;
+            }
+            if chunk.completion_tokens > 0 {
+                init.completion_tokens = chunk.completion_tokens;
+            }
+            if let Some(fr) = chunk.finish_reason {
+                init.finish_reason = fr;
+            }
+            init.process_delta(&chunk.text);
+        }
+        FirstChunkPeek::Closed => init.finish(),
+        FirstChunkPeek::Pending | FirstChunkPeek::Err(_) => {}
+    }
 
     let ndjson = stream::unfold(init, |mut st| async move {
         loop {
@@ -4058,7 +4724,16 @@ async fn handle_ollama_chat(
                 }
                 Some(Err(err)) => {
                     st.done = true;
-                    let mut line = json!({ "error": format!("{err:#}") }).to_string();
+                    let mut line = if is_context_overflow_error(&err) {
+                        json!({
+                            "error": format!("{err:#}"),
+                            "type": "invalid_request_error",
+                            "code": "context_length_exceeded",
+                        })
+                        .to_string()
+                    } else {
+                        json!({ "error": format!("{err:#}") }).to_string()
+                    };
                     line.push('\n');
                     return Some((Ok::<String, Infallible>(line), st));
                 }
@@ -4102,6 +4777,7 @@ async fn handle_ollama_generate(
     raw_messages.push(json!({ "role": "user", "content": req.prompt }));
     messages.push(("user".to_string(), req.prompt));
 
+    let is_aux_request = is_auxiliary_side_request(is_stream, false, messages.len());
     let gen_req = GenRequest {
         messages,
         raw_messages,
@@ -4112,6 +4788,8 @@ async fn handle_ollama_generate(
         temperature,
         top_p,
         enable_thinking,
+        reasoning_effort: None,
+        is_aux_request,
         use_dflash: true,
         response_format: ollama_response_format(req.format.as_ref()),
     };
@@ -4120,6 +4798,7 @@ async fn handle_ollama_generate(
     let backend = Arc::clone(&state.backend);
     let t0 = Instant::now();
     tokio::task::spawn_blocking(move || {
+        let _ = crate::sysmon::elevate_inference_qos();
         let tx_err = tx.clone();
         if let Err(err) = backend.generate_stream(gen_req, tx) {
             let _ = tx_err.send(Err(err));
@@ -4147,6 +4826,9 @@ async fn handle_ollama_generate(
                     }
                 }
                 Err(err) => {
+                    if is_context_overflow_error(&err) {
+                        return ollama_context_overflow_response(format!("{err:#}"));
+                    }
                     return ollama_error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("{err:#}"),
@@ -4177,6 +4859,14 @@ async fn handle_ollama_generate(
         return Json(out).into_response();
     }
 
+    let first_peek = peek_first_chunk(&mut rx).await;
+    if let FirstChunkPeek::Err(err) = first_peek {
+        if is_context_overflow_error(&err) {
+            return ollama_context_overflow_response(format!("{err:#}"));
+        }
+        return ollama_error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"));
+    }
+
     struct OllamaGenStreamState {
         rx: mpsc::UnboundedReceiver<Result<GenChunk>>,
         model: String,
@@ -4185,9 +4875,10 @@ async fn handle_ollama_generate(
         finish_reason: String,
         t0: Instant,
         done: bool,
+        queue: VecDeque<String>,
     }
 
-    let init = OllamaGenStreamState {
+    let mut init = OllamaGenStreamState {
         rx,
         model: model_name,
         prompt_tokens: 0,
@@ -4195,9 +4886,60 @@ async fn handle_ollama_generate(
         finish_reason: "stop".to_string(),
         t0,
         done: false,
+        queue: VecDeque::new(),
     };
+    match first_peek {
+        FirstChunkPeek::Chunk(chunk) => {
+            if chunk.prompt_tokens > 0 {
+                init.prompt_tokens = chunk.prompt_tokens;
+            }
+            if chunk.completion_tokens > 0 {
+                init.completion_tokens = chunk.completion_tokens;
+            }
+            if let Some(fr) = chunk.finish_reason {
+                init.finish_reason = fr;
+            }
+            if !chunk.text.is_empty() {
+                let created_at = format_rfc3339_utc(unix_timestamp());
+                let mut line = json!({
+                    "model": init.model,
+                    "created_at": created_at,
+                    "response": chunk.text,
+                    "done": false,
+                })
+                .to_string();
+                line.push('\n');
+                init.queue.push_back(line);
+            }
+        }
+        FirstChunkPeek::Closed => {
+            init.done = true;
+            let elapsed_ns = init.t0.elapsed().as_nanos() as u64;
+            let created_at = format_rfc3339_utc(unix_timestamp());
+            let mut line = json!({
+                "model": init.model,
+                "created_at": created_at,
+                "response": "",
+                "done": true,
+                "done_reason": init.finish_reason,
+                "total_duration": elapsed_ns,
+                "load_duration": 0,
+                "prompt_eval_count": init.prompt_tokens,
+                "prompt_eval_duration": 0,
+                "eval_count": init.completion_tokens,
+                "eval_duration": elapsed_ns,
+            })
+            .to_string();
+            line.push('\n');
+            init.queue.push_back(line);
+        }
+        FirstChunkPeek::Pending | FirstChunkPeek::Err(_) => {}
+    }
 
     let ndjson = stream::unfold(init, |mut st| async move {
+        if let Some(line) = st.queue.pop_front() {
+            return Some((Ok::<String, Infallible>(line), st));
+        }
         if st.done {
             return None;
         }
@@ -4228,7 +4970,16 @@ async fn handle_ollama_generate(
                 }
                 Some(Err(err)) => {
                     st.done = true;
-                    let mut line = json!({ "error": format!("{err:#}") }).to_string();
+                    let mut line = if is_context_overflow_error(&err) {
+                        json!({
+                            "error": format!("{err:#}"),
+                            "type": "invalid_request_error",
+                            "code": "context_length_exceeded",
+                        })
+                        .to_string()
+                    } else {
+                        json!({ "error": format!("{err:#}") }).to_string()
+                    };
                     line.push('\n');
                     return Some((Ok::<String, Infallible>(line), st));
                 }
@@ -5019,6 +5770,7 @@ mod tests {
             256,
             false,
             None,
+            None,
         );
 
         // Equivalent nested JSON objects with different key order MUST produce the identical key.
@@ -5034,6 +5786,7 @@ mod tests {
             &[],
             256,
             false,
+            None,
             Some(&rf_a),
         );
         let key_rf_b = compute_result_cache_key(
@@ -5046,6 +5799,7 @@ mod tests {
             &[],
             256,
             false,
+            None,
             Some(&rf_b),
         );
         assert_eq!(key_rf_a, key_rf_b);
@@ -5063,6 +5817,7 @@ mod tests {
             &[],
             256,
             false,
+            None,
             Some(&rf_obj),
         );
         assert_ne!(key_rf_a, key_rf_obj);
@@ -5081,6 +5836,7 @@ mod tests {
             256,
             false,
             None,
+            None,
         );
         let key_tools_b = compute_result_cache_key(
             "openai_chat",
@@ -5092,6 +5848,7 @@ mod tests {
             &[],
             256,
             false,
+            None,
             None,
         );
         assert_ne!(base, key_tools_a);
@@ -5109,8 +5866,39 @@ mod tests {
             256,
             true,
             None,
+            None,
         );
         assert_ne!(base, key_thinking);
+
+        // Different reasoning_effort levels
+        let key_eff_low = compute_result_cache_key(
+            "openai_chat",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            None,
+            None,
+            &[],
+            256,
+            true,
+            Some("low"),
+            None,
+        );
+        let key_eff_high = compute_result_cache_key(
+            "openai_chat",
+            "LoyalAI/Pack-of-Pups",
+            "LoyalAI/Pack-of-Pups",
+            &msgs,
+            None,
+            None,
+            &[],
+            256,
+            true,
+            Some("high"),
+            None,
+        );
+        assert_ne!(key_thinking, key_eff_low);
+        assert_ne!(key_eff_low, key_eff_high);
 
         // Different endpoint tag
         let key_anthropic = compute_result_cache_key(
@@ -5123,6 +5911,7 @@ mod tests {
             &[],
             256,
             false,
+            None,
             None,
         );
         assert_ne!(base, key_anthropic);
@@ -5139,6 +5928,7 @@ mod tests {
             512,
             false,
             None,
+            None,
         );
         let key_stop = compute_result_cache_key(
             "openai_chat",
@@ -5150,6 +5940,7 @@ mod tests {
             &["STOP".to_string()],
             256,
             false,
+            None,
             None,
         );
         let tc = json!("required");
@@ -5163,6 +5954,7 @@ mod tests {
             &[],
             256,
             false,
+            None,
             None,
         );
         assert_ne!(base, key_max);
@@ -5658,5 +6450,475 @@ mod tests {
         assert_eq!(glines[0]["response"], "4");
         assert_eq!(glines[1]["response"], "2");
         assert_eq!(glines[2]["done"], true);
+    }
+
+    #[tokio::test]
+    async fn truncated_tool_call_length_guard_demotes_and_preserves_length_stop_reasons() {
+        struct LengthBackend {
+            chunks: Vec<String>,
+        }
+        impl InferenceBackend for LengthBackend {
+            fn model_id(&self) -> &str {
+                "FermionResearch/Neutrino-2"
+            }
+            fn generate_stream(
+                &self,
+                _req: GenRequest,
+                tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                for (i, text) in self.chunks.iter().enumerate() {
+                    let _ = tx.send(Ok(GenChunk {
+                        text: text.clone(),
+                        finish_reason: None,
+                        prompt_tokens: 30,
+                        completion_tokens: i + 1,
+                        tok_per_sec: 100.0,
+                    }));
+                }
+                let _ = tx.send(Ok(GenChunk {
+                    text: String::new(),
+                    finish_reason: Some("length".to_string()),
+                    prompt_tokens: 30,
+                    completion_tokens: self.chunks.len(),
+                    tok_per_sec: 100.0,
+                }));
+                Ok(())
+            }
+        }
+
+        // 1. Direct parser check: unclosed `<tool_call>` with `</function>` is demoted on `length`
+        let unclosed_xml = "Working...\n<tool_call>\n<function=write_file>\n<parameter=path>\na.rs\n</parameter>\n</function>";
+        let parsed_len = parse_assistant_output_with_finish(unclosed_xml, None, false, Some("length"));
+        assert!(parsed_len.tool_calls.is_empty());
+        assert!(parsed_len.content.contains("<tool_call>"));
+
+        // 2. Closed `<tool_call>` with truncated / non-object JSON arguments is demoted on `length`
+        let bad_json_args = r#"<tool_call>{"name":"write_file","arguments":"{\"path\":\"a.rs\""}</tool_call>"#;
+        let parsed_bad = parse_assistant_output_with_finish(bad_json_args, None, false, Some("length"));
+        assert!(parsed_bad.tool_calls.is_empty());
+        assert!(parsed_bad.content.contains("write_file"));
+
+        let backend = Arc::new(LengthBackend {
+            chunks: vec![
+                "Writing file...\n<tool_call>\n<function=write_file>\n<parameter=path>\n".to_string(),
+                "src/lib.rs\n</parameter>\n<parameter=content>\nfn main() {".to_string(),
+            ],
+        });
+        let state = ServerState {
+            backend,
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        let tools_oai = json!([{
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": { "type": "object", "properties": { "path": {"type": "string"}, "content": {"type": "string"} } }
+            }
+        }]);
+
+        // OpenAI non-streaming: demoted to content, finish_reason == "length"
+        let oai_req: ChatCompletionsRequest = serde_json::from_value(json!({
+            "stream": false,
+            "tools": tools_oai,
+            "messages": [{"role": "user", "content": "Write lib.rs"}]
+        }))
+        .unwrap();
+        let resp = handle_chat_completions(State(state.clone()), Json(oai_req)).await;
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["choices"][0]["finish_reason"], "length");
+        assert!(body["choices"][0]["message"]["tool_calls"].is_null());
+        assert!(
+            body["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("<tool_call>")
+        );
+
+        // OpenAI streaming SSE: proxy-safe headers + demoted content + finish_reason == "length"
+        let oai_stream_req: ChatCompletionsRequest = serde_json::from_value(json!({
+            "stream": true,
+            "tools": tools_oai,
+            "messages": [{"role": "user", "content": "Write lib.rs"}]
+        }))
+        .unwrap();
+        let sse_resp = handle_chat_completions(State(state.clone()), Json(oai_stream_req)).await;
+        assert_eq!(
+            sse_resp.headers().get("x-accel-buffering").unwrap(),
+            "no"
+        );
+        assert_eq!(
+            sse_resp
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .unwrap(),
+            "no-cache, no-transform"
+        );
+        let sse_text = String::from_utf8(
+            axum::body::to_bytes(sse_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(sse_text.contains("\"finish_reason\":\"length\""), "SSE:\n{sse_text}");
+        assert!(!sse_text.contains("\"tool_calls\""), "SSE:\n{sse_text}");
+
+        // Anthropic non-streaming & streaming: stop_reason == "max_tokens" + proxy-safe headers
+        let anth_tools = json!([{
+            "name": "write_file",
+            "input_schema": { "type": "object", "properties": { "path": {"type": "string"} } }
+        }]);
+        let anth_req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "stream": false,
+            "max_tokens": 64,
+            "tools": anth_tools,
+            "messages": [{"role": "user", "content": "Write lib.rs"}]
+        }))
+        .unwrap();
+        let anth_resp = handle_anthropic_messages(State(state.clone()), Json(anth_req)).await;
+        let anth_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(anth_resp.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(anth_body["stop_reason"], "max_tokens");
+        assert!(
+            anth_body["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|b| b["type"] != "tool_use")
+        );
+
+        let anth_stream_req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "stream": true,
+            "max_tokens": 64,
+            "tools": anth_tools,
+            "messages": [{"role": "user", "content": "Write lib.rs"}]
+        }))
+        .unwrap();
+        let anth_sse = handle_anthropic_messages(State(state.clone()), Json(anth_stream_req)).await;
+        assert_eq!(anth_sse.headers().get("x-accel-buffering").unwrap(), "no");
+        assert_eq!(
+            anth_sse
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .unwrap(),
+            "no-cache, no-transform"
+        );
+        let anth_sse_str = String::from_utf8(
+            axum::body::to_bytes(anth_sse.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            anth_sse_str.contains("\"stop_reason\":\"max_tokens\""),
+            "Anthropic SSE:\n{anth_sse_str}"
+        );
+        assert!(!anth_sse_str.contains("\"type\":\"tool_use\""), "Anthropic SSE:\n{anth_sse_str}");
+
+        // Ollama non-streaming: done_reason == "length" and no broken tool_calls
+        let ollama_req: OllamaChatRequest = serde_json::from_value(json!({
+            "stream": false,
+            "tools": tools_oai,
+            "messages": [{"role": "user", "content": "Write lib.rs"}]
+        }))
+        .unwrap();
+        let ollama_resp = handle_ollama_chat(State(state), Json(ollama_req)).await;
+        let ollama_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ollama_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ollama_body["done_reason"], "length");
+        assert!(ollama_body["message"]["tool_calls"].is_null());
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_and_aux_side_request_forwarding_and_cache_keys() {
+        struct CaptureBackend {
+            captured: Arc<std::sync::Mutex<Option<GenRequest>>>,
+        }
+        impl InferenceBackend for CaptureBackend {
+            fn model_id(&self) -> &str {
+                "FermionResearch/Neutrino-2"
+            }
+            fn generate_stream(
+                &self,
+                req: GenRequest,
+                tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                *self.captured.lock().unwrap() = Some(req);
+                let _ = tx.send(Ok(GenChunk {
+                    text: "ok".to_string(),
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: 10,
+                    completion_tokens: 1,
+                    tok_per_sec: 100.0,
+                }));
+                Ok(())
+            }
+        }
+
+        // Helper mapping checks
+        assert_eq!(normalize_reasoning_effort(Some("NONE")), Some("none".into()));
+        assert_eq!(normalize_reasoning_effort(Some("low")), Some("low".into()));
+        assert_eq!(normalize_reasoning_effort(Some("medium")), Some("medium".into()));
+        assert_eq!(normalize_reasoning_effort(Some("high")), Some("high".into()));
+        assert_eq!(normalize_reasoning_effort(Some("xhigh")), Some("xhigh".into()));
+        assert_eq!(normalize_reasoning_effort(Some("invalid")), None);
+
+        assert_eq!(
+            anthropic_thinking_to_reasoning_effort(Some("enabled"), None, Some(1024), None, None),
+            (true, Some("low".into()))
+        );
+        assert_eq!(
+            anthropic_thinking_to_reasoning_effort(Some("enabled"), None, Some(4096), None, None),
+            (true, Some("medium".into()))
+        );
+        assert_eq!(
+            anthropic_thinking_to_reasoning_effort(Some("enabled"), None, Some(12000), None, None),
+            (true, Some("high".into()))
+        );
+        assert_eq!(
+            anthropic_thinking_to_reasoning_effort(Some("enabled"), None, Some(32000), None, None),
+            (true, Some("xhigh".into()))
+        );
+        assert_eq!(
+            anthropic_thinking_to_reasoning_effort(Some("disabled"), None, None, None, None),
+            (false, Some("none".into()))
+        );
+
+        // Auxiliary side-request predicate checks
+        assert!(is_auxiliary_side_request(false, false, 1));
+        assert!(is_auxiliary_side_request(false, false, 2));
+        assert!(!is_auxiliary_side_request(true, false, 1));
+        assert!(!is_auxiliary_side_request(false, true, 1));
+        assert!(!is_auxiliary_side_request(false, false, 3));
+
+        // Cache keys differentiate all 5 reasoning_effort levels
+        let msgs = vec![json!({"role": "user", "content": "Solve"})];
+        let keys: Vec<ResultCacheKey> = ["none", "low", "medium", "high", "xhigh"]
+            .iter()
+            .map(|eff| {
+                compute_result_cache_key(
+                    "openai_chat",
+                    "FermionResearch/Neutrino-2",
+                    "FermionResearch/Neutrino-2",
+                    &msgs,
+                    None,
+                    None,
+                    &[],
+                    512,
+                    *eff != "none",
+                    Some(eff),
+                    None,
+                )
+            })
+            .collect();
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                assert_ne!(keys[i], keys[j]);
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let state = ServerState {
+            backend: Arc::new(CaptureBackend {
+                captured: Arc::clone(&captured),
+            }),
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        // OpenAI side-check with reasoning_effort="high"
+        let req_oai: ChatCompletionsRequest = serde_json::from_value(json!({
+            "stream": false,
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "Summarize title"}]
+        }))
+        .unwrap();
+        let _ = handle_chat_completions(State(state.clone()), Json(req_oai)).await;
+        let seen = captured.lock().unwrap().take().unwrap();
+        assert_eq!(seen.reasoning_effort.as_deref(), Some("high"));
+        assert!(seen.enable_thinking);
+        assert!(seen.is_aux_request);
+
+        // Anthropic main agent request with thinking budget + tools + stream=true -> NOT aux
+        let req_anth: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "stream": true,
+            "max_tokens": 512,
+            "thinking": {"type": "enabled", "budget_tokens": 20000},
+            "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "Run tests"}]
+        }))
+        .unwrap();
+        let _ = handle_anthropic_messages(State(state), Json(req_anth)).await;
+        let seen_anth = captured.lock().unwrap().take().unwrap();
+        assert_eq!(seen_anth.reasoning_effort.as_deref(), Some("xhigh"));
+        assert!(seen_anth.enable_thinking);
+        assert!(!seen_anth.is_aux_request);
+    }
+
+    #[tokio::test]
+    async fn context_overflow_returns_structured_400_across_all_endpoints() {
+        struct OverflowBackend;
+        impl InferenceBackend for OverflowBackend {
+            fn model_id(&self) -> &str {
+                "FermionResearch/Neutrino-2"
+            }
+            fn generate_stream(
+                &self,
+                _req: GenRequest,
+                _tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                anyhow::bail!("Prompt length 40000 exceeds active context window 32768")
+            }
+        }
+
+        // Helper matcher coverage
+        assert!(is_context_overflow_error(&anyhow::anyhow!(
+            "Prompt length 40000 exceeds active context window 32768"
+        )));
+        assert!(is_context_overflow_error(&anyhow::anyhow!(
+            "context_length exceeded"
+        )));
+        assert!(is_context_overflow_error(&anyhow::anyhow!(
+            "Prompt length 40000 exceeds max_seq (32768)"
+        )));
+        assert!(is_context_overflow_error(&anyhow::anyhow!(
+            "Prompt length 40000 exceeds Neutrino-2 max_seq 32768"
+        )));
+        assert!(!is_context_overflow_error(&anyhow::anyhow!(
+            "GGUF data_start exceeds file size"
+        )));
+
+        let state = ServerState {
+            backend: Arc::new(OverflowBackend),
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        // 1. OpenAI non-streaming & streaming -> HTTP 400 + invalid_request_error + context_length_exceeded
+        for stream in [false, true] {
+            let req: ChatCompletionsRequest = serde_json::from_value(json!({
+                "stream": stream,
+                "messages": [{"role": "user", "content": "Huge prompt"}]
+            }))
+            .unwrap();
+            let resp = handle_chat_completions(State(state.clone()), Json(req)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            assert_eq!(body["error"]["code"], "context_length_exceeded");
+        }
+
+        // 2. Anthropic non-streaming & streaming -> HTTP 400 + invalid_request_error + context_length_exceeded
+        for stream in [false, true] {
+            let req: AnthropicMessagesRequest = serde_json::from_value(json!({
+                "stream": stream,
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "Huge prompt"}]
+            }))
+            .unwrap();
+            let resp = handle_anthropic_messages(State(state.clone()), Json(req)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["type"], "error");
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            assert_eq!(body["error"]["code"], "context_length_exceeded");
+        }
+
+        // 3. Ollama chat & generate (non-streaming & streaming) -> HTTP 400 + context_length_exceeded
+        for stream in [false, true] {
+            let req: OllamaChatRequest = serde_json::from_value(json!({
+                "stream": stream,
+                "messages": [{"role": "user", "content": "Huge prompt"}]
+            }))
+            .unwrap();
+            let resp = handle_ollama_chat(State(state.clone()), Json(req)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["type"], "invalid_request_error");
+            assert_eq!(body["code"], "context_length_exceeded");
+
+            let greq: OllamaGenerateRequest = serde_json::from_value(json!({
+                "stream": stream,
+                "prompt": "Huge prompt"
+            }))
+            .unwrap();
+            let gresp = handle_ollama_generate(State(state.clone()), Json(greq)).await;
+            assert_eq!(gresp.status(), StatusCode::BAD_REQUEST);
+            let gbody: Value = serde_json::from_slice(
+                &axum::body::to_bytes(gresp.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(gbody["type"], "invalid_request_error");
+            assert_eq!(gbody["code"], "context_length_exceeded");
+        }
+    }
+
+    #[test]
+    fn generated_turns_cache_canonicalizes_and_evicts_lru() {
+        let cache = GeneratedTurnsCache::new(2);
+        assert!(cache.is_empty());
+
+        // Rejects empty text or empty tokens
+        assert!(!cache.insert("   ", vec![1, 2]));
+        assert!(!cache.insert("hello", vec![]));
+
+        // Insert two turns; CRLF / outer whitespace canonicalizes cleanly on lookup
+        assert!(cache.insert("Line 1\r\nLine 2  ", vec![10, 20, 30]));
+        assert!(cache.insert("Second reply", vec![40, 50]));
+        assert_eq!(cache.len(), 2);
+
+        // Touch first entry (promotes to MRU, makes "Second reply" LRU)
+        assert_eq!(cache.get("  Line 1\nLine 2\n"), Some(vec![10, 20, 30]));
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.misses(), 0);
+
+        // Insert third entry -> evicts "Second reply", keeps "Line 1\nLine 2"
+        assert!(cache.insert("Third reply", vec![60, 70]));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.evictions(), 1);
+        assert_eq!(cache.get("Line 1\nLine 2"), Some(vec![10, 20, 30]));
+        assert_eq!(cache.get("Third reply"), Some(vec![60, 70]));
+        assert_eq!(cache.get("Second reply"), None);
+        assert_eq!(cache.hits(), 3);
+        assert_eq!(cache.misses(), 1);
+
+        cache.clear();
+        assert!(cache.is_empty());
     }
 }

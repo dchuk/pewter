@@ -11,7 +11,43 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
+use std::sync::{Once, OnceLock};
 use std::time::Instant;
+
+// =============================================================================
+// macOS Mach Task Role + Thread QoS Elevation (youssofal/MTPLX d35f3203)
+// =============================================================================
+
+/// Promote the process task category to `TASK_DEFAULT_APPLICATION` (once per process)
+/// and elevate the calling inference worker thread to `QOS_CLASS_USER_INTERACTIVE`
+/// (kernel priority 46) so macOS does not throttle inference behind concurrent builds.
+#[cfg(target_os = "macos")]
+pub fn elevate_inference_qos() -> bool {
+    const TASK_CATEGORY_POLICY: u32 = 1;
+    const TASK_DEFAULT_APPLICATION: i32 = 7;
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+
+    unsafe extern "C" {
+        fn task_policy_set(task: u32, flavor: u32, policy_info: *const i32, count: u32) -> i32;
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) -> c_int;
+    }
+
+    static TASK_ROLE_ONCE: Once = Once::new();
+    TASK_ROLE_ONCE.call_once(|| {
+        #[allow(deprecated)]
+        let task = unsafe { libc::mach_task_self() };
+        let role: i32 = TASK_DEFAULT_APPLICATION;
+        let _ = unsafe { task_policy_set(task, TASK_CATEGORY_POLICY, &role, 1) };
+    });
+
+    let rc = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    rc == 0
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn elevate_inference_qos() -> bool {
+    false
+}
 
 // =============================================================================
 // Public Snapshot Types
@@ -36,6 +72,10 @@ pub struct HwMetrics {
     pub swap_used_gb: f64,
     pub swap_total_gb: f64,
     pub thermal_state: String,
+    #[serde(default)]
+    pub nvme_read_mbs: f64,
+    #[serde(default)]
+    pub nvme_write_mbs: f64,
 }
 
 // =============================================================================
@@ -98,12 +138,12 @@ unsafe extern "C" {
         existing: *mut IoIterator,
     ) -> KernReturn;
     fn IOIteratorNext(iterator: IoIterator) -> IoObject;
-    fn IORegistryEntryCreateCFProperties(
+    fn IORegistryEntryCreateCFProperty(
         entry: IoObject,
-        properties: *mut CFMutableDictionaryRef,
+        key: CFStringRef,
         allocator: CFAllocatorRef,
         options: u32,
-    ) -> KernReturn;
+    ) -> CFTypeRef;
     fn IOObjectRelease(object: IoObject) -> KernReturn;
 }
 
@@ -166,12 +206,6 @@ unsafe fn dict_get_i64(dict: CFDictionaryRef, key: &str) -> Option<i64> {
     let k = unsafe { cf_str_new(key)? };
     let v = unsafe { CFDictionaryGetValue(dict, k.0) };
     unsafe { cf_num_to_i64(v) }
-}
-
-unsafe fn dict_get_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
-    let k = unsafe { cf_str_new(key)? };
-    let v = unsafe { CFDictionaryGetValue(dict, k.0) };
-    unsafe { cf_str_to_rust(v) }
 }
 
 // =============================================================================
@@ -582,15 +616,66 @@ fn thermal_state_label() -> String {
     }
 }
 
-/// Query IOKit `IOAccelerator` `PerformanceStatistics` (zero sudo).
+/// Current process cumulative `(diskio_bytes_read, diskio_bytes_written)` via sudoless
+/// `proc_pid_rusage(getpid(), RUSAGE_INFO_V4, ...)` (vladkens/macmon pattern).
+#[cfg(target_os = "macos")]
+pub fn process_diskio_bytes() -> Option<(u64, u64)> {
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let pid = unsafe { libc::getpid() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            (&mut info as *mut libc::rusage_info_v4) as *mut libc::rusage_info_t,
+        )
+    };
+    if rc == 0 {
+        Some((info.ri_diskio_bytesread, info.ri_diskio_byteswritten))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process_diskio_bytes() -> Option<(u64, u64)> {
+    None
+}
+
+/// Compute live `(read_mbs, write_mbs)` in decimal MB/s from consecutive cumulative byte
+/// counters and elapsed seconds using `saturating_sub`.
+pub fn compute_nvme_mbs(
+    prev_read: u64,
+    prev_write: u64,
+    curr_read: u64,
+    curr_write: u64,
+    dt_secs: f64,
+) -> (f64, f64) {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let dr = curr_read.saturating_sub(prev_read) as f64;
+    let dw = curr_write.saturating_sub(prev_write) as f64;
+    let denom = 1_000_000.0 * dt_secs;
+    (dr / denom, dw / denom)
+}
+
+/// Query IOKit `IOAccelerator` `PerformanceStatistics` via single-key
+/// `IORegistryEntryCreateCFProperty` (zero sudo, avoids copying full IOKit dict every tick).
 fn sample_io_accelerator() -> (String, u32, u32, u32, u32, f64, f64) {
-    let mut model = String::new();
-    let mut cores = 0u32;
+    static STATIC_GPU_INFO: OnceLock<(String, u32)> = OnceLock::new();
+
     let mut dev_util = 0u32;
     let mut ren_util = 0u32;
     let mut til_util = 0u32;
     let mut in_use_gb = 0.0f64;
     let mut alloc_gb = 0.0f64;
+
+    let cached_static = STATIC_GPU_INFO.get().cloned();
+    let mut model = cached_static
+        .as_ref()
+        .map(|(m, _)| m.clone())
+        .unwrap_or_default();
+    let mut cores = cached_static.as_ref().map(|(_, c)| *c).unwrap_or(0);
 
     unsafe {
         let Ok(svc_name) = CString::new("IOAccelerator") else {
@@ -605,31 +690,48 @@ fn sample_io_accelerator() -> (String, u32, u32, u32, u32, f64, f64) {
             return (model, cores, dev_util, ren_util, til_util, in_use_gb, alloc_gb);
         }
 
+        let ps_key = cf_str_new("PerformanceStatistics");
+        let need_static = cached_static.is_none();
+        let model_key = if need_static { cf_str_new("model") } else { None };
+        let cores_key = if need_static {
+            cf_str_new("gpu-core-count")
+        } else {
+            None
+        };
+
         let mut serv = IOIteratorNext(iter);
         while serv != 0 {
-            let mut props_raw: CFMutableDictionaryRef = ptr::null_mut();
-            if IORegistryEntryCreateCFProperties(serv, &mut props_raw, ptr::null(), 0)
-                == K_IORETURN_SUCCESS
-                && !props_raw.is_null()
-            {
-                let _props_guard = CfOwned(props_raw as CFTypeRef);
-                let props = props_raw as CFDictionaryRef;
-
+            if need_static {
                 if model.is_empty()
-                    && let Some(m) = dict_get_string(props, "model")
+                    && let Some(ref mk) = model_key
                 {
-                    model = m;
+                    let raw = IORegistryEntryCreateCFProperty(serv, mk.0, ptr::null(), 0);
+                    if !raw.is_null() {
+                        let guard = CfOwned(raw);
+                        if let Some(m) = cf_str_to_rust(guard.0) {
+                            model = m;
+                        }
+                    }
                 }
                 if cores == 0
-                    && let Some(c) = dict_get_i64(props, "gpu-core-count")
+                    && let Some(ref ck) = cores_key
                 {
-                    cores = c.max(0) as u32;
+                    let raw = IORegistryEntryCreateCFProperty(serv, ck.0, ptr::null(), 0);
+                    if !raw.is_null() {
+                        let guard = CfOwned(raw);
+                        if let Some(c) = cf_num_to_i64(guard.0) {
+                            cores = c.max(0) as u32;
+                        }
+                    }
                 }
+            }
 
-                if let Some(ps_key) = cf_str_new("PerformanceStatistics") {
-                    let ps_raw = CFDictionaryGetValue(props, ps_key.0);
-                    if !ps_raw.is_null() && CFGetTypeID(ps_raw) == CFDictionaryGetTypeID() {
-                        let ps = ps_raw as CFDictionaryRef;
+            if let Some(ref pk) = ps_key {
+                let ps_raw = IORegistryEntryCreateCFProperty(serv, pk.0, ptr::null(), 0);
+                if !ps_raw.is_null() {
+                    let ps_guard = CfOwned(ps_raw);
+                    if CFGetTypeID(ps_guard.0) == CFDictionaryGetTypeID() {
+                        let ps = ps_guard.0 as CFDictionaryRef;
                         if let Some(v) = dict_get_i64(ps, "Device Utilization %") {
                             dev_util = v.clamp(0, 100) as u32;
                         }
@@ -656,6 +758,10 @@ fn sample_io_accelerator() -> (String, u32, u32, u32, u32, f64, f64) {
         IOObjectRelease(iter);
     }
 
+    if cached_static.is_none() && (!model.is_empty() || cores > 0) {
+        let _ = STATIC_GPU_INFO.set((model.clone(), cores));
+    }
+
     (model, cores, dev_util, ren_util, til_util, in_use_gb, alloc_gb)
 }
 
@@ -668,15 +774,22 @@ pub struct SysMonitor {
     last_gpu_w: Option<f64>,
     last_cpu_w: Option<f64>,
     last_ane_w: Option<f64>,
+    prev_diskio: Option<(u64, u64, Instant)>,
+    last_nvme_read_mbs: f64,
+    last_nvme_write_mbs: f64,
 }
 
 impl SysMonitor {
     pub fn new() -> Self {
+        let prev_diskio = process_diskio_bytes().map(|(r, w)| (r, w, Instant::now()));
         Self {
             ioreport: IoReportPower::try_init(),
             last_gpu_w: None,
             last_cpu_w: None,
             last_ane_w: None,
+            prev_diskio,
+            last_nvme_read_mbs: 0.0,
+            last_nvme_write_mbs: 0.0,
         }
     }
 
@@ -687,6 +800,21 @@ impl SysMonitor {
         let (sys_ram_used_gb, sys_ram_total_gb) = system_ram_gb();
         let (swap_used_gb, swap_total_gb) = system_swap_gb();
         let thermal_state = thermal_state_label();
+
+        if let Some((curr_r, curr_w)) = process_diskio_bytes() {
+            let now = Instant::now();
+            if let Some((prev_r, prev_w, prev_ts)) = self.prev_diskio {
+                let dt = now.saturating_duration_since(prev_ts).as_secs_f64();
+                if dt >= 0.01 {
+                    let (rm, wm) = compute_nvme_mbs(prev_r, prev_w, curr_r, curr_w, dt);
+                    self.last_nvme_read_mbs = rm;
+                    self.last_nvme_write_mbs = wm;
+                    self.prev_diskio = Some((curr_r, curr_w, now));
+                }
+            } else {
+                self.prev_diskio = Some((curr_r, curr_w, now));
+            }
+        }
 
         if let Some(ref mut ior) = self.ioreport {
             let (gw, cw, aw) = ior.sample_watts();
@@ -719,6 +847,8 @@ impl SysMonitor {
             swap_used_gb,
             swap_total_gb,
             thermal_state,
+            nvme_read_mbs: self.last_nvme_read_mbs,
+            nvme_write_mbs: self.last_nvme_write_mbs,
         }
     }
 }
@@ -735,5 +865,35 @@ mod tests {
         assert!(m.proc_rss_gb >= 0.0);
         assert!(!m.thermal_state.is_empty());
         assert!(m.gpu_device_util_pct <= 100);
+        assert!(m.nvme_read_mbs >= 0.0 && m.nvme_read_mbs.is_finite());
+        assert!(m.nvme_write_mbs >= 0.0 && m.nvme_write_mbs.is_finite());
+    }
+
+    #[test]
+    fn proc_pid_rusage_nvme_sampling_and_rate_math() {
+        // Live syscall succeeds on macOS and returns non-decreasing counters.
+        #[cfg(target_os = "macos")]
+        {
+            let first = process_diskio_bytes().expect("proc_pid_rusage RUSAGE_INFO_V4 must succeed");
+            let second = process_diskio_bytes().expect("second proc_pid_rusage must succeed");
+            assert!(second.0 >= first.0);
+            assert!(second.1 >= first.1);
+        }
+
+        // Exact rate calculation & saturating_sub under counter regression / zero dt.
+        let (r, w) = compute_nvme_mbs(10_000_000, 2_000_000, 60_000_000, 14_500_000, 0.5);
+        assert!((r - 100.0).abs() < 1e-6);
+        assert!((w - 25.0).abs() < 1e-6);
+
+        let (r_reg, w_reg) = compute_nvme_mbs(50_000_000, 10_000_000, 10_000_000, 0, 1.0);
+        assert_eq!((r_reg, w_reg), (0.0, 0.0));
+        assert_eq!(compute_nvme_mbs(0, 0, 1_000_000, 1_000_000, 0.0), (0.0, 0.0));
+        assert_eq!(compute_nvme_mbs(0, 0, 1_000_000, 1_000_000, f64::NAN), (0.0, 0.0));
+    }
+
+    #[test]
+    fn elevate_inference_qos_succeeds_on_macos() {
+        #[cfg(target_os = "macos")]
+        assert!(elevate_inference_qos());
     }
 }

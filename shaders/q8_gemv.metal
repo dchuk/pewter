@@ -312,6 +312,109 @@ kernel void q8_gemv_t1_shortk(
 }
 
 // =============================================================================
+// 1c. 1-Row/Quarter-SG Cooperative M=2..3 Q8 QMV (Apple7 Zero-Spill)
+//     8 lanes/row, 4 rows/SG, 16 rows/TG (TG=128), 1.5 KB (<=2 KB) FP32 TG-staged X.
+//     Weight-stationary across B=2..3 tokens (single coalesced 128B uint4 load/group).
+// =============================================================================
+// Grid:  threadgroups = ((M + 15) / 16, 1, 1), threadsPerThreadgroup = (128, 1, 1)
+
+kernel void q8_gemv_m23(
+    const device bfloat* x  [[buffer(0)]],
+    const device uchar*  q  [[buffer(1)]],
+    const device half*   s  [[buffer(2)]],
+    device bfloat*       y  [[buffer(3)]],
+    constant Q8GemvParams& p [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint B = p.B;
+    const uint r0 = tg_id * 16u;
+    if (r0 >= p.M || B == 0u) {
+        return;
+    }
+
+    const uint sub_id = lane >> 3;  // 0..3 (4 rows/SG)
+    const uint sub_l  = lane & 7u;  // 0..7 (8 lanes/row x 16 weights = 128-group)
+    const uint row    = r0 + sg * 4u + sub_id;
+    const uint safe_r = metal::min(row, p.M - 1u);
+
+    const uint n_groups = p.N >> 7;
+    const uint row_u4   = p.N >> 4;
+    const uint x_row_u2 = p.N >> 2;
+    const bool is_b2    = (B >= 2u);
+    const bool is_b3    = (B >= 3u);
+
+    const device uint4* q4_row = reinterpret_cast<const device uint4*>(q) + ulong(safe_r) * ulong(row_u4);
+    const device half*  s_row  = s + ulong(safe_r) * ulong(n_groups);
+    const device uint2* x2     = reinterpret_cast<const device uint2*>(x);
+
+    alignas(16) threadgroup float sX[3 * 128]; // 1,536 B (<= 2 KB)
+    const uint load_b = tid >> 5;   // 0..3
+    const uint load_l = tid & 31u;  // 0..31 (4 elems/thread -> 128 elems/token)
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+
+    const threadgroup float4* x0 = reinterpret_cast<const threadgroup float4*>(sX + 0u * 128u + sub_l * 16u);
+    const threadgroup float4* x1 = reinterpret_cast<const threadgroup float4*>(sX + 1u * 128u + sub_l * 16u);
+    const threadgroup float4* x2p = reinterpret_cast<const threadgroup float4*>(sX + 2u * 128u + sub_l * 16u);
+
+    for (uint g = 0u; g < n_groups; ++g) {
+        if (load_b < B && load_b < 3u) {
+            const uint2 u2 = x2[ulong(load_b) * ulong(x_row_u2) + ulong(g * 32u + load_l)];
+            *reinterpret_cast<threadgroup float4*>(sX + load_b * 128u + load_l * 4u) = bf4_to_f4(u2);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint4 v = q4_row[g * 8u + sub_l];
+        const float sc = float(s_row[g]);
+        float d0 = 0.0f;
+        float d1 = 0.0f;
+        float d2 = 0.0f;
+
+        #define Q8_M23_STEP(PW, IDX) {                              \
+            const float4 w = float4(as_type<uchar4>(PW)) - 127.0f;  \
+            d0 += metal::dot(w, x0[IDX]);                           \
+            if (is_b2) d1 += metal::dot(w, x1[IDX]);                \
+            if (is_b3) d2 += metal::dot(w, x2p[IDX]);               \
+        }
+        Q8_M23_STEP(v.x, 0);
+        Q8_M23_STEP(v.y, 1);
+        Q8_M23_STEP(v.z, 2);
+        Q8_M23_STEP(v.w, 3);
+        #undef Q8_M23_STEP
+
+        acc0 = metal::fma(sc, d0, acc0);
+        if (is_b2) acc1 = metal::fma(sc, d1, acc1);
+        if (is_b3) acc2 = metal::fma(sc, d2, acc2);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(1));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(2));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(4));
+    if (is_b2) {
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(1));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(2));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(4));
+    }
+    if (is_b3) {
+        acc2 += metal::simd_shuffle_xor(acc2, ushort(1));
+        acc2 += metal::simd_shuffle_xor(acc2, ushort(2));
+        acc2 += metal::simd_shuffle_xor(acc2, ushort(4));
+    }
+
+    if (sub_l == 0u && row < p.M) {
+        y[0ul * ulong(p.M) + ulong(row)] = bfloat(acc0);
+        if (is_b2) y[1ul * ulong(p.M) + ulong(row)] = bfloat(acc1);
+        if (is_b3) y[2ul * ulong(p.M) + ulong(row)] = bfloat(acc2);
+    }
+}
+
+// =============================================================================
 // 2b. Small-Batch (2 <= B <= 8) 16-Row/TG Q8 MMA GEMV (NSG=2, TG=64, 3.7 KB TG SRAM)
 //     2x higher TG concurrency on small-M shapes (shared_gu [1024,2048], gdn_out)
 //     + 128-bit uint4 sX loads (~1.13x faster on shared_gu, faster across all shapes).

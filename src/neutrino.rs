@@ -911,19 +911,42 @@ impl NeutrinoTokenizer {
         tools: Option<&[JsonValue]>,
         enable_thinking: bool,
     ) -> Result<String> {
+        self.render_chat_with_effort(messages, tools, enable_thinking, None)
+    }
+
+    /// Render OpenAI-format JSON messages + optional `tools`, `enable_thinking`, and
+    /// per-request `reasoning_effort` (`none|low|medium|high|xhigh`).
+    pub fn render_chat_with_effort(
+        &self,
+        messages: &[JsonValue],
+        tools: Option<&[JsonValue]>,
+        enable_thinking: bool,
+        reasoning_effort: Option<&str>,
+    ) -> Result<String> {
         let norm_msgs = normalize_messages_for_neutrino(messages);
         let non_empty_tools = tools.filter(|t| !t.is_empty());
 
         // Attempt minijinja if a custom template without Jinja2 `namespace(` mutation is loaded.
         if let Some(ref tmpl_src) = self.chat_template
             && !tmpl_src.contains("namespace(")
-            && let Ok(rendered) =
-                render_minijinja_template(tmpl_src, &norm_msgs, non_empty_tools, enable_thinking)
+            && let Ok(rendered) = render_minijinja_template(
+                tmpl_src,
+                &norm_msgs,
+                non_empty_tools,
+                enable_thinking,
+                reasoning_effort,
+            )
         {
             return Ok(rendered);
         }
 
-        render_neutrino_template_native(&norm_msgs, non_empty_tools, enable_thinking, true)
+        render_neutrino_template_native_with_effort(
+            &norm_msgs,
+            non_empty_tools,
+            enable_thinking,
+            reasoning_effort,
+            true,
+        )
     }
 
     /// Render and encode messages + tools into `(prompt_ids, sys_prefix_len)` where
@@ -935,9 +958,25 @@ impl NeutrinoTokenizer {
         tools: Option<&[JsonValue]>,
         enable_thinking: bool,
     ) -> Result<(Vec<u32>, usize)> {
+        self.encode_chat_with_prefix_and_effort(messages, tools, enable_thinking, None)
+    }
+
+    /// Variant of [`Self::encode_chat_with_prefix`] accepting per-request `reasoning_effort`.
+    pub fn encode_chat_with_prefix_and_effort(
+        &self,
+        messages: &[JsonValue],
+        tools: Option<&[JsonValue]>,
+        enable_thinking: bool,
+        reasoning_effort: Option<&str>,
+    ) -> Result<(Vec<u32>, usize)> {
         let norm_msgs = normalize_messages_for_neutrino(messages);
         let non_empty_tools = tools.filter(|t| !t.is_empty());
-        let rendered = self.render_chat(&norm_msgs, non_empty_tools, enable_thinking)?;
+        let rendered = self.render_chat_with_effort(
+            &norm_msgs,
+            non_empty_tools,
+            enable_thinking,
+            reasoning_effort,
+        )?;
         let mut ids = self.encode(&rendered, false)?;
 
         // Match Fermion `runtime.py`: when tools are declared and thinking is off, drop the
@@ -994,10 +1033,11 @@ impl NeutrinoTokenizer {
                     json!({ "role": "system", "content": static_sys }),
                     json!({ "role": "user", "content": "\0" }),
                 ];
-                if let Ok(cand_rendered) = render_neutrino_template_native(
+                if let Ok(cand_rendered) = render_neutrino_template_native_with_effort(
                     &cand_msgs,
                     non_empty_tools,
                     enable_thinking,
+                    reasoning_effort,
                     false,
                 ) && let Ok(cand_ids) = self.encode(&cand_rendered, false)
                 {
@@ -1017,12 +1057,55 @@ impl NeutrinoTokenizer {
     }
 }
 
+/// Map per-request `reasoning_effort` (`none|low|medium|high|xhigh`) and `enable_thinking`
+/// onto Neutrino-2's numeric thinking effort in `[0.0, 1.0]`:
+/// `none -> 0.0`, `low -> 0.2`, `medium -> 0.45`, `high -> 0.75`, `xhigh -> 1.0`.
+pub fn neutrino_reasoning_effort_value(
+    reasoning_effort: Option<&str>,
+    enable_thinking: bool,
+) -> f32 {
+    if let Some(raw) = reasoning_effort {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "0" => return 0.0,
+            "low" | "minimal" => return 0.2,
+            "medium" | "med" => return 0.45,
+            "high" => return 0.75,
+            "xhigh" | "max" | "extra_high" => return 1.0,
+            other => {
+                if let Ok(v) = other.parse::<f32>()
+                    && v.is_finite()
+                {
+                    return v.clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+    if enable_thinking { 0.45 } else { 0.0 }
+}
+
+fn format_neutrino_effort_level(effort: f32) -> String {
+    if effort <= 0.0 {
+        "0".to_string()
+    } else if (effort - 0.2).abs() < 1e-6 {
+        "0.2".to_string()
+    } else if (effort - 0.45).abs() < 1e-6 {
+        "0.45".to_string()
+    } else if (effort - 0.75).abs() < 1e-6 {
+        "0.75".to_string()
+    } else if (effort - 1.0).abs() < 1e-6 {
+        "1.0".to_string()
+    } else {
+        format!("{effort:.2}")
+    }
+}
+
 /// Strip `{% generation %}` / `{% endgeneration %}` tags and render via `minijinja`.
 fn render_minijinja_template(
     tmpl_src: &str,
     messages: &[JsonValue],
     tools: Option<&[JsonValue]>,
     enable_thinking: bool,
+    reasoning_effort: Option<&str>,
 ) -> Result<String> {
     let cleaned = strip_generation_tags(tmpl_src);
     let mut env = Environment::new();
@@ -1045,7 +1128,11 @@ fn render_minijinja_template(
     let tmpl = env
         .get_template("chat")
         .map_err(|e| anyhow!("minijinja lookup error: {e}"))?;
-    let eff = if enable_thinking { "medium" } else { "none" };
+    let eff = reasoning_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if enable_thinking { "medium" } else { "none" });
+    let eff_enabled = neutrino_reasoning_effort_value(reasoning_effort, enable_thinking) > 0.0;
     let msg_vals = JinjaValue::from_serialize(messages);
     let tools_val = match tools {
         Some(ts) => JinjaValue::from_serialize(ts),
@@ -1056,7 +1143,7 @@ fn render_minijinja_template(
             messages => msg_vals,
             tools => tools_val,
             add_generation_prompt => true,
-            enable_thinking => enable_thinking,
+            enable_thinking => eff_enabled,
             reasoning_effort => eff,
         })
         .map_err(|e| anyhow!("minijinja render error: {e}"))?;
@@ -1231,13 +1318,31 @@ pub fn render_neutrino_template_native(
     enable_thinking: bool,
     add_generation_prompt: bool,
 ) -> Result<String> {
+    render_neutrino_template_native_with_effort(
+        messages,
+        tools,
+        enable_thinking,
+        None,
+        add_generation_prompt,
+    )
+}
+
+/// Variant of [`render_neutrino_template_native`] accepting per-request `reasoning_effort`
+/// (`none|low|medium|high|xhigh`).
+pub fn render_neutrino_template_native_with_effort(
+    messages: &[JsonValue],
+    tools: Option<&[JsonValue]>,
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+    add_generation_prompt: bool,
+) -> Result<String> {
     let mut out = String::with_capacity(512);
-    let suppress_thinking = !enable_thinking;
-    let effort_block = if suppress_thinking {
-        "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
-    } else {
-        "<|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|>"
-    };
+    let effort_val = neutrino_reasoning_effort_value(reasoning_effort, enable_thinking);
+    let suppress_thinking = effort_val <= 0.0;
+    let effort_str = format_neutrino_effort_level(effort_val);
+    let effort_block = format!(
+        "<|message_system|><|content_text|>Thinking effort level: {effort_str}<|end_message|>"
+    );
 
     if let Some(ts) = tools
         && !ts.is_empty()
@@ -1274,7 +1379,7 @@ pub fn render_neutrino_template_native(
         };
 
         if !effort_emitted && !matches!(role, "system" | "developer") {
-            out.push_str(effort_block);
+            out.push_str(&effort_block);
             effort_emitted = true;
         }
 
@@ -1465,7 +1570,7 @@ pub fn render_neutrino_template_native(
     }
 
     if !effort_emitted {
-        out.push_str(effort_block);
+        out.push_str(&effort_block);
     }
 
     let last_is_assistant = messages
@@ -1579,6 +1684,29 @@ impl NeutrinoStreamDecoder {
         }
     }
 
+    /// Flush any buffered unclosed tool-call JSON at stream EOF / `length` limit.
+    ///
+    /// When `in_tool_json` is still open at EOF (e.g. `max_tokens` hit mid-JSON before
+    /// `<|end_message|>`), half-written JSON is NEVER dropped silently and NEVER emitted as
+    /// a broken `<tool_call>` — on `hit_length` (or invalid JSON) it is demoted to plain text.
+    pub fn flush_eof(&mut self, hit_length: bool) -> String {
+        if self.in_tool_json {
+            self.in_tool_json = false;
+            let raw = std::mem::take(&mut self.tool_buf);
+            if raw.is_empty() {
+                return String::new();
+            }
+            if hit_length {
+                return raw;
+            }
+            if is_valid_neutrino_tool_json(&raw) {
+                return format_neutrino_tool_call_as_openai_tag(&raw);
+            }
+            return raw;
+        }
+        String::new()
+    }
+
     fn decode_raw_delta(&mut self, tok: &NeutrinoTokenizer) -> String {
         let win_ids = &self.gen_ids[self.dec_anchor..];
         let Ok(win_text) = tok.decode(win_ids, false) else {
@@ -1615,11 +1743,37 @@ impl NeutrinoStreamDecoder {
     }
 }
 
+fn is_valid_neutrino_tool_json(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(JsonValue::Object(obj)) = serde_json::from_str::<JsonValue>(trimmed) else {
+        return false;
+    };
+    let has_name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_name {
+        return false;
+    }
+    match obj.get("args").or_else(|| obj.get("arguments")) {
+        Some(JsonValue::Object(_)) | None => true,
+        Some(JsonValue::String(s)) => {
+            let st = s.trim();
+            st.is_empty()
+                || matches!(serde_json::from_str::<JsonValue>(st), Ok(JsonValue::Object(_)))
+        }
+        _ => false,
+    }
+}
+
 /// Convert Neutrino-2 `{"name":"foo","args":{...}}` payload into `<tool_call>{"name":"foo","arguments":{...}}</tool_call>`
 /// so `crate::server::parse_assistant_output` extracts OpenAI `tool_calls` cleanly.
+/// Returns plain text (without `<tool_call>` tags) if `raw` is not a valid complete tool JSON object.
 fn format_neutrino_tool_call_as_openai_tag(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Ok(JsonValue::Object(mut obj)) = serde_json::from_str::<JsonValue>(trimmed) {
+    if is_valid_neutrino_tool_json(trimmed)
+        && let Ok(JsonValue::Object(mut obj)) = serde_json::from_str::<JsonValue>(trimmed)
+    {
         if let Some(args) = obj.remove("args") {
             obj.insert("arguments".to_string(), args);
         }
@@ -1627,7 +1781,7 @@ fn format_neutrino_tool_call_as_openai_tag(raw: &str) -> String {
             return format!("<tool_call>{s}</tool_call>");
         }
     }
-    format!("<tool_call>{trimmed}</tool_call>")
+    trimmed.to_string()
 }
 
 // =============================================================================
@@ -3420,6 +3574,20 @@ impl NeutrinoEngine {
         sampling: SamplingParams,
         rng: &mut Rng64,
     ) -> Result<(u32, f64, usize)> {
+        self.prefill_cached_ex(prompt_ids, sys_prefix_len, sampling, rng, true)
+    }
+
+    /// Variant of [`Self::prefill_cached`] that can suppress overwriting KV snapshots
+    /// (`allow_snapshot_write = false`) for auxiliary side-requests (e.g. Claude Code
+    /// title/safety probes) so the active conversation's 8K–32K KV slots remain intact.
+    pub fn prefill_cached_ex(
+        &mut self,
+        prompt_ids: &[u32],
+        sys_prefix_len: usize,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+        allow_snapshot_write: bool,
+    ) -> Result<(u32, f64, usize)> {
         if prompt_ids.is_empty() {
             bail!("Cannot prefill an empty prompt");
         }
@@ -3512,7 +3680,8 @@ impl NeutrinoEngine {
 
         // Save slot 0 (full global system/tool prefix snapshot) when crossing `sys_prefix_len`
         let new_tokens = &prompt_ids[cached_hit..];
-        let argmax_tok = if self.has_snapshots()
+        let argmax_tok = if allow_snapshot_write
+            && self.has_snapshots()
             && sys_prefix_len >= 64
             && sys_prefix_len <= 28_672
             && sys_prefix_len < p_len
@@ -3527,9 +3696,9 @@ impl NeutrinoEngine {
             if self.snapshot_save(0, true) {
                 self.snap_sys_ids = self.cached_ids.clone();
             }
-            self.prefill_with_turn_snapshot(part_b, need_logits)?
+            self.prefill_with_turn_snapshot(part_b, need_logits, allow_snapshot_write)?
         } else {
-            self.prefill_with_turn_snapshot(new_tokens, need_logits)?
+            self.prefill_with_turn_snapshot(new_tokens, need_logits, allow_snapshot_write)?
         };
 
         let first_tok = if need_logits {
@@ -3544,7 +3713,12 @@ impl NeutrinoEngine {
 
     /// Prefill `tokens` and save a lightweight turn checkpoint in snapshot slot 1 (just before
     /// a trailing `<|message_model|><|content_text|>` opener when present, matching Fermion).
-    fn prefill_with_turn_snapshot(&mut self, tokens: &[u32], need_logits: bool) -> Result<u32> {
+    fn prefill_with_turn_snapshot(
+        &mut self,
+        tokens: &[u32],
+        need_logits: bool,
+        allow_snapshot_write: bool,
+    ) -> Result<u32> {
         let has_opener = tokens.len() >= 3
             && tokens[tokens.len() - 2] == TOK_MESSAGE_MODEL
             && tokens[tokens.len() - 1] == TOK_CONTENT_TEXT;
@@ -3552,7 +3726,7 @@ impl NeutrinoEngine {
         // Only split before the 2-token assistant opener on longer prompts (>= 128 tokens)
         // where saving a turn snapshot amortizes the extra prefill dispatch; short prompts
         // run faster in a single shot and avoid mid-block KV seal shifts.
-        if self.has_snapshots() && has_opener && tokens.len() >= 128 {
+        if allow_snapshot_write && self.has_snapshots() && has_opener && tokens.len() >= 128 {
             let cut = tokens.len() - 2;
             let _ = self.prefill_tokens(&tokens[..cut], false)?;
             self.cached_ids.extend_from_slice(&tokens[..cut]);
@@ -3565,7 +3739,11 @@ impl NeutrinoEngine {
         } else {
             let tok = self.prefill_tokens(tokens, need_logits)?;
             self.cached_ids.extend_from_slice(tokens);
-            if self.has_snapshots() && self.cached_ids.len() >= 8 && self.snapshot_save(1, false) {
+            if allow_snapshot_write
+                && self.has_snapshots()
+                && self.cached_ids.len() >= 8
+                && self.snapshot_save(1, false)
+            {
                 self.snap_turn_ids = self.cached_ids.clone();
             }
             Ok(tok)
@@ -4117,10 +4295,11 @@ impl InferenceBackend for NeutrinoBundle {
                 .collect()
         };
 
-        let (prompt_ids, sys_prefix_len) = self.tokenizer.encode_chat_with_prefix(
+        let (prompt_ids, sys_prefix_len) = self.tokenizer.encode_chat_with_prefix_and_effort(
             &raw_msgs,
             req.tools.as_deref(),
             req.enable_thinking,
+            req.reasoning_effort.as_deref(),
         )?;
         let prompt_len = prompt_ids.len();
 
@@ -4135,8 +4314,13 @@ impl InferenceBackend for NeutrinoBundle {
             store.begin_prefill(prompt_len, 0);
         }
 
-        let (first_tok, pp_sec, cached_hit) =
-            eng.prefill_cached(&prompt_ids, sys_prefix_len, sampling, &mut rng)?;
+        let (first_tok, pp_sec, cached_hit) = eng.prefill_cached_ex(
+            &prompt_ids,
+            sys_prefix_len,
+            sampling,
+            &mut rng,
+            !req.is_aux_request,
+        )?;
 
         if let Some(ref store) = self.telemetry {
             store.finish_prefill(prompt_len, cached_hit, pp_sec);
@@ -4236,6 +4420,21 @@ impl InferenceBackend for NeutrinoBundle {
             },
         )?;
 
+        let finish = if stats.hit_eos || hit_custom_stop {
+            "stop"
+        } else {
+            "length"
+        };
+
+        // Flush any unclosed tool JSON buffered at EOF / max_tokens limit so half-written
+        // JSON is neither silently dropped nor emitted as a broken tool call.
+        if !hit_custom_stop {
+            let eof_tail = stream_dec.flush_eof(finish == "length");
+            if !eof_tail.is_empty() {
+                full_emitted.push_str(&eof_tail);
+            }
+        }
+
         // Flush any remaining held-back bytes if not terminated by custom stop sequence
         if !hit_custom_stop && full_emitted.len() > emitted_len {
             let tail = full_emitted[emitted_len..].to_string();
@@ -4249,11 +4448,6 @@ impl InferenceBackend for NeutrinoBundle {
             }));
         }
 
-        let finish = if stats.hit_eos || hit_custom_stop {
-            "stop"
-        } else {
-            "length"
-        };
         let tps = stats.decode_tok_per_sec();
 
         if let Some(ref store) = self.telemetry {
@@ -4279,6 +4473,8 @@ impl InferenceBackend for NeutrinoBundle {
                 .gpu_mem_bytes()
                 .map(|(a, _)| a as f64 / 1e9)
                 .unwrap_or_else(|| eng.resident_gb());
+            let kv_gb = eng.kv_bytes as f64 / 1e9;
+            store.update_memory_breakdown((metal_gb - kv_gb).max(0.0), kv_gb);
             if let Ok(mut mon) = self.sysmon.lock() {
                 let mut hw = mon.sample();
                 hw.proc_phys_gb = eng.phys_footprint_gb();
@@ -4373,6 +4569,11 @@ pub fn run_generate(
         },
     )?;
 
+    let eof_tail = dec.flush_eof(!stats.hit_eos);
+    if !eof_tail.is_empty() {
+        let _ = stdout.write_all(eof_tail.as_bytes());
+        let _ = stdout.flush();
+    }
     println!();
     eprintln!(
         "\n[neutrino] {NEUTRINO_ATTRIBUTION} | prefill={} tok ({:.1} tok/s, {:.0}ms) | decode={} tok ({:.1} tok/s, {:.2} tok/step, acc={:.1}%, pl_hits={}) | phys={:.2} GB, res={:.2} GB",
@@ -4671,6 +4872,12 @@ pub fn run_chat(
             },
         )?;
 
+        let eof_tail = dec.flush_eof(!stats.hit_eos);
+        if !eof_tail.is_empty() {
+            assistant_reply.push_str(&eof_tail);
+            let _ = stdout.write_all(eof_tail.as_bytes());
+            let _ = stdout.flush();
+        }
         println!(
             "\n  [pp={} (cache={}, {:.0}ms) | {} tok @ {:.1} tok/s | {:.2} tok/step, acc={:.0}%, pl={}]\n",
             prompt_ids.len(),
@@ -4911,6 +5118,45 @@ mod tests {
             ),
             r#"<tool_call>{"name":"get_weather","arguments":{"city":"NYC"}}</tool_call>"#
         );
+
+        // Malformed / truncated tool JSON must stay plain text (not wrapped in <tool_call>)
+        assert_eq!(
+            format_neutrino_tool_call_as_openai_tag(r#"{"name":"get_weather","args":{"city":"N"#),
+            r#"{"name":"get_weather","args":{"city":"N"#
+        );
+
+        // Per-request reasoning_effort mapping: none->0.0, low->0.2, medium->0.45, high->0.75, xhigh->1.0
+        assert_eq!(neutrino_reasoning_effort_value(Some("none"), true), 0.0);
+        assert_eq!(neutrino_reasoning_effort_value(Some("low"), false), 0.2);
+        assert_eq!(neutrino_reasoning_effort_value(Some("medium"), false), 0.45);
+        assert_eq!(neutrino_reasoning_effort_value(Some("high"), false), 0.75);
+        assert_eq!(neutrino_reasoning_effort_value(Some("xhigh"), false), 1.0);
+
+        let r_low = render_neutrino_template_native_with_effort(&msgs, None, false, Some("low"), true).unwrap();
+        assert!(r_low.contains("Thinking effort level: 0.2"));
+        assert!(!r_low.ends_with("<|content_text|>"));
+
+        let r_high = render_neutrino_template_native_with_effort(&msgs, None, false, Some("high"), true).unwrap();
+        assert!(r_high.contains("Thinking effort level: 0.75"));
+
+        let r_xhigh = render_neutrino_template_native_with_effort(&msgs, None, false, Some("xhigh"), true).unwrap();
+        assert!(r_xhigh.contains("Thinking effort level: 1.0"));
+
+        let r_none = render_neutrino_template_native_with_effort(&msgs, None, true, Some("none"), true).unwrap();
+        assert!(r_none.contains("Thinking effort level: 0"));
+        assert!(r_none.ends_with("<|message_model|><|content_text|>"));
+
+        // NeutrinoStreamDecoder::flush_eof demotes unclosed tool JSON on length/EOF cleanly
+        let mut dec = NeutrinoStreamDecoder::new(true);
+        dec.in_tool_json = true;
+        dec.tool_buf = r#"{"name":"write_file","args":{"path":"a.rs","content":"fn main("#.to_string();
+        let flushed = dec.flush_eof(true);
+        assert_eq!(
+            flushed,
+            r#"{"name":"write_file","args":{"path":"a.rs","content":"fn main("#
+        );
+        assert!(!flushed.contains("<tool_call>"));
+        assert!(!dec.in_tool_json);
     }
 
     #[test]

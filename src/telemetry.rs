@@ -92,6 +92,12 @@ pub struct TelemetrySnapshot {
     // Apple Silicon Hardware Telemetry
     pub hw: HwMetrics,
 
+    // Optional live memory breakdown (updated via `TelemetryStore::update_memory_breakdown`)
+    #[serde(default)]
+    pub weights_gb: f64,
+    #[serde(default)]
+    pub kv_cache_gb: f64,
+
     // Sparkline rolling histories (integers scaled for Ratatui Sparkline)
     /// Decode tok/s * 10 (e.g. 671 = 67.1 tok/s)
     pub decode_tps_hist: Vec<u64>,
@@ -141,6 +147,8 @@ struct TelemetryInner {
 
     stuck: StuckTelemetry,
     hw: HwMetrics,
+    weights_gb: f64,
+    kv_cache_gb: f64,
 
     decode_tps_hist: VecDeque<u64>,
     gpu_util_hist: VecDeque<u64>,
@@ -217,6 +225,8 @@ impl TelemetryStore {
                     ..Default::default()
                 },
                 hw: HwMetrics::default(),
+                weights_gb: 0.0,
+                kv_cache_gb: 0.0,
                 decode_tps_hist: VecDeque::with_capacity(MAX_HISTORY),
                 gpu_util_hist: VecDeque::with_capacity(MAX_HISTORY),
                 gpu_power_hist: VecDeque::with_capacity(MAX_HISTORY),
@@ -235,6 +245,13 @@ impl TelemetryStore {
                 push_capped(&mut g.gpu_power_hist, (pw * 10.0).round().max(0.0) as u64, MAX_HISTORY);
             }
             g.hw = hw;
+        }
+    }
+
+    pub fn update_memory_breakdown(&self, weights_gb: f64, kv_cache_gb: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.weights_gb = weights_gb.max(0.0);
+            g.kv_cache_gb = kv_cache_gb.max(0.0);
         }
     }
 
@@ -483,6 +500,8 @@ impl TelemetryStore {
             slru_prefetch_hits: g.slru_prefetch_hits,
             stuck: g.stuck.clone(),
             hw: g.hw.clone(),
+            weights_gb: g.weights_gb,
+            kv_cache_gb: g.kv_cache_gb,
             decode_tps_hist: g.decode_tps_hist.iter().copied().collect(),
             gpu_util_hist: g.gpu_util_hist.iter().copied().collect(),
             gpu_power_hist: g.gpu_power_hist.iter().copied().collect(),
@@ -507,12 +526,15 @@ mod tests {
         store.begin_prefill(1200, 0);
         store.finish_prefill(1200, 0, 3.0);
         store.record_decode_tick(68.5, 1208, Some((5, 7, 8, 5.0)));
+        store.update_memory_breakdown(11.8, 0.42);
         store.finish_request(1200, 0, 3000.0, 64, 1.0, 64.0, 1264, "stop", Some((10, 50, 70)));
 
         let snap = store.snapshot();
         assert_eq!(snap.phase, "IDLE");
         assert_eq!(snap.requests_total, 1);
         assert!((snap.peak_decode_tps - 68.5).abs() < 1e-6);
+        assert!((snap.weights_gb - 11.8).abs() < 1e-6);
+        assert!((snap.kv_cache_gb - 0.42).abs() < 1e-6);
         assert_eq!(snap.dflash_accepted, 5);
         assert_eq!(snap.dflash_drafted, 7);
         assert_eq!(snap.ctx_pos, 1264);
@@ -521,5 +543,7 @@ mod tests {
         let back: TelemetrySnapshot = serde_json::from_str(&js).unwrap();
         assert_eq!(back.config.model_id, "LoyalAI/Pack-of-Pups");
         assert_eq!(back.total_generated_tokens, 64);
+        assert!((back.weights_gb - 11.8).abs() < 1e-6);
+        assert!((back.kv_cache_gb - 0.42).abs() < 1e-6);
     }
 }

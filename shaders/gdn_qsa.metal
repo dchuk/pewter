@@ -111,11 +111,11 @@ static inline void gdn_store_bf4_f32(device bfloat* dst, float4 v) {
 }
 
 static inline uint qsa_ordered_key_32(float x) {
-    uint bits = as_type<uint>(x);
-    if ((bits & 0x7FFFFFFFu) == 0u) {
-        bits = 0u;
-    }
-    return ((bits & 0x80000000u) != 0u) ? ~bits : (bits | 0x80000000u);
+    const uint bits = as_type<uint>(x);
+    // Bitwise IEEE-754 finite/sign check (-ffast-math safe):
+    // Non-negative finite floats satisfy bits < 0x7F800000u and map monotonically to [0x80000000u..0xFF7FFFFFu].
+    // Negative values (including -FLT_MAX sentinel), +/-Inf, and +/-NaN satisfy bits >= 0x7F800000u -> key 0.
+    return (bits < 0x7F800000u) ? (bits | 0x80000000u) : 0u;
 }
 
 // =============================================================================
@@ -460,21 +460,27 @@ kernel void gdn_l2norm_qk(
 // Grid:  threadgroups = (32, 1, 1), threadsPerThreadgroup = (128, 1, 1)
 
 struct GdnStepT1Params {
-    uint  z_offset; // 0 if separate z[4096], or 8192 if reading straight from fused qkvz[12288]
-    float eps;      // 1e-6f
+    uint  z_offset;  // 0 if separate z[4096], or 8192 if reading straight from fused qkvz[12288]
+    float eps;       // 1e-6f
+    uint  prev_keep; // 0 -> normal T=1; >0 -> fold prev_keep accepted tokens from prev_* into S first
+    uint  pad;
 };
 
 kernel void gdn_step_t1_fused(
-    const device bfloat* q_in    [[buffer(0)]], // [16, 128]
-    const device bfloat* k_in    [[buffer(1)]], // [16, 128]
-    const device bfloat* v_in    [[buffer(2)]], // [32, 128]
-    const device float*  g_in    [[buffer(3)]], // [32]
-    const device float*  beta_in [[buffer(4)]], // [32]
-    const device bfloat* z_in    [[buffer(5)]], // [4096] (or qkvz[12288] with z_offset=8192)
-    const device bfloat* norm_w  [[buffer(6)]], // [128] raw weight (NO +1.0!)
-    device float*        state   [[buffer(7)]], // [32, 128, 128] FP32 in-place
-    device bfloat*       y_norm  [[buffer(8)]], // [4096] BF16
-    constant GdnStepT1Params& p  [[buffer(9)]],
+    const device bfloat* q_in      [[buffer(0)]], // [16, 128]
+    const device bfloat* k_in      [[buffer(1)]], // [16, 128]
+    const device bfloat* v_in      [[buffer(2)]], // [32, 128]
+    const device float*  g_in      [[buffer(3)]], // [32]
+    const device float*  beta_in   [[buffer(4)]], // [32]
+    const device bfloat* z_in      [[buffer(5)]], // [4096] (or qkvz[12288] with z_offset=8192)
+    const device bfloat* norm_w    [[buffer(6)]], // [128] raw weight (NO +1.0!)
+    device float*        state     [[buffer(7)]], // [32, 128, 128] FP32 in-place
+    device bfloat*       y_norm    [[buffer(8)]], // [4096] BF16
+    const device bfloat* prev_k    [[buffer(9)]], // [prev_keep, 16, 128] (used when prev_keep > 0)
+    const device bfloat* prev_v    [[buffer(10)]], // [prev_keep, 32, 128]
+    const device float*  prev_g    [[buffer(11)]], // [prev_keep, 32]
+    const device float*  prev_beta [[buffer(12)]], // [prev_keep, 32]
+    constant GdnStepT1Params& p    [[buffer(13)]],
     uint hv   [[threadgroup_position_in_grid]],
     uint tid  [[thread_position_in_threadgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
@@ -489,6 +495,8 @@ kernel void gdn_step_t1_fused(
     // Keep q_in[128] and k_in[128] in registers (4 elems/lane across 32 lanes).
     const float4 qv = gdn_load_bf4_f32(q_in + ulong(hk) * 128ul + ulong(d0));
     const float4 kv = gdn_load_bf4_f32(k_in + ulong(hk) * 128ul + ulong(d0));
+    // Single-reduction algebraic fusion: dot(sv + d*kv, qv) = dot(sv, qv) + d * dot(kv, qv).
+    const float kq_dot = metal::simd_sum(metal::dot(kv, qv));
     const float gt = g_in[hv];
     const float bt = beta_in[hv];
 
@@ -503,31 +511,73 @@ kernel void gdn_step_t1_fused(
     for (uint r = 0u; r < 32u; r += 4u) {
         const uint dv = dv_start + r;
         const ulong s_idx = ulong(dv) * 32ul + ulong(lane);
-        float4 sv0 = st4_head[s_idx +  0ul] * gt;
-        float4 sv1 = st4_head[s_idx + 32ul] * gt;
-        float4 sv2 = st4_head[s_idx + 64ul] * gt;
-        float4 sv3 = st4_head[s_idx + 96ul] * gt;
+        float4 sv0 = st4_head[s_idx +  0ul];
+        float4 sv1 = st4_head[s_idx + 32ul];
+        float4 sv2 = st4_head[s_idx + 64ul];
+        float4 sv3 = st4_head[s_idx + 96ul];
+
+        // Optional lazy GDN commit: fold accepted tokens from previous verify round in registers.
+        if (p.prev_keep > 0u) {
+            const device bfloat* pk_ptr = prev_k + ulong(hk) * 128ul + ulong(d0);
+            const device bfloat* pv_ptr = prev_v + ulong(hv) * 128ul + ulong(dv);
+            const device float*  pg_ptr = prev_g;
+            const device float*  pb_ptr = prev_beta;
+            for (uint pt = 0u; pt < p.prev_keep; ++pt) {
+                const float pgt = pg_ptr[hv];
+                const float pbt = pb_ptr[hv];
+                const float4 pkv = gdn_load_bf4_f32(pk_ptr);
+                const float4 pvv = gdn_load_bf4_f32(pv_ptr);
+                sv0 *= pgt;
+                sv1 *= pgt;
+                sv2 *= pgt;
+                sv3 *= pgt;
+                const float pd0 = (pvv.x - metal::simd_sum(metal::dot(sv0, pkv))) * pbt;
+                const float pd1 = (pvv.y - metal::simd_sum(metal::dot(sv1, pkv))) * pbt;
+                const float pd2 = (pvv.z - metal::simd_sum(metal::dot(sv2, pkv))) * pbt;
+                const float pd3 = (pvv.w - metal::simd_sum(metal::dot(sv3, pkv))) * pbt;
+                sv0 = metal::fma(pkv, float4(pd0), sv0);
+                sv1 = metal::fma(pkv, float4(pd1), sv1);
+                sv2 = metal::fma(pkv, float4(pd2), sv2);
+                sv3 = metal::fma(pkv, float4(pd3), sv3);
+                pk_ptr += 16ul * 128ul;
+                pv_ptr += 32ul * 128ul;
+                pg_ptr += 32ul;
+                pb_ptr += 32ul;
+            }
+        }
+
+        sv0 *= gt;
+        sv1 *= gt;
+        sv2 *= gt;
+        sv3 *= gt;
         const float4 vv = gdn_load_bf4_f32(v_head + dv);
 
-        const float d0v = (vv.x - metal::simd_sum(metal::dot(sv0, kv))) * bt;
-        const float d1v = (vv.y - metal::simd_sum(metal::dot(sv1, kv))) * bt;
-        const float d2v = (vv.z - metal::simd_sum(metal::dot(sv2, kv))) * bt;
-        const float d3v = (vv.w - metal::simd_sum(metal::dot(sv3, kv))) * bt;
+        // Compute dot(sv, kv) and dot(sv, qv) independently before updating sv so both
+        // reductions overlap and y = sq_sum + d * kq_dot executes in parallel with sv' stores.
+        const float sk0 = metal::dot(sv0, kv);
+        const float sq0 = metal::dot(sv0, qv);
+        const float sk1 = metal::dot(sv1, kv);
+        const float sq1 = metal::dot(sv1, qv);
+        const float sk2 = metal::dot(sv2, kv);
+        const float sq2 = metal::dot(sv2, qv);
+        const float sk3 = metal::dot(sv3, kv);
+        const float sq3 = metal::dot(sv3, qv);
 
-        sv0 = metal::fma(kv, float4(d0v), sv0);
-        sv1 = metal::fma(kv, float4(d1v), sv1);
-        sv2 = metal::fma(kv, float4(d2v), sv2);
-        sv3 = metal::fma(kv, float4(d3v), sv3);
+        const float d0v = (vv.x - metal::simd_sum(sk0)) * bt;
+        const float d1v = (vv.y - metal::simd_sum(sk1)) * bt;
+        const float d2v = (vv.z - metal::simd_sum(sk2)) * bt;
+        const float d3v = (vv.w - metal::simd_sum(sk3)) * bt;
 
-        st4_head[s_idx +  0ul] = sv0;
-        st4_head[s_idx + 32ul] = sv1;
-        st4_head[s_idx + 64ul] = sv2;
-        st4_head[s_idx + 96ul] = sv3;
+        const float y0 = metal::fma(d0v, kq_dot, metal::simd_sum(sq0));
+        const float y1 = metal::fma(d1v, kq_dot, metal::simd_sum(sq1));
+        const float y2 = metal::fma(d2v, kq_dot, metal::simd_sum(sq2));
+        const float y3 = metal::fma(d3v, kq_dot, metal::simd_sum(sq3));
 
-        const float y0 = metal::simd_sum(metal::dot(sv0, qv));
-        const float y1 = metal::simd_sum(metal::dot(sv1, qv));
-        const float y2 = metal::simd_sum(metal::dot(sv2, qv));
-        const float y3 = metal::simd_sum(metal::dot(sv3, qv));
+        st4_head[s_idx +  0ul] = metal::fma(kv, float4(d0v), sv0);
+        st4_head[s_idx + 32ul] = metal::fma(kv, float4(d1v), sv1);
+        st4_head[s_idx + 64ul] = metal::fma(kv, float4(d2v), sv2);
+        st4_head[s_idx + 96ul] = metal::fma(kv, float4(d3v), sv3);
+
         if (lane == 0u) {
             tg_y[dv + 0u] = y0;
             tg_y[dv + 1u] = y1;
@@ -566,8 +616,8 @@ kernel void gdn_step_t1_fused(
 
 struct GdnRecurrenceParams {
     uint T;
-    uint write_state; // 1 -> write updated state to state_out (may alias state_in); 0 -> skip write
-    uint pad0;
+    uint write_state; // 1 -> write updated state to state_out (may alias state_in); 0 -> skip post-round write
+    uint prev_keep;   // 0 -> normal; >0 -> fold prev_keep accepted tokens from prev_* into S first (lazy commit)
     uint pad1;
 };
 
@@ -586,8 +636,12 @@ kernel void gdn_recurrence_multi(
     const device float*  beta_in   [[buffer(4)]], // [T, 32]
     const device float*  state_in  [[buffer(5)]], // [32, 128, 128] FP32
     device bfloat*       y_out     [[buffer(6)]], // [T, 32, 128]
-    device float*        state_out [[buffer(7)]], // [32, 128, 128] FP32 (written if write_state != 0)
-    constant GdnRecurrenceParams& p [[buffer(8)]],
+    device float*        state_out [[buffer(7)]], // [32, 128, 128] FP32 (written if write_state != 0 or prev_keep > 0)
+    const device bfloat* prev_k    [[buffer(8)]], // [prev_keep, 16, 128] (used when prev_keep > 0)
+    const device bfloat* prev_v    [[buffer(9)]], // [prev_keep, 32, 128]
+    const device float*  prev_g    [[buffer(10)]], // [prev_keep, 32]
+    const device float*  prev_beta [[buffer(11)]], // [prev_keep, 32]
+    constant GdnRecurrenceParams& p [[buffer(12)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]])
@@ -617,6 +671,55 @@ kernel void gdn_recurrence_multi(
         s1 = st_src4[1];
         s2 = st_src4[2];
         s3 = st_src4[3];
+    }
+
+    // Lazy GDN commit: fold prev_keep accepted tokens from previous verify round directly in
+    // registers (bit-exact match to gdn_replay_ssm!), commit S once, then step new tokens!
+    if (p.prev_keep > 0u) {
+        const ulong pk_step = 16ul * 128ul;
+        const ulong pv_step = 32ul * 128ul;
+        const ulong pg_step = 32ul;
+        const device bfloat* pk_ptr = prev_k + ulong(hk) * 128ul + ulong(d0);
+        const device bfloat* pv_ptr = prev_v + ulong(hv) * 128ul;
+        const device float*  pg_ptr = prev_g;
+        const device float*  pb_ptr = prev_beta;
+        for (uint pt = 0u; pt < p.prev_keep; ++pt) {
+            const float pgt = pg_ptr[hv];
+            const float pbt = pb_ptr[hv];
+            const float pvt = float(pv_ptr[dv]);
+            const float4 pk0 = gdn_load_bf4_f32(pk_ptr +  0ul);
+            const float4 pk1 = gdn_load_bf4_f32(pk_ptr +  4ul);
+            const float4 pk2 = gdn_load_bf4_f32(pk_ptr +  8ul);
+            const float4 pk3 = gdn_load_bf4_f32(pk_ptr + 12ul);
+            s0 *= pgt;
+            s1 *= pgt;
+            s2 *= pgt;
+            s3 *= pgt;
+            float mem = (metal::dot(s0, pk0) + metal::dot(s1, pk1))
+                      + (metal::dot(s2, pk2) + metal::dot(s3, pk3));
+            mem += metal::simd_shuffle_xor(mem, ushort(1));
+            mem += metal::simd_shuffle_xor(mem, ushort(2));
+            mem += metal::simd_shuffle_xor(mem, ushort(4));
+            const float delta = (pvt - mem) * pbt;
+            const float4 d4 = float4(delta);
+            s0 = metal::fma(pk0, d4, s0);
+            s1 = metal::fma(pk1, d4, s1);
+            s2 = metal::fma(pk2, d4, s2);
+            s3 = metal::fma(pk3, d4, s3);
+            pk_ptr += pk_step;
+            pv_ptr += pv_step;
+            pg_ptr += pg_step;
+            pb_ptr += pg_step;
+        }
+        // When this round itself is speculative (write_state == 0), write committed S now;
+        // when write_state != 0, the final post-round S will be written at the end instead.
+        if (p.write_state == 0u) {
+            device float4* st_dst4 = reinterpret_cast<device float4*>(state_out + st_base);
+            st_dst4[0] = s0;
+            st_dst4[1] = s1;
+            st_dst4[2] = s2;
+            st_dst4[3] = s3;
+        }
     }
 
     // Cooperative BT=16 TG SRAM staging (9.3 KB): eliminates 16x redundant Q/K device reads & bf16 unpacks!
@@ -846,6 +949,322 @@ kernel void gdn_recurrence_prefill_4lane(
         device float4* st_dst4 = reinterpret_cast<device float4*>(state_out + st_base);
         st_dst4[0] = s0; st_dst4[1] = s1; st_dst4[2] = s2; st_dst4[3] = s3;
         st_dst4[4] = s4; st_dst4[5] = s5; st_dst4[6] = s6; st_dst4[7] = s7;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4c. gdn_recurrence_prefill_wy16: Chunk-16 WY simdgroup_float8x8 GDN Prefill
+//     Grid:  threadgroups = (1, 8, 32), threadsPerThreadgroup = (32, 8, 1)
+//     C = 16 tokens/chunk, V = 16 dv-rows/TG, 8 SGs (each SG holds 16x16 slice
+//     of S[V, Dk=128] in 4 native FP32 simdgroup_float8x8 tiles!).
+//     TG SRAM: 13,504 B (13.2 KiB <= 16 KiB -> 2 TGs/core on Apple7 M1 Pro!).
+//     Division-free cumulative decay matrix G[16][16] + exact FP32 WY solve.
+// -----------------------------------------------------------------------------
+kernel void gdn_recurrence_prefill_wy16(
+    const device bfloat* q_in      [[buffer(0)]], // [T, 16, 128]
+    const device bfloat* k_in      [[buffer(1)]], // [T, 16, 128]
+    const device bfloat* v_in      [[buffer(2)]], // [T, 32, 128]
+    const device float*  g_in      [[buffer(3)]], // [T, 32]
+    const device float*  beta_in   [[buffer(4)]], // [T, 32]
+    const device float*  state_in  [[buffer(5)]], // [32, 128, 128] FP32
+    device bfloat*       y_out     [[buffer(6)]], // [T, 32, 128]
+    device float*        state_out [[buffer(7)]], // [32, 128, 128] FP32 (written if write_state != 0)
+    constant GdnRecurrenceParams& p [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]], // 0..7 (dk slice sg*16 .. sg*16+15)
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint HV = 32u;
+    const uint hv = tgid.z;
+    const uint dv_base = tgid.y * 16u;
+    if (hv >= HV || dv_base >= 128u || p.T == 0u) {
+        return;
+    }
+    const uint hk = hv >> 1;
+    const uint tid = sg * 32u + lane; // 0..255
+
+    // Load SG's [16, 16] slice of FP32 state S[dv_base..+16, sg*16..+16] into 4 float8x8 tiles.
+    simdgroup_float8x8 S[2][2];
+    const ulong st_sg_off = ulong(hv) * 16384ul + ulong(dv_base) * 128ul + ulong(sg) * 16ul;
+    const device float* st_src = state_in + st_sg_off;
+    #pragma unroll
+    for (uint rb = 0u; rb < 2u; ++rb) {
+        #pragma unroll
+        for (uint db = 0u; db < 2u; ++db) {
+            simdgroup_load(S[rb][db], st_src + ulong(rb * 8u) * 128ul + ulong(db * 8u), 128ul);
+        }
+    }
+
+    // Total TG SRAM = 8,192 + 5 * 1,024 + 192 = 13,504 B (13.2 KiB <= 16 KiB).
+    // smem_main is reused sequentially for K[16,128], KK_part[8,256], SK_part[8,256],
+    // Q[16,128], QK_part[8,256], SQ_part[8,256], and (diag[64] + G[256]) during Step 4-5.
+    alignas(16) threadgroup float smem_main[8 * 256]; // 8,192 B
+    alignas(16) threadgroup float tg_kk[256];         // 1,024 B: K@K^T -> W_kk
+    alignas(16) threadgroup float tg_sk[256];         // 1,024 B: S@K^T -> U_dec^T
+    alignas(16) threadgroup float tg_qk[256];         // 1,024 B: Q@K^T -> W_qk
+    alignas(16) threadgroup float tg_sq[256];         // 1,024 B: S@Q^T
+    alignas(16) threadgroup float tg_v[256];          // 1,024 B: V[16,16] -> Y[16,16] in-place
+    threadgroup float tg_g[16];                       //    64 B
+    threadgroup float tg_b[16];                       //    64 B
+    threadgroup float tg_gamma[16];                   //    64 B
+
+    threadgroup float* tg_diag = smem_main;           // [64] floats
+    threadgroup float* tg_G    = smem_main + 64u;     // [256] floats
+
+    const uint v_row = tid >> 4;   // 0..15
+    const uint v_col = tid & 15u;  // 0..15
+
+    for (uint t0 = 0u; t0 < p.T; t0 += 16u) {
+        const uint cnt = metal::min(16u, p.T - t0);
+
+        // 1. Load K[16, 128] -> smem_main, V[16, 16] -> tg_v, g/beta -> tg_g/tg_b.
+        #pragma unroll
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            const uint idx4 = pass * 256u + tid;
+            const uint lt = idx4 >> 5;
+            const uint ld = (idx4 & 31u) * 4u;
+            float4 kv = float4(0.0f);
+            if (lt < cnt) {
+                kv = gdn_load_bf4_f32(k_in + ulong(t0 + lt) * 2048ul + ulong(hk) * 128ul + ulong(ld));
+            }
+            *reinterpret_cast<threadgroup float4*>(smem_main + lt * 128u + ld) = kv;
+        }
+        tg_v[tid] = (v_row < cnt)
+            ? float(v_in[ulong(t0 + v_row) * 4096ul + ulong(hv) * 128ul + ulong(dv_base + v_col)])
+            : 0.0f;
+        if (tid < 16u) {
+            tg_g[tid] = (tid < cnt) ? g_in[ulong(t0 + tid) * 32ul + ulong(hv)] : 1.0f;
+            tg_b[tid] = (tid < cnt) ? beta_in[ulong(t0 + tid) * 32ul + ulong(hv)] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Load K_sg[2][2] and K_sg^T[2][2] into SG registers.
+        simdgroup_float8x8 k_mat[2][2];
+        simdgroup_float8x8 kt_mat[2][2];
+        #pragma unroll
+        for (uint ib = 0u; ib < 2u; ++ib) {
+            #pragma unroll
+            for (uint db = 0u; db < 2u; ++db) {
+                const threadgroup float* kp = smem_main + (ib * 8u) * 128u + sg * 16u + db * 8u;
+                simdgroup_load(k_mat[ib][db], kp, 128ul);
+                simdgroup_load(kt_mat[db][ib], kp, 128ul, ulong2(0, 0), true);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2a. KK_sg = K_sg @ K_sg^T -> reduce across 8 SGs -> tg_kk[16, 16].
+        #pragma unroll
+        for (uint ib = 0u; ib < 2u; ++ib) {
+            #pragma unroll
+            for (uint jb = 0u; jb < 2u; ++jb) {
+                simdgroup_float8x8 acc;
+                simdgroup_multiply(acc, k_mat[ib][0], kt_mat[0][jb]);
+                simdgroup_multiply_accumulate(acc, k_mat[ib][1], kt_mat[1][jb], acc);
+                simdgroup_store(acc, smem_main + sg * 256u + (ib * 8u) * 16u + jb * 8u, 16ul);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_kk[tid] = ((smem_main[0u * 256u + tid] + smem_main[1u * 256u + tid])
+                    + (smem_main[2u * 256u + tid] + smem_main[3u * 256u + tid]))
+                   + ((smem_main[4u * 256u + tid] + smem_main[5u * 256u + tid])
+                    + (smem_main[6u * 256u + tid] + smem_main[7u * 256u + tid]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2b. SK_sg = S_sg @ K_sg^T -> reduce across 8 SGs -> tg_sk[r * 16 + i].
+        #pragma unroll
+        for (uint rb = 0u; rb < 2u; ++rb) {
+            #pragma unroll
+            for (uint ib = 0u; ib < 2u; ++ib) {
+                simdgroup_float8x8 acc;
+                simdgroup_multiply(acc, S[rb][0], kt_mat[0][ib]);
+                simdgroup_multiply_accumulate(acc, S[rb][1], kt_mat[1][ib], acc);
+                simdgroup_store(acc, smem_main + sg * 256u + (rb * 8u) * 16u + ib * 8u, 16ul);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_sk[tid] = ((smem_main[0u * 256u + tid] + smem_main[1u * 256u + tid])
+                    + (smem_main[2u * 256u + tid] + smem_main[3u * 256u + tid]))
+                   + ((smem_main[4u * 256u + tid] + smem_main[5u * 256u + tid])
+                    + (smem_main[6u * 256u + tid] + smem_main[7u * 256u + tid]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Load Q[16, 128] -> smem_main, load Q_sg & Q_sg^T, compute QK and SQ.
+        #pragma unroll
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            const uint idx4 = pass * 256u + tid;
+            const uint lt = idx4 >> 5;
+            const uint ld = (idx4 & 31u) * 4u;
+            float4 qv = float4(0.0f);
+            if (lt < cnt) {
+                qv = gdn_load_bf4_f32(q_in + ulong(t0 + lt) * 2048ul + ulong(hk) * 128ul + ulong(ld));
+            }
+            *reinterpret_cast<threadgroup float4*>(smem_main + lt * 128u + ld) = qv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 q_mat[2][2];
+        simdgroup_float8x8 qt_mat[2][2];
+        #pragma unroll
+        for (uint ib = 0u; ib < 2u; ++ib) {
+            #pragma unroll
+            for (uint db = 0u; db < 2u; ++db) {
+                const threadgroup float* qp = smem_main + (ib * 8u) * 128u + sg * 16u + db * 8u;
+                simdgroup_load(q_mat[ib][db], qp, 128ul);
+                simdgroup_load(qt_mat[db][ib], qp, 128ul, ulong2(0, 0), true);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3a. QK_sg = Q_sg @ K_sg^T -> reduce -> tg_qk[16, 16].
+        #pragma unroll
+        for (uint ib = 0u; ib < 2u; ++ib) {
+            #pragma unroll
+            for (uint jb = 0u; jb < 2u; ++jb) {
+                simdgroup_float8x8 acc;
+                simdgroup_multiply(acc, q_mat[ib][0], kt_mat[0][jb]);
+                simdgroup_multiply_accumulate(acc, q_mat[ib][1], kt_mat[1][jb], acc);
+                simdgroup_store(acc, smem_main + sg * 256u + (ib * 8u) * 16u + jb * 8u, 16ul);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_qk[tid] = ((smem_main[0u * 256u + tid] + smem_main[1u * 256u + tid])
+                    + (smem_main[2u * 256u + tid] + smem_main[3u * 256u + tid]))
+                   + ((smem_main[4u * 256u + tid] + smem_main[5u * 256u + tid])
+                    + (smem_main[6u * 256u + tid] + smem_main[7u * 256u + tid]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3b. SQ_sg = S_sg @ Q_sg^T -> reduce -> tg_sq[r * 16 + i].
+        #pragma unroll
+        for (uint rb = 0u; rb < 2u; ++rb) {
+            #pragma unroll
+            for (uint ib = 0u; ib < 2u; ++ib) {
+                simdgroup_float8x8 acc;
+                simdgroup_multiply(acc, S[rb][0], qt_mat[0][ib]);
+                simdgroup_multiply_accumulate(acc, S[rb][1], qt_mat[1][ib], acc);
+                simdgroup_store(acc, smem_main + sg * 256u + (rb * 8u) * 16u + ib * 8u, 16ul);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_sq[tid] = ((smem_main[0u * 256u + tid] + smem_main[1u * 256u + tid])
+                    + (smem_main[2u * 256u + tid] + smem_main[3u * 256u + tid]))
+                   + ((smem_main[4u * 256u + tid] + smem_main[5u * 256u + tid])
+                    + (smem_main[6u * 256u + tid] + smem_main[7u * 256u + tid]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. Division-free cumulative decay matrix G[i, j] = prod_{m=j+1..i} g[m] and gamma[i] = prod_{m=0..i} g[m].
+        if (tid < 16u) {
+            const uint j = tid;
+            float cur = 1.0f;
+            for (uint i = 0u; i < 16u; ++i) {
+                if (i < cnt && i >= j) {
+                    if (i > j) {
+                        cur *= tg_g[i];
+                    }
+                    tg_G[i * 16u + j] = cur;
+                } else {
+                    tg_G[i * 16u + j] = 0.0f;
+                }
+            }
+            if (j == 0u) {
+                float gam = 1.0f;
+                for (uint i = 0u; i < 16u; ++i) {
+                    if (i < cnt) {
+                        gam *= tg_g[i];
+                    }
+                    tg_gamma[i] = gam;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Weight KK (strictly lower triangular) and QK (lower triangular incl. diagonal) by G[i, j].
+        {
+            const float gij = tg_G[tid];
+            tg_kk[tid] = (v_col < v_row)  ? (gij * tg_kk[tid]) : 0.0f;
+            tg_qk[tid] = (v_col <= v_row) ? (gij * tg_qk[tid]) : 0.0f;
+        }
+        // Build 8x8 diagonal matrix for gamma[cnt - 1] in tg_diag[0..63] simultaneously.
+        if (tid < 64u) {
+            const uint dr = tid >> 3;
+            const uint dc = tid & 7u;
+            tg_diag[tid] = (dr == dc) ? tg_gamma[cnt - 1u] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Exact FP32 WY forward substitution for all 16 dv-rows in parallel (lanes 0..15 of SG 0).
+        // Overwrites tg_v[i, r] in-place with y[i, r], and tg_sk[r, j] with U_dec^T[r, j].
+        if (tid < 16u) {
+            const uint r = tid;
+            float u_col[16];
+            const uint last = cnt - 1u;
+            for (uint i = 0u; i < cnt; ++i) {
+                float acc = tg_gamma[i] * tg_sk[r * 16u + i];
+                for (uint j = 0u; j < i; ++j) {
+                    acc = metal::fma(tg_kk[i * 16u + j], u_col[j], acc);
+                }
+                const float ui = (tg_v[i * 16u + r] - acc) * tg_b[i];
+                u_col[i] = ui;
+
+                float yi = tg_gamma[i] * tg_sq[r * 16u + i];
+                for (uint j = 0u; j <= i; ++j) {
+                    yi = metal::fma(tg_qk[i * 16u + j], u_col[j], yi);
+                }
+                tg_v[i * 16u + r] = yi;
+            }
+            for (uint j = 0u; j < 16u; ++j) {
+                tg_sk[r * 16u + j] = (j < cnt) ? (tg_G[last * 16u + j] * u_col[j]) : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 5. Update S_sg = gamma_last * S_sg + U_dec^T @ K_sg via native FP32 float8x8 MMA,
+        //    and coalesce-store Y[0..cnt, dv_base..+16] to y_out!
+        {
+            simdgroup_float8x8 g_diag;
+            simdgroup_load(g_diag, tg_diag, 8ul);
+            simdgroup_float8x8 u_mat[2][2];
+            #pragma unroll
+            for (uint rb = 0u; rb < 2u; ++rb) {
+                #pragma unroll
+                for (uint jb = 0u; jb < 2u; ++jb) {
+                    simdgroup_load(u_mat[rb][jb], tg_sk + (rb * 8u) * 16u + jb * 8u, 16ul);
+                }
+            }
+            #pragma unroll
+            for (uint rb = 0u; rb < 2u; ++rb) {
+                #pragma unroll
+                for (uint db = 0u; db < 2u; ++db) {
+                    simdgroup_float8x8 s_new;
+                    simdgroup_multiply(s_new, g_diag, S[rb][db]);
+                    simdgroup_multiply_accumulate(s_new, u_mat[rb][0], k_mat[0][db], s_new);
+                    simdgroup_multiply_accumulate(s_new, u_mat[rb][1], k_mat[1][db], s_new);
+                    S[rb][db] = s_new;
+                }
+            }
+        }
+
+        if (tid < 64u) {
+            const uint yi_row = tid >> 2;
+            const uint yc4 = (tid & 3u) * 4u;
+            if (yi_row < cnt) {
+                const float4 yv = *reinterpret_cast<const threadgroup float4*>(tg_v + yi_row * 16u + yc4);
+                gdn_store_bf4_f32(
+                    y_out + ulong(t0 + yi_row) * 4096ul + ulong(hv) * 128ul + ulong(dv_base + yc4),
+                    yv);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (p.write_state != 0u) {
+        device float* st_dst = state_out + st_sg_off;
+        #pragma unroll
+        for (uint rb = 0u; rb < 2u; ++rb) {
+            #pragma unroll
+            for (uint db = 0u; db < 2u; ++db) {
+                simdgroup_store(S[rb][db], st_dst + ulong(rb * 8u) * 128ul + ulong(db * 8u), 128ul);
+            }
+        }
     }
 }
 
@@ -1625,7 +2044,9 @@ kernel void qsa_tq4_attn_prefill(
             const float new_m = metal::max(old_m, tmax);
             const float alpha = (old_m == -INFINITY) ? 0.0f : metal::exp(old_m - new_m);
             const float pv = (sc == -INFINITY) ? 0.0f : metal::exp(sc - new_m);
-            const half ph = half(pv);
+            // Prescale by 1024.0f before FP16 cast to preserve 10 bits of subnormal softmax range
+            // on Apple7/8 (FTZ on FP16 subnormals); 1024.0f cancels identically in O / l!
+            const half ph = half(pv * 1024.0f);
             float tsum = float(ph);
             tsum += metal::simd_shuffle_xor(tsum, ushort(8));
             tsum += metal::simd_shuffle_xor(tsum, ushort(4));

@@ -511,6 +511,273 @@ kernel void glimmer_post_norm_add(
 }
 
 // =============================================================================
+// 2b. glimmer_post_norm_add_prenorm:
+//     Fused h[t, d] += RMSNorm(sub[t, d], w_post[d], eps_post)
+//       -> optional inline BF16 DFlash-2 tap write (eliminates mid-pass blit!)
+//       -> optional x_norm[t, d] = RMSNorm(bfloat(h[t, d]), w_next[d], eps_next)
+//     100% bit-exact with separate glimmer_post_norm_add + blit + glimmer_rmsnorm!
+// =============================================================================
+// Grid:  threadgroups = (T, 1, 1), threadsPerThreadgroup = (256, 1, 1)
+
+struct GlimmerPostNormAddPreNormParams {
+    uint  T;
+    uint  D;               // 6656
+    float eps_post;        // 1e-8f
+    float eps_next;        // 1e-5f
+    uint  next_norm_mode;  // 0 = skip next norm, 1 = all rows -> x_norm[tg_id], 2 = last row only -> x_norm[0]
+    uint  write_tap;       // 0 = skip tap write, 1 = write BF16 h to tap_dst
+    uint  tap_row_stride;  // element stride per token row in tap_dst (e.g. 5 * D)
+    uint  tap_slot_offset; // element offset for tap slot (e.g. slot * D)
+};
+
+kernel void glimmer_post_norm_add_prenorm(
+    device bfloat*       h         [[buffer(0)]], // [T, D] updated in-place
+    const device bfloat* sub       [[buffer(1)]], // [T, D] sublayer output
+    const device float*  w_post    [[buffer(2)]], // [D] F32 post-norm weight
+    const device float*  w_next    [[buffer(3)]], // [D] F32 next pre-norm weight (unused if next_norm_mode == 0)
+    device bfloat*       x_norm    [[buffer(4)]], // [T, D] or [1, D] output (unused if next_norm_mode == 0)
+    device bfloat*       tap_dst   [[buffer(5)]], // [T, 5 * D] optional tap destination (unused if write_tap == 0)
+    constant GlimmerPostNormAddPreNormParams& p [[buffer(6)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid   [[thread_position_in_threadgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    if (tg_id >= p.T) {
+        return;
+    }
+    const ulong base     = ulong(tg_id) * ulong(p.D);
+    const bool  do_next  = (p.next_norm_mode == 1u) || (p.next_norm_mode == 2u && (tg_id + 1u == p.T));
+    const ulong out_base = (p.next_norm_mode == 2u) ? 0ul : base;
+    const ulong tap_base = ulong(tg_id) * ulong(p.tap_row_stride) + ulong(p.tap_slot_offset);
+
+    // Separate TG reduction arrays prevent any WAR hazard between Barrier 1 and Barrier 2.
+    threadgroup float sg_ss_post[8];
+    threadgroup float sg_ss_next[8];
+
+    // Fast path 1: 128-bit uint4 (8 BF16/load) register-cached single-dispatch (covers D=6656!)
+    if ((p.D & 7u) == 0u && p.D <= 8192u &&
+        ((reinterpret_cast<ulong>(h + base) & 15ul) == 0ul) &&
+        ((reinterpret_cast<ulong>(sub + base) & 15ul) == 0ul) &&
+        (!do_next || ((reinterpret_cast<ulong>(x_norm + out_base) & 15ul) == 0ul)) &&
+        (p.write_tap == 0u || ((reinterpret_cast<ulong>(tap_dst + tap_base) & 15ul) == 0ul))) {
+        const uint n8 = p.D >> 3;
+        device uint4* h8 = reinterpret_cast<device uint4*>(h + base);
+        const device uint4* s8 = reinterpret_cast<const device uint4*>(sub + base);
+        const device packed_float4* w_post4 = reinterpret_cast<const device packed_float4*>(w_post);
+        device uint4* tap8 = (p.write_tap != 0u)
+            ? reinterpret_cast<device uint4*>(tap_dst + tap_base)
+            : nullptr;
+
+        uint4 cache[4];
+        float ss = 0.0f;
+        uint cnt = 0u;
+        for (uint c8 = tid; c8 < n8; c8 += 256u) {
+            const uint4 u = s8[c8];
+            cache[cnt++] = u;
+            const float4 v0 = glimmer_bf4_u2_to_f4(u.xy);
+            const float4 v1 = glimmer_bf4_u2_to_f4(u.zw);
+            ss = metal::fma(v0.x, v0.x, metal::fma(v0.y, v0.y, metal::fma(v0.z, v0.z, metal::fma(v0.w, v0.w, ss))));
+            ss = metal::fma(v1.x, v1.x, metal::fma(v1.y, v1.y, metal::fma(v1.z, v1.z, metal::fma(v1.w, v1.w, ss))));
+        }
+        ss = metal::simd_sum(ss);
+        if (lane == 0u) {
+            sg_ss_post[sg] = ss;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float tot_ss       = metal::simd_sum((lane < 8u) ? sg_ss_post[lane] : 0.0f);
+        const float inv_rms_post = metal::precise::rsqrt(tot_ss / float(p.D) + p.eps_post);
+
+        float ss_next = 0.0f;
+        uint idx = 0u;
+        for (uint c8 = tid; c8 < n8; c8 += 256u) {
+            const uint4 u  = cache[idx];
+            const uint4 hu = h8[c8];
+            const float4 r0 = glimmer_bf4_u2_to_f4(hu.xy) + (glimmer_bf4_u2_to_f4(u.xy) * inv_rms_post) * float4(w_post4[c8 * 2u + 0u]);
+            const float4 r1 = glimmer_bf4_u2_to_f4(hu.zw) + (glimmer_bf4_u2_to_f4(u.zw) * inv_rms_post) * float4(w_post4[c8 * 2u + 1u]);
+            const ushort4 b0 = ushort4(
+                as_type<ushort>(bfloat(r0.x)), as_type<ushort>(bfloat(r0.y)),
+                as_type<ushort>(bfloat(r0.z)), as_type<ushort>(bfloat(r0.w)));
+            const ushort4 b1 = ushort4(
+                as_type<ushort>(bfloat(r1.x)), as_type<ushort>(bfloat(r1.y)),
+                as_type<ushort>(bfloat(r1.z)), as_type<ushort>(bfloat(r1.w)));
+            const uint4 h_out = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+            h8[c8] = h_out;
+            if (p.write_tap != 0u) {
+                tap8[c8] = h_out;
+            }
+            if (do_next) {
+                cache[idx] = h_out;
+                const float4 v0 = glimmer_bf4_u2_to_f4(h_out.xy);
+                const float4 v1 = glimmer_bf4_u2_to_f4(h_out.zw);
+                ss_next = metal::fma(v0.x, v0.x, metal::fma(v0.y, v0.y, metal::fma(v0.z, v0.z, metal::fma(v0.w, v0.w, ss_next))));
+                ss_next = metal::fma(v1.x, v1.x, metal::fma(v1.y, v1.y, metal::fma(v1.z, v1.z, metal::fma(v1.w, v1.w, ss_next))));
+            }
+            idx++;
+        }
+        if (!do_next) {
+            return;
+        }
+        ss_next = metal::simd_sum(ss_next);
+        if (lane == 0u) {
+            sg_ss_next[sg] = ss_next;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float tot_ss_next  = metal::simd_sum((lane < 8u) ? sg_ss_next[lane] : 0.0f);
+        const float inv_rms_next = metal::precise::rsqrt(tot_ss_next / float(p.D) + p.eps_next);
+
+        const device packed_float4* w_next4 = reinterpret_cast<const device packed_float4*>(w_next);
+        device uint4* o8 = reinterpret_cast<device uint4*>(x_norm + out_base);
+        idx = 0u;
+        for (uint c8 = tid; c8 < n8; c8 += 256u) {
+            const uint4 u = cache[idx++];
+            const float4 nr0 = (glimmer_bf4_u2_to_f4(u.xy) * inv_rms_next) * float4(w_next4[c8 * 2u + 0u]);
+            const float4 nr1 = (glimmer_bf4_u2_to_f4(u.zw) * inv_rms_next) * float4(w_next4[c8 * 2u + 1u]);
+            const ushort4 nb0 = ushort4(
+                as_type<ushort>(bfloat(nr0.x)), as_type<ushort>(bfloat(nr0.y)),
+                as_type<ushort>(bfloat(nr0.z)), as_type<ushort>(bfloat(nr0.w)));
+            const ushort4 nb1 = ushort4(
+                as_type<ushort>(bfloat(nr1.x)), as_type<ushort>(bfloat(nr1.y)),
+                as_type<ushort>(bfloat(nr1.z)), as_type<ushort>(bfloat(nr1.w)));
+            o8[c8] = uint4(as_type<uint2>(nb0), as_type<uint2>(nb1));
+        }
+        return;
+    }
+
+    // Fast path 2: 64-bit packed_ushort4 (4 BF16/load) for any 4-multiple D <= 8192
+    if ((p.D & 3u) == 0u && p.D <= 8192u) {
+        const uint n4 = p.D >> 2;
+        device packed_ushort4* h4 = reinterpret_cast<device packed_ushort4*>(h + base);
+        const device packed_ushort4* s4 = reinterpret_cast<const device packed_ushort4*>(sub + base);
+        const device packed_float4* w_post4 = reinterpret_cast<const device packed_float4*>(w_post);
+        device packed_ushort4* tap4 = (p.write_tap != 0u)
+            ? reinterpret_cast<device packed_ushort4*>(tap_dst + tap_base)
+            : nullptr;
+
+        ushort4 cache[8];
+        float ss = 0.0f;
+        uint cnt = 0u;
+        for (uint c4 = tid; c4 < n4; c4 += 256u) {
+            const ushort4 u = ushort4(s4[c4]);
+            cache[cnt++] = u;
+            const float4 v = float4(
+                float(as_type<bfloat>(u.x)), float(as_type<bfloat>(u.y)),
+                float(as_type<bfloat>(u.z)), float(as_type<bfloat>(u.w)));
+            ss = metal::fma(v.x, v.x, metal::fma(v.y, v.y, metal::fma(v.z, v.z, metal::fma(v.w, v.w, ss))));
+        }
+        ss = metal::simd_sum(ss);
+        if (lane == 0u) {
+            sg_ss_post[sg] = ss;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float tot_ss       = metal::simd_sum((lane < 8u) ? sg_ss_post[lane] : 0.0f);
+        const float inv_rms_post = metal::precise::rsqrt(tot_ss / float(p.D) + p.eps_post);
+
+        float ss_next = 0.0f;
+        uint idx = 0u;
+        for (uint c4 = tid; c4 < n4; c4 += 256u) {
+            const ushort4 u  = cache[idx];
+            const ushort4 hu = ushort4(h4[c4]);
+            const float4 sv = float4(
+                float(as_type<bfloat>(u.x)), float(as_type<bfloat>(u.y)),
+                float(as_type<bfloat>(u.z)), float(as_type<bfloat>(u.w)));
+            const float4 hv = float4(
+                float(as_type<bfloat>(hu.x)), float(as_type<bfloat>(hu.y)),
+                float(as_type<bfloat>(hu.z)), float(as_type<bfloat>(hu.w)));
+            const float4 r = hv + (sv * inv_rms_post) * float4(w_post4[c4]);
+            const ushort4 h_out = ushort4(
+                as_type<ushort>(bfloat(r.x)), as_type<ushort>(bfloat(r.y)),
+                as_type<ushort>(bfloat(r.z)), as_type<ushort>(bfloat(r.w)));
+            const packed_ushort4 hp = packed_ushort4(h_out.x, h_out.y, h_out.z, h_out.w);
+            h4[c4] = hp;
+            if (p.write_tap != 0u) {
+                tap4[c4] = hp;
+            }
+            if (do_next) {
+                cache[idx] = h_out;
+                const float4 nv = float4(
+                    float(as_type<bfloat>(h_out.x)), float(as_type<bfloat>(h_out.y)),
+                    float(as_type<bfloat>(h_out.z)), float(as_type<bfloat>(h_out.w)));
+                ss_next = metal::fma(nv.x, nv.x, metal::fma(nv.y, nv.y, metal::fma(nv.z, nv.z, metal::fma(nv.w, nv.w, ss_next))));
+            }
+            idx++;
+        }
+        if (!do_next) {
+            return;
+        }
+        ss_next = metal::simd_sum(ss_next);
+        if (lane == 0u) {
+            sg_ss_next[sg] = ss_next;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float tot_ss_next  = metal::simd_sum((lane < 8u) ? sg_ss_next[lane] : 0.0f);
+        const float inv_rms_next = metal::precise::rsqrt(tot_ss_next / float(p.D) + p.eps_next);
+
+        const device packed_float4* w_next4 = reinterpret_cast<const device packed_float4*>(w_next);
+        device packed_ushort4* o4 = reinterpret_cast<device packed_ushort4*>(x_norm + out_base);
+        idx = 0u;
+        for (uint c4 = tid; c4 < n4; c4 += 256u) {
+            const ushort4 u = cache[idx++];
+            const float4 nr = (float4(
+                float(as_type<bfloat>(u.x)), float(as_type<bfloat>(u.y)),
+                float(as_type<bfloat>(u.z)), float(as_type<bfloat>(u.w))) * inv_rms_next) * float4(w_next4[c4]);
+            o4[c4] = packed_ushort4(
+                as_type<ushort>(bfloat(nr.x)), as_type<ushort>(bfloat(nr.y)),
+                as_type<ushort>(bfloat(nr.z)), as_type<ushort>(bfloat(nr.w)));
+        }
+        return;
+    }
+
+    // Generic fallback for arbitrary D
+    float ss = 0.0f;
+    for (uint c = tid; c < p.D; c += 256u) {
+        const float v = float(sub[base + ulong(c)]);
+        ss = metal::fma(v, v, ss);
+    }
+    ss = metal::simd_sum(ss);
+    if (lane == 0u) {
+        sg_ss_post[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float tot_ss       = metal::simd_sum((lane < 8u) ? sg_ss_post[lane] : 0.0f);
+    const float inv_rms_post = metal::precise::rsqrt(tot_ss / float(p.D) + p.eps_post);
+    float ss_next = 0.0f;
+    for (uint c = tid; c < p.D; c += 256u) {
+        const ulong idx = base + ulong(c);
+        const float normed = (float(sub[idx]) * inv_rms_post) * w_post[c];
+        const bfloat hb = bfloat(float(h[idx]) + normed);
+        h[idx] = hb;
+        if (p.write_tap != 0u) {
+            tap_dst[tap_base + ulong(c)] = hb;
+        }
+        if (do_next) {
+            const float hv = float(hb);
+            ss_next = metal::fma(hv, hv, ss_next);
+        }
+    }
+    if (!do_next) {
+        return;
+    }
+    ss_next = metal::simd_sum(ss_next);
+    if (lane == 0u) {
+        sg_ss_next[sg] = ss_next;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float tot_ss_next  = metal::simd_sum((lane < 8u) ? sg_ss_next[lane] : 0.0f);
+    const float inv_rms_next = metal::precise::rsqrt(tot_ss_next / float(p.D) + p.eps_next);
+    for (uint c = tid; c < p.D; c += 256u) {
+        const float hv = float(h[base + ulong(c)]);
+        x_norm[out_base + ulong(c)] = bfloat((hv * inv_rms_next) * w_next[c]);
+    }
+}
+
+// =============================================================================
 // 3. glimmer_qk_norm_rope_kv_write:
 //    Fused QK-RMSNorm (F32 weights) + Conditional NORM/NeoX RoPE + Q8_0 KV Write
 //    (4 groups of 32 dims: int8_t[Hkv, k_cap, 128] + half[Hkv, k_cap, 4])
@@ -757,9 +1024,15 @@ kernel void glimmer_gqa_attn_gated_p1(
     const uint q_anc_mask = (p.is_tree != 0u)
         ? ((p.tree_anc_mask[q_idx >> 1] >> ((q_idx & 1u) * 16u)) & 0xFFFFu)
         : 0xFFFFu;
-    const uint n_keys  = j_end - j_start;
-    const uint k_lo    = j_start + (sp * n_keys) / p.splits;
-    const uint k_hi    = j_start + ((sp + 1u) * n_keys) / p.splits;
+    // Wave-aligned BK=16 balanced split-K partitioning (zero unaligned cross-tile splits!)
+    const uint n_keys      = j_end - j_start;
+    const uint n_tiles     = (n_keys + BK - 1u) / BK;
+    const uint base_tiles  = n_tiles / p.splits;
+    const uint extra_tiles = n_tiles % p.splits;
+    const uint t_lo        = sp * base_tiles + metal::min(sp, extra_tiles);
+    const uint t_hi        = t_lo + base_tiles + ((sp < extra_tiles) ? 1u : 0u);
+    const uint k_lo        = j_start + metal::min(t_lo * BK, n_keys);
+    const uint k_hi        = j_start + metal::min(t_hi * BK, n_keys);
 
     const device char* kq_head = k_q + ulong(kv_h) * ulong(p.k_cap) * ulong(D);
     const device half* ks_head = k_s + ulong(kv_h) * ulong(p.k_cap) * 4ul;
@@ -1892,8 +2165,13 @@ kernel void glimmer_dflash_ring_attn_p1(
     const device bfloat* bk_head = blk_k  + ulong(kv_h) * ulong(p.blk_len) * ulong(D);
     const device bfloat* bv_head = blk_v  + ulong(kv_h) * ulong(p.blk_len) * ulong(D);
 
-    const uint k_start      = (sp * p.ctx_len) / p.splits;
-    const uint k_end        = ((sp + 1u) * p.ctx_len) / p.splits;
+    const uint n_ctx_tiles  = (p.ctx_len + BK - 1u) / BK;
+    const uint base_tiles   = n_ctx_tiles / p.splits;
+    const uint extra_tiles  = n_ctx_tiles % p.splits;
+    const uint t_lo         = sp * base_tiles + metal::min(sp, extra_tiles);
+    const uint t_hi         = t_lo + base_tiles + ((sp < extra_tiles) ? 1u : 0u);
+    const uint k_start      = metal::min(t_lo * BK, p.ctx_len);
+    const uint k_end        = metal::min(t_hi * BK, p.ctx_len);
     const uint n_ring_tiles = (k_end > k_start) ? ((k_end - k_start + BK - 1u) / BK) : 0u;
     const uint n_blk_tiles  = (sp + 1u == p.splits) ? ((p.blk_len + BK - 1u) / BK) : 0u;
     const uint total_tiles  = n_ring_tiles + n_blk_tiles;
@@ -1987,9 +2265,12 @@ kernel void glimmer_dflash_ring_attn_p1(
                 const float old_m = row_m[r];
                 const bool first  = (old_l == 0.0f);
                 const float new_m = first ? tmax : metal::max(old_m, tmax);
+                // Apple7/8 FP16 MMA FTZ prescale (1024.0f = 2^10 lifts subnormals into normal FP16;
+                // matching tsum = float(ph) ensures the 1024x factor cancels identically in O / l!)
+                constexpr float P_PRESCALE = 1024.0f;
                 const float alpha = first ? 0.0f : metal::precise::exp(old_m - new_m);
                 const float pv    = key_valid ? metal::precise::exp(sc - new_m) : 0.0f;
-                const half  ph    = half(pv);
+                const half  ph    = half(pv * P_PRESCALE);
 
                 float tsum = float(ph);
                 tsum += metal::simd_shuffle_xor(tsum, ushort(8));
@@ -2318,6 +2599,69 @@ kernel void glimmer_dflash_topk16_shortlist(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint n_cand = atomic_load_explicit(&tg_cnt, memory_order_relaxed);
+        if (n_cand >= 16u && n_cand <= 128u) {
+            // Single-SG register reduction for n_cand <= 128 (32 -> 1 barrier total after Pass 2!)
+            if (sg == 0u) {
+                float lv[4];
+                uint  li[4];
+                #pragma unroll
+                for (uint q = 0u; q < 4u; ++q) {
+                    const uint j = lane + q * 32u;
+                    if (j < n_cand) {
+                        lv[q] = tg_buf_v[j];
+                        li[q] = tg_buf_i[j];
+                    } else {
+                        lv[q] = -3.402823466e+38f;
+                        li[q] = 0xFFFFFFFFu;
+                    }
+                }
+                for (uint out_k = 0u; out_k < 16u; ++out_k) {
+                    float bv = lv[0];
+                    uint  bi = li[0];
+                    uint  bp = 0u;
+                    #pragma unroll
+                    for (uint q = 1u; q < 4u; ++q) {
+                        if (glimmer_topk_better(lv[q], li[q], bv, bi)) {
+                            bv = lv[q];
+                            bi = li[q];
+                            bp = q;
+                        }
+                    }
+                    float wv = bv;
+                    uint  wi = bi;
+                    #pragma unroll
+                    for (ushort s = 16; s >= 1; s >>= 1) {
+                        const float ov = metal::simd_shuffle_xor(wv, s);
+                        const uint  oi = metal::simd_shuffle_xor(wi, s);
+                        if (glimmer_topk_better(ov, oi, wv, wi)) {
+                            wv = ov;
+                            wi = oi;
+                        }
+                    }
+                    if (lane == 0u) {
+                        float final_v = wv;
+                        if (p.output_multiplier != 1.0f) {
+                            final_v *= p.output_multiplier;
+                        }
+                        if (p.softcap > 0.0f) {
+                            final_v = metal::precise::tanh(final_v / p.softcap) * p.softcap;
+                        }
+                        uint tok_id = (wi == 0xFFFFFFFFu) ? 0u : wi;
+                        if (p.map_tiles != 0u && wi != 0xFFFFFFFFu) {
+                            tok_id = tile_ids[wi >> 4] * 16u + (wi & 15u);
+                        }
+                        const ulong dst = ulong(slot) * 16ul + ulong(out_k);
+                        cand_ids[dst]    = tok_id;
+                        cand_logits[dst] = final_v;
+                    }
+                    if (bi == wi && bi != 0xFFFFFFFFu) {
+                        lv[bp] = -3.402823466e+38f;
+                        li[bp] = 0xFFFFFFFFu;
+                    }
+                }
+            }
+            return;
+        }
         if (n_cand >= 16u && n_cand <= 512u) {
             for (uint out_k = 0u; out_k < 16u; ++out_k) {
                 float bv = -3.402823466e+38f;
