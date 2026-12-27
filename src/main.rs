@@ -1,4 +1,6 @@
 #[allow(dead_code)]
+mod audit;
+#[allow(dead_code)]
 mod checkpoint;
 #[allow(dead_code)]
 mod dflash;
@@ -75,7 +77,8 @@ use crate::sampling::{
     truncate_draft_by_confidence, verify_speculative_exact,
 };
 use crate::server::{
-    GenChunk, GenRequest, InferenceBackend, StuckDetectorConfig, StuckDetectorMode,
+    GenChunk, GenRequest, InferenceBackend, StuckDetectorConfig, StuckDetectorMode, TokenLogprob,
+    compute_token_logprob,
 };
 use crate::state::{DEFAULT_MAX_SEQ, ModelState};
 use crate::telemetry::{EngineConfigInfo, TelemetryStore};
@@ -494,7 +497,19 @@ enum Command {
         max_seq: usize,
     },
     /// List all named model + RAM presets (`--pups-low-ram`, `--glimmer-low-ram`, etc.) and local install status
-    Presets,
+    Presets {
+        /// Output machine-readable JSON (used by scripts and `pewter-gui`)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run built-in Metal 4.0 / 3.1 kernel parity and macOS runtime self-audit on this Mac
+    Audit {
+        /// Output machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Launch the native GPUI desktop app (`pewter-gui`) with model cards, chat, and live dashboard
+    Gui,
     /// Start an in-process pewter server and launch a coding agent harness (claude, pi, or opencode)
     Launch {
         /// Coding agent harness to launch
@@ -1397,11 +1412,40 @@ impl RuntimeBundle {
         stop_on_eos: bool,
         sampling: SamplingParams,
         rng: &mut Rng64,
-        mut grammar: Option<&mut JsonGrammarState>,
+        grammar: Option<&mut JsonGrammarState>,
         mut on_token: F,
     ) -> Result<DecodeStats>
     where
         F: FnMut(u32) -> bool,
+    {
+        self.decode_with_sampling_ex(
+            first_tok,
+            max_tokens,
+            use_dflash,
+            stop_on_eos,
+            sampling,
+            rng,
+            grammar,
+            None,
+            |tid, _| on_token(tid),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_with_sampling_ex<F>(
+        &mut self,
+        first_tok: u32,
+        max_tokens: usize,
+        use_dflash: bool,
+        stop_on_eos: bool,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+        mut grammar: Option<&mut JsonGrammarState>,
+        logprobs_top_k: Option<usize>,
+        mut on_token: F,
+    ) -> Result<DecodeStats>
+    where
+        F: FnMut(u32, Option<TokenLogprob>) -> bool,
     {
         let mut generated = Vec::with_capacity(max_tokens);
         if max_tokens == 0 {
@@ -1414,8 +1458,18 @@ impl RuntimeBundle {
             });
         }
 
+        let vocab_stride = self.engine.manifest.vocab_size;
+        let valid_vocab = self.engine.manifest.valid_vocab;
+        let first_lp = logprobs_top_k.map(|k| {
+            let logits = self.state.scratch.logits_f32.as_slice::<f32>(vocab_stride);
+            let tok_ref = &self.tokenizer;
+            compute_token_logprob(&logits[..valid_vocab], first_tok, k, |id| {
+                tok_ref.decode_token_piece(id).unwrap_or_default()
+            })
+        });
+
         generated.push(first_tok);
-        let keep_going = on_token(first_tok);
+        let keep_going = on_token(first_tok, first_lp);
         if !keep_going
             || (stop_on_eos && self.tokenizer.is_eos(first_tok))
             || generated.len() >= max_tokens
@@ -1435,10 +1489,8 @@ impl RuntimeBundle {
         let mut total_accepted = 0usize;
         let mut total_drafted = 0usize;
         let is_greedy = sampling.is_greedy();
-        let vocab_stride = self.engine.manifest.vocab_size;
-        let valid_vocab = self.engine.manifest.valid_vocab;
 
-        if use_dflash && self.drafter.is_some() && grammar.is_none() {
+        if use_dflash && self.drafter.is_some() && grammar.is_none() && logprobs_top_k.is_none() {
             if let Some(ref mut sl) = self.df_shortlist {
                 sl.observe_tokens(&[cur_tok]);
             }
@@ -1678,7 +1730,7 @@ impl RuntimeBundle {
                     }
                     generated.push(tok);
                     emitted_kept += 1;
-                    let keep_going = on_token(tok);
+                    let keep_going = on_token(tok, None);
                     if !keep_going || (stop_on_eos && self.tokenizer.is_eos(tok)) {
                         hit_eos = true;
                         break;
@@ -1789,8 +1841,15 @@ impl RuntimeBundle {
                     let logits = out.logits_slice(&self.state, vocab_stride);
                     sample_from_logits(&logits[..valid_vocab], sampling, rng)
                 };
+                let tok_lp = logprobs_top_k.map(|k| {
+                    let logits = out.logits_slice(&self.state, vocab_stride);
+                    let tok_ref = &self.tokenizer;
+                    compute_token_logprob(&logits[..valid_vocab], nxt, k, |id| {
+                        tok_ref.decode_token_piece(id).unwrap_or_default()
+                    })
+                });
                 generated.push(nxt);
-                let keep_going = on_token(nxt);
+                let keep_going = on_token(nxt, tok_lp);
                 if let Some(ref store) = self.telemetry
                     && cycles % 4 == 0
                 {
@@ -1866,7 +1925,8 @@ impl InferenceBackend for PupsServerBackend {
             })
         };
         let mut grammar_st = req.response_format.as_ref().map(JsonGrammarState::new);
-        let use_df = req.use_dflash && guard.drafter.is_some() && grammar_st.is_none();
+        let use_df =
+            req.use_dflash && guard.drafter.is_some() && grammar_st.is_none() && !req.logprobs;
         let sampling = SamplingParams {
             temperature: req.temperature,
             top_p: req.top_p,
@@ -1889,35 +1949,80 @@ impl InferenceBackend for PupsServerBackend {
         let t_dec = Instant::now();
         let tok_ref = guard.tokenizer.clone();
 
-        let stats = guard.decode_with_sampling_leashed(
-            first_tok,
-            req.max_tokens,
-            use_df,
-            true,
-            sampling,
-            &mut rng,
-            grammar_st.as_mut(),
-            req.think_leash,
-            effective_thinking,
-            |tid| {
-                if !tok_ref.is_eos(tid) {
-                    all_ids.push(tid);
-                    if let Ok(full) = tok_ref.decode(&all_ids, !preserve_special) {
-                        if full.len() > prev_text.len() && full.starts_with(&prev_text) {
-                            let delta = full[prev_text.len()..].to_string();
-                            prev_text = full;
-                            let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
-                            let _ = tx.send(Ok(GenChunk {
-                                text: delta,
-                                finish_reason: None,
-                                prompt_tokens: prompt_len,
-                                completion_tokens: all_ids.len(),
-                                tok_per_sec: all_ids.len() as f64 / elapsed,
-                            }));
+        let stats = if req.logprobs {
+            let mut pending_lps: Vec<TokenLogprob> = Vec::new();
+            guard.decode_with_sampling_ex(
+                first_tok,
+                req.max_tokens,
+                false,
+                true,
+                sampling,
+                &mut rng,
+                grammar_st.as_mut(),
+                Some(req.top_logprobs),
+                |tid, lp| {
+                    if !tok_ref.is_eos(tid) {
+                        all_ids.push(tid);
+                        if let Some(entry) = lp {
+                            pending_lps.push(entry);
+                        }
+                        if let Ok(full) = tok_ref.decode(&all_ids, !preserve_special) {
+                            if full.len() > prev_text.len() && full.starts_with(&prev_text) {
+                                let delta = full[prev_text.len()..].to_string();
+                                prev_text = full;
+                                let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
+                                let emit_lps = if pending_lps.is_empty() {
+                                    None
+                                } else {
+                                    Some(std::mem::take(&mut pending_lps))
+                                };
+                                let _ = tx.send(Ok(GenChunk {
+                                    text: delta,
+                                    finish_reason: None,
+                                    prompt_tokens: prompt_len,
+                                    completion_tokens: all_ids.len(),
+                                    tok_per_sec: all_ids.len() as f64 / elapsed,
+                                    token_logprobs: emit_lps,
+                                }));
+                            }
                         }
                     }
-                }
-            })?;
+                    true
+                },
+            )?
+        } else {
+            guard.decode_with_sampling_leashed(
+                first_tok,
+                req.max_tokens,
+                use_df,
+                true,
+                sampling,
+                &mut rng,
+                grammar_st.as_mut(),
+                req.think_leash,
+                effective_thinking,
+                |tid| {
+                    if !tok_ref.is_eos(tid) {
+                        all_ids.push(tid);
+                        if let Ok(full) = tok_ref.decode(&all_ids, !preserve_special) {
+                            if full.len() > prev_text.len() && full.starts_with(&prev_text) {
+                                let delta = full[prev_text.len()..].to_string();
+                                prev_text = full;
+                                let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
+                                let _ = tx.send(Ok(GenChunk {
+                                    text: delta,
+                                    finish_reason: None,
+                                    prompt_tokens: prompt_len,
+                                    completion_tokens: all_ids.len(),
+                                    tok_per_sec: all_ids.len() as f64 / elapsed,
+                                    token_logprobs: None,
+                                }));
+                            }
+                        }
+                    }
+                },
+            )?
+        };
         let gen_ids = stats.tokens;
         let dec_sec = stats.elapsed_sec;
 
@@ -1964,6 +2069,7 @@ impl InferenceBackend for PupsServerBackend {
             prompt_tokens: prompt_len,
             completion_tokens: gen_ids.len(),
             tok_per_sec: tps,
+            token_logprobs: None,
         }));
         Ok(())
     }
@@ -3331,8 +3437,38 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             println!("  Saved chip profile -> {}", out_path.display());
             println!("========================================================================");
         }
-        Command::Presets => {
-            presets::print_presets_table();
+        Command::Presets { json } => {
+            presets::print_presets_output(json);
+        }
+        Command::Audit { json } => {
+            let report = audit::run_audit()?;
+            audit::print_audit_report(&report, json)?;
+            if !report.all_passed {
+                std::process::exit(1);
+            }
+        }
+        Command::Gui => {
+            let gui_bin = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("pewter-gui")))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("pewter-gui"));
+            let status = std::process::Command::new(&gui_bin).status();
+            match status {
+                Ok(s) if s.success() => {}
+                Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(anyhow!(
+                        "Could not find `pewter-gui` binary ({}). Build it with: cargo build --release -p pewter-gui",
+                        gui_bin.display()
+                    ));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("Failed to launch `pewter-gui` ({})", gui_bin.display())
+                    });
+                }
+            }
         }
         Command::Launch {
             harness,

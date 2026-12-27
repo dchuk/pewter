@@ -61,9 +61,119 @@ pub struct GenRequest {
     pub enable_thinking: bool,
     pub reasoning_effort: Option<String>,
     pub think_leash: bool,
+    pub logprobs: bool,
+    pub top_logprobs: usize,
     pub is_aux_request: bool,
     pub use_dflash: bool,
     pub response_format: Option<ResponseFormatSpec>,
+}
+
+/// One candidate entry inside OpenAI `logprobs.content[i].top_logprobs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopLogprob {
+    pub token: String,
+    pub logprob: f32,
+    pub bytes: Vec<u8>,
+}
+
+/// One emitted token entry inside OpenAI `logprobs.content`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenLogprob {
+    pub token: String,
+    pub logprob: f32,
+    pub bytes: Vec<u8>,
+    pub top_logprobs: Vec<TopLogprob>,
+}
+
+/// OpenAI `choices[i].logprobs` payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChoiceLogprobs {
+    pub content: Vec<TokenLogprob>,
+}
+
+/// Compute exact numerically stable log-softmax (`ln P(token)`) for `chosen_id` and the top-`top_k`
+/// most probable tokens (`top_k <= 20`) from raw model `logits`.
+pub fn compute_token_logprob<F>(
+    logits: &[f32],
+    chosen_id: u32,
+    top_k: usize,
+    mut decode_token: F,
+) -> TokenLogprob
+where
+    F: FnMut(u32) -> String,
+{
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in logits {
+        if v.is_finite() && v > max_v {
+            max_v = v;
+        }
+    }
+    let mut sum_exp = 0.0f64;
+    if max_v.is_finite() {
+        for &v in logits {
+            if v.is_finite() {
+                sum_exp += ((v - max_v) as f64).exp();
+            }
+        }
+    }
+    let lse = if max_v.is_finite() && sum_exp > 0.0 {
+        (max_v as f64) + sum_exp.ln()
+    } else {
+        0.0
+    };
+
+    let chosen_logit = logits
+        .get(chosen_id as usize)
+        .copied()
+        .unwrap_or(f32::NEG_INFINITY);
+    let chosen_lp = if chosen_logit.is_finite() {
+        ((chosen_logit as f64) - lse) as f32
+    } else {
+        -100.0
+    };
+    let chosen_tok = decode_token(chosen_id);
+    let chosen_bytes = chosen_tok.as_bytes().to_vec();
+
+    let k = top_k.min(20).min(logits.len());
+    let mut top_entries = Vec::with_capacity(k);
+    if k > 0 {
+        let mut best: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
+        for (idx, &v) in logits.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            if best.len() < k {
+                best.push((v, idx as u32));
+                if best.len() == k {
+                    best.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                }
+            } else if v > best[k - 1].0 {
+                let mut pos = k - 1;
+                while pos > 0 && v > best[pos - 1].0 {
+                    best[pos] = best[pos - 1];
+                    pos -= 1;
+                }
+                best[pos] = (v, idx as u32);
+            }
+        }
+        best.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (v, id) in best {
+            let t = decode_token(id);
+            let bytes = t.as_bytes().to_vec();
+            top_entries.push(TopLogprob {
+                token: t,
+                logprob: ((v as f64) - lse) as f32,
+                bytes,
+            });
+        }
+    }
+
+    TokenLogprob {
+        token: chosen_tok,
+        logprob: chosen_lp,
+        bytes: chosen_bytes,
+        top_logprobs: top_entries,
+    }
 }
 
 /// Incremental text / stats chunk streamed from an [`InferenceBackend`].
@@ -74,6 +184,7 @@ pub struct GenChunk {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub tok_per_sec: f64,
+    pub token_logprobs: Option<Vec<TokenLogprob>>,
 }
 
 /// Pluggable inference backend trait so `main.rs` can wire `PupEngine` into `server.rs`
@@ -664,6 +775,10 @@ struct ChatCompletionsRequest {
     #[serde(default)]
     think_leash: Option<bool>,
     #[serde(default)]
+    logprobs: Option<bool>,
+    #[serde(default)]
+    top_logprobs: Option<usize>,
+    #[serde(default)]
     tools: Option<Vec<Value>>,
     #[serde(default)]
     tool_choice: Option<Value>,
@@ -853,6 +968,8 @@ struct ChatCompletionResponse {
 struct ChatChoice {
     index: usize,
     message: ChatMessageOut,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<ChoiceLogprobs>,
     finish_reason: String,
 }
 
@@ -906,6 +1023,8 @@ struct ChatCompletionChunk {
 struct ChatChunkChoice {
     index: usize,
     delta: ChatDelta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<ChoiceLogprobs>,
     finish_reason: Option<String>,
 }
 
@@ -1028,6 +1147,17 @@ impl SseState {
         usage: Option<Usage>,
         timings: Option<Timings>,
     ) {
+        self.push_delta_event_with_logprobs(delta, None, finish_reason, usage, timings);
+    }
+
+    fn push_delta_event_with_logprobs(
+        &mut self,
+        delta: ChatDelta,
+        logprobs: Option<ChoiceLogprobs>,
+        finish_reason: Option<String>,
+        usage: Option<Usage>,
+        timings: Option<Timings>,
+    ) {
         let payload = ChatCompletionChunk {
             id: self.req_id.clone(),
             object: "chat.completion.chunk",
@@ -1036,6 +1166,7 @@ impl SseState {
             choices: vec![ChatChunkChoice {
                 index: 0,
                 delta,
+                logprobs,
                 finish_reason,
             }],
             usage,
@@ -1150,12 +1281,17 @@ impl SseState {
             if is_final {
                 self.finished = true;
             }
-            self.push_delta_event(
+            let logprobs = chunk
+                .token_logprobs
+                .filter(|v| !v.is_empty())
+                .map(|content| ChoiceLogprobs { content });
+            self.push_delta_event_with_logprobs(
                 ChatDelta {
                     role,
                     content,
                     ..Default::default()
                 },
+                logprobs,
                 chunk.finish_reason,
                 usage,
                 timings,
@@ -2798,6 +2934,22 @@ async fn handle_chat_completions(
         }
     }
 
+    if let Some(k) = req.top_logprobs
+        && k > 20
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "top_logprobs must be between 0 and 20",
+        );
+    }
+    let want_logprobs = req.logprobs.unwrap_or(false) || req.top_logprobs.is_some();
+    let top_logprobs_k = if want_logprobs {
+        req.top_logprobs.unwrap_or(0).min(20)
+    } else {
+        0
+    };
+
     let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
     let is_stream = req.stream.unwrap_or(false);
     let raw_response_format = req.response_format;
@@ -2816,17 +2968,21 @@ async fn handle_chat_completions(
         enable_thinking,
         reasoning_effort,
         think_leash: req.think_leash.unwrap_or(state.think_leash_default),
+        logprobs: want_logprobs,
+        top_logprobs: top_logprobs_k,
         is_aux_request,
         use_dflash: req.use_dflash.unwrap_or(true),
         response_format: ResponseFormatSpec::from_openai_value(raw_response_format.as_ref()),
     };
 
-    let cache_key = if is_result_cache_eligible(
-        state.result_cache.is_enabled(),
-        is_stream,
-        temperature,
-        cache_salt.as_deref(),
-    ) {
+    let cache_key = if !want_logprobs
+        && is_result_cache_eligible(
+            state.result_cache.is_enabled(),
+            is_stream,
+            temperature,
+            cache_salt.as_deref(),
+        )
+    {
         Some(compute_result_cache_key(
             "openai_chat",
             state.backend.model_id(),
@@ -2959,6 +3115,7 @@ async fn handle_chat_completions(
         proxy_safe_sse_response(sse_stream)
     } else {
         let mut full_text = String::new();
+        let mut collected_logprobs: Vec<TokenLogprob> = Vec::new();
         let mut finish_reason: Option<String> = None;
         let mut prompt_tokens = 0usize;
         let mut completion_tokens = 0usize;
@@ -2968,6 +3125,9 @@ async fn handle_chat_completions(
             match item {
                 Ok(chunk) => {
                     full_text.push_str(&chunk.text);
+                    if let Some(lps) = chunk.token_logprobs {
+                        collected_logprobs.extend(lps);
+                    }
                     if chunk.finish_reason.is_some() {
                         finish_reason = chunk.finish_reason;
                     }
@@ -3071,6 +3231,13 @@ async fn handle_chat_completions(
                     content: content_out,
                     reasoning_content: reasoning_out,
                     tool_calls: tool_calls_out,
+                },
+                logprobs: if want_logprobs && !collected_logprobs.is_empty() {
+                    Some(ChoiceLogprobs {
+                        content: collected_logprobs,
+                    })
+                } else {
+                    None
                 },
                 finish_reason: final_finish,
             }],
@@ -3541,6 +3708,8 @@ async fn handle_anthropic_messages(
         enable_thinking,
         reasoning_effort,
         think_leash: state.think_leash_default,
+        logprobs: false,
+        top_logprobs: 0,
         is_aux_request,
         use_dflash: true,
         response_format: None,
@@ -4355,6 +4524,8 @@ async fn handle_ollama_chat(
         enable_thinking,
         reasoning_effort: None,
         think_leash: state.think_leash_default,
+        logprobs: false,
+        top_logprobs: 0,
         is_aux_request,
         use_dflash: true,
         response_format: ollama_response_format(req.format.as_ref()),
@@ -4805,6 +4976,8 @@ async fn handle_ollama_generate(
         enable_thinking,
         reasoning_effort: None,
         think_leash: state.think_leash_default,
+        logprobs: false,
+        top_logprobs: 0,
         is_aux_request,
         use_dflash: true,
         response_format: ollama_response_format(req.format.as_ref()),
@@ -5056,6 +5229,7 @@ mod tests {
                     prompt_tokens: 42,
                     completion_tokens: i + 1,
                     tok_per_sec: 120.0,
+                    token_logprobs: None,
                 }));
             }
             let _ = tx.send(Ok(GenChunk {
@@ -5064,6 +5238,7 @@ mod tests {
                 prompt_tokens: 42,
                 completion_tokens: self.chunks.len(),
                 tok_per_sec: 120.0,
+                token_logprobs: None,
             }));
             Ok(())
         }
@@ -5371,6 +5546,7 @@ mod tests {
                         prompt_tokens: 20,
                         completion_tokens: 5,
                         tok_per_sec: 90.0,
+                        token_logprobs: None,
                     }));
                 }
                 let _ = tx.send(Ok(GenChunk {
@@ -5379,6 +5555,7 @@ mod tests {
                     prompt_tokens: 20,
                     completion_tokens: 10,
                     tok_per_sec: 90.0,
+                    token_logprobs: None,
                 }));
                 Ok(())
             }
@@ -5622,6 +5799,7 @@ mod tests {
                         prompt_tokens: 10,
                         completion_tokens: i + 1,
                         tok_per_sec: 50.0,
+                        token_logprobs: None,
                     }));
                 }
                 let _ = tx.send(Ok(GenChunk {
@@ -5630,6 +5808,7 @@ mod tests {
                     prompt_tokens: 10,
                     completion_tokens: self.chunks.len(),
                     tok_per_sec: 50.0,
+                    token_logprobs: None,
                 }));
                 Ok(())
             }
@@ -6082,6 +6261,7 @@ mod tests {
                     prompt_tokens: 12,
                     completion_tokens: 3,
                     tok_per_sec: 100.0,
+                    token_logprobs: None,
                 }));
                 Ok(())
             }
@@ -6256,6 +6436,7 @@ mod tests {
                     prompt_tokens: 10,
                     completion_tokens: 2,
                     tok_per_sec: 80.0,
+                    token_logprobs: None,
                 }));
                 Ok(())
             }
@@ -6498,6 +6679,7 @@ mod tests {
                         prompt_tokens: 30,
                         completion_tokens: i + 1,
                         tok_per_sec: 100.0,
+                        token_logprobs: None,
                     }));
                 }
                 let _ = tx.send(Ok(GenChunk {
@@ -6506,6 +6688,7 @@ mod tests {
                     prompt_tokens: 30,
                     completion_tokens: self.chunks.len(),
                     tok_per_sec: 100.0,
+                    token_logprobs: None,
                 }));
                 Ok(())
             }
@@ -6693,6 +6876,7 @@ mod tests {
                     prompt_tokens: 10,
                     completion_tokens: 1,
                     tok_per_sec: 100.0,
+                    token_logprobs: None,
                 }));
                 Ok(())
             }
@@ -6948,5 +7132,114 @@ mod tests {
 
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn compute_token_logprob_exact_log_softmax_and_topk() {
+        let logits = [1.0f32, 3.0, 2.0, 0.0];
+        let vocab = ["a", "b", "c", "d"];
+        let lp = compute_token_logprob(&logits, 1, 3, |id| vocab[id as usize].to_string());
+        assert_eq!(lp.token, "b");
+        assert_eq!(lp.bytes, b"b");
+        let denom = (1.0f64.exp() + 3.0f64.exp() + 2.0f64.exp() + 0.0f64.exp()).ln();
+        let expected_b = (3.0f64 - denom) as f32;
+        assert!((lp.logprob - expected_b).abs() < 1e-5);
+        assert_eq!(lp.top_logprobs.len(), 3);
+        assert_eq!(lp.top_logprobs[0].token, "b");
+        assert_eq!(lp.top_logprobs[1].token, "c");
+        assert_eq!(lp.top_logprobs[2].token, "a");
+        assert!(lp.top_logprobs[0].logprob > lp.top_logprobs[1].logprob);
+        assert!(lp.top_logprobs[1].logprob > lp.top_logprobs[2].logprob);
+    }
+
+    #[tokio::test]
+    async fn openai_chat_logprobs_and_top_logprobs_non_streaming_and_streaming() {
+        struct LogprobBackend;
+        impl InferenceBackend for LogprobBackend {
+            fn model_id(&self) -> &str {
+                "LoyalAI/Pack-of-Pups"
+            }
+            fn generate_stream(
+                &self,
+                req: GenRequest,
+                tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                assert!(req.logprobs);
+                assert_eq!(req.top_logprobs, 2);
+                let lp = compute_token_logprob(&[0.5, 2.5, 1.5], 1, req.top_logprobs, |id| {
+                    ["No", "Yes", "Maybe"][id as usize].to_string()
+                });
+                let _ = tx.send(Ok(GenChunk {
+                    text: "Yes".to_string(),
+                    finish_reason: None,
+                    prompt_tokens: 4,
+                    completion_tokens: 1,
+                    tok_per_sec: 50.0,
+                    token_logprobs: Some(vec![lp]),
+                }));
+                let _ = tx.send(Ok(GenChunk {
+                    text: String::new(),
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: 4,
+                    completion_tokens: 1,
+                    tok_per_sec: 50.0,
+                    token_logprobs: None,
+                }));
+                Ok(())
+            }
+        }
+
+        let state = ServerState {
+            backend: Arc::new(LogprobBackend),
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        // Reject top_logprobs > 20 with HTTP 400.
+        let bad_req: ChatCompletionsRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "logprobs": true,
+            "top_logprobs": 25
+        }))
+        .unwrap();
+        let bad_resp = handle_chat_completions(State(state.clone()), Json(bad_req)).await;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Non-streaming returns OpenAI choices[0].logprobs.content.
+        let req: ChatCompletionsRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "Is 2+2=4?"}],
+            "logprobs": true,
+            "top_logprobs": 2,
+            "stream": false
+        }))
+        .unwrap();
+        let resp = handle_chat_completions(State(state.clone()), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let content = body["choices"][0]["logprobs"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["token"], "Yes");
+        assert_eq!(content[0]["top_logprobs"].as_array().unwrap().len(), 2);
+
+        // Streaming SSE emits choices[0].logprobs.content inline on the token delta.
+        let sreq: ChatCompletionsRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "Is 2+2=4?"}],
+            "logprobs": true,
+            "top_logprobs": 2,
+            "stream": true
+        }))
+        .unwrap();
+        let sresp = handle_chat_completions(State(state), Json(sreq)).await;
+        assert_eq!(sresp.status(), StatusCode::OK);
+        let sbytes = axum::body::to_bytes(sresp.into_body(), 1024 * 1024).await.unwrap();
+        let sse = String::from_utf8_lossy(&sbytes);
+        assert!(sse.contains("\"logprobs\":{\"content\":[{\"token\":\"Yes\""));
     }
 }

@@ -1,0 +1,15 @@
+[package]
+name = "pewter-gui"
+version = "0.1.0"
+edition = "2024"
+description = "Native macOS GPUI desktop interface for pewter (model/preset cards, built-in chat, and live telemetry dashboard)"
+
+[[bin]]
+name = "pewter-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -4369,6 +4369,7 @@ impl InferenceBackend for NeutrinoBundle {
                             prompt_tokens: prompt_len,
                             completion_tokens: token_count,
                             tok_per_sec: token_count as f64 / elapsed,
+                            token_logprobs: None,
                         }));
                         if let Some(ref store) = tele_ref {
                             store.log_event(
@@ -4398,6 +4399,7 @@ impl InferenceBackend for NeutrinoBundle {
                                         prompt_tokens: prompt_len,
                                         completion_tokens: token_count,
                                         tok_per_sec: token_count as f64 / elapsed,
+                                        token_logprobs: None,
                                     }));
                                 }
                                 hit_custom_stop = true;
@@ -4429,6 +4431,7 @@ impl InferenceBackend for NeutrinoBundle {
                                 prompt_tokens: prompt_len,
                                 completion_tokens: token_count,
                                 tok_per_sec: tps,
+                                token_logprobs: None,
                             }))
                             .is_err()
                         {
@@ -4471,6 +4474,7 @@ impl InferenceBackend for NeutrinoBundle {
                 prompt_tokens: prompt_len,
                 completion_tokens: stats.tokens.len(),
                 tok_per_sec: stats.tokens.len() as f64 / elapsed,
+                token_logprobs: None,
             }));
         }
 
@@ -4538,6 +4542,7 @@ impl InferenceBackend for NeutrinoBundle {
             prompt_tokens: prompt_len,
             completion_tokens: stats.tokens.len(),
             tok_per_sec: tps,
+            token_logprobs: None,
         }));
         Ok(())
     }

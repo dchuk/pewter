@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::{Args, ValueEnum};
+use serde::Serialize;
 
 use crate::glimmer;
 use crate::neutrino;
@@ -593,8 +594,102 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
     }
 }
 
+/// Machine-readable preset catalog returned by `pewter presets --json` (and consumed by `pewter-gui`).
+#[derive(Debug, Clone, Serialize)]
+pub struct PresetJsonItem {
+    pub slug: &'static str,
+    pub flag: &'static str,
+    pub family: &'static str,
+    pub family_slug: &'static str,
+    pub title: &'static str,
+    pub mode_tag: &'static str,
+    pub ram_summary: &'static str,
+    pub speed_summary: &'static str,
+    pub this_mac_est: String,
+    pub description: &'static str,
+    pub min_system_ram_gb: u32,
+    pub fits_ram: bool,
+    pub installed: bool,
+    pub model_path: String,
+    pub default_max_seq: usize,
+    pub expert_cache_mib: Option<usize>,
+    pub layer_cache_mib: Option<usize>,
+    pub dflash: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PresetsCatalogJson {
+    pub chip_model: String,
+    pub gpu_cores: u32,
+    pub sys_ram_gb: f64,
+    pub est_bw_gbs: f64,
+    pub presets: Vec<PresetJsonItem>,
+}
+
+/// Build the hardware-calibrated JSON preset catalog for this Mac.
+pub fn build_presets_catalog_json() -> PresetsCatalogJson {
+    let mut mon = SysMonitor::new();
+    let hw = mon.sample();
+    let chip = if hw.chip_model.is_empty() {
+        "Apple Silicon".to_string()
+    } else {
+        hw.chip_model.clone()
+    };
+    let sys_ram_gb = hw.sys_ram_total_gb.max(8.0);
+    let bw = estimate_apple_chip_bw_gbs(&chip, hw.gpu_cores);
+    let presets = ALL_PRESETS
+        .iter()
+        .map(|spec| {
+            let (path, installed) = resolve_preset_model(spec);
+            let family_slug = match spec.family {
+                ModelFamily::PackOfPups => "pups",
+                ModelFamily::MuseGlimmer => "glimmer",
+                ModelFamily::Neutrino2 => "neutrino",
+            };
+            PresetJsonItem {
+                slug: spec.slug,
+                flag: spec.flag,
+                family: spec.family.label(),
+                family_slug,
+                title: spec.title,
+                mode_tag: spec.mode_tag,
+                ram_summary: spec.ram_summary,
+                speed_summary: spec.speed_summary,
+                this_mac_est: estimate_preset_tps(spec, &chip, hw.gpu_cores),
+                description: spec.description,
+                min_system_ram_gb: spec.min_system_ram_gb,
+                fits_ram: (sys_ram_gb.round() as u32) >= spec.min_system_ram_gb,
+                installed,
+                model_path: path.to_string_lossy().to_string(),
+                default_max_seq: spec.default_max_seq,
+                expert_cache_mib: spec.expert_cache_mib,
+                layer_cache_mib: spec.layer_cache_mib,
+                dflash: spec.dflash,
+            }
+        })
+        .collect();
+    PresetsCatalogJson {
+        chip_model: chip,
+        gpu_cores: hw.gpu_cores,
+        sys_ram_gb,
+        est_bw_gbs: bw,
+        presets,
+    }
+}
+
 /// Print a human-readable summary of all named presets, local install status, and live chip estimate.
 pub fn print_presets_table() {
+    print_presets_output(false);
+}
+
+pub fn print_presets_output(as_json: bool) {
+    if as_json {
+        let cat = build_presets_catalog_json();
+        if let Ok(s) = serde_json::to_string_pretty(&cat) {
+            println!("{s}");
+        }
+        return;
+    }
     let mut mon = SysMonitor::new();
     let hw = mon.sample();
     let chip = if hw.chip_model.is_empty() {

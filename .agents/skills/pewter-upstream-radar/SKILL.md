@@ -48,7 +48,7 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
 
 - Core Metal / GGUF / MLX engines: `ggml-org/llama.cpp`, `ml-explore/mlx`,
   `KarpelesLab/oxinfer`, `justrach/nanoattention`, `cglab-public/warpgrid`,
-  `Kryzern/ember-engine`, `KyaniteLabs/SandRunes`
+  `Kryzern/ember-engine`, `KyaniteLabs/SandRunes`, `haseebeqx/mist`
 - Low-RAM / MoE / KV / Cache engines: `kvmem/kvmem`, `Niko1221/Strata`,
   `RustingStudio/RustingStrata`, `LocalMaxxer/LocalMaxxer`, `ashhart/HKV`, `zach0028/oxil`
 - Speculative / Serving / CLI / Telemetry: `recursive-oss/rec`, `rayanht/alloy`,
@@ -61,7 +61,7 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
 
 1. Partition the discovered GitHub repositories into **3–5 balanced domain
    batches** (~4–6 repos per subagent), e.g.:
-   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `oxinfer`, `nanoattention`
+   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `oxinfer`, `nanoattention`, `mist`
    - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `splash`, `MTPLX`
    - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `oxil`
    - *Batch D (Serving, Launchers & Telemetry):* `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`

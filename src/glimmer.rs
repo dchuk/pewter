@@ -58,7 +58,7 @@ use crate::prompt_lookup::{MAX_PROMPT_LOOKUP_DRAFT, propose_prompt_lookup};
 use crate::sampling::{
     Rng64, SamplingParams, compute_probs_top_p, sample_categorical, sample_from_logits,
 };
-use crate::server::{GenChunk, GenRequest, InferenceBackend};
+use crate::server::{GenChunk, GenRequest, InferenceBackend, TokenLogprob, compute_token_logprob};
 use crate::sysmon::{self, SysMonitor};
 use crate::telemetry::{EngineConfigInfo, TelemetryStore};
 
@@ -6308,6 +6308,37 @@ impl GlimmerRuntime {
     where
         F: FnMut(u32) -> bool,
     {
+        self.decode_with_logprobs(
+            first_tok,
+            max_tokens,
+            use_dflash,
+            stop_on_eos,
+            eos_set,
+            sampling,
+            rng,
+            None,
+            None,
+            |tid, _| on_token(tid),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_with_logprobs<F>(
+        &mut self,
+        first_tok: u32,
+        max_tokens: usize,
+        use_dflash: bool,
+        stop_on_eos: bool,
+        eos_set: &HashSet<u32>,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+        logprobs_top_k: Option<usize>,
+        logprobs_tok: Option<&GlimmerTokenizer>,
+        mut on_token: F,
+    ) -> Result<GlimmerDecodeStats>
+    where
+        F: FnMut(u32, Option<TokenLogprob>) -> bool,
+    {
         let mut tokens = Vec::with_capacity(max_tokens.min(4096));
         let mut hit_eos = false;
         let t_start = Instant::now();
@@ -6328,6 +6359,17 @@ impl GlimmerRuntime {
             });
         }
 
+        let vocab = self.engine.hp.vocab_size;
+        let first_lp = match (logprobs_top_k, logprobs_tok) {
+            (Some(k), Some(tk)) => {
+                let logits = self.state.scratch.logits.as_slice::<f32>(vocab);
+                Some(compute_token_logprob(logits, first_tok, k, |id| {
+                    tk.decode(&[id], false).unwrap_or_default()
+                }))
+            }
+            _ => None,
+        };
+
         tokens.push(first_tok);
         if stop_on_eos && eos_set.contains(&first_tok) {
             hit_eos = true;
@@ -6341,7 +6383,7 @@ impl GlimmerRuntime {
                 hit_eos,
             });
         }
-        if !on_token(first_tok) {
+        if !on_token(first_tok, first_lp) {
             return Ok(GlimmerDecodeStats {
                 tokens,
                 elapsed_sec: t_start.elapsed().as_secs_f64(),
@@ -6353,7 +6395,7 @@ impl GlimmerRuntime {
             });
         }
 
-        let df_active = use_dflash && self.drafter.is_some();
+        let df_active = use_dflash && self.drafter.is_some() && logprobs_top_k.is_none();
         let greedy = sampling.is_greedy();
         let use_tree = greedy
             && std::env::var("GLIMMER_DFLASH_TREE")
@@ -6363,7 +6405,6 @@ impl GlimmerRuntime {
         let tree_rest_chance = glimmer_tree_rest_chance();
         let auto_adaptive = self.dflash_p_min.is_none();
         let p_min = self.effective_p_min();
-        let vocab = self.engine.hp.vocab_size;
         let tap_row_bytes = 5 * self.engine.hp.hidden * 2;
         let taps_buf_opt = if df_active {
             Some(
@@ -6418,13 +6459,22 @@ impl GlimmerRuntime {
                     let logits = out.logits_slice(&self.state, vocab);
                     sample_from_logits(logits, sampling, rng)
                 };
+                let next_lp = match (logprobs_top_k, logprobs_tok) {
+                    (Some(k), Some(tk)) => {
+                        let logits = out.logits_slice(&self.state, vocab);
+                        Some(compute_token_logprob(logits, next_tok, k, |id| {
+                            tk.decode(&[id], false).unwrap_or_default()
+                        }))
+                    }
+                    _ => None,
+                };
                 cycles += 1;
                 tokens.push(next_tok);
                 if stop_on_eos && eos_set.contains(&next_tok) {
                     hit_eos = true;
                     break;
                 }
-                if !on_token(next_tok) {
+                if !on_token(next_tok, next_lp) {
                     break;
                 }
                 cur_tok = next_tok;
@@ -6481,13 +6531,22 @@ impl GlimmerRuntime {
                     let logits = out.logits_slice(&self.state, vocab);
                     sample_from_logits(logits, sampling, rng)
                 };
+                let next_lp = match (logprobs_top_k, logprobs_tok) {
+                    (Some(k), Some(tk)) => {
+                        let logits = out.logits_slice(&self.state, vocab);
+                        Some(compute_token_logprob(logits, next_tok, k, |id| {
+                            tk.decode(&[id], false).unwrap_or_default()
+                        }))
+                    }
+                    _ => None,
+                };
                 cycles += 1;
                 tokens.push(next_tok);
                 if stop_on_eos && eos_set.contains(&next_tok) {
                     hit_eos = true;
                     break;
                 }
-                if !on_token(next_tok) {
+                if !on_token(next_tok, next_lp) {
                     break;
                 }
                 cur_tok = next_tok;
@@ -6601,7 +6660,7 @@ impl GlimmerRuntime {
                         hit_eos = true;
                         break;
                     }
-                    if !on_token(next_tok) {
+                    if !on_token(next_tok, None) {
                         break;
                     }
                     cur_tok = next_tok;
@@ -6713,7 +6772,7 @@ impl GlimmerRuntime {
                         hit_eos = true;
                         break;
                     }
-                    if !on_token(next_tok) {
+                    if !on_token(next_tok, None) {
                         break;
                     }
                     cur_tok = next_tok;
@@ -6841,7 +6900,7 @@ impl GlimmerRuntime {
                     stopped = true;
                     break;
                 }
-                if !on_token(tok) {
+                if !on_token(tok, None) {
                     stopped = true;
                     break;
                 }
@@ -7008,7 +7067,7 @@ impl InferenceBackend for GlimmerBundle {
             top_p: req.top_p,
         };
         let mut rng = Rng64::from_entropy();
-        let use_dflash = req.use_dflash && rt.drafter.is_some();
+        let use_dflash = req.use_dflash && rt.drafter.is_some() && !req.logprobs;
 
         if let Some(ref store) = self.telemetry {
             store.begin_prefill(prompt_len, 0);
@@ -7043,7 +7102,11 @@ impl InferenceBackend for GlimmerBundle {
         let tele_ref = self.telemetry.clone();
         let base_ctx = prompt_len;
 
-        let stats = rt.decode(
+        let mut pending_lps: Vec<TokenLogprob> = Vec::new();
+        let lp_opt = req.logprobs.then_some(req.top_logprobs);
+        let lp_tok_ref = req.logprobs.then_some(self.tokenizer.as_ref());
+
+        let stats = rt.decode_with_logprobs(
             first_tok,
             req.max_tokens,
             use_dflash,
@@ -7051,8 +7114,13 @@ impl InferenceBackend for GlimmerBundle {
             &eos_set,
             sampling,
             &mut rng,
-            |tid| {
+            lp_opt,
+            lp_tok_ref,
+            |tid, lp| {
                 token_count += 1;
+                if let Some(entry) = lp {
+                    pending_lps.push(entry);
+                }
                 let piece = stream_dec.push_token(&tok_ref, tid);
                 if !piece.is_empty() {
                     full_emitted.push_str(&piece);
@@ -7067,6 +7135,7 @@ impl InferenceBackend for GlimmerBundle {
                             prompt_tokens: prompt_len,
                             completion_tokens: token_count,
                             tok_per_sec: token_count as f64 / elapsed,
+                            token_logprobs: None,
                         }));
                         if let Some(ref store) = tele_ref {
                             store.log_event(
@@ -7089,12 +7158,15 @@ impl InferenceBackend for GlimmerBundle {
                                     let safe_delta = full_emitted[emitted_len..cut].to_string();
                                     emitted_len = cut;
                                     let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
+                                    let emit_lps = (!pending_lps.is_empty())
+                                        .then(|| std::mem::take(&mut pending_lps));
                                     let _ = tx.send(Ok(GenChunk {
                                         text: safe_delta,
                                         finish_reason: None,
                                         prompt_tokens: prompt_len,
                                         completion_tokens: token_count,
                                         tok_per_sec: token_count as f64 / elapsed,
+                                        token_logprobs: emit_lps,
                                     }));
                                 }
                                 hit_custom_stop = true;
@@ -7118,6 +7190,8 @@ impl InferenceBackend for GlimmerBundle {
                         emitted_len = flush_end;
                         let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
                         let tps = token_count as f64 / elapsed;
+                        let emit_lps =
+                            (!pending_lps.is_empty()).then(|| std::mem::take(&mut pending_lps));
                         if tx
                             .send(Ok(GenChunk {
                                 text: delta,
@@ -7125,6 +7199,7 @@ impl InferenceBackend for GlimmerBundle {
                                 prompt_tokens: prompt_len,
                                 completion_tokens: token_count,
                                 tok_per_sec: tps,
+                                token_logprobs: emit_lps,
                             }))
                             .is_err()
                         {
@@ -7145,12 +7220,14 @@ impl InferenceBackend for GlimmerBundle {
         if !hit_custom_stop && full_emitted.len() > emitted_len {
             let tail = full_emitted[emitted_len..].to_string();
             let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
+            let emit_lps = (!pending_lps.is_empty()).then(|| std::mem::take(&mut pending_lps));
             let _ = tx.send(Ok(GenChunk {
                 text: tail,
                 finish_reason: None,
                 prompt_tokens: prompt_len,
                 completion_tokens: stats.tokens.len(),
                 tok_per_sec: stats.tokens.len() as f64 / elapsed,
+                token_logprobs: emit_lps,
             }));
         }
 
@@ -7216,6 +7293,7 @@ impl InferenceBackend for GlimmerBundle {
             prompt_tokens: prompt_len,
             completion_tokens: stats.tokens.len(),
             tok_per_sec: tps,
+            token_logprobs: None,
         }));
         Ok(())
     }

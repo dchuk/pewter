@@ -14,7 +14,7 @@
 
 *(Formerly `pups-metal` — all existing `github.com/dchuk/pups-metal` links and git remotes redirect here automatically.)*
 
-A standalone, zero-Python, zero-MLX **Rust + direct Apple Metal 4.0** *(auto-fallback to Metal 3.1)* inference engine for Apple Silicon — purpose-built to run frontier **26B–35B local models** fast and in tight unified memory on M1–M5 Macs with a single binary (`pewter`), an interactive TUI model & mode picker, simple named presets (`--pups-low-ram`, `--glimmer-low-ram`, `--neutrino-fast`), triple OpenAI + Anthropic + Ollama HTTP APIs, one-command coding-agent launching (`pewter launch`), and a zero-`sudo` realtime TUI dashboard.
+A standalone, zero-Python, zero-MLX **Rust + direct Apple Metal 4.0** *(auto-fallback to Metal 3.1)* inference engine for Apple Silicon — purpose-built to run frontier **26B–35B local models** fast and in tight unified memory on M1–M5 Macs with a single CLI binary (`pewter`), a native macOS **GPUI** desktop app (`pewter gui`), an interactive TUI model & mode picker, simple named presets (`--pups-low-ram`, `--glimmer-low-ram`, `--neutrino-fast`), triple OpenAI + Anthropic + Ollama HTTP APIs (including `logprobs` / `top_logprobs`), one-command coding-agent launching (`pewter launch`), a built-in Metal self-audit (`pewter audit`), and a zero-`sudo` realtime TUI & GUI dashboard.
 
 ### Supported Models (Auto-Detected in One Binary)
 
@@ -107,7 +107,7 @@ Tested end-to-end by hooking the [`pi`](https://github.com/badlogic/pi-mono) cod
    - Direct `dlopen` into `libfermion_n2.dylib` + Metal 4 `fermion_n2.metallib`, native Rust chat template with per-request `reasoning_effort` (`none|low|medium|high|xhigh`) & `<think>`/`<tool_call>` translator (with EOF/length truncation guard), slot 0/1 prefix KV snapshots isolated from auxiliary side-requests, Fermion-KV dual seal-boundary guard, live M1 Pro `verify_tree` calibration, and strict unanimous suffix lookup.
 
 4. **Shared Server, Agent & Observability Infrastructure:**
-   - **Triple OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) + Ollama (`/api/chat`, `/api/generate`, `/api/tags`, `/api/version`) Server (`pewter serve`)** across all 3 models: **macOS Mach `TASK_DEFAULT_APPLICATION` + `USER_INTERACTIVE` QoS elevation** (prevents throttling under concurrent builds), **zero-alloc sparse Top-K/nucleus sampling** (`3–5×` faster `temp > 0` CPU sampling), **`O(1)` incremental SAM prompt-lookup drafter**, opt-in **`--think-leash`** reasoning-spiral early-stop guard, proxy-safe SSE headers + `5 s` keepalive, per-request `reasoning_effort`, truncated tool-call `finish_reason == "length"` guard, structured HTTP `400 context_length_exceeded` for client auto-compaction, `GeneratedTurnsCache` + Claude Code side-request isolation, streamed `.pupcp` v2 SSD hydration + partial-prefill rescue helper, human-readable `--max-seq 32k|128k` suffixes, one-command **`pewter launch <claude|pi|opencode>`**, analytical Apple Silicon DRAM/SLRU speed estimator in `pewter presets` & the TUI picker, crash-atomic shader-hashed `MTLBinaryArchive` cache, `pewter tune` per-chip auto-tuner, and Ratatui `--tui` / `pewter monitor` dashboard with **sudoless live NVMe MB/s (`proc_pid_rusage`)**, single-key IOKit `IOAccelerator` reads, and `Weights / KV` memory breakdown.
+   - **Triple OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) + Ollama (`/api/chat`, `/api/generate`, `/api/tags`, `/api/version`) Server (`pewter serve`)** across all 3 models: **macOS Mach `TASK_DEFAULT_APPLICATION` + `USER_INTERACTIVE` QoS elevation** (prevents throttling under concurrent builds), **zero-alloc sparse Top-K/nucleus sampling** (`3–5×` faster `temp > 0` CPU sampling), **`O(1)` incremental SAM prompt-lookup drafter**, OpenAI **`logprobs` & `top_logprobs`** (`0..=20`, streaming & non-streaming), opt-in **`--think-leash`** reasoning-spiral early-stop guard, proxy-safe SSE headers + `5 s` keepalive, per-request `reasoning_effort`, truncated tool-call `finish_reason == "length"` guard, structured HTTP `400 context_length_exceeded` for client auto-compaction, `GeneratedTurnsCache` + Claude Code side-request isolation, streamed `.pupcp` v2 SSD hydration + partial-prefill rescue helper, human-readable `--max-seq 32k|128k` suffixes, one-command **`pewter launch <claude|pi|opencode>`**, built-in **`pewter audit`** Metal kernel parity self-test, analytical Apple Silicon DRAM/SLRU speed estimator in `pewter presets` & the TUI picker, crash-atomic shader-hashed `MTLBinaryArchive` cache, `pewter tune` per-chip auto-tuner, and both the Ratatui `--tui` / `pewter monitor` dashboard and native **GPUI desktop app (`pewter gui`)** with **sudoless live NVMe MB/s (`proc_pid_rusage`)**, single-key IOKit `IOAccelerator` reads, and `Weights / KV` memory breakdown.
 
 ---
 
@@ -123,7 +123,18 @@ Tested end-to-end by hooking the [`pi`](https://github.com/badlogic/pi-mono) cod
 git clone https://github.com/dchuk/pewter.git
 cd pewter
 cargo build --release
+
+# Optional: build the native macOS GPUI desktop app (`pewter-gui`)
+cargo build --release -p pewter-gui
+./target/release/pewter gui
 ```
+
+### Desktop App (`pewter gui`)
+
+`pewter-gui` is a native Apple Silicon desktop app built with Zed's [`gpui`](https://gpui.rs) framework (`runtime_shaders`, zero Xcode MetalToolchain download required):
+- **Models & Server:** Pick a **Model Family card** (Pack-of-Pups, Muse Glimmer, Neutrino-2), then pick a **Configuration Preset card** showing RAM footprint and live `This Mac Est.` speed, choose bind address / context window / `--think-leash`, and click **Start Server**.
+- **Built-In Chat:** Streaming multi-turn chat backed directly by the running `pewter serve` API, with styled `<think>` reasoning display and a live telemetry sidebar.
+- **Live Dashboard:** Full parity with `pewter --tui` (decode/GPU sparklines, GPU/CPU/ANE power, Metal/Phys/Unified RAM, NVMe MB/s, Context KV, Prefix Cache + Session Bank, DFlash-2, SLRU, Stuck Guard, and Activity feed) — updating live whether requests come from the built-in chat or external API clients.
 
 ### Interactive TUI Picker & Simple Named Presets
 
@@ -221,7 +232,9 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local claude --mod
 | Command | Description |
 | :--- | :--- |
 | `pewter` *(no args)* | Launch the interactive Ratatui **TUI Model, Mode & Action Picker** |
-| `pewter presets` | List all 8 named presets (`--pups-low-ram`, `--glimmer-low-ram`, `--neutrino-fast`, etc.), local install status, and live Apple Silicon speed estimates |
+| `pewter gui` | Launch the native macOS **GPUI Desktop App** (`pewter-gui`: model/preset cards, server launcher, chat, and live dashboard) |
+| `pewter presets` | List all 8 named presets (`--pups-low-ram`, `--glimmer-low-ram`, `--neutrino-fast`, etc.), local install status, and live Apple Silicon speed estimates (`--json` for scripting) |
+| `pewter audit` | Run built-in Metal 4.0 / 3.1 shader compilation, `Q8`/`Q6`/`Q4`/`Q4_K` GPU numerical parity, and macOS QoS/VM/telemetry self-checks (`--json` supported) |
 | `pewter pack` | One-time repack from HuggingFace `LoyalAI/Pack-of-Pups` (+ optional `DFlash2`) to `.pupbin` v2 |
 | `pewter info` | Verify `.pupbin` manifest and measure zero-copy Metal `mmap` load latency |
 | `pewter generate [MODEL]` | Single-shot streaming generation for Pack-of-Pups, `glimmer` (`.gguf`), or `neutrino` (`.weights`) |
@@ -304,7 +317,7 @@ Key flags:
 ### Core Algorithms & Rust Crates
 
 - **Research Foundations:** **QuIP#** (Tseng et al.) & **SpinQuant** (Liu et al.) for Hadamard-rotated 4-bit quantization; **TurboQuant (TQ4)** for Hadamard-rotated 4-bit KV compression; **Leviathan et al. / Chen et al.** for lossless speculative rejection sampling; **DFlash / DFlash-2** (z-lab / RadixArk) for block-diffusion speculative decoding; **EAGLE-3** (Li et al.) for tree speculative decoding; **W-TinyLFU** (Einziger et al.) for frequency-admitted expert caching; **Gated DeltaNet** (Yang et al.) for linear-time recurrent layers.
-- **Rust Ecosystem:** [`objc2-metal`](https://crates.io/crates/objc2-metal), [`ratatui`](https://crates.io/crates/ratatui), [`crossterm`](https://crates.io/crates/crossterm), [`rayon`](https://crates.io/crates/rayon), [`memmap2`](https://crates.io/crates/memmap2), [`safetensors`](https://crates.io/crates/safetensors), [`tokenizers`](https://crates.io/crates/tokenizers), [`minijinja`](https://crates.io/crates/minijinja), [`axum`](https://crates.io/crates/axum), [`tokio`](https://crates.io/crates/tokio), [`half`](https://crates.io/crates/half), and [`bytemuck`](https://crates.io/crates/bytemuck).
+- **Rust Ecosystem:** [`objc2-metal`](https://crates.io/crates/objc2-metal), [`gpui`](https://gpui.rs) (Apache-2.0), [`ratatui`](https://crates.io/crates/ratatui), [`crossterm`](https://crates.io/crates/crossterm), [`rayon`](https://crates.io/crates/rayon), [`memmap2`](https://crates.io/crates/memmap2), [`safetensors`](https://crates.io/crates/safetensors), [`tokenizers`](https://crates.io/crates/tokenizers), [`minijinja`](https://crates.io/crates/minijinja), [`axum`](https://crates.io/crates/axum), [`tokio`](https://crates.io/crates/tokio), [`half`](https://crates.io/crates/half), and [`bytemuck`](https://crates.io/crates/bytemuck).
 
 ---
 

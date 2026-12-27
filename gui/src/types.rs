@@ -1,0 +1,339 @@
+//! Shared data models matching `pewter presets --json` and `GET /v1/metrics`.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PresetItem {
+    pub slug: String,
+    pub flag: String,
+    pub family: String,
+    pub family_slug: String,
+    pub title: String,
+    pub mode_tag: String,
+    pub ram_summary: String,
+    pub speed_summary: String,
+    pub this_mac_est: String,
+    pub description: String,
+    pub min_system_ram_gb: u32,
+    pub fits_ram: bool,
+    pub installed: bool,
+    pub model_path: String,
+    pub default_max_seq: usize,
+    pub expert_cache_mib: Option<usize>,
+    pub layer_cache_mib: Option<usize>,
+    pub dflash: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PresetsCatalog {
+    pub chip_model: String,
+    pub gpu_cores: u32,
+    pub sys_ram_gb: f64,
+    pub est_bw_gbs: f64,
+    pub presets: Vec<PresetItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FamilyKey {
+    Pups,
+    Glimmer,
+    Neutrino,
+}
+
+impl FamilyKey {
+    pub const ALL: &'static [FamilyKey] = &[
+        FamilyKey::Pups,
+        FamilyKey::Glimmer,
+        FamilyKey::Neutrino,
+    ];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Pups => "pups",
+            Self::Glimmer => "glimmer",
+            Self::Neutrino => "neutrino",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Pups => "Pack-of-Pups 35B MoE",
+            Self::Glimmer => "Muse Glimmer 1.5-30B",
+            Self::Neutrino => "Neutrino-2 26.4B",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Pups => "LoyalAI · Ternary MoE + GDN/QSA + DFlash-2",
+            Self::Glimmer => "Meta / Unsloth · Dense 52L Q4_K + DFlash-2 Tree",
+            Self::Neutrino => "Fermion Research · Looped 26.4B + Fermion-KV 32K",
+        }
+    }
+
+    pub fn ram_range(self) -> &'static str {
+        match self {
+            Self::Pups => "2.7 – 12.0 GB Metal",
+            Self::Glimmer => "11.1 – 16.8 GB Metal",
+            Self::Neutrino => "5.4 – 5.5 GB Resident",
+        }
+    }
+
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Self::Pups => "Fastest all-around coding & reasoning MoE with 4 presets from Ultra-Low 2.7 GB to full 12 GB Q8.",
+            Self::Glimmer => "Strong 30B dense model with Spine-First DFlash-2 draft trees and 8 GiB NVMe layer streaming.",
+            Self::Neutrino => "Compact 32K-context reasoning model with 0.08 s load and EAGLE-3 speculative decoding.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EngineConfigInfo {
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub quant_label: String,
+    #[serde(default)]
+    pub embed_mode: String,
+    #[serde(default)]
+    pub engram_mode: String,
+    #[serde(default)]
+    pub experts_mode: String,
+    #[serde(default)]
+    pub dflash_enabled: bool,
+    #[serde(default)]
+    pub adaptive_draft: bool,
+    #[serde(default)]
+    pub max_seq: usize,
+    #[serde(default)]
+    pub kv_cache_mb: f64,
+    #[serde(default)]
+    pub load_ms: f64,
+    #[serde(default)]
+    pub metal_active_gb: f64,
+    #[serde(default)]
+    pub metal_max_working_set_gb: f64,
+    #[serde(default)]
+    pub bind_addr: String,
+    #[serde(default)]
+    pub stuck_mode: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ActivityEvent {
+    #[serde(default)]
+    pub timestamp_unix: u64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub level: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StuckTelemetry {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub trips: u64,
+    #[serde(default)]
+    pub repeat_trips: u64,
+    #[serde(default)]
+    pub alt_trips: u64,
+    #[serde(default)]
+    pub error_trips: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HwMetrics {
+    #[serde(default)]
+    pub chip_model: String,
+    #[serde(default)]
+    pub gpu_cores: u32,
+    #[serde(default)]
+    pub gpu_device_util_pct: u32,
+    #[serde(default)]
+    pub gpu_renderer_util_pct: u32,
+    #[serde(default)]
+    pub gpu_tiler_util_pct: u32,
+    #[serde(default)]
+    pub gpu_in_use_mem_gb: f64,
+    #[serde(default)]
+    pub gpu_alloc_mem_gb: f64,
+    #[serde(default)]
+    pub gpu_power_w: Option<f64>,
+    #[serde(default)]
+    pub cpu_power_w: Option<f64>,
+    #[serde(default)]
+    pub ane_power_w: Option<f64>,
+    #[serde(default)]
+    pub proc_phys_gb: f64,
+    #[serde(default)]
+    pub proc_rss_gb: f64,
+    #[serde(default)]
+    pub sys_ram_used_gb: f64,
+    #[serde(default)]
+    pub sys_ram_total_gb: f64,
+    #[serde(default)]
+    pub swap_used_gb: f64,
+    #[serde(default)]
+    pub swap_total_gb: f64,
+    #[serde(default)]
+    pub thermal_state: String,
+    #[serde(default)]
+    pub nvme_read_mbs: f64,
+    #[serde(default)]
+    pub nvme_write_mbs: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TelemetrySnapshot {
+    #[serde(default)]
+    pub uptime_sec: u64,
+    #[serde(default)]
+    pub config: EngineConfigInfo,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub active_requests: u64,
+    #[serde(default)]
+    pub requests_total: u64,
+
+    #[serde(default)]
+    pub live_decode_tps: f64,
+    #[serde(default)]
+    pub peak_decode_tps: f64,
+    #[serde(default)]
+    pub avg_decode_tps: f64,
+    #[serde(default)]
+    pub last_prefill_tps: f64,
+    #[serde(default)]
+    pub last_ttft_ms: f64,
+    #[serde(default)]
+    pub total_prompt_tokens: u64,
+    #[serde(default)]
+    pub total_cached_tokens: u64,
+    #[serde(default)]
+    pub total_generated_tokens: u64,
+    #[serde(default)]
+    pub total_decode_sec: f64,
+
+    #[serde(default)]
+    pub ctx_pos: usize,
+    #[serde(default)]
+    pub prefix_cache_hits: u64,
+    #[serde(default)]
+    pub prefix_cache_misses: u64,
+    #[serde(default)]
+    pub cp_slots_used: usize,
+    #[serde(default)]
+    pub cp_slots_max: usize,
+    #[serde(default)]
+    pub cp_restores: u64,
+    #[serde(default)]
+    pub cp_ram_mb: f64,
+
+    #[serde(default)]
+    pub dflash_cycles: u64,
+    #[serde(default)]
+    pub dflash_accepted: u64,
+    #[serde(default)]
+    pub dflash_drafted: u64,
+    #[serde(default)]
+    pub dflash_last_l: usize,
+    #[serde(default)]
+    pub dflash_ema_acc: f64,
+
+    #[serde(default)]
+    pub slru_enabled: bool,
+    #[serde(default)]
+    pub slru_hits: u64,
+    #[serde(default)]
+    pub slru_misses: u64,
+    #[serde(default)]
+    pub slru_prefetch_hits: u64,
+
+    #[serde(default)]
+    pub stuck: StuckTelemetry,
+    #[serde(default)]
+    pub hw: HwMetrics,
+
+    #[serde(default)]
+    pub weights_gb: f64,
+    #[serde(default)]
+    pub kv_cache_gb: f64,
+
+    #[serde(default)]
+    pub decode_tps_hist: Vec<u64>,
+    #[serde(default)]
+    pub gpu_util_hist: Vec<u64>,
+    #[serde(default)]
+    pub gpu_power_hist: Vec<u64>,
+    #[serde(default)]
+    pub events: Vec<ActivityEvent>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatTurn {
+    pub role: String, // "user" | "assistant"
+    pub raw_content: String,
+    pub tok_per_sec: Option<f64>,
+    pub completion_tokens: Option<usize>,
+    pub streaming: bool,
+}
+
+impl ChatTurn {
+    pub fn split_thinking(&self) -> (Option<String>, String) {
+        split_thinking_blocks(&self.raw_content)
+    }
+}
+
+/// Split optional `<think>...</think>` prefix from visible answer text (handles in-progress streaming).
+pub fn split_thinking_blocks(text: &str) -> (Option<String>, String) {
+    let trimmed = text.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("<think>") {
+        if let Some(close_idx) = rest.find("</think>") {
+            let think = rest[..close_idx].trim().to_string();
+            let ans = rest[close_idx + "</think>".len()..]
+                .trim_start_matches(['\r', '\n'])
+                .to_string();
+            let t_opt = (!think.is_empty()).then_some(think);
+            return (t_opt, ans);
+        }
+        return (Some(rest.trim_start_matches(['\r', '\n']).to_string()), String::new());
+    }
+    if let Some(close_idx) = text.find("</think>") {
+        let think = text[..close_idx].trim().to_string();
+        let ans = text[close_idx + "</think>".len()..]
+            .trim_start_matches(['\r', '\n'])
+            .to_string();
+        let t_opt = (!think.is_empty()).then_some(think);
+        return (t_opt, ans);
+    }
+    (None, text.to_string())
+}
+
+pub fn format_uptime(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h{m:02}m")
+    } else if m > 0 {
+        format!("{m}m{s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+pub fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
