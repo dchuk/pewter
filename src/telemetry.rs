@@ -68,6 +68,10 @@ pub struct TelemetrySnapshot {
     pub ctx_pos: usize,
     pub prefix_cache_hits: u64,
     pub prefix_cache_misses: u64,
+    pub cp_slots_used: usize,
+    pub cp_slots_max: usize,
+    pub cp_restores: u64,
+    pub cp_ram_mb: f64,
 
     // DFlash2 Speculative Decoding
     pub dflash_cycles: u64,
@@ -119,6 +123,10 @@ struct TelemetryInner {
     ctx_pos: usize,
     prefix_cache_hits: u64,
     prefix_cache_misses: u64,
+    cp_slots_used: usize,
+    cp_slots_max: usize,
+    cp_restores: u64,
+    cp_ram_mb: f64,
 
     dflash_cycles: u64,
     dflash_accepted: u64,
@@ -191,6 +199,10 @@ impl TelemetryStore {
                 ctx_pos: 0,
                 prefix_cache_hits: 0,
                 prefix_cache_misses: 0,
+                cp_slots_used: 0,
+                cp_slots_max: 0,
+                cp_restores: 0,
+                cp_ram_mb: 0.0,
                 dflash_cycles: 0,
                 dflash_accepted: 0,
                 dflash_drafted: 0,
@@ -287,6 +299,15 @@ impl TelemetryStore {
             g.slru_hits = hits;
             g.slru_misses = misses;
             g.slru_prefetch_hits = prefetch_hits;
+        }
+    }
+
+    pub fn update_checkpoint_bank(&self, used: usize, max: usize, restores: u64, ram_mb: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.cp_slots_used = used;
+            g.cp_slots_max = max;
+            g.cp_restores = restores;
+            g.cp_ram_mb = ram_mb;
         }
     }
 
@@ -447,6 +468,10 @@ impl TelemetryStore {
             ctx_pos: g.ctx_pos,
             prefix_cache_hits: g.prefix_cache_hits,
             prefix_cache_misses: g.prefix_cache_misses,
+            cp_slots_used: g.cp_slots_used,
+            cp_slots_max: g.cp_slots_max,
+            cp_restores: g.cp_restores,
+            cp_ram_mb: g.cp_ram_mb,
             dflash_cycles: g.dflash_cycles,
             dflash_accepted: g.dflash_accepted,
             dflash_drafted: g.dflash_drafted,

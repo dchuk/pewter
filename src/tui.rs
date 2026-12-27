@@ -491,8 +491,16 @@ fn render_engine_internals(f: &mut Frame<'_>, area: Rect, snap: &TelemetrySnapsh
         ));
     f.render_widget(ctx_gauge, chunks[0]);
 
-    // Prefix cache summary
+    // Prefix cache & Session Bank checkpoint summary
     let pfx_total = snap.prefix_cache_hits + snap.prefix_cache_misses;
+    let cp_suffix = if snap.cp_slots_max > 0 {
+        format!(
+            "  Bank {}/{} ({:.0}MB, {}r)",
+            snap.cp_slots_used, snap.cp_slots_max, snap.cp_ram_mb, snap.cp_restores
+        )
+    } else {
+        String::new()
+    };
     let pfx_line = if pfx_total > 0 {
         let rate = 100.0 * snap.prefix_cache_hits as f64 / pfx_total as f64;
         Line::from(vec![
@@ -506,11 +514,12 @@ fn render_engine_internals(f: &mut Frame<'_>, area: Rect, snap: &TelemetrySnapsh
                 format!("{} tok", format_tokens(snap.total_cached_tokens)),
                 Style::default().fg(C_CYAN),
             ),
+            Span::styled(cp_suffix, Style::default().fg(C_MUTED)),
         ])
     } else {
         Line::from(vec![
             Span::styled("Prefix Cache ", Style::default().fg(C_MUTED)),
-            Span::styled("ready (exact-prefix reuse)", Style::default().fg(C_MUTED)),
+            Span::styled(format!("ready{cp_suffix}"), Style::default().fg(C_MUTED)),
         ])
     };
 
@@ -862,6 +871,10 @@ mod tests {
             ctx_pos: 2996,
             prefix_cache_hits: 5,
             prefix_cache_misses: 0,
+            cp_slots_used: 2,
+            cp_slots_max: 4,
+            cp_restores: 2,
+            cp_ram_mb: 152.0,
             dflash_cycles: 140,
             dflash_accepted: 680,
             dflash_drafted: 920,

@@ -3,7 +3,7 @@
 A standalone, zero-Python, zero-MLX **Rust + direct Apple Metal 3.1** inference engine purpose-built for **[LoyalAI/Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups)** (40-layer Qwen4-35B-A3B ternary MoE + dense projections + ternary Engram) with native **[DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** speculative decoding and an OpenAI-compatible HTTP/SSE server with native tool calling and multi-turn prefix caching.
 
 Designed to maximize **decode throughput**, **prompt processing speed**, and **cold-start latency** while minimizing **Apple Silicon unified memory usage**:
-- **Lossless target (`Q8` + `Q4` DFlash2 + SSD Embed/Engram):** **`67.1 tok/s`** 3-domain mean (**`101.1 tok/s`** on math), **`404 tok/s`** prefill, **`11.87–12.17 GB`** active Metal RAM (`0.35 GB` dirty phys), **`0.33 s`** cold load, and **3/3 pass in `84.2 s`** (**100% multi-turn prefix-cache hit rate**) on live [`pi`](https://github.com/badlogic/pi-mono) agentic coding tasks.
+- **Lossless target (`Q8` + `Q4` DFlash2 + SSD Embed/Engram):** **`67.1 tok/s`** 3-domain mean (**`101.1 tok/s`** on math), **`404 tok/s`** prefill, **`11.87–12.17 GB`** active Metal RAM (`0.35 GB` dirty phys), **`0.33 s`** cold load, and **3/3 pass in `79.7 s`** (**17/17 cached turns** via Session Bank + prefix reuse) on live [`pi`](https://github.com/badlogic/pi-mono) agentic coding tasks.
 - **Tunable low-RAM SLRU modes (`Hadamard-Q4` + `--expert-cache-mib`):** **`45.2 tok/s`** in **`6.15 GB`**, **`14.4 tok/s`** in **`3.46 GB`** (matching Loyal's 3.4 GB active-params-in-RAM tier), or down to **`2.63 GB`** active Metal RAM (**`11.0 tok/s`**, **`246 tok/s`** prefill).
 - **Realtime TUI Dashboard (`--tui` / `pups monitor`):** Zero-`sudo` Apple Silicon GPU utilization & `IOReport` power (W), Metal/Unified RAM gauges, live `tok/s` sparklines, DFlash2 acceptance, TQ4 KV context fill, SLRU hit rates, and stuck-loop telemetry.
 
@@ -46,7 +46,7 @@ Tested end-to-end by hooking the [`pi`](https://github.com/badlogic/pi-mono) cod
 
 | Quantization Pack | Active Metal RAM (`max_seq=8192`) | Tasks Passed | Total Wall Time (3 Tasks) | Prefix-Cached Turn TTFT | Peak Agent Decode |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Q8` target + `Q4` DFlash2** *(Recommended)* | **12.20 GB** | **3 / 3 (100%)** | **84.2 s** *(22.2 / 30.4 / 31.6 s)* | **191–453 ms** *(16/16 hits)* | **62.2 tok/s** *(80.6 peak)* |
+| **`Q8` target + `Q4` DFlash2** *(Recommended)* | **12.20 GB** | **3 / 3 (100%)** | **79.7 s** *(24.9 / 28.5 / 26.3 s)* | **193–454 ms** *(17/17 hits w/ Session Bank)* | **62.2 tok/s** *(80.6 peak)* |
 | **`Q6_0` dense + `Q6` LM + `Q4` DFlash2** | **11.63 GB** | **2 / 3 (67%)** | 121.7 s | **179–430 ms** | **79.0 tok/s** |
 | **`Hadamard-Q4` + `Q6` LM + `Q4` DFlash2** | **11.19 GB** | **1 / 3 (33%)** | 102.5 s | **172–456 ms** | **57.9 tok/s** |
 
@@ -80,10 +80,10 @@ Tested end-to-end by hooking the [`pi`](https://github.com/badlogic/pi-mono) cod
    - **Async-Overlapped Parallel `F_NOCACHE` Engram (`--engram ssd`, default):** Streams the `4.42 GB` Layer-2 ternary Engram table (`lookup/000..127.tern`) overlapped behind Layer 0 GPU execution, with shard-sorted deduplication and 4 KB scale-page coalescing during prefill — matching all-resident `--engram metal` prefill (`404 tok/s`) at `4.42 GB` less RAM and zero OS page-cache bloat.
    - **Bounded 2-Segment SLRU Expert Slab Pool + Speculative Layer-`L+1` Prefetch (`--expert-cache-mib N`):** Fixed-size `StorageModeShared` Metal slab pool with an online `L → L+1` co-activation transition predictor and background 4-slot `F_NOCACHE` staging prefetcher, enabling **6.15 GB** active Metal RAM with zero swap.
 
-5. **Native DFlash2 Speculative Decoding (`--dflash`) & Agent-Ready OpenAI Server**
-   - **Lossless Q4_0 DFlash2 Drafter + Dual-Queue Overlap:** Quantizes the 5-layer drafter to Q4_0 (`~210 MB`, 100% lossless on target output) and executes single-CB `append_and_propose` on a dedicated auxiliary `MTLCommandQueue` overlapped concurrently with target `rollback_async` on the primary queue, with lossless adaptive draft length (`L=4..8`, disable via `--no-adaptive-draft`).
-   - **Native OpenAI Tool Calling, 100% Multi-Turn Prefix Cache Reuse & Stuck-Loop Guard (`pups serve`):** Supports `tools`, `tool_calls`, `role: "tool"`, streaming/non-streaming Qwen4 `<tool_call><function=...><parameter=...>` XML parsing with schema-aware JSON coercion, `<think>` reasoning extraction, order-preserving + Python-spaced `tojson` rendering for **100% multi-turn prefix-cache hits** across multi-parameter tool calls (`191–453 ms` TTFT), and a built-in server-side stuck-loop detector (`--stuck-detector enforce|observe|off`) catching repeated calls, alternating A-B-A-B loops, and repeated tool errors.
-   - **Realtime TUI Dashboard & Live `/v1/metrics` (`--tui` / `pups monitor`):** Lightweight Ratatui dashboard displaying live decode `tok/s` & GPU utilization sparklines, zero-`sudo` Apple Silicon GPU load (`IOKit` `IOAccelerator`) and GPU/CPU/ANE power draw (`libIOReport.dylib`), Metal active vs. system Unified RAM gauges, TQ4 KV fill, prefix-cache savings, DFlash2 acceptance, SLRU cache hit rates, stuck-loop trips, and scrolling activity logs.
+5. **Native DFlash2 Speculative Decoding (`--dflash`) & Dual OpenAI + Anthropic Agent Server**
+   - **Lossless Q4_0 DFlash2 Drafter + Exact Temperature Rejection Sampling:** Quantizes the 5-layer drafter to Q4_0 (`~210 MB`), overlaps single-CB `append_and_propose` on `aux_queue` with target `rollback_async` on the primary queue (`L=4..8` adaptive), and supports **mathematically lossless Leviathan-Chen rejection sampling with residual correction `(p - q)_+`** at any `temperature > 0` / `top_p` (zero-overhead GPU argmax when `temperature = 0`).
+   - **Dual OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) Server (`pups serve`):** Speaks both OpenAI and Anthropic SSE streaming & tool-calling schemas (`tool_use` / `tool_result` / `thinking`) on a single port so **Claude Code**, **`pi`**, OpenCode, and Cline plug straight in. Preserves parameter key order + Python `json.dumps` spacing for 100% multi-turn prefix reuse (`193–454 ms` TTFT), includes a server-side stuck-loop guard (`--stuck-detector enforce|observe|off`), and runs a **Hybrid Prefix Checkpoint Bank (`--prefix-cache-slots 4`)** that pins shared system+tools prefixes and snapshots hybrid GDN+QSA+DFlash2 states in CPU RAM (~15 ms restore across new tasks/sessions).
+   - **Realtime TUI Dashboard & Live `/v1/metrics` (`--tui` / `pups monitor`):** Lightweight Ratatui dashboard displaying live decode `tok/s` & GPU utilization sparklines, zero-`sudo` Apple Silicon GPU load (`IOKit` `IOAccelerator`) and GPU/CPU/ANE power draw (`libIOReport.dylib`), Metal active vs. system Unified RAM gauges, TQ4 KV fill, prefix-cache & Session Bank stats, DFlash2 acceptance, SLRU cache hit rates, stuck-loop trips, and scrolling activity logs.
 
 ---
 
@@ -141,6 +141,13 @@ cargo build --release
 ./target/release/pups monitor http://127.0.0.1:8080
 ```
 
+#### Example: Using `pups serve` with Claude Code (Anthropic `/v1/messages`)
+```bash
+./target/release/pups serve --engram ssd --embed ssd --dflash --max-seq 8192 --addr 127.0.0.1:8080 --tui
+# In another terminal:
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local claude --model LoyalAI/Pack-of-Pups
+```
+
 #### Example: Using `pups serve` with the `pi` Coding Agent
 Add a provider block in `~/.pi/agent/models.json`:
 ```json
@@ -173,7 +180,7 @@ pi --provider pups-local --model LoyalAI/Pack-of-Pups --thinking off
 | `pups info` | Verify `.pupbin` manifest and measure zero-copy Metal `mmap` load latency |
 | `pups generate` | Single-shot streaming generation (`--prompt`, `--max-tokens`, `--thinking`, `--raw`) |
 | `pups chat` | Interactive multi-turn streaming chat CLI (with prefix reuse) |
-| `pups serve` | OpenAI-compatible server (`GET /health`, `GET /v1/models`, `GET /v1/metrics`, `POST /v1/chat/completions` + `tools`/`tool_calls` + `--tui` + `--stuck-detector`) |
+| `pups serve` | Dual OpenAI + Anthropic server (`GET /health`, `GET /v1/models`, `GET /v1/metrics`, `POST /v1/chat/completions`, `POST /v1/messages` + `--tui` + `--stuck-detector` + `--prefix-cache-slots`) |
 | `pups monitor` | Attach the realtime Ratatui dashboard TUI to a running `pups serve` instance (`pups monitor [URL]`) |
 | `pups bench` | Benchmark prompt processing (`--pp-len`) and 3-domain decode (`--tg-len`) + RAM (supports `--tui`) |
 | `pups profile` | Cold-DRAM GPU component breakdown across `T=1`, `T=8`, `T=512` + DFlash2 diagnostics |
@@ -188,6 +195,8 @@ Common flags across inference commands:
 - `--max-seq <N>` — Pre-allocated QSA KV cache capacity in tokens (default `4096`)
 - `--tui` *(alias `--dashboard`)* — Launch the realtime Ratatui performance, GPU, and Unified Memory dashboard (`pups serve --tui`, `pups bench --tui`; tune refresh via `--tui-interval-ms`)
 - `--stuck-detector <enforce|observe|off>` — Server-side agent stuck-loop guard on `pups serve` (`enforce` default; configure thresholds via `--stuck-repeat`, `--stuck-alt`, `--stuck-error`, `--stuck-whitelist`)
+- `--prefix-cache-slots <N>` — Number of hybrid GDN+QSA+DFlash2 prefix checkpoints kept in CPU RAM for instant Session Bank restores on `pups serve` (default `4`; `0` disables)
+- `--temperature <T>` / `--top-p <P>` — Sampling controls on `generate` / `chat` (and via API requests); `temperature > 0` uses exact Leviathan-Chen rejection sampling under DFlash2
 
 ---
 
@@ -204,7 +213,7 @@ Common flags across inference commands:
   - **[Apple MLX / mlx-lm](https://github.com/ml-explore/mlx)** (MIT, Apple) — Apple Silicon Metal shader conventions and zero-copy unified memory buffer patterns.
   - **QuIP# & SpinQuant** (Tseng et al., Liu et al.) — Randomized Rademacher signs + orthonormal Fast Walsh-Hadamard Transform (`H_512` / `H_128` / `H_64`) for outlier-suppressed low-bit quantization and Hadamard-domain KV compression.
   - **TurboQuant (TQ4)** — 16-level Lloyd-Max scalar quantization directly in Hadamard transform space.
-  - **[HKV](https://github.com/ashhart/HKV)** (Ash Hart), **[oxil](https://github.com/zach0028/oxil)** (Zach), & **[Fermion Research](https://github.com/fermionresearch/collider)** — Inspiration around Apple Silicon unified-memory KV management, multi-turn prefix reuse, server-side agent stuck-loop detection, and local agentic server ergonomics.
+  - **[HKV](https://github.com/ashhart/HKV)** (Ash Hart), **[oxil](https://github.com/zach0028/oxil)** (Zach), **[Fermion Research](https://github.com/fermionresearch/collider)**, & **[MTPLX](https://github.com/youssofal/MTPLX)** (Youssof Al Toukhi) — Conceptual inspiration around Apple Silicon unified-memory KV management, hybrid GDN+KV prefix checkpointing, server-side agent stuck-loop detection, dual OpenAI/Anthropic agent APIs, and exact Leviathan-Chen rejection sampling (all implemented clean-room in Rust/Metal).
   - **[macmon](https://github.com/vladkens/macmon)** (MIT, Vladislav K.), **[llm-visuals](https://github.com/DingoOz/llm-visuals)** (MIT), & **[llamamon](https://llamamon.com)** (Apache 2.0) — Inspiration for zero-`sudo` Apple Silicon GPU/power telemetry (`IOKit` `IOAccelerator` + `libIOReport.dylib`) and realtime LLM terminal dashboard layout.
   - **Community Apple Silicon Field Notes** (including [pratikgx/local-ai-field-notes](https://github.com/pratikgx/local-ai-field-notes)) — Analysis of Apple Silicon GPU vs. ANE tradeoffs and `F_NOCACHE` NVMe streaming for cold tables.
 - **Rust & Agent Ecosystem:**

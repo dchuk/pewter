@@ -1,4 +1,6 @@
 #[allow(dead_code)]
+mod checkpoint;
+#[allow(dead_code)]
 mod dflash;
 #[allow(dead_code)]
 mod embed_stream;
@@ -14,6 +16,8 @@ mod metal;
 mod model;
 #[allow(dead_code)]
 mod pack;
+#[allow(dead_code)]
+mod sampling;
 #[allow(dead_code)]
 mod server;
 #[allow(dead_code)]
@@ -36,12 +40,18 @@ use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use objc2_metal::MTLCommandBuffer;
 
+use crate::checkpoint::{
+    DEFAULT_PREFIX_CACHE_SLOTS, PrefixCheckpointBank, find_system_block_byte_end,
+};
 use crate::dflash::{DFlashDrafter, DFlashRingState, DFlashShortlist, verify_greedy, verify_greedy_k};
 use crate::embed_stream::EmbedMode;
 use crate::engram::EngramMode;
 use crate::metal::MtlBuffer;
 use crate::model::{LogitsMode, PupEngine};
 use crate::pack::PackOptions;
+use crate::sampling::{
+    Rng64, SamplingParams, sample_dflash_drafts, sample_from_logits, verify_speculative_exact,
+};
 use crate::server::{
     GenChunk, GenRequest, InferenceBackend, StuckDetectorConfig, StuckDetectorMode,
 };
@@ -166,6 +176,12 @@ enum Command {
         thinking: bool,
         #[arg(long)]
         raw: bool,
+        /// Sampling temperature (0.0 = exact greedy; > 0.0 uses lossless Leviathan-Chen rejection sampling under DFlash2)
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        /// Top-p nucleus sampling threshold (used when --temperature > 0)
+        #[arg(long, default_value_t = 0.95)]
+        top_p: f32,
     },
     /// Interactive streaming chat CLI
     Chat {
@@ -187,6 +203,12 @@ enum Command {
         max_seq: usize,
         #[arg(long)]
         thinking: bool,
+        /// Sampling temperature (0.0 = greedy; > 0.0 uses lossless Leviathan-Chen rejection sampling under DFlash2)
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        /// Top-p nucleus sampling threshold (used when --temperature > 0)
+        #[arg(long, default_value_t = 0.95)]
+        top_p: f32,
     },
     /// Benchmark prefill (pp512) and 3-domain decode (tg128) + RAM footprint
     Bench {
@@ -261,6 +283,9 @@ enum Command {
         /// Comma-separated extra tool names exempt from stuck-loop detection
         #[arg(long, default_value = "")]
         stuck_whitelist: String,
+        /// Number of hybrid prefix checkpoints kept in CPU RAM (0 disables Session Bank; default 4)
+        #[arg(long, default_value_t = DEFAULT_PREFIX_CACHE_SLOTS)]
+        prefix_cache_slots: usize,
     },
     /// Attach the realtime dashboard TUI to a running `pups serve` instance via /v1/metrics
     Monitor {
@@ -314,6 +339,7 @@ struct RuntimeBundle {
     /// Exact sequence of token IDs currently committed in `self.state` (and `self.df_ring`)
     /// for zero-copy multi-turn prefix reuse in `pups serve`.
     fed_tokens: Vec<u32>,
+    checkpoint_bank: PrefixCheckpointBank,
     engram_mode: EngramMode,
     expert_cache_mib: Option<usize>,
     load_ms: f64,
@@ -444,12 +470,24 @@ impl RuntimeBundle {
             lm_qh_off,
             lm_s_off,
             fed_tokens: Vec::new(),
+            checkpoint_bank: PrefixCheckpointBank::new(0),
             engram_mode,
             expert_cache_mib,
             load_ms,
             telemetry: None,
             quiet_stderr,
         })
+    }
+
+    fn sync_checkpoint_telemetry(&self) {
+        if let Some(ref store) = self.telemetry {
+            store.update_checkpoint_bank(
+                self.checkpoint_bank.len(),
+                self.checkpoint_bank.max_slots(),
+                self.checkpoint_bank.total_restores(),
+                self.checkpoint_bank.total_bytes() as f64 / (1024.0 * 1024.0),
+            );
+        }
     }
 
     fn build_config_info(&self, bind_addr: &str, stuck_mode: &str) -> EngineConfigInfo {
@@ -508,45 +546,30 @@ impl RuntimeBundle {
         }
     }
 
-    /// Run prefill with exact-prefix state reuse when `reuse_prefix == true`:
-    /// if `prompt_ids` strictly extends `self.fed_tokens`, skips re-prefilling the matched prefix!
-    fn prefill_impl(
+    /// Run prefill over a token slice `slice` in 512-token chunks; returns last token's sampled ID
+    /// when `emit_last == true`.
+    fn prefill_slice(
         &mut self,
-        prompt_ids: &[u32],
+        slice: &[u32],
         use_dflash: bool,
-        reuse_prefix: bool,
-    ) -> Result<(u32, f64, usize)> {
-        let reused = if reuse_prefix
-            && !self.fed_tokens.is_empty()
-            && prompt_ids.len() > self.fed_tokens.len()
-            && prompt_ids.starts_with(&self.fed_tokens)
+        emit_last: bool,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+    ) -> Result<u32> {
+        if use_dflash
+            && let Some(ref mut sl) = self.df_shortlist
         {
-            self.fed_tokens.len()
-        } else {
-            self.reset();
-            0
-        };
-        if let Some(ref store) = self.telemetry {
-            store.begin_prefill(prompt_ids.len(), reused);
+            sl.observe_tokens(slice);
         }
-        let suffix = &prompt_ids[reused..];
-        let t0 = Instant::now();
         let chunk_sz = 512usize;
-        let mut first_tok = 0u32;
-
-        if use_dflash {
-            if let Some(ref mut sl) = self.df_shortlist {
-                sl.observe_tokens(suffix);
-            }
-        }
-
-        let n = suffix.len();
+        let n = slice.len();
         let mut pos = 0usize;
+        let mut first_tok = 0u32;
         while pos < n {
             let end = (pos + chunk_sz).min(n);
             let is_last = end == n;
-            let chunk = &suffix[pos..end];
-            let lmode = if is_last {
+            let chunk = &slice[pos..end];
+            let lmode = if is_last && emit_last {
                 LogitsMode::LastTokenOnly
             } else {
                 LogitsMode::None
@@ -561,23 +584,135 @@ impl RuntimeBundle {
                 .engine
                 .forward_step(&mut self.state, chunk, lmode, tap_arg, false)?;
             self.fed_tokens.extend_from_slice(chunk);
-            if use_dflash {
-                if let (Some(dr), Some(ring), Some(taps)) = (
+            if use_dflash
+                && let (Some(dr), Some(ring), Some(taps)) = (
                     self.drafter.as_ref(),
                     self.df_ring.as_mut(),
                     taps_clone.as_ref(),
-                ) {
-                    dr.append_context_hidden(&self.engine.ctx, ring, taps, chunk.len())?;
-                }
+                )
+            {
+                dr.append_context_hidden(&self.engine.ctx, ring, taps, chunk.len())?;
             }
-            if is_last {
-                first_tok = *out
-                    .argmax_ids
-                    .last()
-                    .ok_or_else(|| anyhow!("Empty argmax from prefill"))?;
+            if is_last && emit_last {
+                first_tok = if sampling.is_greedy() {
+                    *out.argmax_ids
+                        .last()
+                        .ok_or_else(|| anyhow!("Empty argmax from prefill"))?
+                } else {
+                    let vocab = self.engine.manifest.vocab_size;
+                    let valid_v = self.engine.manifest.valid_vocab;
+                    let logits = out.logits_slice(&self.state, vocab);
+                    sample_from_logits(&logits[..valid_v], sampling, rng)
+                };
             }
             pos = end;
         }
+        Ok(first_tok)
+    }
+
+    /// Run prefill with exact-prefix state reuse + hybrid Session Bank checkpointing when `reuse_prefix == true`:
+    /// 1. Zero-copy in-place continuation when `prompt_ids` extends `self.fed_tokens`.
+    /// 2. Bit-exact Session Bank checkpoint restore (~10-15 ms) when a longer saved prefix matches.
+    /// 3. Automatic pinned system-prompt+tools checkpointing at `sys_prefix_len` on cold prefill.
+    fn prefill_impl(
+        &mut self,
+        prompt_ids: &[u32],
+        use_dflash: bool,
+        reuse_prefix: bool,
+        sys_prefix_len: Option<usize>,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+    ) -> Result<(u32, f64, usize)> {
+        let t0 = Instant::now();
+        let mut restored_from_bank = false;
+        let reused = if reuse_prefix
+            && !self.fed_tokens.is_empty()
+            && prompt_ids.len() > self.fed_tokens.len()
+            && prompt_ids.starts_with(&self.fed_tokens)
+        {
+            self.fed_tokens.len()
+        } else if reuse_prefix && self.checkpoint_bank.is_enabled() {
+            // Save the outgoing live session before switching contexts so returning to it is instant.
+            if self.fed_tokens.len() >= 128 && !self.checkpoint_bank.has_exact(&self.fed_tokens) {
+                self.checkpoint_bank.capture_and_store(
+                    &self.fed_tokens,
+                    false,
+                    &self.state,
+                    self.df_ring.as_ref(),
+                    self.df_shortlist.as_ref(),
+                );
+            }
+            if let Some(cp_idx) = self.checkpoint_bank.find_longest_prefix(prompt_ids) {
+                let restored = self.checkpoint_bank.restore(
+                    cp_idx,
+                    &mut self.state,
+                    self.df_ring.as_mut(),
+                    self.df_shortlist.as_mut(),
+                );
+                let n_restored = restored.len();
+                self.fed_tokens = restored;
+                restored_from_bank = true;
+                n_restored
+            } else {
+                self.reset();
+                0
+            }
+        } else {
+            self.reset();
+            0
+        };
+
+        if let Some(ref store) = self.telemetry {
+            store.begin_prefill(prompt_ids.len(), reused);
+            if restored_from_bank {
+                store.log_event(
+                    "BANK",
+                    format!(
+                        "Restored {reused}-tok hybrid checkpoint in {:.1}ms (skipped cold prefill)",
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    ),
+                    "ok",
+                );
+            }
+        }
+        self.sync_checkpoint_telemetry();
+
+        // If a shared system+tools boundary lies strictly inside the new suffix and isn't checkpointed
+        // yet, split prefill there so we can pin a reusable system+tools checkpoint!
+        let split_sys = if reuse_prefix
+            && self.checkpoint_bank.is_enabled()
+            && let Some(sys_n) = sys_prefix_len
+            && sys_n > reused
+            && sys_n >= 64
+            && sys_n < prompt_ids.len()
+            && !self.checkpoint_bank.has_exact(&prompt_ids[..sys_n])
+        {
+            Some(sys_n)
+        } else {
+            None
+        };
+
+        let first_tok = if let Some(sys_n) = split_sys {
+            let _ = self.prefill_slice(
+                &prompt_ids[reused..sys_n],
+                use_dflash,
+                false,
+                sampling,
+                rng,
+            )?;
+            self.checkpoint_bank.capture_and_store(
+                &self.fed_tokens,
+                true,
+                &self.state,
+                self.df_ring.as_ref(),
+                self.df_shortlist.as_ref(),
+            );
+            self.sync_checkpoint_telemetry();
+            self.prefill_slice(&prompt_ids[sys_n..], use_dflash, true, sampling, rng)?
+        } else {
+            self.prefill_slice(&prompt_ids[reused..], use_dflash, true, sampling, rng)?
+        };
+
         let pp_sec = t0.elapsed().as_secs_f64();
         if let Some(ref store) = self.telemetry {
             store.finish_prefill(prompt_ids.len(), reused, pp_sec);
@@ -588,13 +723,29 @@ impl RuntimeBundle {
 
     /// Run fresh prefill (auto-chunked in 512-token chunks) and return `(first_token_id, prefill_sec)`.
     fn prefill(&mut self, prompt_ids: &[u32], use_dflash: bool) -> Result<(u32, f64)> {
-        let (tok, sec, _) = self.prefill_impl(prompt_ids, use_dflash, false)?;
+        let mut rng = Rng64::from_entropy();
+        let (tok, sec, _) = self.prefill_impl(
+            prompt_ids,
+            use_dflash,
+            false,
+            None,
+            SamplingParams::default(),
+            &mut rng,
+        )?;
         Ok((tok, sec))
     }
 
-    /// Run multi-turn prefix-cached prefill and return `(first_token_id, prefill_sec, reused_tokens)`.
-    fn prefill_cached(&mut self, prompt_ids: &[u32], use_dflash: bool) -> Result<(u32, f64, usize)> {
-        self.prefill_impl(prompt_ids, use_dflash, true)
+    /// Run multi-turn prefix-cached prefill (with Session Bank + sampling) and return
+    /// `(first_token_id, prefill_sec, reused_tokens)`.
+    fn prefill_cached_with_sampling(
+        &mut self,
+        prompt_ids: &[u32],
+        use_dflash: bool,
+        sys_prefix_len: Option<usize>,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+    ) -> Result<(u32, f64, usize)> {
+        self.prefill_impl(prompt_ids, use_dflash, true, sys_prefix_len, sampling, rng)
     }
 
     /// Run greedy decode (`max_tokens`, optionally streaming via callback `on_token`).
@@ -604,6 +755,34 @@ impl RuntimeBundle {
         max_tokens: usize,
         use_dflash: bool,
         stop_on_eos: bool,
+        on_token: F,
+    ) -> Result<DecodeStats>
+    where
+        F: FnMut(u32),
+    {
+        let mut rng = Rng64::from_entropy();
+        self.decode_with_sampling(
+            first_tok,
+            max_tokens,
+            use_dflash,
+            stop_on_eos,
+            SamplingParams::default(),
+            &mut rng,
+            on_token,
+        )
+    }
+
+    /// Run decode supporting both zero-overhead greedy (`temperature <= 0`) and mathematically
+    /// lossless Leviathan-Chen rejection sampling (`temperature > 0`) under DFlash2!
+    #[allow(clippy::too_many_arguments)]
+    fn decode_with_sampling<F>(
+        &mut self,
+        first_tok: u32,
+        max_tokens: usize,
+        use_dflash: bool,
+        stop_on_eos: bool,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
         mut on_token: F,
     ) -> Result<DecodeStats>
     where
@@ -637,6 +816,9 @@ impl RuntimeBundle {
         let mut cycles = 0usize;
         let mut total_accepted = 0usize;
         let mut total_drafted = 0usize;
+        let is_greedy = sampling.is_greedy();
+        let vocab_stride = self.engine.manifest.vocab_size;
+        let valid_vocab = self.engine.manifest.valid_vocab;
 
         if use_dflash && self.drafter.is_some() {
             if let Some(ref mut sl) = self.df_shortlist {
@@ -645,7 +827,7 @@ impl RuntimeBundle {
 
             // Initial block proposal before the loop; subsequent proposals are fused with
             // `append_context_hidden` in ONE single command buffer on `aux_queue` via `append_and_propose`.
-            let mut drafts = {
+            let mut greedy_drafts = {
                 let dr = self.drafter.as_ref().unwrap();
                 let ring = self.df_ring.as_mut().unwrap();
                 let sl = self.df_shortlist.as_mut().unwrap();
@@ -680,6 +862,14 @@ impl RuntimeBundle {
                 let verify_len = 1 + k_draft;
                 total_drafted += k_draft;
 
+                let (drafts, cand_ids, q_probs) = if is_greedy {
+                    (greedy_drafts, [[0u32; 16]; 7], [[0.0f32; 16]; 7])
+                } else {
+                    let (c_ids, c_logits) = self.df_ring.as_ref().unwrap().read_top16_candidates();
+                    let (sd, qp) = sample_dflash_drafts(&c_ids, &c_logits, k_draft, sampling, rng);
+                    (sd, c_ids, qp)
+                };
+
                 let mut verify_toks = [0u32; 8];
                 verify_toks[0] = cur_tok;
                 verify_toks[1..verify_len].copy_from_slice(&drafts[..k_draft]);
@@ -692,7 +882,21 @@ impl RuntimeBundle {
                     Some((&taps_buf, 0)),
                     true,
                 )?;
-                let (n_acc, next_tok) = verify_greedy_k(&drafts[..k_draft], &out.argmax_ids);
+                let (n_acc, next_tok) = if is_greedy {
+                    verify_greedy_k(&drafts[..k_draft], &out.argmax_ids)
+                } else {
+                    let target_logits = out.logits_slice(&self.state, vocab_stride);
+                    verify_speculative_exact(
+                        &drafts[..k_draft],
+                        &cand_ids,
+                        &q_probs,
+                        target_logits,
+                        vocab_stride,
+                        valid_vocab,
+                        sampling,
+                        rng,
+                    )
+                };
                 let keep = n_acc + 1;
                 total_accepted += n_acc;
 
@@ -750,7 +954,7 @@ impl RuntimeBundle {
                 }
 
                 // Single-CB chained append_context_hidden(keep) + next cycle's propose_block(cur_tok)
-                drafts = {
+                greedy_drafts = {
                     let dr = self.drafter.as_ref().unwrap();
                     let ring = self.df_ring.as_mut().unwrap();
                     let sl = self.df_shortlist.as_mut().unwrap();
@@ -782,7 +986,12 @@ impl RuntimeBundle {
                     false,
                 )?;
                 self.fed_tokens.push(cur_tok);
-                let nxt = out.argmax_ids[0];
+                let nxt = if is_greedy {
+                    out.argmax_ids[0]
+                } else {
+                    let logits = out.logits_slice(&self.state, vocab_stride);
+                    sample_from_logits(&logits[..valid_vocab], sampling, rng)
+                };
                 generated.push(nxt);
                 on_token(nxt);
                 if let Some(ref store) = self.telemetry
@@ -842,9 +1051,28 @@ impl InferenceBackend for PupsServerBackend {
         };
         let prompt_ids = guard.tokenizer.encode(&prompt_str, false)?;
         let prompt_len = prompt_ids.len();
+        let sys_prefix_len = find_system_block_byte_end(&prompt_str).and_then(|byte_end| {
+            let sys_ids = guard.tokenizer.encode(&prompt_str[..byte_end], false).ok()?;
+            if prompt_ids.starts_with(&sys_ids) {
+                Some(sys_ids.len())
+            } else {
+                None
+            }
+        });
         let use_df = req.use_dflash && guard.drafter.is_some();
+        let sampling = SamplingParams {
+            temperature: req.temperature,
+            top_p: req.top_p,
+        };
+        let mut rng = Rng64::from_entropy();
 
-        let (first_tok, pp_sec, reused_toks) = guard.prefill_cached(&prompt_ids, use_df)?;
+        let (first_tok, pp_sec, reused_toks) = guard.prefill_cached_with_sampling(
+            &prompt_ids,
+            use_df,
+            sys_prefix_len,
+            sampling,
+            &mut rng,
+        )?;
         let preserve_special =
             req.tools.as_ref().is_some_and(|t| !t.is_empty()) || req.enable_thinking;
         let mut all_ids = Vec::with_capacity(req.max_tokens);
@@ -852,8 +1080,14 @@ impl InferenceBackend for PupsServerBackend {
         let t_dec = Instant::now();
         let tok_ref = guard.tokenizer.clone();
 
-        let stats =
-            guard.decode_greedy(first_tok, req.max_tokens, use_df, true, |tid| {
+        let stats = guard.decode_with_sampling(
+            first_tok,
+            req.max_tokens,
+            use_df,
+            true,
+            sampling,
+            &mut rng,
+            |tid| {
                 if !tok_ref.is_eos(tid) {
                     all_ids.push(tid);
                     if let Ok(full) = tok_ref.decode(&all_ids, !preserve_special) {
@@ -1341,6 +1575,8 @@ fn main() -> Result<()> {
             max_seq,
             thinking,
             raw,
+            temperature,
+            top_p,
         } => {
             let mut bundle = RuntimeBundle::load(
                 &pupbin,
@@ -1359,12 +1595,21 @@ fn main() -> Result<()> {
                     .apply_chat_template(&[("user".to_string(), prompt)], thinking)?
             };
             let ids = bundle.tokenizer.encode(&text_in, false)?;
-            let (first_tok, pp_sec) = bundle.prefill(&ids, dflash)?;
+            let sampling = SamplingParams { temperature, top_p };
+            let mut rng = Rng64::from_entropy();
+            let (first_tok, pp_sec, _) =
+                bundle.prefill_impl(&ids, dflash, false, None, sampling, &mut rng)?;
             let mut printed = String::new();
             let mut acc_ids = Vec::new();
             let tok = bundle.tokenizer.clone();
-            let stats =
-                bundle.decode_greedy(first_tok, max_tokens, dflash, true, |tid| {
+            let stats = bundle.decode_with_sampling(
+                first_tok,
+                max_tokens,
+                dflash,
+                true,
+                sampling,
+                &mut rng,
+                |tid| {
                     if !tok.is_eos(tid) {
                         acc_ids.push(tid);
                         if let Ok(full) = tok.decode(&acc_ids, true) {
@@ -1375,7 +1620,8 @@ fn main() -> Result<()> {
                             }
                         }
                     }
-                })?;
+                },
+            )?;
             println!();
             let n_dec = stats.tokens.len().saturating_sub(1);
             eprintln!(
@@ -1396,6 +1642,8 @@ fn main() -> Result<()> {
             no_adaptive_draft,
             max_seq,
             thinking,
+            temperature,
+            top_p,
         } => {
             let mut bundle = RuntimeBundle::load(
                 &pupbin,
@@ -1406,6 +1654,8 @@ fn main() -> Result<()> {
                 !no_adaptive_draft,
                 max_seq,
             )?;
+            let sampling = SamplingParams { temperature, top_p };
+            let mut rng = Rng64::from_entropy();
             let mut history: Vec<(String, String)> = Vec::new();
             let stdin = io::stdin();
             loop {
@@ -1431,14 +1681,26 @@ fn main() -> Result<()> {
                 history.push(("user".to_string(), line));
                 let prompt = bundle.tokenizer.apply_chat_template(&history, thinking)?;
                 let ids = bundle.tokenizer.encode(&prompt, false)?;
-                let (first_tok, _, _) = bundle.prefill_cached(&ids, dflash)?;
+                let (first_tok, _, _) = bundle.prefill_cached_with_sampling(
+                    &ids,
+                    dflash,
+                    None,
+                    sampling,
+                    &mut rng,
+                )?;
                 print!("Pup> ");
                 io::stdout().flush()?;
                 let mut printed = String::new();
                 let mut acc_ids = Vec::new();
                 let tok = bundle.tokenizer.clone();
-                let stats =
-                    bundle.decode_greedy(first_tok, max_tokens, dflash, true, |tid| {
+                let stats = bundle.decode_with_sampling(
+                    first_tok,
+                    max_tokens,
+                    dflash,
+                    true,
+                    sampling,
+                    &mut rng,
+                    |tid| {
                         if !tok.is_eos(tid) {
                             acc_ids.push(tid);
                             if let Ok(full) = tok.decode(&acc_ids, true) {
@@ -1449,7 +1711,8 @@ fn main() -> Result<()> {
                                 }
                             }
                         }
-                    })?;
+                    },
+                )?;
                 println!(
                     "\n  [{:.1} tok/s, {} tokens]",
                     stats.tokens.len().saturating_sub(1) as f64 / stats.elapsed_sec.max(1e-6),
@@ -1576,6 +1839,7 @@ fn main() -> Result<()> {
             stuck_alt,
             stuck_error,
             stuck_whitelist,
+            prefix_cache_slots,
         } => {
             let stuck_cfg = StuckDetectorConfig {
                 mode: StuckDetectorMode::parse(&stuck_detector)?,
@@ -1598,10 +1862,12 @@ fn main() -> Result<()> {
                 max_seq,
                 tui,
             )?;
+            bundle.checkpoint_bank = PrefixCheckpointBank::new(prefix_cache_slots);
             let store = TelemetryStore::new(
                 bundle.build_config_info(&addr, stuck_cfg.mode.as_str()),
             );
             bundle.telemetry = Some(store.clone());
+            bundle.sync_checkpoint_telemetry();
 
             let backend = Arc::new(PupsServerBackend {
                 model_id: "LoyalAI/Pack-of-Pups".to_string(),

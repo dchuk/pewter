@@ -322,6 +322,21 @@ impl DFlashShortlist {
     pub fn buffer(&self) -> &MtlBuffer {
         &self.tile_ids_buf
     }
+
+    /// Snapshot shortlist tile state for bit-exact prefix checkpointing.
+    pub fn snapshot(&self) -> (Vec<u32>, Vec<u64>) {
+        (self.tile_ids.clone(), self.seen_bits.clone())
+    }
+
+    /// Restore shortlist tile state from a prefix checkpoint.
+    pub fn restore(&mut self, tile_ids: &[u32], seen_bits: &[u64]) {
+        self.tile_ids.clear();
+        self.tile_ids.extend_from_slice(tile_ids);
+        self.seen_bits.clear();
+        self.seen_bits.extend_from_slice(seen_bits);
+        self.dirty = true;
+        self.sync();
+    }
 }
 
 // =============================================================================
@@ -1641,6 +1656,29 @@ impl DFlashDrafter {
         let mut drafts = [0u32; DFLASH_NUM_PROPOSALS];
         drafts.copy_from_slice(ring.draft_out.as_slice::<u32>(DFLASH_NUM_PROPOSALS));
         Ok(drafts)
+    }
+}
+
+impl DFlashRingState {
+    /// Read the `[7, 16]` top-16 candidate token IDs and FP32 logits produced by the latest
+    /// `propose_block` / `append_and_propose` pass (used for lossless temperature rejection sampling).
+    pub fn read_top16_candidates(
+        &self,
+    ) -> ([[u32; DFLASH_SELECTOR_TOPK]; DFLASH_NUM_PROPOSALS], [[f32; DFLASH_SELECTOR_TOPK]; DFLASH_NUM_PROPOSALS]) {
+        let flat_ids = self
+            .cand_ids
+            .as_slice::<u32>(DFLASH_NUM_PROPOSALS * DFLASH_SELECTOR_TOPK);
+        let flat_logits = self
+            .cand_logits
+            .as_slice::<f32>(DFLASH_NUM_PROPOSALS * DFLASH_SELECTOR_TOPK);
+        let mut ids = [[0u32; DFLASH_SELECTOR_TOPK]; DFLASH_NUM_PROPOSALS];
+        let mut logits = [[0.0f32; DFLASH_SELECTOR_TOPK]; DFLASH_NUM_PROPOSALS];
+        for s in 0..DFLASH_NUM_PROPOSALS {
+            let off = s * DFLASH_SELECTOR_TOPK;
+            ids[s].copy_from_slice(&flat_ids[off..off + DFLASH_SELECTOR_TOPK]);
+            logits[s].copy_from_slice(&flat_logits[off..off + DFLASH_SELECTOR_TOPK]);
+        }
+        (ids, logits)
     }
 }
 
