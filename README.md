@@ -9,6 +9,16 @@ Designed to maximize **decode throughput**, **prompt processing speed**, and **c
 
 ---
 
+## Realtime Dashboard TUI (`--tui` / `pups monitor`)
+
+Launch with `--tui` (alias `--dashboard`) on `pups serve` or `pups bench`, or attach to any running server from another terminal with `pups monitor http://127.0.0.1:8080` (hotkeys: `q` quit, `r` reset stats, `p` pause/resume):
+
+![pups-metal Realtime Dashboard — Live DFlash2 Decode](docs/tui-serve-live.png)
+
+![pups-metal Realtime Dashboard — Live 3-Domain Benchmark](docs/tui-bench-live.png)
+
+---
+
 ## Benchmarks (Apple M1 Pro, 16-Core GPU, 32 GiB Unified RAM, `kv=tq4`, `max_seq=4096`)
 
 All runs use `--engram ssd --embed ssd` (zero-bloat `F_NOCACHE` NVMe streaming) unless noted.
