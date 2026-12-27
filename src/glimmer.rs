@@ -7312,7 +7312,7 @@ pub fn run_chat(
     let mut rng = Rng64::from_entropy();
     let mut use_dflash = cfg.enable_dflash && rt.drafter.is_some();
 
-    println!("Muse Glimmer 1.5-30B (Native Metal 3.1) — Interactive Chat");
+    println!("Muse Glimmer 1.5-30B (Native Metal 4.0 / 3.1) — Interactive Chat");
     println!("Commands: /reset, /dflash on|off, /stats, /quit\n");
 
     let mut history: Vec<JsonValue> = Vec::new();

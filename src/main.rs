@@ -153,7 +153,7 @@ impl LaunchHarness {
 #[derive(Parser)]
 #[command(
     name = "pewter",
-    about = "Native Apple Silicon Rust + Metal 3.1 inference engine (Pack-of-Pups, Muse Glimmer 1.5-30B, Neutrino-2). Run with no arguments for the interactive TUI model & mode picker."
+    about = "Native Apple Silicon Rust + Metal 4.0 / 3.1 inference engine (Pack-of-Pups, Muse Glimmer 1.5-30B, Neutrino-2). Run with no arguments for the interactive TUI model & mode picker."
 )]
 struct Cli {
     #[command(subcommand)]

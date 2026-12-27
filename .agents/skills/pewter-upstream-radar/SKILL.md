@@ -88,7 +88,7 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
 Cross-check candidate techniques against `pewter`'s current codebase (`src/`,
 `shaders/`, and `README.md`) so you never re-suggest something already shipped:
 
-- Check `shaders/*.metal` for existing Metal 3.1 kernels (`q4k_gemv.metal`,
+- Check `shaders/*.metal` for existing Metal 4.0 / 3.1 kernels (`q4k_gemv.metal`,
   `glimmer.metal`, `pups.metal`, etc.).
 - Check `src/expert_cache.rs` (dual-decay SLRU, 40 KB warm-start profile,
   640 B embedded cold-start prior, HUSH demand-priority NVMe yielding, 50 µs
