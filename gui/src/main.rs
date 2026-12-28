@@ -36,9 +36,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable, Hsla, Image, ImageFormat,
-    KeyBinding, SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    actions, div, img, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, Hsla, Image,
+    ImageFormat, KeyBinding, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, actions, div, hsla, img, prelude::*, px, rgb, size,
 };
 
 use crate::api::{
@@ -58,6 +58,101 @@ const ACCENT_GREEN: u32 = 0x57d992;
 const ACCENT_AMBER: u32 = 0xf5c25c;
 const ACCENT_RED: u32 = 0xf26c6c;
 const ACCENT_PURPLE: u32 = 0xb294f5;
+
+// Layered dark-pewter surface hierarchy for crisp contrast & depth
+const SURFACE_CANVAS: u32 = 0x101216;
+const SURFACE_HEADER: u32 = 0x14171c;
+const SURFACE_CARD: u32 = 0x181c23;
+const SURFACE_CARD_HOVER: u32 = 0x1d222b;
+const SURFACE_CARD_SELECTED: u32 = 0x1b222c;
+const SURFACE_WELL: u32 = 0x0c0e12;
+const SURFACE_PILL_ACTIVE: u32 = 0x252c38;
+
+fn border_subtle() -> Hsla {
+    hsla(0.0, 0.0, 1.0, 0.08)
+}
+
+fn border_hover() -> Hsla {
+    hsla(0.0, 0.0, 1.0, 0.15)
+}
+
+fn border_divider() -> Hsla {
+    hsla(0.0, 0.0, 1.0, 0.06)
+}
+
+/// Crisp GPUI card elevation: 1px top inset specular edge + tight contact shadow + soft lift.
+/// Blur radii follow gpui-kit's sigma convention (half CSS blur) to avoid wide grey haze.
+fn card_shadow() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.0), px(1.0), hsla(0.0, 0.0, 1.0, 0.06))
+            .blur_radius(px(0.0))
+            .inset(),
+        BoxShadow::new(px(0.0), px(1.0), hsla(0.0, 0.0, 0.0, 0.36)).blur_radius(px(1.5)),
+        BoxShadow::new(px(0.0), px(4.0), hsla(0.0, 0.0, 0.0, 0.24))
+            .blur_radius(px(4.0))
+            .spread_radius(px(-1.5)),
+    ]
+}
+
+/// Selected card elevation: crisp 1px outer accent ring + stronger top bevel + deeper lift.
+fn selected_card_shadow(accent_rgb: u32) -> Vec<BoxShadow> {
+    let accent: Hsla = rgb(accent_rgb).into();
+    vec![
+        BoxShadow::new(px(0.0), px(0.0), accent.alpha(0.24))
+            .blur_radius(px(0.0))
+            .spread_radius(px(1.0)),
+        BoxShadow::new(px(0.0), px(1.0), hsla(0.0, 0.0, 1.0, 0.10))
+            .blur_radius(px(0.0))
+            .inset(),
+        BoxShadow::new(px(0.0), px(2.0), hsla(0.0, 0.0, 0.0, 0.42)).blur_radius(px(2.0)),
+        BoxShadow::new(px(0.0), px(6.0), hsla(0.0, 0.0, 0.0, 0.28))
+            .blur_radius(px(5.5))
+            .spread_radius(px(-2.0)),
+    ]
+}
+
+/// Elevated panel shadow for floating composers, server launcher bar, and hero empty cards.
+fn elevated_panel_shadow() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.0), px(1.0), hsla(0.0, 0.0, 1.0, 0.07))
+            .blur_radius(px(0.0))
+            .inset(),
+        BoxShadow::new(px(0.0), px(2.0), hsla(0.0, 0.0, 0.0, 0.42)).blur_radius(px(2.0)),
+        BoxShadow::new(px(0.0), px(8.0), hsla(0.0, 0.0, 0.0, 0.32))
+            .blur_radius(px(7.0))
+            .spread_radius(px(-2.5)),
+    ]
+}
+
+/// Subtle downward shadow separating the sticky top navigation bar from the scrolling canvas.
+fn top_bar_shadow() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.0), px(1.0), hsla(0.0, 0.0, 0.0, 0.38)).blur_radius(px(2.0)),
+        BoxShadow::new(px(0.0), px(4.0), hsla(0.0, 0.0, 0.0, 0.18)).blur_radius(px(4.0)),
+    ]
+}
+
+/// Recessed trough shadow for nested command bars, sparkline tracks, logs, and pill groups.
+fn inset_well_shadow() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.0), px(1.0), hsla(0.0, 0.0, 0.0, 0.40))
+            .blur_radius(px(2.0))
+            .inset(),
+    ]
+}
+
+/// Tight raised pill shadow (matching gpui-kit's segmented control active thumb).
+fn raised_pill_shadow() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.0), px(1.0), hsla(0.0, 0.0, 1.0, 0.08))
+            .blur_radius(px(0.0))
+            .inset(),
+        BoxShadow::new(px(0.0), px(1.0), hsla(0.0, 0.0, 0.0, 0.36)).blur_radius(px(1.5)),
+        BoxShadow::new(px(0.0), px(1.0), hsla(0.0, 0.0, 0.0, 0.24))
+            .blur_radius(px(1.0))
+            .spread_radius(px(-1.0)),
+    ]
+}
 
 const ADDR_PRESETS: &[&str] = &["127.0.0.1:8080", "127.0.0.1:8081", "0.0.0.0:8080"];
 const CTX_PRESETS: &[usize] = &[4096, 8192, 16384, 32768];
@@ -758,12 +853,12 @@ impl PewterApp {
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let status_tag = match &self.server_status {
-            ServerStatus::Running => Tag::success().outline().small().child("RUNNING"),
-            ServerStatus::External => Tag::info().outline().small().child("CONNECTED"),
-            ServerStatus::Starting => Tag::warning().outline().small().child("STARTING…"),
-            ServerStatus::Stopped => Tag::secondary().outline().small().child("STOPPED"),
-            ServerStatus::Error(_) => Tag::danger().outline().small().child("ERROR"),
+        let (status_dot, status_text): (u32, &'static str) = match &self.server_status {
+            ServerStatus::Running => (ACCENT_GREEN, "Running"),
+            ServerStatus::External => (ACCENT_CYAN, "Connected"),
+            ServerStatus::Starting => (ACCENT_AMBER, "Starting…"),
+            ServerStatus::Stopped => (0x6e7681, "Stopped"),
+            ServerStatus::Error(_) => (ACCENT_RED, "Error"),
         };
 
         let hw_label = format!(
@@ -800,28 +895,38 @@ impl PewterApp {
             .map(|g| g.is_some())
             .unwrap_or(false);
 
+        let dot_hsla: Hsla = rgb(status_dot).into();
+
         h_flex()
             .w_full()
             .items_center()
             .justify_between()
-            .px_4()
-            .py_2p5()
-            .bg(theme.title_bar)
+            .px_5()
+            .py_2()
+            .bg(rgb(SURFACE_HEADER))
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(border_subtle())
+            .shadow(top_bar_shadow())
             .child(
                 h_flex()
                     .items_center()
-                    .gap_4()
+                    .gap_5()
                     // Brand mark + chip subtitle
                     .child(
                         h_flex()
                             .items_center()
                             .gap_2p5()
                             .child(
-                                img(Arc::clone(&self.brand_image))
-                                    .size(px(28.0))
-                                    .rounded_md(),
+                                div()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(border_subtle())
+                                    .shadow(raised_pill_shadow())
+                                    .overflow_hidden()
+                                    .child(
+                                        img(Arc::clone(&self.brand_image))
+                                            .size(px(28.0)),
+                                    ),
                             )
                             .child(
                                 v_flex()
@@ -877,12 +982,51 @@ impl PewterApp {
                     .items_center()
                     .gap_2p5()
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(live_pill),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(SURFACE_WELL))
+                            .border_1()
+                            .border_color(border_divider())
+                            .shadow(inset_well_shadow())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(live_pill),
+                            ),
                     )
-                    .child(status_tag)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(dot_hsla.alpha(0.11))
+                            .border_1()
+                            .border_color(dot_hsla.alpha(0.32))
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(rgb(status_dot)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if status_text == "Stopped" {
+                                        theme.muted_foreground
+                                    } else {
+                                        rgb(status_dot).into()
+                                    })
+                                    .child(status_text),
+                            ),
+                    )
                     .when(has_managed, |this| {
                         this.child(
                             Button::new("top-stop-btn")
@@ -904,11 +1048,10 @@ impl PewterApp {
 
     fn render_models_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let card_bg = theme.secondary;
-        let card_bg_selected = theme.accent;
-        let border_default = theme.border;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
+        let cyan_border: Hsla = rgb(ACCENT_CYAN).into();
+        let green_border: Hsla = rgb(ACCENT_GREEN).into();
 
         let family_cards = FamilyKey::ALL.iter().map(|&fam| {
             let selected = self.selected_family == fam;
@@ -931,16 +1074,36 @@ impl PewterApp {
                 .justify_between()
                 .gap_3()
                 .p_4()
-                .rounded_xl()
+                .rounded_lg()
                 .cursor_pointer()
-                .bg(if selected { card_bg_selected } else { card_bg })
+                .bg(if selected {
+                    rgb(SURFACE_CARD_SELECTED)
+                } else {
+                    rgb(SURFACE_CARD)
+                })
                 .border_1()
                 .border_color(if selected {
-                    rgb(ACCENT_CYAN).into()
+                    cyan_border.alpha(0.75)
                 } else {
-                    border_default
+                    border_subtle()
                 })
-                .hover(|s| s.bg(card_bg_selected))
+                .shadow(if selected {
+                    selected_card_shadow(ACCENT_CYAN)
+                } else {
+                    card_shadow()
+                })
+                .hover(|s| {
+                    s.bg(if selected {
+                        rgb(SURFACE_CARD_SELECTED)
+                    } else {
+                        rgb(SURFACE_CARD_HOVER)
+                    })
+                    .border_color(if selected {
+                        cyan_border.alpha(0.90)
+                    } else {
+                        border_hover()
+                    })
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_family(fam, cx);
                 }))
@@ -979,6 +1142,7 @@ impl PewterApp {
                         .child(
                             div()
                                 .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(rgb(ACCENT_PURPLE))
                                 .child(fam.subtitle()),
                         )
@@ -986,9 +1150,9 @@ impl PewterApp {
                 )
                 .child(
                     h_flex()
-                        .pt_2()
+                        .pt_2p5()
                         .border_t_1()
-                        .border_color(border_default)
+                        .border_color(border_divider())
                         .items_center()
                         .justify_between()
                         .child(div().text_xs().text_color(muted).child("RAM Footprint"))
@@ -1066,16 +1230,36 @@ impl PewterApp {
                     .gap_4()
                     .px_4()
                     .py_3()
-                    .rounded_xl()
+                    .rounded_lg()
                     .cursor_pointer()
-                    .bg(if selected { card_bg_selected } else { card_bg })
+                    .bg(if selected {
+                        rgb(SURFACE_CARD_SELECTED)
+                    } else {
+                        rgb(SURFACE_CARD)
+                    })
                     .border_1()
                     .border_color(if selected {
-                        rgb(ACCENT_GREEN).into()
+                        green_border.alpha(0.75)
                     } else {
-                        border_default
+                        border_subtle()
                     })
-                    .hover(|s| s.bg(card_bg_selected))
+                    .shadow(if selected {
+                        selected_card_shadow(ACCENT_GREEN)
+                    } else {
+                        card_shadow()
+                    })
+                    .hover(|s| {
+                        s.bg(if selected {
+                            rgb(SURFACE_CARD_SELECTED)
+                        } else {
+                            rgb(SURFACE_CARD_HOVER)
+                        })
+                        .border_color(if selected {
+                            green_border.alpha(0.90)
+                        } else {
+                            border_hover()
+                        })
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_preset(slug.clone(), def_ctx, cx);
                     }))
@@ -1104,7 +1288,18 @@ impl PewterApp {
                                             .text_color(fg)
                                             .child(p.mode_tag.clone()),
                                     )
-                                    .child(Tag::secondary().outline().xsmall().child(p.flag.clone()))
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(SURFACE_WELL))
+                                            .border_1()
+                                            .border_color(border_divider())
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(p.flag.clone()),
+                                    )
                                     .child(ram_tag),
                             )
                             .child(div().text_xs().text_color(muted).child(p.description.clone())),
@@ -1117,10 +1312,10 @@ impl PewterApp {
                             .gap_5()
                             .pl_4()
                             .border_l_1()
-                            .border_color(border_default)
+                            .border_color(border_divider())
                             .child(
                                 v_flex()
-                                    .w(px(190.0))
+                                    .w(px(200.0))
                                     .gap_0p5()
                                     .child(div().text_xs().text_color(muted).child("Memory"))
                                     .child(
@@ -1133,7 +1328,7 @@ impl PewterApp {
                             )
                             .child(
                                 v_flex()
-                                    .w(px(145.0))
+                                    .w(px(148.0))
                                     .gap_0p5()
                                     .child(div().text_xs().text_color(muted).child("This Mac Est."))
                                     .child(
@@ -1184,25 +1379,67 @@ impl PewterApp {
         let addr_pills = ADDR_PRESETS.iter().map(|&addr| {
             let active = self.bind_addr == addr;
             let addr_s = addr.to_string();
-            let btn = Button::new(SharedString::from(format!("addr-{addr}")))
-                .xsmall()
-                .label(addr)
+            div()
+                .id(SharedString::from(format!("addr-{addr}")))
+                .px_2p5()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(if active {
+                    gpui_kit::FontWeight::SEMIBOLD
+                } else {
+                    gpui_kit::FontWeight::NORMAL
+                })
+                .text_color(if active { fg } else { muted })
+                .when(active, |el| {
+                    el.bg(rgb(SURFACE_PILL_ACTIVE))
+                        .border_1()
+                        .border_color(border_hover())
+                        .shadow(raised_pill_shadow())
+                })
+                .when(!active, |el| {
+                    el.border_1()
+                        .border_color(hsla(0.0, 0.0, 0.0, 0.0))
+                        .hover(|s| s.text_color(fg))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_bind_addr(addr_s.clone(), cx);
-                }));
-            if active { btn.secondary() } else { btn.ghost() }
+                }))
+                .child(addr)
         });
 
         let ctx_pills = CTX_PRESETS.iter().map(|&seq| {
             let active = self.max_seq == seq;
-            let btn = Button::new(SharedString::from(format!("ctx-{seq}")))
-                .xsmall()
-                .label(format!("{}K", seq / 1024))
+            div()
+                .id(SharedString::from(format!("ctx-{seq}")))
+                .px_2p5()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(if active {
+                    gpui_kit::FontWeight::SEMIBOLD
+                } else {
+                    gpui_kit::FontWeight::NORMAL
+                })
+                .text_color(if active { fg } else { muted })
+                .when(active, |el| {
+                    el.bg(rgb(SURFACE_PILL_ACTIVE))
+                        .border_1()
+                        .border_color(border_hover())
+                        .shadow(raised_pill_shadow())
+                })
+                .when(!active, |el| {
+                    el.border_1()
+                        .border_color(hsla(0.0, 0.0, 0.0, 0.0))
+                        .hover(|s| s.text_color(fg))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.max_seq = seq;
                     cx.notify();
-                }));
-            if active { btn.secondary() } else { btn.ghost() }
+                }))
+                .child(format!("{}K", seq / 1024))
         });
 
         let has_managed = self
@@ -1212,268 +1449,325 @@ impl PewterApp {
             .map(|g| g.is_some())
             .unwrap_or(false);
 
+        let cli_preview = format!(
+            "$ pewter serve {selected_flag} --addr {} --max-seq {}{}",
+            self.bind_addr,
+            self.max_seq,
+            if self.think_leash {
+                " --think-leash"
+            } else {
+                ""
+            }
+        );
+
+        let total_ready = self.catalog.presets.iter().filter(|p| p.installed).count();
+        let total_presets = self.catalog.presets.len();
+
         v_flex()
             .id("models-scroll")
             .flex_1()
             .overflow_y_scrollbar()
             .p_5()
             .pb_8()
-            .gap_5()
-            // Section 1: Model Families (3 equal-width grid columns)
             .child(
                 v_flex()
                     .w_full()
-                    .gap_2p5()
-                    .child(section_heading(
-                        IconName::Cpu,
-                        "1. Select Model Family",
-                        cx,
-                    ))
+                    .max_w(px(1160.0))
+                    .mx_auto()
+                    .gap_5()
+                    // Section 1: Model Families (3 equal-width grid columns)
                     .child(
-                        div()
-                            .grid()
-                            .grid_cols(3)
-                            .gap_3()
+                        v_flex()
                             .w_full()
-                            .children(family_cards),
-                    ),
-            )
-            // Section 2: Presets for Selected Family (horizontal row cards)
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_2p5()
-                    .child(section_heading(
-                        IconName::Settings2,
-                        format!(
-                            "2. Select Configuration Preset — {}",
-                            self.selected_family.title()
-                        ),
-                        cx,
-                    ))
-                    .child(v_flex().w_full().gap_2().children(preset_cards)),
-            )
-            // Section 3: Server Launch & Options Bar
-            .child(
-                v_flex()
-                    .gap_3()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border_default)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(section_heading(
-                                IconName::SquareTerminal,
-                                "3. Local Inference Server (OpenAI · Anthropic · Ollama)",
+                            .gap_2p5()
+                            .child(step_heading(
+                                "1",
+                                "Select Model Family",
+                                format!("{} families · {total_ready}/{total_presets} presets ready", FamilyKey::ALL.len()),
                                 cx,
                             ))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!(
-                                        "pewter serve {selected_flag} --addr {} --max-seq {}{}",
-                                        self.bind_addr,
-                                        self.max_seq,
-                                        if self.think_leash {
-                                            " --think-leash"
-                                        } else {
-                                            ""
-                                        }
-                                    )),
+                                    .grid()
+                                    .grid_cols(3)
+                                    .gap_3p5()
+                                    .w_full()
+                                    .children(family_cards),
                             ),
                     )
+                    // Section 2: Presets for Selected Family (horizontal row cards)
                     .child(
-                        h_flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_5()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(div().text_xs().text_color(muted).child("Bind:"))
-                                    .children(addr_pills),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(div().text_xs().text_color(muted).child("Context:"))
-                                    .children(ctx_pills),
-                            )
-                            .child(
-                                Switch::new("toggle-think-leash")
-                                    .small()
-                                    .checked(self.think_leash)
-                                    .label("Think Leash")
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.think_leash = *checked;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .flex_wrap()
+                        v_flex()
+                            .w_full()
                             .gap_2p5()
-                            .pt_1()
-                            .child(
-                                Button::new("start-server-btn")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Play)
-                                    .disabled(!selected_installed || is_downloading)
-                                    .label(if has_managed {
-                                        "Restart with Selected Preset"
-                                    } else {
-                                        "Start Server"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_server(cx);
-                                    })),
-                            )
-                            .when(!selected_installed && !is_downloading, |el| {
-                                let dl_slug = selected_slug.clone();
-                                el.child(
-                                    Button::new("download-hf-btn")
-                                        .info()
-                                        .small()
-                                        .icon(IconName::ArrowDown)
-                                        .label("Download to Shared HF Cache")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.start_download(dl_slug.clone(), cx);
-                                        })),
-                                )
-                            })
-                            .when(is_downloading, |el| {
-                                el.child(
-                                    Button::new("cancel-download-btn")
-                                        .danger()
-                                        .small()
-                                        .icon(IconName::Square)
-                                        .label("Cancel Download")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cancel_download(cx);
-                                        })),
-                                )
-                            })
-                            .when(has_managed, |el| {
-                                el.child(
-                                    Button::new("stop-server-btn")
-                                        .danger()
-                                        .small()
-                                        .icon(IconName::Square)
-                                        .label("Stop Server")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.stop_server(cx);
-                                        })),
-                                )
-                            })
-                            .when(self.server_ready(), |el| {
-                                el.child(
-                                    Button::new("open-chat-btn")
-                                        .info()
-                                        .small()
-                                        .icon(IconName::Bot)
-                                        .label("Open Chat →")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.active_tab = ActiveTab::Chat;
-                                            this.focus_composer(window, cx);
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .child(
-                                Clipboard::new("copy-api-btn")
-                                    .small()
-                                    .value(api_url.clone())
-                                    .label(format!("Copy API URL ({api_url})"))
-                                    .tooltip("Copy OpenAI-compatible base URL"),
-                            ),
+                            .child(step_heading(
+                                "2",
+                                format!(
+                                    "Select Configuration Preset — {}",
+                                    self.selected_family.title()
+                                ),
+                                format!("RAM planned @ {}K context", self.max_seq / 1024),
+                                cx,
+                            ))
+                            .child(v_flex().w_full().gap_2p5().children(preset_cards)),
                     )
-                    .when(!selected_installed, |el| {
-                        if let Some(hint) = selected_dl_hint.clone() {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!(
-                                        "{hint} · Downloaded into ~/.cache/huggingface/hub/ (shared with mlx-lm, omlx, llama.cpp)"
+                    // Section 3: Server Launch & Options Bar
+                    .child(
+                        v_flex()
+                            .gap_3p5()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(rgb(SURFACE_CARD))
+                            .border_1()
+                            .border_color(border_subtle())
+                            .shadow(elevated_panel_shadow())
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(step_heading(
+                                        "3",
+                                        "Local Inference Server",
+                                        "OpenAI · Anthropic · Ollama · /v1/responses",
+                                        cx,
                                     )),
                             )
-                        } else {
-                            el
-                        }
-                    })
-                    .when_some(self.status_notice.clone(), |el, note| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(ACCENT_AMBER))
-                                .child(note),
-                        )
-                    })
-                    .when(!self.download_logs.is_empty(), |el| {
-                        let dl_rows = self.download_logs.iter().map(|line| {
-                            div()
-                                .text_xs()
-                                .text_color(fg)
-                                .child(line.clone())
-                        });
-                        el.child(
-                            v_flex()
-                                .mt_1()
-                                .p_2p5()
-                                .rounded_md()
-                                .bg(theme.background)
-                                .border_1()
-                                .border_color(if is_downloading {
-                                    rgb(ACCENT_CYAN).into()
+                            // Recessed CLI command preview bar
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgb(SURFACE_WELL))
+                                    .border_1()
+                                    .border_color(border_divider())
+                                    .shadow(inset_well_shadow())
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(ACCENT_CYAN))
+                                            .child(cli_preview),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_5()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().text_xs().text_color(muted).child("Bind"))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_0p5()
+                                                    .p_0p5()
+                                                    .rounded_md()
+                                                    .bg(rgb(SURFACE_WELL))
+                                                    .border_1()
+                                                    .border_color(border_divider())
+                                                    .shadow(inset_well_shadow())
+                                                    .children(addr_pills),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div().text_xs().text_color(muted).child("Context"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_0p5()
+                                                    .p_0p5()
+                                                    .rounded_md()
+                                                    .bg(rgb(SURFACE_WELL))
+                                                    .border_1()
+                                                    .border_color(border_divider())
+                                                    .shadow(inset_well_shadow())
+                                                    .children(ctx_pills),
+                                            ),
+                                    )
+                                    .child(
+                                        Switch::new("toggle-think-leash")
+                                            .small()
+                                            .checked(self.think_leash)
+                                            .label("Think Leash")
+                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                                this.think_leash = *checked;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2p5()
+                                    .pt_2p5()
+                                    .border_t_1()
+                                    .border_color(border_divider())
+                                    .child(
+                                        Button::new("start-server-btn")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Play)
+                                            .disabled(!selected_installed || is_downloading)
+                                            .label(if has_managed {
+                                                "Restart with Selected Preset"
+                                            } else {
+                                                "Start Server"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.start_server(cx);
+                                            })),
+                                    )
+                                    .when(!selected_installed && !is_downloading, |el| {
+                                        let dl_slug = selected_slug.clone();
+                                        el.child(
+                                            Button::new("download-hf-btn")
+                                                .info()
+                                                .small()
+                                                .icon(IconName::ArrowDown)
+                                                .label("Download to Shared HF Cache")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.start_download(dl_slug.clone(), cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(is_downloading, |el| {
+                                        el.child(
+                                            Button::new("cancel-download-btn")
+                                                .danger()
+                                                .small()
+                                                .icon(IconName::Square)
+                                                .label("Cancel Download")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_download(cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(has_managed, |el| {
+                                        el.child(
+                                            Button::new("stop-server-btn")
+                                                .danger()
+                                                .small()
+                                                .icon(IconName::Square)
+                                                .label("Stop Server")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.stop_server(cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(self.server_ready(), |el| {
+                                        el.child(
+                                            Button::new("open-chat-btn")
+                                                .info()
+                                                .small()
+                                                .icon(IconName::Bot)
+                                                .label("Open Chat →")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.active_tab = ActiveTab::Chat;
+                                                    this.focus_composer(window, cx);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Clipboard::new("copy-api-btn")
+                                            .small()
+                                            .value(api_url.clone())
+                                            .label(format!("Copy API URL ({api_url})"))
+                                            .tooltip("Copy OpenAI-compatible base URL"),
+                                    ),
+                            )
+                            .when(!selected_installed, |el| {
+                                if let Some(hint) = selected_dl_hint.clone() {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!(
+                                                "{hint} · Downloaded into ~/.cache/huggingface/hub/ (shared with mlx-lm, omlx, llama.cpp)"
+                                            )),
+                                    )
                                 } else {
-                                    border_default
-                                })
-                                .gap_1()
-                                .child(
+                                    el
+                                }
+                            })
+                            .when_some(self.status_notice.clone(), |el, note| {
+                                el.child(
                                     div()
                                         .text_xs()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(ACCENT_CYAN))
-                                        .child(if let Some(ref s) = self.downloading_slug {
-                                            format!("Downloading `{s}` to Shared HF Hub Cache…")
-                                        } else {
-                                            "Last Download Output".to_string()
-                                        }),
+                                        .text_color(rgb(ACCENT_AMBER))
+                                        .child(note),
                                 )
-                                .children(dl_rows),
-                        )
-                    })
-                    .when(!self.recent_server_logs.is_empty(), |el| {
-                        let log_rows = self.recent_server_logs.iter().map(|line| {
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(line.clone())
-                        });
-                        el.child(
-                            v_flex()
-                                .mt_1()
-                                .p_2p5()
-                                .rounded_md()
-                                .bg(theme.background)
-                                .border_1()
-                                .border_color(border_default)
-                                .gap_0p5()
-                                .children(log_rows),
-                        )
-                    }),
+                            })
+                            .when(!self.download_logs.is_empty(), |el| {
+                                let dl_rows = self.download_logs.iter().map(|line| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .child(line.clone())
+                                });
+                                el.child(
+                                    v_flex()
+                                        .mt_1()
+                                        .p_3()
+                                        .rounded_md()
+                                        .bg(rgb(SURFACE_WELL))
+                                        .border_1()
+                                        .border_color(if is_downloading {
+                                            cyan_border.alpha(0.65)
+                                        } else {
+                                            border_divider()
+                                        })
+                                        .shadow(inset_well_shadow())
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(ACCENT_CYAN))
+                                                .child(if let Some(ref s) = self.downloading_slug {
+                                                    format!("Downloading `{s}` to Shared HF Hub Cache…")
+                                                } else {
+                                                    "Last Download Output".to_string()
+                                                }),
+                                        )
+                                        .children(dl_rows),
+                                )
+                            })
+                            .when(!self.recent_server_logs.is_empty(), |el| {
+                                let log_rows = self.recent_server_logs.iter().map(|line| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(line.clone())
+                                });
+                                el.child(
+                                    v_flex()
+                                        .mt_1()
+                                        .p_3()
+                                        .rounded_md()
+                                        .bg(rgb(SURFACE_WELL))
+                                        .border_1()
+                                        .border_color(border_divider())
+                                        .shadow(inset_well_shadow())
+                                        .gap_0p5()
+                                        .children(log_rows),
+                                )
+                            }),
+                    ),
             )
     }
 
@@ -1483,9 +1777,7 @@ impl PewterApp {
 
     fn render_chat_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let bg_root = theme.background;
-        let bg_surface = theme.secondary;
-        let border_color = theme.border;
+        let bg_root: Hsla = rgb(SURFACE_CANVAS).into();
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
 
@@ -1493,14 +1785,39 @@ impl PewterApp {
             let ready = self.server_ready();
             let prompt_chips = STARTER_PROMPTS.iter().enumerate().map(|(i, &(title, prompt))| {
                 let prompt_owned = prompt.to_string();
-                Button::new(SharedString::from(format!("starter-{i}")))
-                    .small()
-                    .ghost()
-                    .disabled(!ready)
-                    .label(title)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.send_prompt(prompt_owned.clone(), cx);
-                    }))
+                h_flex()
+                    .id(SharedString::from(format!("starter-{i}")))
+                    .items_center()
+                    .gap_1p5()
+                    .px_3()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(rgb(SURFACE_WELL))
+                    .border_1()
+                    .border_color(border_subtle())
+                    .shadow(raised_pill_shadow())
+                    .when(ready, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| {
+                                s.bg(rgb(SURFACE_CARD_HOVER))
+                                    .border_color(border_hover())
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send_prompt(prompt_owned.clone(), cx);
+                            }))
+                    })
+                    .child(
+                        Icon::new(IconName::ArrowUp)
+                            .xsmall()
+                            .text_color(rgb(ACCENT_CYAN)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(if ready { fg } else { muted })
+                            .child(title),
+                    )
             });
 
             v_flex()
@@ -1510,21 +1827,28 @@ impl PewterApp {
                 .p_6()
                 .child(
                     v_flex()
-                        .max_w(px(560.0))
+                        .max_w(px(580.0))
                         .p_6()
-                        .rounded_xl()
-                        .bg(bg_surface)
+                        .rounded_lg()
+                        .bg(rgb(SURFACE_CARD))
                         .border_1()
-                        .border_color(border_color)
-                        .gap_3()
+                        .border_color(border_subtle())
+                        .shadow(elevated_panel_shadow())
+                        .gap_3p5()
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_2p5()
+                                .gap_3()
                                 .child(
-                                    img(Arc::clone(&self.brand_image))
-                                        .size(px(32.0))
-                                        .rounded_md(),
+                                    div()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(border_subtle())
+                                        .shadow(raised_pill_shadow())
+                                        .overflow_hidden()
+                                        .child(
+                                            img(Arc::clone(&self.brand_image)).size(px(34.0)),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -1553,7 +1877,9 @@ impl PewterApp {
                                 h_flex()
                                     .flex_wrap()
                                     .gap_2()
-                                    .pt_1()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(border_divider())
                                     .children(prompt_chips),
                             )
                         })
@@ -1598,18 +1924,19 @@ impl PewterApp {
                     .h_full()
                     .overflow_hidden()
                     .child(chat_body)
-                    // Composer container
+                    // Floating elevated composer container
                     .child(
                         v_flex()
-                            .mx_4()
+                            .mx_5()
                             .mb_4()
                             .mt_2()
                             .p_3()
                             .gap_2()
-                            .rounded_xl()
-                            .bg(bg_surface)
+                            .rounded_lg()
+                            .bg(rgb(SURFACE_CARD))
                             .border_1()
-                            .border_color(border_color)
+                            .border_color(border_hover())
+                            .shadow(elevated_panel_shadow())
                             .child(
                                 Textarea::new(&self.composer_state)
                                     .appearance(false)
@@ -1619,7 +1946,9 @@ impl PewterApp {
                                 h_flex()
                                     .items_center()
                                     .justify_between()
-                                    .pt_1()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(border_divider())
                                     .child(
                                         h_flex()
                                             .items_center()
@@ -1677,20 +2006,17 @@ impl PewterApp {
 
     fn render_live_sidebar(&self, cx: &App) -> AnyElement {
         let theme = cx.theme();
-        let bg_surface = theme.secondary;
-        let bg_root = theme.background;
-        let border_color = theme.border;
         let muted = theme.muted_foreground;
 
         let Some(ref snap) = self.last_snapshot else {
             return v_flex()
-                .w(px(320.0))
+                .w(px(312.0))
                 .h_full()
                 .border_l_1()
-                .border_color(border_color)
-                .bg(bg_surface)
+                .border_color(border_subtle())
+                .bg(rgb(SURFACE_HEADER))
                 .p_4()
-                .gap_2()
+                .gap_2p5()
                 .child(section_heading(
                     IconName::LayoutDashboard,
                     "Live Telemetry",
@@ -1730,11 +2056,11 @@ impl PewterApp {
 
         v_flex()
             .id("chat-telemetry-sidebar")
-            .w(px(320.0))
+            .w(px(312.0))
             .h_full()
             .border_l_1()
-            .border_color(border_color)
-            .bg(bg_surface)
+            .border_color(border_subtle())
+            .bg(rgb(SURFACE_HEADER))
             .p_4()
             .overflow_y_scrollbar()
             .gap_3()
@@ -1752,11 +2078,12 @@ impl PewterApp {
             .child(
                 v_flex()
                     .p_3()
-                    .rounded_md()
-                    .bg(bg_root)
+                    .rounded_lg()
+                    .bg(rgb(SURFACE_CARD))
                     .border_1()
-                    .border_color(border_color)
-                    .gap_1()
+                    .border_color(border_subtle())
+                    .shadow(card_shadow())
+                    .gap_1p5()
                     .child(
                         h_flex()
                             .justify_between()
@@ -1783,7 +2110,7 @@ impl PewterApp {
                         &snap.decode_tps_hist,
                         ACCENT_CYAN,
                         36.0,
-                        bg_surface,
+                        rgb(SURFACE_WELL).into(),
                     )),
             )
             .child(render_bar_row(
@@ -1813,10 +2140,11 @@ impl PewterApp {
             .child(
                 v_flex()
                     .p_3()
-                    .rounded_md()
-                    .bg(bg_root)
+                    .rounded_lg()
+                    .bg(rgb(SURFACE_CARD))
                     .border_1()
-                    .border_color(border_color)
+                    .border_color(border_subtle())
+                    .shadow(card_shadow())
                     .gap_1p5()
                     .child(kv_line(
                         "Phys / RSS",
@@ -1871,9 +2199,6 @@ impl PewterApp {
 
     fn render_dashboard_view(&self, cx: &App) -> AnyElement {
         let theme = cx.theme();
-        let bg_surface = theme.secondary;
-        let bg_root = theme.background;
-        let border_color = theme.border;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
 
@@ -2027,289 +2352,310 @@ impl PewterApp {
                 .child(div().text_color(fg).child(ev.detail.clone()))
         });
 
+        let bg_well: Hsla = rgb(SURFACE_WELL).into();
+
         v_flex()
             .id("dashboard-scroll")
             .flex_1()
             .overflow_y_scrollbar()
             .p_5()
-            .gap_4()
-            // Telemetry Header Strip
+            .pb_8()
             .child(
-                h_flex()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(bg_surface)
-                    .border_1()
-                    .border_color(border_color)
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::BOLD)
-                                    .text_color(fg)
-                                    .child(snap.config.model_id.clone()),
-                            )
-                            .child(Tag::secondary().xsmall().child(snap.config.quant_label.clone()))
-                            .child(div().text_xs().text_color(muted).child(chip_str)),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_3()
-                            .child(phase_tag(&snap.phase))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(thermal_color(thermal)))
-                                    .child(format!("Thermal: {thermal}")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("Up: {}", format_uptime(snap.uptime_sec))),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(ACCENT_CYAN))
-                                    .child(snap.config.bind_addr.clone()),
-                            ),
-                    ),
-            )
-            // Row 1: Throughput & Latency | Apple Silicon GPU & Power
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(2)
-                    .gap_4()
+                v_flex()
                     .w_full()
+                    .max_w(px(1240.0))
+                    .mx_auto()
+                    .gap_4()
+                    // Telemetry Header Strip
                     .child(
-                        dash_card(IconName::ChartPie, "Throughput & Latency", ACCENT_CYAN, cx)
-                            .min_w_0()
-                            .h_full()
+                        h_flex()
+                            .px_4()
+                            .py_3()
+                            .rounded_lg()
+                            .bg(rgb(SURFACE_CARD))
+                            .border_1()
+                            .border_color(border_subtle())
+                            .shadow(card_shadow())
+                            .items_center()
+                            .justify_between()
                             .child(
                                 h_flex()
-                                    .items_baseline()
-                                    .gap_4()
+                                    .items_center()
+                                    .gap_3()
                                     .child(
                                         div()
-                                            .text_xl()
+                                            .text_sm()
                                             .font_weight(gpui_kit::FontWeight::BOLD)
-                                            .text_color(rgb(ACCENT_GREEN))
-                                            .child(format!("{:.1} tok/s", snap.live_decode_tps)),
+                                            .text_color(fg)
+                                            .child(snap.config.model_id.clone()),
+                                    )
+                                    .child(Tag::secondary().xsmall().child(snap.config.quant_label.clone()))
+                                    .child(div().text_xs().text_color(muted).child(chip_str)),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(phase_tag(&snap.phase))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(thermal_color(thermal)))
+                                            .child(format!("Thermal: {thermal}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("Up: {}", format_uptime(snap.uptime_sec))),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(rgb(ACCENT_CYAN))
-                                            .child(format!("Peak {:.1}", snap.peak_decode_tps)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(fg)
-                                            .child(format!("Avg {:.1}", snap.avg_decode_tps)),
+                                            .child(snap.config.bind_addr.clone()),
                                     ),
+                            ),
+                    )
+                    // Row 1: Throughput & Latency | Apple Silicon GPU & Power
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap_4()
+                            .w_full()
+                            .child(
+                                dash_card(IconName::ChartPie, "Throughput & Latency", ACCENT_CYAN, cx)
+                                    .min_w_0()
+                                    .h_full()
+                                    .child(
+                                        h_flex()
+                                            .items_baseline()
+                                            .gap_4()
+                                            .child(
+                                                div()
+                                                    .text_xl()
+                                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                                    .text_color(rgb(ACCENT_GREEN))
+                                                    .child(format!("{:.1} tok/s", snap.live_decode_tps)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(ACCENT_CYAN))
+                                                    .child(format!("Peak {:.1}", snap.peak_decode_tps)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(fg)
+                                                    .child(format!("Avg {:.1}", snap.avg_decode_tps)),
+                                            ),
+                                    )
+                                    .child(kv_line(
+                                        "Prefill / TTFT",
+                                        format!(
+                                            "{:.1} tok/s  ·  {:.0} ms",
+                                            snap.last_prefill_tps, snap.last_ttft_ms
+                                        ),
+                                        rgb(ACCENT_AMBER).into(),
+                                        cx,
+                                    ))
+                                    .child(kv_line(
+                                        "Requests / Tokens",
+                                        format!(
+                                            "{} (act {})  ·  Gen {}  ·  Prompt {}",
+                                            snap.requests_total,
+                                            snap.active_requests,
+                                            format_tokens(snap.total_generated_tokens),
+                                            format_tokens(snap.total_prompt_tokens)
+                                        ),
+                                        fg,
+                                        cx,
+                                    ))
+                                    .child(render_sparkline(
+                                        &snap.decode_tps_hist,
+                                        ACCENT_CYAN,
+                                        52.0,
+                                        bg_well,
+                                    )),
                             )
-                            .child(kv_line(
-                                "Prefill / TTFT",
-                                format!(
-                                    "{:.1} tok/s  ·  {:.0} ms",
-                                    snap.last_prefill_tps, snap.last_ttft_ms
-                                ),
-                                rgb(ACCENT_AMBER).into(),
-                                cx,
-                            ))
-                            .child(kv_line(
-                                "Requests / Tokens",
-                                format!(
-                                    "{} (act {})  ·  Gen {}  ·  Prompt {}",
-                                    snap.requests_total,
-                                    snap.active_requests,
-                                    format_tokens(snap.total_generated_tokens),
-                                    format_tokens(snap.total_prompt_tokens)
-                                ),
-                                fg,
-                                cx,
-                            ))
-                            .child(render_sparkline(
-                                &snap.decode_tps_hist,
-                                ACCENT_CYAN,
-                                52.0,
-                                bg_root,
-                            )),
+                            .child(
+                                dash_card(IconName::Cpu, "Apple Silicon GPU & Power", ACCENT_GREEN, cx)
+                                    .min_w_0()
+                                    .h_full()
+                                    .child(render_bar_row(
+                                        "dash-gpu",
+                                        "GPU Device",
+                                        format!(
+                                            "{}% (Ren {}% / Tile {}%)",
+                                            snap.hw.gpu_device_util_pct,
+                                            snap.hw.gpu_renderer_util_pct,
+                                            snap.hw.gpu_tiler_util_pct
+                                        ),
+                                        gpu_util,
+                                        pct_color(gpu_util),
+                                        cx,
+                                    ))
+                                    .child(kv_line("Power", power_str, rgb(ACCENT_AMBER).into(), cx))
+                                    .child(kv_line(
+                                        "IOAccel Mem",
+                                        format!(
+                                            "In-Use {:.2} GB  ·  Alloc {:.2} GB",
+                                            snap.hw.gpu_in_use_mem_gb, snap.hw.gpu_alloc_mem_gb
+                                        ),
+                                        fg,
+                                        cx,
+                                    ))
+                                    .child(render_sparkline(
+                                        &snap.gpu_util_hist,
+                                        ACCENT_GREEN,
+                                        52.0,
+                                        bg_well,
+                                    )),
+                            ),
                     )
+                    // Row 2: Unified Memory & Metal Footprint | Engine Internals
                     .child(
-                        dash_card(IconName::Cpu, "Apple Silicon GPU & Power", ACCENT_GREEN, cx)
-                            .min_w_0()
-                            .h_full()
-                            .child(render_bar_row(
-                                "dash-gpu",
-                                "GPU Device",
-                                format!(
-                                    "{}% (Ren {}% / Tile {}%)",
-                                    snap.hw.gpu_device_util_pct,
-                                    snap.hw.gpu_renderer_util_pct,
-                                    snap.hw.gpu_tiler_util_pct
-                                ),
-                                gpu_util,
-                                pct_color(gpu_util),
-                                cx,
-                            ))
-                            .child(kv_line("Power", power_str, rgb(ACCENT_AMBER).into(), cx))
-                            .child(kv_line(
-                                "IOAccel Mem",
-                                format!(
-                                    "In-Use {:.2} GB  ·  Alloc {:.2} GB",
-                                    snap.hw.gpu_in_use_mem_gb, snap.hw.gpu_alloc_mem_gb
-                                ),
-                                fg,
-                                cx,
-                            ))
-                            .child(render_sparkline(
-                                &snap.gpu_util_hist,
-                                ACCENT_GREEN,
-                                52.0,
-                                bg_root,
-                            )),
-                    ),
-            )
-            // Row 2: Unified Memory & Metal Footprint | Engine Internals
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(2)
-                    .gap_4()
-                    .w_full()
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap_4()
+                            .w_full()
+                            .child(
+                                dash_card(
+                                    IconName::MemoryStick,
+                                    "Unified Memory & Metal Footprint",
+                                    ACCENT_PURPLE,
+                                    cx,
+                                )
+                                .min_w_0()
+                                .h_full()
+                                .child(render_bar_row(
+                                    "dash-metal",
+                                    "Metal Active",
+                                    format!(
+                                        "{:.2} / {:.1} GB ({:.0}%)",
+                                        snap.config.metal_active_gb, max_ws, metal_pct
+                                    ),
+                                    metal_pct,
+                                    ACCENT_PURPLE,
+                                    cx,
+                                ))
+                                .child(render_bar_row(
+                                    "dash-ram",
+                                    "Unified RAM",
+                                    format!(
+                                        "{:.2} / {:.0} GiB ({:.0}%)",
+                                        snap.hw.sys_ram_used_gb, total_ram, ram_pct
+                                    ),
+                                    ram_pct,
+                                    pct_color(ram_pct),
+                                    cx,
+                                ))
+                                .child(kv_line(
+                                    "Dirty Phys / RSS / Load",
+                                    format!(
+                                        "{:.2} GB  ·  {:.2} GB  ·  {:.0} ms",
+                                        snap.hw.proc_phys_gb, snap.hw.proc_rss_gb, snap.config.load_ms
+                                    ),
+                                    rgb(ACCENT_CYAN).into(),
+                                    cx,
+                                ))
+                                .child(kv_line(
+                                    "Swap / Avail / Pressure",
+                                    format!(
+                                        "{:.2}/{:.2} GiB · {:.1} GiB avail · {}",
+                                        snap.hw.swap_used_gb,
+                                        snap.hw.swap_total_gb,
+                                        snap.hw.sys_ram_avail_gb,
+                                        if snap.hw.mem_pressure.is_empty() {
+                                            "Normal"
+                                        } else {
+                                            snap.hw.mem_pressure.as_str()
+                                        }
+                                    ),
+                                    match snap.hw.mem_pressure.as_str() {
+                                        "Critical" => rgb(ACCENT_RED).into(),
+                                        "Warn" => rgb(ACCENT_AMBER).into(),
+                                        _ => fg,
+                                    },
+                                    cx,
+                                ))
+                                .child(kv_line(
+                                    "NVMe I/O / Breakdown",
+                                    format!(
+                                        "↓{:>5.1} ↑{:>4.1} MB/s · {wts_kv_str}",
+                                        snap.hw.nvme_read_mbs, snap.hw.nvme_write_mbs
+                                    ),
+                                    rgb(ACCENT_AMBER).into(),
+                                    cx,
+                                )),
+                            )
+                            .child(
+                                dash_card(
+                                    IconName::HardDrive,
+                                    "Engine Internals (DFlash-2 / KV / SLRU / Guard)",
+                                    ACCENT_AMBER,
+                                    cx,
+                                )
+                                .min_w_0()
+                                .h_full()
+                                .child(render_bar_row(
+                                    "dash-ctx",
+                                    "Context Window",
+                                    format!(
+                                        "{} / {} ({:.0}%) · KV {:.1} MB",
+                                        snap.ctx_pos, max_seq, ctx_pct, snap.config.kv_cache_mb
+                                    ),
+                                    ctx_pct,
+                                    ACCENT_CYAN,
+                                    cx,
+                                ))
+                                .child(kv_line("Prefix Cache", pfx_str, rgb(ACCENT_GREEN).into(), cx))
+                                .child(kv_line("DFlash-2", dflash_str, rgb(ACCENT_GREEN).into(), cx))
+                                .child(kv_line(
+                                    if snap.slru_enabled {
+                                        "SLRU Experts"
+                                    } else {
+                                        "Backing"
+                                    },
+                                    slru_str,
+                                    rgb(ACCENT_CYAN).into(),
+                                    cx,
+                                ))
+                                .child(kv_line(
+                                    "Stuck Guard",
+                                    stuck_str,
+                                    if snap.stuck.trips > 0 {
+                                        rgb(ACCENT_AMBER).into()
+                                    } else {
+                                        fg
+                                    },
+                                    cx,
+                                )),
+                            ),
+                    )
+                    // Row 3: Recent Inference Activity
                     .child(
                         dash_card(
-                            IconName::MemoryStick,
-                            "Unified Memory & Metal Footprint",
-                            ACCENT_PURPLE,
-                            cx,
-                        )
-                        .min_w_0()
-                        .h_full()
-                        .child(render_bar_row(
-                            "dash-metal",
-                            "Metal Active",
-                            format!(
-                                "{:.2} / {:.1} GB ({:.0}%)",
-                                snap.config.metal_active_gb, max_ws, metal_pct
-                            ),
-                            metal_pct,
-                            ACCENT_PURPLE,
-                            cx,
-                        ))
-                        .child(render_bar_row(
-                            "dash-ram",
-                            "Unified RAM",
-                            format!(
-                                "{:.2} / {:.0} GiB ({:.0}%)",
-                                snap.hw.sys_ram_used_gb, total_ram, ram_pct
-                            ),
-                            ram_pct,
-                            pct_color(ram_pct),
-                            cx,
-                        ))
-                        .child(kv_line(
-                            "Dirty Phys / RSS / Load",
-                            format!(
-                                "{:.2} GB  ·  {:.2} GB  ·  {:.0} ms",
-                                snap.hw.proc_phys_gb, snap.hw.proc_rss_gb, snap.config.load_ms
-                            ),
-                            rgb(ACCENT_CYAN).into(),
-                            cx,
-                        ))
-                        .child(kv_line(
-                            "Swap / Avail / Pressure",
-                            format!(
-                                "{:.2}/{:.2} GiB · {:.1} GiB avail · {}",
-                                snap.hw.swap_used_gb,
-                                snap.hw.swap_total_gb,
-                                snap.hw.sys_ram_avail_gb,
-                                if snap.hw.mem_pressure.is_empty() {
-                                    "Normal"
-                                } else {
-                                    snap.hw.mem_pressure.as_str()
-                                }
-                            ),
-                            match snap.hw.mem_pressure.as_str() {
-                                "Critical" => rgb(ACCENT_RED).into(),
-                                "Warn" => rgb(ACCENT_AMBER).into(),
-                                _ => fg,
-                            },
-                            cx,
-                        ))
-                        .child(kv_line(
-                            "NVMe I/O / Breakdown",
-                            format!(
-                                "↓{:>5.1} ↑{:>4.1} MB/s · {wts_kv_str}",
-                                snap.hw.nvme_read_mbs, snap.hw.nvme_write_mbs
-                            ),
-                            rgb(ACCENT_AMBER).into(),
-                            cx,
-                        )),
-                    )
-                    .child(
-                        dash_card(
-                            IconName::HardDrive,
-                            "Engine Internals (DFlash-2 / KV / SLRU / Guard)",
-                            ACCENT_AMBER,
-                            cx,
-                        )
-                        .min_w_0()
-                        .h_full()
-                        .child(render_bar_row(
-                            "dash-ctx",
-                            "Context Window",
-                            format!(
-                                "{} / {} ({:.0}%) · KV {:.1} MB",
-                                snap.ctx_pos, max_seq, ctx_pct, snap.config.kv_cache_mb
-                            ),
-                            ctx_pct,
+                            IconName::SquareTerminal,
+                            "Recent Inference Activity (Chat + External API)",
                             ACCENT_CYAN,
                             cx,
-                        ))
-                        .child(kv_line("Prefix Cache", pfx_str, rgb(ACCENT_GREEN).into(), cx))
-                        .child(kv_line("DFlash-2", dflash_str, rgb(ACCENT_GREEN).into(), cx))
-                        .child(kv_line(
-                            if snap.slru_enabled {
-                                "SLRU Experts"
-                            } else {
-                                "Backing"
-                            },
-                            slru_str,
-                            rgb(ACCENT_CYAN).into(),
-                            cx,
-                        ))
-                        .child(kv_line(
-                            "Stuck Guard",
-                            stuck_str,
-                            if snap.stuck.trips > 0 {
-                                rgb(ACCENT_AMBER).into()
-                            } else {
-                                fg
-                            },
-                            cx,
-                        )),
+                        )
+                        .child(
+                            v_flex()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(rgb(SURFACE_WELL))
+                                .border_1()
+                                .border_color(border_divider())
+                                .shadow(inset_well_shadow())
+                                .gap_1()
+                                .children(event_rows),
+                        ),
                     ),
-            )
-            // Row 3: Recent Inference Activity
-            .child(
-                dash_card(
-                    IconName::SquareTerminal,
-                    "Recent Inference Activity (Chat + External API)",
-                    ACCENT_CYAN,
-                    cx,
-                )
-                .children(event_rows),
             )
             .into_any_element()
     }
@@ -2360,12 +2706,13 @@ fn render_chat_row(
     let mut card = v_flex()
         .w_full()
         .min_w_0()
-        .gap_2()
+        .gap_2p5()
         .p_4()
-        .rounded_xl()
-        .bg(theme.secondary)
+        .rounded_lg()
+        .bg(rgb(SURFACE_CARD))
         .border_1()
-        .border_color(theme.border);
+        .border_color(border_subtle())
+        .shadow(card_shadow());
 
     // Header row (Assistant icon + label + live/completed speed metadata + Copy button)
     card = card.child(
@@ -2441,13 +2788,16 @@ fn render_chat_row(
                 .into_any_element()
         };
 
+        let purple_border: Hsla = rgb(ACCENT_PURPLE).into();
         card = card.child(
             div()
-                .rounded_lg()
-                .bg(theme.background)
+                .rounded_md()
+                .bg(rgb(SURFACE_WELL))
                 .border_1()
-                .border_color(theme.border)
+                .border_color(border_divider())
                 .border_l_2()
+                .border_color(purple_border.alpha(0.45))
+                .shadow(inset_well_shadow())
                 .p_2p5()
                 .child(
                     Collapsible::new()
@@ -2526,7 +2876,7 @@ impl Render for PewterApp {
                 cx.quit();
             })
             .size_full()
-            .bg(theme.background)
+            .bg(rgb(SURFACE_CANVAS))
             .text_color(theme.foreground)
             .child(self.render_top_bar(cx))
             .child(match self.active_tab {
@@ -2537,6 +2887,52 @@ impl Render for PewterApp {
     }
 }
 
+fn step_heading(
+    step: &'static str,
+    title: impl Into<SharedString>,
+    right_hint: impl Into<SharedString>,
+    cx: &App,
+) -> impl IntoElement {
+    let cyan: Hsla = rgb(ACCENT_CYAN).into();
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .size(px(20.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .bg(cyan.alpha(0.14))
+                        .border_1()
+                        .border_color(cyan.alpha(0.35))
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .text_color(rgb(ACCENT_CYAN))
+                        .child(step),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().foreground)
+                        .child(title.into()),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(right_hint.into()),
+        )
+}
+
 fn section_heading(icon: IconName, title: impl Into<SharedString>, cx: &App) -> impl IntoElement {
     h_flex()
         .items_center()
@@ -2545,7 +2941,7 @@ fn section_heading(icon: IconName, title: impl Into<SharedString>, cx: &App) -> 
         .child(
             div()
                 .text_sm()
-                .font_weight(gpui_kit::FontWeight::BOLD)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(cx.theme().foreground)
                 .child(title.into()),
         )
@@ -2557,18 +2953,22 @@ fn dash_card(
     title_color: u32,
     cx: &App,
 ) -> gpui_kit::Div {
-    let theme = cx.theme();
+    let _ = cx;
     v_flex()
         .p_4()
         .rounded_lg()
-        .bg(theme.secondary)
+        .bg(rgb(SURFACE_CARD))
         .border_1()
-        .border_color(theme.border)
+        .border_color(border_subtle())
+        .shadow(card_shadow())
         .gap_2p5()
         .child(
             h_flex()
                 .items_center()
                 .gap_2()
+                .pb_2()
+                .border_b_1()
+                .border_color(border_divider())
                 .child(Icon::new(icon).xsmall().text_color(rgb(title_color)))
                 .child(
                     div()
@@ -2628,10 +3028,13 @@ fn render_sparkline(data: &[u64], color: u32, height_px: f32, track_bg: Hsla) ->
     });
     h_flex()
         .w_full()
-        .h(px(height_px + 4.0))
-        .p_1()
-        .rounded_sm()
+        .h(px(height_px + 6.0))
+        .p_1p5()
+        .rounded_md()
         .bg(track_bg)
+        .border_1()
+        .border_color(border_divider())
+        .shadow(inset_well_shadow())
         .items_end()
         .gap(px(2.0))
         .children(bars)
