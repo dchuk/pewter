@@ -932,13 +932,15 @@ impl PewterApp {
                     Tag::secondary().outline().xsmall().child("MISSING")
                 };
 
-                v_flex()
+                h_flex()
                     .id(SharedString::from(format!("preset-{}", p.slug)))
+                    .w_full()
                     .min_w_0()
-                    .h_full()
+                    .items_center()
                     .justify_between()
-                    .gap_3()
-                    .p_4()
+                    .gap_4()
+                    .px_4()
+                    .py_3()
                     .rounded_xl()
                     .cursor_pointer()
                     .bg(if selected { card_bg_selected } else { card_bg })
@@ -952,61 +954,48 @@ impl PewterApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_preset(slug.clone(), def_ctx, cx);
                     }))
+                    // Left: selection indicator + title + tags + concise description
                     .child(
                         v_flex()
+                            .flex_1()
                             .min_w_0()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .min_w_0()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .when(selected, |el| {
-                                                el.child(
-                                                    Icon::new(IconName::CircleCheck)
-                                                        .xsmall()
-                                                        .text_color(rgb(ACCENT_GREEN)),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(gpui_kit::FontWeight::BOLD)
-                                                    .text_color(fg)
-                                                    .child(p.mode_tag.clone()),
-                                            ),
-                                    )
-                                    .child(div().flex_shrink_0().child(ready_tag)),
-                            )
+                            .gap_1()
                             .child(
                                 h_flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_2()
+                                    .when(selected, |el| {
+                                        el.child(
+                                            Icon::new(IconName::CircleCheck)
+                                                .xsmall()
+                                                .text_color(rgb(ACCENT_GREEN)),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::BOLD)
+                                            .text_color(fg)
+                                            .child(p.mode_tag.clone()),
+                                    )
                                     .child(Tag::secondary().outline().xsmall().child(p.flag.clone()))
                                     .child(ram_tag),
                             )
                             .child(div().text_xs().text_color(muted).child(p.description.clone())),
                     )
+                    // Right: aligned stat columns (Memory | This Mac Est. | Ready)
                     .child(
-                        div()
-                            .grid()
-                            .grid_cols(2)
-                            .gap_3()
-                            .p_2p5()
-                            .rounded_lg()
-                            .bg(theme.background)
-                            .border_1()
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_5()
+                            .pl_4()
+                            .border_l_1()
                             .border_color(border_default)
                             .child(
                                 v_flex()
-                                    .min_w_0()
+                                    .w(px(190.0))
                                     .gap_0p5()
                                     .child(div().text_xs().text_color(muted).child("Memory"))
                                     .child(
@@ -1019,7 +1008,7 @@ impl PewterApp {
                             )
                             .child(
                                 v_flex()
-                                    .min_w_0()
+                                    .w(px(145.0))
                                     .gap_0p5()
                                     .child(div().text_xs().text_color(muted).child("This Mac Est."))
                                     .child(
@@ -1029,6 +1018,12 @@ impl PewterApp {
                                             .text_color(rgb(ACCENT_GREEN))
                                             .child(p.this_mac_est.clone()),
                                     ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w(px(64.0))
+                                    .justify_end()
+                                    .child(ready_tag),
                             ),
                     )
             })
@@ -1098,7 +1093,7 @@ impl PewterApp {
                             .children(family_cards),
                     ),
             )
-            // Section 2: Presets for Selected Family (2 equal-width grid columns)
+            // Section 2: Presets for Selected Family (horizontal row cards)
             .child(
                 v_flex()
                     .w_full()
@@ -1111,14 +1106,7 @@ impl PewterApp {
                         ),
                         cx,
                     ))
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(2)
-                            .gap_3()
-                            .w_full()
-                            .children(preset_cards),
-                    ),
+                    .child(v_flex().w_full().gap_2().children(preset_cards)),
             )
             // Section 3: Server Launch & Options Bar
             .child(
