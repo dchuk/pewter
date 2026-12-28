@@ -463,9 +463,12 @@ enum Command {
         /// Number of hybrid prefix checkpoints kept in CPU RAM (0 disables Session Bank; default 4)
         #[arg(long, default_value_t = DEFAULT_PREFIX_CACHE_SLOTS)]
         prefix_cache_slots: usize,
-        /// Directory for NVMe-parked conversation checkpoints (survives restarts)
+        /// Directory for ephemeral NVMe-parked conversation checkpoints (cleaned up on exit)
         #[arg(long, default_value_os_t = default_session_cache_dir())]
         session_cache_dir: PathBuf,
+        /// Crash-safe persistent NVMe session directory for cold-restart prefix resume (4 KiB generation headers + atomic index + .corrupt quarantine)
+        #[arg(long)]
+        session_dir: Option<PathBuf>,
         /// Disk budget in MiB for NVMe-parked session checkpoints (0 disables disk parking; default 2048)
         #[arg(long, default_value_t = DEFAULT_SESSION_DISK_MIB)]
         session_disk_mib: usize,
@@ -1934,12 +1937,38 @@ impl RuntimeBundle {
 
 struct PupsServerBackend {
     model_id: String,
+    model_fingerprint: String,
     bundle: Mutex<RuntimeBundle>,
 }
 
 impl InferenceBackend for PupsServerBackend {
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn attach_session_dir(
+        &self,
+        dir: PathBuf,
+    ) -> Result<Option<crate::checkpoint::SessionRestoreReport>> {
+        let mut guard = self
+            .bundle
+            .lock()
+            .map_err(|_| anyhow!("Runtime mutex poisoned"))?;
+        let report = guard
+            .checkpoint_bank
+            .set_session_dir(dir, self.model_fingerprint.clone())?;
+        guard.sync_checkpoint_telemetry();
+        Ok(Some(report))
+    }
+
+    fn persist_sessions(&self) -> Result<usize> {
+        let mut guard = self
+            .bundle
+            .lock()
+            .map_err(|_| anyhow!("Runtime mutex poisoned"))?;
+        let n = guard.checkpoint_bank.persist_all_ram_slots_to_session_dir()?;
+        guard.sync_checkpoint_telemetry();
+        Ok(n)
     }
 
     fn generate_stream(
@@ -2565,6 +2594,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             stuck_whitelist: String::new(),
             prefix_cache_slots: DEFAULT_PREFIX_CACHE_SLOTS,
             session_cache_dir: default_session_cache_dir(),
+            session_dir: None,
             session_disk_mib: DEFAULT_SESSION_DISK_MIB,
             result_cache: false,
             result_cache_max_entries: crate::server::DEFAULT_RESULT_CACHE_MAX_ENTRIES,
@@ -3288,6 +3318,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             stuck_whitelist,
             prefix_cache_slots,
             session_cache_dir,
+            session_dir,
             session_disk_mib,
             result_cache,
             result_cache_max_entries,
@@ -3429,12 +3460,27 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                     bundle.telemetry = Some(store.clone());
                     bundle.sync_checkpoint_telemetry();
 
+                    let model_fingerprint = checkpoint::compute_model_fingerprint_from_path(
+                        &pupbin,
+                        "qwen4_moe",
+                        &bundle.build_config_info(&addr, stuck_cfg.mode.as_str()).quant_label,
+                        max_seq,
+                    );
                     let backend = Arc::new(PupsServerBackend {
                         model_id: "LoyalAI/Pack-of-Pups".to_string(),
+                        model_fingerprint,
                         bundle: Mutex::new(bundle),
                     });
                     (backend, store)
                 };
+
+            let server_cfg = server::ServerConfig {
+                stuck_cfg,
+                result_cache_cfg,
+                think_leash_default,
+                quiet_stderr: tui,
+                session_dir,
+            };
 
             if tui {
                 let (tx_stop, rx_stop) = tokio::sync::oneshot::channel::<()>();
@@ -3444,15 +3490,12 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                     let Ok(rt) = tokio::runtime::Runtime::new() else {
                         return;
                     };
-                    if let Err(e) = rt.block_on(server::serve_openai_with_options(
+                    if let Err(e) = rt.block_on(server::serve_openai_with_server_config(
                         &srv_addr,
                         backend,
-                        stuck_cfg,
+                        server_cfg,
                         Some(srv_store.clone()),
-                        true,
                         Some(rx_stop),
-                        result_cache_cfg,
-                        think_leash_default,
                     )) {
                         srv_store.log_event("ERR", format!("HTTP server error: {e:#}"), "warn");
                     }
@@ -3463,15 +3506,12 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 tui_res?;
             } else {
                 let rt = tokio::runtime::Runtime::new()?;
-                rt.block_on(server::serve_openai_with_options(
+                rt.block_on(server::serve_openai_with_server_config(
                     &addr,
                     backend,
-                    stuck_cfg,
+                    server_cfg,
                     Some(store),
-                    false,
                     None,
-                    result_cache_cfg,
-                    think_leash_default,
                 ))?;
             }
         }
@@ -3747,8 +3787,15 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                     bundle.telemetry = Some(store.clone());
                     bundle.sync_checkpoint_telemetry();
 
+                    let model_fingerprint = checkpoint::compute_model_fingerprint_from_path(
+                        &pupbin,
+                        "qwen4_moe",
+                        &bundle.build_config_info(&bound_addr, stuck_cfg.mode.as_str()).quant_label,
+                        max_seq,
+                    );
                     let backend = Arc::new(PupsServerBackend {
                         model_id: "LoyalAI/Pack-of-Pups".to_string(),
+                        model_fingerprint,
                         bundle: Mutex::new(bundle),
                     });
                     (backend, store)

@@ -8,10 +8,14 @@
 use aes_gcm::aead::{Aead, OsRng, Payload, rand_core::RngCore};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use anyhow::{Context, Result, anyhow, bail};
+use bytemuck::{Pod, Zeroable};
 use half::f16;
+use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::HashMap;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs::{self, File, OpenOptions};
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
@@ -20,8 +24,17 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use crate::metal::{MetalContext, MtlBuffer};
+
 /// Default cold-KV block granularity (tokens per MomentBox & NVMe cold block).
 pub const HKV_BLOCK_TOKENS: usize = 64;
+
+/// Default Quest Level-2 Super-Box fanout (16 contiguous 64-token pages = 1,024 tokens/Super-Box).
+pub const QUEST_SUPERBOX_FANOUT: usize = 16;
+
+/// Default Quest staggered refresh interval (`ri = 16`: refresh layer `l` at step `t` when
+/// `(t + l) % ri == 0`, overridable via `PEWTER_QUEST_RI`).
+pub const QUEST_DEFAULT_RI: usize = 16;
 
 /// NVMe direct-I/O sector alignment (4 KiB).
 pub const NVME_SECTOR_BYTES: usize = 4096;
@@ -1255,6 +1268,7 @@ impl NvmeBackingFile {
         aligned_len: usize,
     ) -> Result<Vec<u8>> {
         debug_assert!(payload_len <= aligned_len);
+        let _prio_guard = crate::expert_cache::enter_high_prio_nvme_io();
         let mut buf = Aligned4kBuf::new(aligned_len)?;
         let fd = self.file.as_raw_fd();
         let slice = buf.as_mut_slice();
@@ -1699,6 +1713,1236 @@ impl Drop for HorizonKvStore {
 }
 
 // =============================================================================
+// 4b. Training-Free Quest Level-2 Super-Box + Staggered Refresh (ri=16)
+//     + 32-Thread SIMD-Group Metal Kernel (`quest_score_boxes_f16`)
+// =============================================================================
+
+/// Read `PEWTER_QUEST_RI` staggered refresh interval (default `16`, minimum `1`).
+pub fn quest_ri_from_env() -> usize {
+    std::env::var("PEWTER_QUEST_RI")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(QUEST_DEFAULT_RI)
+}
+
+/// Outward-ceiling signed `f32 -> f16` conversion: guarantees `f16_ceil(x).to_f32() >= x`
+/// strictly for every non-NaN `f32` (including negative values and subnormals).
+#[inline]
+pub fn f16_ceil(x: f32) -> f16 {
+    if x.is_nan() {
+        return f16::NAN;
+    }
+    if x > f16::MAX.to_f32() {
+        return f16::INFINITY;
+    }
+    if x < f16::MIN.to_f32() {
+        return f16::MIN;
+    }
+    let h = f16::from_f32(x);
+    if h.to_f32() >= x {
+        return h;
+    }
+    let bits = h.to_bits();
+    let next_bits = if bits == 0x8000 {
+        0x0001u16 // -0.0 -> +min_subnormal
+    } else if (bits & 0x8000) != 0 {
+        bits - 1 // negative: smaller magnitude moves toward +inf
+    } else {
+        bits + 1 // positive / +0.0: larger magnitude moves toward +inf
+    };
+    f16::from_bits(next_bits)
+}
+
+/// Outward-flooring signed `f32 -> f16` conversion: guarantees `f16_floor(x).to_f32() <= x`
+/// strictly for every non-NaN `f32` (including negative values and subnormals).
+#[inline]
+pub fn f16_floor(x: f32) -> f16 {
+    if x.is_nan() {
+        return f16::NAN;
+    }
+    -f16_ceil(-x)
+}
+
+/// Exact admissible Quest upper-bound score on FP32 box bounds:
+/// `score(q, box) = sum_i max(q[i] * k_min[i], q[i] * k_max[i])`.
+#[inline]
+pub fn quest_score_box_f32(q: &[f32], k_min: &[f32], k_max: &[f32]) -> f32 {
+    debug_assert_eq!(q.len(), k_min.len());
+    debug_assert_eq!(q.len(), k_max.len());
+    let mut acc = 0.0f32;
+    for i in 0..q.len() {
+        let qv = q[i];
+        let lo = qv * k_min[i];
+        let hi = qv * k_max[i];
+        acc += lo.max(hi);
+    }
+    acc
+}
+
+/// Exact admissible Quest upper-bound score on compact outward-rounded FP16 box bounds:
+/// `score(q, box) = sum_i max(q[i] * k_min[i], q[i] * k_max[i])`.
+#[inline]
+pub fn quest_score_box_f16(q: &[f32], k_min: &[f16], k_max: &[f16]) -> f32 {
+    debug_assert_eq!(q.len(), k_min.len());
+    debug_assert_eq!(q.len(), k_max.len());
+    let mut acc = 0.0f32;
+    for i in 0..q.len() {
+        let qv = q[i];
+        let lo = qv * k_min[i].to_f32();
+        let hi = qv * k_max[i].to_f32();
+        acc += lo.max(hi);
+    }
+    acc
+}
+
+/// Compact Level-1 Quest page bounding box for a single 64-token cold KV page in outward-rounded
+/// FP16 (`k_min[j] <= k_{t,j} <= k_max[j]` for every token `t` in the page).
+#[derive(Debug, Clone)]
+pub struct QuestPageBox {
+    pub dim: usize,
+    pub k_min: Vec<f16>,
+    pub k_max: Vec<f16>,
+}
+
+impl QuestPageBox {
+    /// Build a strictly admissible L1 page box from FP32 element-wise `(k_min, k_max)`.
+    pub fn from_bounds_f32(k_min: &[f32], k_max: &[f32]) -> Self {
+        assert_eq!(k_min.len(), k_max.len());
+        let dim = k_min.len();
+        let mut lo = Vec::with_capacity(dim);
+        let mut hi = Vec::with_capacity(dim);
+        for j in 0..dim {
+            let a = k_min[j].min(k_max[j]);
+            let b = k_min[j].max(k_max[j]);
+            lo.push(f16_floor(a));
+            hi.push(f16_ceil(b));
+        }
+        Self {
+            dim,
+            k_min: lo,
+            k_max: hi,
+        }
+    }
+
+    /// Build a strictly admissible L1 page box directly from `[n_tok, dim]` FP32 keys.
+    pub fn from_keys_f32(k: &[f32], n_tok: usize, dim: usize) -> Self {
+        assert!(n_tok > 0 && k.len() >= n_tok * dim);
+        let mut k_min = vec![f32::INFINITY; dim];
+        let mut k_max = vec![f32::NEG_INFINITY; dim];
+        for t in 0..n_tok {
+            let row = &k[t * dim..(t + 1) * dim];
+            for j in 0..dim {
+                let v = row[j];
+                if v < k_min[j] {
+                    k_min[j] = v;
+                }
+                if v > k_max[j] {
+                    k_max[j] = v;
+                }
+            }
+        }
+        Self::from_bounds_f32(&k_min, &k_max)
+    }
+
+    /// Build a strictly admissible L1 page box from an existing HorizonKV `MomentBox`.
+    pub fn from_moment_box(mb: &MomentBox) -> Self {
+        let mut k_min = Vec::with_capacity(mb.dim);
+        let mut k_max = Vec::with_capacity(mb.dim);
+        for j in 0..mb.dim {
+            k_min.push((mb.k_min[j] as f32) * mb.k_scale);
+            k_max.push((mb.k_max[j] as f32) * mb.k_scale);
+        }
+        Self::from_bounds_f32(&k_min, &k_max)
+    }
+
+    /// Exact admissible Quest upper bound `score(q, page) >= max_{t in page} q · k_t`.
+    #[inline]
+    pub fn score(&self, q: &[f32]) -> f32 {
+        quest_score_box_f16(q, &self.k_min, &self.k_max)
+    }
+
+    /// Approximate heap footprint in bytes.
+    pub fn heap_bytes(&self) -> usize {
+        self.dim * 4 + std::mem::size_of::<Self>()
+    }
+}
+
+/// Level-2 Quest Super-Box aggregating `QUEST_SUPERBOX_FANOUT` (16) contiguous 64-token cold KV
+/// pages (1,024 tokens) via element-wise `k_min[d]`, `k_max[d]` in compact outward-rounded FP16.
+///
+/// Satisfies the 100% mathematically admissible upper-bound chain:
+/// `score(q, superbox) >= max_{p in page_range} score(q, page_p) >= max_{t in p} q · k_t`.
+#[derive(Debug, Clone)]
+pub struct QuestSuperBox {
+    pub dim: usize,
+    pub k_min: Vec<f16>,
+    pub k_max: Vec<f16>,
+    pub page_range: Range<usize>,
+}
+
+impl QuestSuperBox {
+    fn from_first_page(page_id: usize, page: &QuestPageBox) -> Self {
+        Self {
+            dim: page.dim,
+            k_min: page.k_min.clone(),
+            k_max: page.k_max.clone(),
+            page_range: page_id..(page_id + 1),
+        }
+    }
+
+    fn extend_with_page(&mut self, page_id: usize, page: &QuestPageBox) {
+        debug_assert_eq!(self.dim, page.dim);
+        debug_assert_eq!(self.page_range.end, page_id);
+        for j in 0..self.dim {
+            if page.k_min[j].to_f32() < self.k_min[j].to_f32() {
+                self.k_min[j] = page.k_min[j];
+            }
+            if page.k_max[j].to_f32() > self.k_max[j].to_f32() {
+                self.k_max[j] = page.k_max[j];
+            }
+        }
+        self.page_range.end = page_id + 1;
+    }
+
+    /// Exact admissible Quest upper bound `score(q, superbox) >= max_{p in superbox} score(q, p)`.
+    #[inline]
+    pub fn score(&self, q: &[f32]) -> f32 {
+        quest_score_box_f16(q, &self.k_min, &self.k_max)
+    }
+
+    /// Approximate heap footprint in bytes.
+    pub fn heap_bytes(&self) -> usize {
+        self.dim * 4 + std::mem::size_of::<Self>()
+    }
+}
+
+/// Live pruning and staggered-refresh telemetry for `QuestL2Index` and `QuestStaggerScheduler`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QuestStats {
+    pub l2_superboxes_total: u64,
+    pub l2_superboxes_pruned: u64,
+    pub l1_pages_scored: u64,
+    pub l1_pages_skipped: u64,
+    pub stagger_cache_hits: u64,
+    pub stagger_refreshes: u64,
+}
+
+impl QuestStats {
+    /// Fraction of L1 pages skipped by Level-2 Super-Box pruning (`0.0..=1.0`).
+    pub fn l1_skip_ratio(&self) -> f64 {
+        let total = self.l1_pages_scored + self.l1_pages_skipped;
+        if total == 0 {
+            0.0
+        } else {
+            (self.l1_pages_skipped as f64) / (total as f64)
+        }
+    }
+
+    /// Fraction of L2 Super-Boxes pruned (`0.0..=1.0`).
+    pub fn l2_prune_ratio(&self) -> f64 {
+        if self.l2_superboxes_total == 0 {
+            0.0
+        } else {
+            (self.l2_superboxes_pruned as f64) / (self.l2_superboxes_total as f64)
+        }
+    }
+
+    /// Fraction of per-head decode steps served from the staggered refresh cache (`0.0..=1.0`).
+    pub fn stagger_hit_ratio(&self) -> f64 {
+        let total = self.stagger_cache_hits + self.stagger_refreshes;
+        if total == 0 {
+            0.0
+        } else {
+            (self.stagger_cache_hits as f64) / (total as f64)
+        }
+    }
+
+    fn accumulate_delta(&mut self, before: QuestStats, after: QuestStats) {
+        self.l2_superboxes_total += after.l2_superboxes_total - before.l2_superboxes_total;
+        self.l2_superboxes_pruned += after.l2_superboxes_pruned - before.l2_superboxes_pruned;
+        self.l1_pages_scored += after.l1_pages_scored - before.l1_pages_scored;
+        self.l1_pages_skipped += after.l1_pages_skipped - before.l1_pages_skipped;
+    }
+}
+
+/// Heap element ordered so the *worst* retained top-K page (smallest score; on tie, largest
+/// `page_id`) sits at the top of Rust's max-`BinaryHeap` for O(1) branch-and-bound pruning.
+#[derive(Debug, Clone, Copy)]
+struct TopKHeapEntry {
+    score: f32,
+    page_id: usize,
+}
+
+impl PartialEq for TopKHeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.page_id == other.page_id
+    }
+}
+
+impl Eq for TopKHeapEntry {}
+
+impl PartialOrd for TopKHeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopKHeapEntry {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // Smaller score = higher heap priority (closer to root); ties break to larger page_id.
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.page_id.cmp(&other.page_id))
+    }
+}
+
+/// Training-Free Quest Level-2 Super-Box Hierarchical Index.
+///
+/// Incrementally aggregates every `QUEST_SUPERBOX_FANOUT` (16) contiguous L1 cold KV pages
+/// (64 tokens/page -> 1,024 tokens/Super-Box) into an L2 `QuestSuperBox`, maintaining contiguous
+/// FP16 flat slabs ready for zero-copy Apple Metal `quest_score_boxes_f16` dispatch.
+#[derive(Debug, Clone)]
+pub struct QuestL2Index {
+    dim: usize,
+    fanout: usize,
+    pages: Vec<QuestPageBox>,
+    superboxes: Vec<QuestSuperBox>,
+    /// Contiguous `[num_pages, dim]` FP16 raw bits for Metal `quest_score_boxes_f16`.
+    l1_k_min_bits: Vec<u16>,
+    /// Contiguous `[num_pages, dim]` FP16 raw bits for Metal `quest_score_boxes_f16`.
+    l1_k_max_bits: Vec<u16>,
+    /// Contiguous `[num_superboxes, dim]` FP16 raw bits for Metal `quest_score_boxes_f16`.
+    l2_k_min_bits: Vec<u16>,
+    /// Contiguous `[num_superboxes, dim]` FP16 raw bits for Metal `quest_score_boxes_f16`.
+    l2_k_max_bits: Vec<u16>,
+    stats: QuestStats,
+}
+
+impl QuestL2Index {
+    /// Create an empty `QuestL2Index` for `dim`-dimensional keys with default fanout `16`.
+    pub fn new(dim: usize) -> Self {
+        Self::with_fanout(dim, QUEST_SUPERBOX_FANOUT)
+    }
+
+    /// Create an empty `QuestL2Index` with explicit Super-Box fanout (`>= 1`).
+    pub fn with_fanout(dim: usize, fanout: usize) -> Self {
+        assert!(dim > 0, "QuestL2Index dim must be > 0");
+        assert!(fanout > 0, "QuestL2Index fanout must be > 0");
+        Self {
+            dim,
+            fanout,
+            pages: Vec::new(),
+            superboxes: Vec::new(),
+            l1_k_min_bits: Vec::new(),
+            l1_k_max_bits: Vec::new(),
+            l2_k_min_bits: Vec::new(),
+            l2_k_max_bits: Vec::new(),
+            stats: QuestStats::default(),
+        }
+    }
+
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    #[inline]
+    pub fn fanout(&self) -> usize {
+        self.fanout
+    }
+
+    #[inline]
+    pub fn num_pages(&self) -> usize {
+        self.pages.len()
+    }
+
+    #[inline]
+    pub fn num_superboxes(&self) -> usize {
+        self.superboxes.len()
+    }
+
+    #[inline]
+    pub fn pages(&self) -> &[QuestPageBox] {
+        &self.pages
+    }
+
+    #[inline]
+    pub fn superboxes(&self) -> &[QuestSuperBox] {
+        &self.superboxes
+    }
+
+    /// Flat `[num_pages, dim]` FP16 raw bit slices `(k_min, k_max)` for Metal dispatch.
+    #[inline]
+    pub fn l1_flat_f16_bits(&self) -> (&[u16], &[u16]) {
+        (&self.l1_k_min_bits, &self.l1_k_max_bits)
+    }
+
+    /// Flat `[num_superboxes, dim]` FP16 raw bit slices `(k_min, k_max)` for Metal dispatch.
+    #[inline]
+    pub fn l2_flat_f16_bits(&self) -> (&[u16], &[u16]) {
+        (&self.l2_k_min_bits, &self.l2_k_max_bits)
+    }
+
+    #[inline]
+    pub fn stats(&self) -> QuestStats {
+        self.stats
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.stats = QuestStats::default();
+    }
+
+    fn push_page_box(&mut self, page: QuestPageBox) -> usize {
+        assert_eq!(page.dim, self.dim);
+        let page_id = self.pages.len();
+
+        for &h in &page.k_min {
+            self.l1_k_min_bits.push(h.to_bits());
+        }
+        for &h in &page.k_max {
+            self.l1_k_max_bits.push(h.to_bits());
+        }
+
+        if page_id % self.fanout == 0 {
+            let sb = QuestSuperBox::from_first_page(page_id, &page);
+            for &h in &sb.k_min {
+                self.l2_k_min_bits.push(h.to_bits());
+            }
+            for &h in &sb.k_max {
+                self.l2_k_max_bits.push(h.to_bits());
+            }
+            self.superboxes.push(sb);
+        } else {
+            let sb_off = (self.superboxes.len() - 1) * self.dim;
+            let sb = self.superboxes.last_mut().expect("non-empty superboxes");
+            sb.extend_with_page(page_id, &page);
+            for j in 0..self.dim {
+                self.l2_k_min_bits[sb_off + j] = sb.k_min[j].to_bits();
+                self.l2_k_max_bits[sb_off + j] = sb.k_max[j].to_bits();
+            }
+        }
+
+        self.pages.push(page);
+        page_id
+    }
+
+    /// Incrementally append one cold KV page from its FP32 `(k_min, k_max)` bounds,
+    /// updating or creating the parent L2 `QuestSuperBox`. Returns the assigned `page_id`.
+    pub fn push_page(&mut self, k_min: &[f32], k_max: &[f32]) -> usize {
+        assert_eq!(k_min.len(), self.dim);
+        assert_eq!(k_max.len(), self.dim);
+        let page = QuestPageBox::from_bounds_f32(k_min, k_max);
+        self.push_page_box(page)
+    }
+
+    /// Incrementally append one cold KV page directly from `[n_tok, dim]` FP32 keys.
+    pub fn push_page_keys(&mut self, k: &[f32], n_tok: usize) -> usize {
+        let page = QuestPageBox::from_keys_f32(k, n_tok, self.dim);
+        self.push_page_box(page)
+    }
+
+    /// Incrementally append one cold KV page directly from a HorizonKV `MomentBox`.
+    pub fn push_moment_box(&mut self, mb: &MomentBox) -> usize {
+        assert_eq!(mb.dim, self.dim);
+        let page = QuestPageBox::from_moment_box(mb);
+        self.push_page_box(page)
+    }
+
+    /// Score all L1 pages on CPU (flat scan).
+    pub fn score_all_pages_flat(&self, q: &[f32]) -> Vec<f32> {
+        assert_eq!(q.len(), self.dim);
+        self.pages.iter().map(|p| p.score(q)).collect()
+    }
+
+    /// Score all L2 Super-Boxes on CPU.
+    pub fn score_all_superboxes(&self, q: &[f32]) -> Vec<f32> {
+        assert_eq!(q.len(), self.dim);
+        self.superboxes.iter().map(|sb| sb.score(q)).collect()
+    }
+
+    /// Reference brute-force flat L1 scan returning the top `top_k_pages` as `(page_id, score)`
+    /// ordered by `(score DESC, page_id ASC)`.
+    pub fn select_top_k_pages_brute_force(
+        &self,
+        q: &[f32],
+        top_k_pages: usize,
+    ) -> Vec<(usize, f32)> {
+        assert_eq!(q.len(), self.dim);
+        if self.pages.is_empty() || top_k_pages == 0 {
+            return Vec::new();
+        }
+        let k = top_k_pages.min(self.pages.len());
+        let mut heap: BinaryHeap<TopKHeapEntry> = BinaryHeap::with_capacity(k + 1);
+        for (page_id, page) in self.pages.iter().enumerate() {
+            let entry = TopKHeapEntry {
+                score: page.score(q),
+                page_id,
+            };
+            if heap.len() < k {
+                heap.push(entry);
+            } else if let Some(&worst) = heap.peek()
+                && entry < worst
+            {
+                heap.pop();
+                heap.push(entry);
+            }
+        }
+        let mut out: Vec<(usize, f32)> = heap.into_iter().map(|e| (e.page_id, e.score)).collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// Hierarchical Level-2 Super-Box -> Level-1 Page selection using admissible branch-and-bound.
+    ///
+    /// - Scores all L2 Super-Boxes (`N / 16` boxes), sorts them descending by upper-bound score.
+    /// - Expands up to `top_k_superboxes` Super-Boxes (pass `0` or `>= num_superboxes()` for
+    ///   unbounded **100% exact** branch-and-bound with guaranteed 100% top-K recall parity vs
+    ///   brute-force L1 scan).
+    /// - Prunes any remaining Super-Box immediately once `top_k_pages` are filled and
+    ///   `superbox_score < tau` (current K-th best L1 page score), because admissibility guarantees
+    ///   no page inside a pruned Super-Box can beat `tau`.
+    /// - Updates live `QuestStats`.
+    pub fn select_top_k_pages(
+        &mut self,
+        q: &[f32],
+        top_k_superboxes: usize,
+        top_k_pages: usize,
+    ) -> Vec<(usize, f32)> {
+        assert_eq!(q.len(), self.dim);
+        if self.pages.is_empty() || top_k_pages == 0 {
+            return Vec::new();
+        }
+        let n_sb = self.superboxes.len();
+        let k = top_k_pages.min(self.pages.len());
+        let sb_limit = if top_k_superboxes == 0 {
+            n_sb
+        } else {
+            top_k_superboxes.min(n_sb)
+        };
+
+        let mut sb_scores: Vec<(usize, f32)> = self
+            .superboxes
+            .iter()
+            .enumerate()
+            .map(|(sb_id, sb)| (sb_id, sb.score(q)))
+            .collect();
+        sb_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut heap: BinaryHeap<TopKHeapEntry> = BinaryHeap::with_capacity(k + 1);
+        let mut expanded_sb = 0usize;
+        let mut scored_pages = 0usize;
+
+        for &(sb_id, sb_score) in &sb_scores {
+            if expanded_sb >= sb_limit {
+                break;
+            }
+            if heap.len() == k
+                && let Some(&worst) = heap.peek()
+                && sb_score < worst.score
+            {
+                // Exact admissible branch-and-bound termination:
+                // all remaining Super-Boxes have upper bound <= sb_score < worst.score.
+                break;
+            }
+            expanded_sb += 1;
+            let range = self.superboxes[sb_id].page_range.clone();
+            for page_id in range {
+                scored_pages += 1;
+                let entry = TopKHeapEntry {
+                    score: self.pages[page_id].score(q),
+                    page_id,
+                };
+                if heap.len() < k {
+                    heap.push(entry);
+                } else if let Some(&worst) = heap.peek()
+                    && entry < worst
+                {
+                    heap.pop();
+                    heap.push(entry);
+                }
+            }
+        }
+
+        self.stats.l2_superboxes_total += n_sb as u64;
+        self.stats.l2_superboxes_pruned += (n_sb - expanded_sb) as u64;
+        self.stats.l1_pages_scored += scored_pages as u64;
+        self.stats.l1_pages_skipped += (self.pages.len() - scored_pages) as u64;
+
+        let mut out: Vec<(usize, f32)> = heap.into_iter().map(|e| (e.page_id, e.score)).collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// Pure exact admissible branch-and-bound L2->L1 selection (`top_k_superboxes = 0`, unbounded),
+    /// mathematically guaranteed to return the exact same top-`top_k_pages` as brute-force L1 scan.
+    pub fn select_top_k_pages_exact(
+        &mut self,
+        q: &[f32],
+        top_k_pages: usize,
+    ) -> Vec<(usize, f32)> {
+        self.select_top_k_pages(q, 0, top_k_pages)
+    }
+
+    /// Two-stage Apple Metal GPU hierarchical selection using `quest_score_boxes_f16`:
+    /// Stage 1 scores all L2 Super-Boxes on GPU (`use_indices = 0`), selects the top
+    /// `top_k_superboxes`, then Stage 2 gathers and scores ONLY the surviving L1 pages on GPU
+    /// (`use_indices = 1`).
+    pub fn select_top_k_pages_metal(
+        &mut self,
+        scorer: &MetalQuestScorer,
+        q: &[f32],
+        top_k_superboxes: usize,
+        top_k_pages: usize,
+    ) -> Result<Vec<(usize, f32)>> {
+        assert_eq!(q.len(), self.dim);
+        if self.pages.is_empty() || top_k_pages == 0 {
+            return Ok(Vec::new());
+        }
+        let n_sb = self.superboxes.len();
+        let k = top_k_pages.min(self.pages.len());
+        let sb_keep = if top_k_superboxes == 0 {
+            n_sb
+        } else {
+            top_k_superboxes.min(n_sb)
+        };
+
+        let l2_scores = scorer.score_boxes_f16(
+            q,
+            &self.l2_k_min_bits,
+            &self.l2_k_max_bits,
+            1,
+            n_sb,
+            self.dim,
+        )?;
+        let mut sb_ranked: Vec<(usize, f32)> = l2_scores.into_iter().enumerate().collect();
+        sb_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut cand_indices = Vec::with_capacity(sb_keep * self.fanout);
+        for &(sb_id, _) in sb_ranked.iter().take(sb_keep) {
+            for pid in self.superboxes[sb_id].page_range.clone() {
+                cand_indices.push(pid as u32);
+            }
+        }
+        let l1_scores = scorer.score_boxes_indexed_f16(
+            q,
+            &self.l1_k_min_bits,
+            &self.l1_k_max_bits,
+            &cand_indices,
+            1,
+            self.pages.len(),
+            cand_indices.len(),
+            self.dim,
+        )?;
+
+        self.stats.l2_superboxes_total += n_sb as u64;
+        self.stats.l2_superboxes_pruned += (n_sb - sb_keep) as u64;
+        self.stats.l1_pages_scored += cand_indices.len() as u64;
+        self.stats.l1_pages_skipped += (self.pages.len() - cand_indices.len()) as u64;
+
+        let mut ranked: Vec<(usize, f32)> = cand_indices
+            .iter()
+            .zip(l1_scores.iter())
+            .map(|(&pid, &sc)| (pid as usize, sc))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(k);
+        Ok(ranked)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StaggerHeadCache {
+    active_pages: Vec<usize>,
+    last_page_count: usize,
+}
+
+/// Staggered Refresh Scheduler (`ri = 16` by default, overridable via `PEWTER_QUEST_RI`).
+///
+/// For layer `l` at decode step `t`, refreshes cold KV page selection ONLY when:
+/// - `(t + l) % ri == 0`, OR
+/// - first query for `(layer, kv_head)`, OR
+/// - a new cold page was appended to the index (`current_page_count != last_page_count`), OR
+/// - `force_refresh == true`.
+///
+/// Across the remaining `ri - 1` steps, cached active page IDs are reused with zero scoring and
+/// zero NVMe prefetch traffic so only `1 / ri` of layers refresh per decode token.
+#[derive(Debug, Clone)]
+pub struct QuestStaggerScheduler {
+    ri: usize,
+    caches: HashMap<(usize, usize), StaggerHeadCache>,
+    stats: QuestStats,
+}
+
+impl QuestStaggerScheduler {
+    /// Create a staggered refresh scheduler with explicit interval `ri` (clamped to `>= 1`).
+    pub fn new(ri: usize) -> Self {
+        Self {
+            ri: ri.max(1),
+            caches: HashMap::new(),
+            stats: QuestStats::default(),
+        }
+    }
+
+    /// Create a staggered refresh scheduler reading `PEWTER_QUEST_RI` (default `16`).
+    pub fn from_env() -> Self {
+        Self::new(quest_ri_from_env())
+    }
+
+    #[inline]
+    pub fn ri(&self) -> usize {
+        self.ri
+    }
+
+    /// Return `true` if `(layer, kv_head)` must refresh its active cold page set at `decode_step`.
+    pub fn should_refresh(
+        &self,
+        layer: usize,
+        kv_head: usize,
+        decode_step: usize,
+        current_page_count: usize,
+        force_refresh: bool,
+    ) -> bool {
+        if force_refresh {
+            return true;
+        }
+        let Some(entry) = self.caches.get(&(layer, kv_head)) else {
+            return true;
+        };
+        if entry.last_page_count != current_page_count {
+            return true;
+        }
+        (decode_step + layer) % self.ri == 0
+    }
+
+    /// Return `(active_page_ids, did_refresh)` for `(layer, kv_head)` at `decode_step`.
+    /// Reuses cached active page IDs on stagger hits and re-runs `index.select_top_k_pages`
+    /// only on scheduled/forced/new-page refreshes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_or_reuse(
+        &mut self,
+        layer: usize,
+        kv_head: usize,
+        decode_step: usize,
+        index: &mut QuestL2Index,
+        q: &[f32],
+        top_k_superboxes: usize,
+        top_k_pages: usize,
+        force_refresh: bool,
+    ) -> (&[usize], bool) {
+        let cur_pages = index.num_pages();
+        let refresh = self.should_refresh(layer, kv_head, decode_step, cur_pages, force_refresh);
+        if refresh {
+            let before = index.stats();
+            let selected = index.select_top_k_pages(q, top_k_superboxes, top_k_pages);
+            let after = index.stats();
+            self.stats.accumulate_delta(before, after);
+            self.stats.stagger_refreshes += 1;
+
+            let active_pages: Vec<usize> = selected.into_iter().map(|(pid, _)| pid).collect();
+            let entry = self
+                .caches
+                .entry((layer, kv_head))
+                .or_insert_with(|| StaggerHeadCache {
+                    active_pages: Vec::new(),
+                    last_page_count: 0,
+                });
+            entry.active_pages = active_pages;
+            entry.last_page_count = cur_pages;
+            (&entry.active_pages, true)
+        } else {
+            self.stats.stagger_cache_hits += 1;
+            let entry = self
+                .caches
+                .get(&(layer, kv_head))
+                .expect("cached entry must exist when refresh == false");
+            (&entry.active_pages, false)
+        }
+    }
+
+    /// Invalidate cached page selection for a single `(layer, kv_head)`.
+    pub fn invalidate_head(&mut self, layer: usize, kv_head: usize) {
+        self.caches.remove(&(layer, kv_head));
+    }
+
+    /// Clear all cached selections and reset stats.
+    pub fn reset(&mut self) {
+        self.caches.clear();
+        self.stats = QuestStats::default();
+    }
+
+    #[inline]
+    pub fn stats(&self) -> QuestStats {
+        self.stats
+    }
+}
+
+const QUEST_GDN_QSA_METAL_SRC: &str = include_str!("../shaders/gdn_qsa.metal");
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QuestScoreParams {
+    n_boxes: u32,
+    head_dim: u32,
+    n_heads: u32,
+    box_stride: u32,
+    use_indices: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+/// Reusable Apple Metal compute runner for the 32-thread SIMD-group `quest_score_boxes_f16`
+/// kernel in `shaders/gdn_qsa.metal` (1 SIMD-group of 32 threads per box/superbox, zero barriers).
+pub struct MetalQuestScorer {
+    ctx: MetalContext,
+}
+
+impl MetalQuestScorer {
+    /// Initialize Apple Metal and compile `shaders/gdn_qsa.metal` (including `quest_score_boxes_f16`).
+    pub fn new() -> Result<Self> {
+        let mut ctx = MetalContext::new()?;
+        ctx.compile_library(&[("gdn_qsa", QUEST_GDN_QSA_METAL_SRC)], None)?;
+        let _ = ctx.pipeline("quest_score_boxes_f16")?;
+        Ok(Self { ctx })
+    }
+
+    pub fn device_name(&self) -> String {
+        self.ctx.device_name()
+    }
+
+    pub fn metal_target_tag(&self) -> String {
+        self.ctx.metal_target_tag()
+    }
+
+    /// Dispatch `quest_score_boxes_f16` densely across `[n_heads, n_boxes]` FP16 boxes.
+    pub fn score_boxes_f16(
+        &self,
+        q: &[f32],
+        k_min_f16_bits: &[u16],
+        k_max_f16_bits: &[u16],
+        n_heads: usize,
+        n_boxes: usize,
+        head_dim: usize,
+    ) -> Result<Vec<f32>> {
+        if n_heads == 0 || n_boxes == 0 {
+            return Ok(Vec::new());
+        }
+        assert_eq!(q.len(), n_heads * head_dim);
+        assert_eq!(k_min_f16_bits.len(), n_heads * n_boxes * head_dim);
+        assert_eq!(k_max_f16_bits.len(), n_heads * n_boxes * head_dim);
+
+        let q_buf = MtlBuffer::from_slice(&self.ctx.device, q)?;
+        let min_buf = MtlBuffer::from_slice(&self.ctx.device, k_min_f16_bits)?;
+        let max_buf = MtlBuffer::from_slice(&self.ctx.device, k_max_f16_bits)?;
+        let idx_buf = MtlBuffer::alloc(&self.ctx.device, 16)?;
+        let out_buf = MtlBuffer::alloc(&self.ctx.device, n_heads * n_boxes * 4)?;
+
+        let pso = self.ctx.pipeline("quest_score_boxes_f16")?;
+        let params = QuestScoreParams {
+            n_boxes: n_boxes as u32,
+            head_dim: head_dim as u32,
+            n_heads: n_heads as u32,
+            box_stride: n_boxes as u32,
+            use_indices: 0,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+
+        // 4 SIMD-groups (128 threads) per threadgroup -> 4 boxes/TG, 32 threads/box, 0 barriers.
+        let sgs_per_tg = 4usize;
+        let grid_tgs = (n_boxes.div_ceil(sgs_per_tg), n_heads, 1);
+        let tg_size = (32 * sgs_per_tg, 1, 1);
+
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        MetalContext::dispatch_2d(
+            &enc,
+            pso,
+            &[
+                (q_buf.raw(), 0),
+                (min_buf.raw(), 0),
+                (max_buf.raw(), 0),
+                (idx_buf.raw(), 0),
+                (out_buf.raw(), 0),
+            ],
+            &[(5, bytemuck::bytes_of(&params))],
+            grid_tgs,
+            tg_size,
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        Ok(out_buf.as_slice::<f32>(n_heads * n_boxes).to_vec())
+    }
+
+    /// Dispatch `quest_score_boxes_f16` in Stage-2 indexed gather mode (`use_indices = 1`)
+    /// scoring only `box_indices[n_heads, n_selected]` out of `[n_heads, box_stride]` L1 boxes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn score_boxes_indexed_f16(
+        &self,
+        q: &[f32],
+        k_min_f16_bits: &[u16],
+        k_max_f16_bits: &[u16],
+        box_indices: &[u32],
+        n_heads: usize,
+        box_stride: usize,
+        n_selected: usize,
+        head_dim: usize,
+    ) -> Result<Vec<f32>> {
+        if n_heads == 0 || n_selected == 0 {
+            return Ok(Vec::new());
+        }
+        assert_eq!(q.len(), n_heads * head_dim);
+        assert_eq!(k_min_f16_bits.len(), n_heads * box_stride * head_dim);
+        assert_eq!(k_max_f16_bits.len(), n_heads * box_stride * head_dim);
+        assert_eq!(box_indices.len(), n_heads * n_selected);
+
+        let q_buf = MtlBuffer::from_slice(&self.ctx.device, q)?;
+        let min_buf = MtlBuffer::from_slice(&self.ctx.device, k_min_f16_bits)?;
+        let max_buf = MtlBuffer::from_slice(&self.ctx.device, k_max_f16_bits)?;
+        let idx_buf = MtlBuffer::from_slice(&self.ctx.device, box_indices)?;
+        let out_buf = MtlBuffer::alloc(&self.ctx.device, n_heads * n_selected * 4)?;
+
+        let pso = self.ctx.pipeline("quest_score_boxes_f16")?;
+        let params = QuestScoreParams {
+            n_boxes: n_selected as u32,
+            head_dim: head_dim as u32,
+            n_heads: n_heads as u32,
+            box_stride: box_stride as u32,
+            use_indices: 1,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+
+        let sgs_per_tg = 4usize;
+        let grid_tgs = (n_selected.div_ceil(sgs_per_tg), n_heads, 1);
+        let tg_size = (32 * sgs_per_tg, 1, 1);
+
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        MetalContext::dispatch_2d(
+            &enc,
+            pso,
+            &[
+                (q_buf.raw(), 0),
+                (min_buf.raw(), 0),
+                (max_buf.raw(), 0),
+                (idx_buf.raw(), 0),
+                (out_buf.raw(), 0),
+            ],
+            &[(5, bytemuck::bytes_of(&params))],
+            grid_tgs,
+            tg_size,
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        Ok(out_buf.as_slice::<f32>(n_heads * n_selected).to_vec())
+    }
+
+    /// Measure steady-state on-GPU kernel latency (us/dispatch) for `quest_score_boxes_f16` on
+    /// pre-allocated unified-memory Metal buffers, returning `(scores, avg_us_per_dispatch)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bench_score_boxes_us(
+        &self,
+        q: &[f32],
+        k_min_f16_bits: &[u16],
+        k_max_f16_bits: &[u16],
+        box_indices: Option<&[u32]>,
+        n_heads: usize,
+        box_stride: usize,
+        n_boxes: usize,
+        head_dim: usize,
+        warmup: usize,
+        iters: usize,
+    ) -> Result<(Vec<f32>, f64)> {
+        if n_heads == 0 || n_boxes == 0 {
+            return Ok((Vec::new(), 0.0));
+        }
+        let q_buf = MtlBuffer::from_slice(&self.ctx.device, q)?;
+        let min_buf = MtlBuffer::from_slice(&self.ctx.device, k_min_f16_bits)?;
+        let max_buf = MtlBuffer::from_slice(&self.ctx.device, k_max_f16_bits)?;
+        let (idx_buf, use_indices) = match box_indices {
+            Some(ids) => (MtlBuffer::from_slice(&self.ctx.device, ids)?, 1u32),
+            None => (MtlBuffer::alloc(&self.ctx.device, 16)?, 0u32),
+        };
+        let out_buf = MtlBuffer::alloc(&self.ctx.device, n_heads * n_boxes * 4)?;
+
+        let pso = self.ctx.pipeline("quest_score_boxes_f16")?;
+        let params = QuestScoreParams {
+            n_boxes: n_boxes as u32,
+            head_dim: head_dim as u32,
+            n_heads: n_heads as u32,
+            box_stride: box_stride as u32,
+            use_indices,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        let sgs_per_tg = 4usize;
+        let grid_tgs = (n_boxes.div_ceil(sgs_per_tg), n_heads, 1);
+        let tg_size = (32 * sgs_per_tg, 1, 1);
+
+        let run_batch = |reps: usize| {
+            let cb = self.ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            for _ in 0..reps {
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso,
+                    &[
+                        (q_buf.raw(), 0),
+                        (min_buf.raw(), 0),
+                        (max_buf.raw(), 0),
+                        (idx_buf.raw(), 0),
+                        (out_buf.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&params))],
+                    grid_tgs,
+                    tg_size,
+                );
+            }
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+        };
+
+        if warmup > 0 {
+            run_batch(warmup);
+        }
+        let reps = iters.max(1);
+        let t0 = Instant::now();
+        run_batch(reps);
+        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / (reps as f64);
+        let scores = out_buf.as_slice::<f32>(n_heads * n_boxes).to_vec();
+        Ok((scores, avg_us))
+    }
+}
+
+/// Result row produced by `bench_quest_l2_metal` for one `(context_tokens, head_dim)` point.
+#[derive(Debug, Clone)]
+pub struct QuestMetalBenchRow {
+    pub context_tokens: usize,
+    pub num_pages: usize,
+    pub num_superboxes: usize,
+    pub head_dim: usize,
+    pub top_k_pages: usize,
+    pub admissibility_checks: usize,
+    pub false_prune_violations: usize,
+    pub l1_skip_ratio: f64,
+    pub cpu_flat_l1_us: f64,
+    pub cpu_l2_superbox_us: f64,
+    pub gpu_flat_l1_us: f64,
+    pub gpu_l2_hier_us: f64,
+    pub gpu_cpu_max_abs_err: f32,
+    pub amortized_cpu_l2_us_ri16: f64,
+    pub amortized_gpu_l2_us_ri16: f64,
+}
+
+/// Build a segment-coherent long-context `QuestL2Index` (modeling real LLM document/paragraph
+/// locality + 20x sink channel bias + RoPE phase locality) and matching test queries.
+fn build_coherent_quest_fixture(
+    num_pages: usize,
+    head_dim: usize,
+    num_queries: usize,
+    seed: u64,
+) -> (QuestL2Index, Vec<Vec<f32>>) {
+    let mut rng = SplitMix64(seed);
+    let mut idx = QuestL2Index::new(head_dim);
+    let n_sb = num_pages.div_ceil(QUEST_SUPERBOX_FANOUT);
+
+    // 20x sink channel offsets (shared across sequence, as in real LLM keys).
+    let chan_bias: Vec<f32> = (0..head_dim)
+        .map(|j| if j % 8 == 0 { 12.0 } else { 1.5 } * rng.next_normal())
+        .collect();
+
+    // Per-Super-Box topic centroids (contiguous 1,024-token document segments).
+    let mut sb_centroids = Vec::with_capacity(n_sb);
+    for _ in 0..n_sb {
+        let c: Vec<f32> = (0..head_dim).map(|_| 0.85 * rng.next_normal()).collect();
+        sb_centroids.push(c);
+    }
+
+    let mut k_min = vec![0.0f32; head_dim];
+    let mut k_max = vec![0.0f32; head_dim];
+    for p in 0..num_pages {
+        let sb = p / QUEST_SUPERBOX_FANOUT;
+        let centroid = &sb_centroids[sb];
+        for j in 0..head_dim {
+            let page_center = chan_bias[j] + centroid[j] + 0.08 * rng.next_normal();
+            let half_w = 0.06 + 0.08 * rng.next_f32_unit();
+            k_min[j] = page_center - half_w;
+            k_max[j] = page_center + half_w;
+        }
+        idx.push_page(&k_min, &k_max);
+    }
+
+    // Queries attending to 2-3 scattered relevant segments + random noise, normalized to ||q||_2 = 1.
+    let mut queries = Vec::with_capacity(num_queries);
+    for qi in 0..num_queries {
+        let t0 = (qi * 17 + 3) % n_sb;
+        let t1 = (qi * 43 + 11) % n_sb;
+        let mut q = vec![0.0f32; head_dim];
+        let mut norm_sq = 0.0f64;
+        for j in 0..head_dim {
+            let v = 0.72 * sb_centroids[t0][j] + 0.38 * sb_centroids[t1][j] + 0.20 * rng.next_normal();
+            q[j] = v;
+            norm_sq += (v as f64) * (v as f64);
+        }
+        let inv_n = 1.0 / (norm_sq.sqrt().max(1e-9) as f32);
+        for v in &mut q {
+            *v *= inv_n;
+        }
+        queries.push(q);
+    }
+
+    (idx, queries)
+}
+
+/// Run the Quest Level-2 Super-Box + Metal 32-thread SIMD-group benchmark across 64K / 128K / 256K
+/// context (`1024 / 2048 / 4096` pages of 64 tokens) for a given `head_dim` (e.g. `128` or `256`),
+/// verifying CPU-vs-GPU parity (`< 1e-3`) and `0.0%` false-prune admissibility violations.
+pub fn bench_quest_l2_metal(
+    scorer: &MetalQuestScorer,
+    head_dim: usize,
+    top_k_pages: usize,
+    ri: usize,
+) -> Result<Vec<QuestMetalBenchRow>> {
+    let ri_f = ri.max(1) as f64;
+    let mut rows = Vec::new();
+    let num_queries = 16usize;
+
+    for &num_pages in &[1024usize, 2048, 4096] {
+        let (mut idx, queries) = build_coherent_quest_fixture(
+            num_pages,
+            head_dim,
+            num_queries,
+            0x5155_4553_5400_0000 ^ (num_pages as u64) ^ ((head_dim as u64) << 16),
+        );
+
+        // 1. Exact admissibility & recall parity vs brute-force L1 scan across all queries.
+        let mut false_prune_violations = 0usize;
+        for q in &queries {
+            let exact_bf = idx.select_top_k_pages_brute_force(q, top_k_pages);
+            let exact_l2 = idx.select_top_k_pages_exact(q, top_k_pages);
+            if exact_bf != exact_l2 {
+                false_prune_violations += 1;
+            }
+        }
+        let l1_skip_ratio = idx.stats().l1_skip_ratio();
+
+        // 2. CPU flat L1 scan latency (us/query).
+        let cpu_iters = 16usize;
+        let t_flat = Instant::now();
+        for i in 0..cpu_iters {
+            let res = idx.select_top_k_pages_brute_force(&queries[i % num_queries], top_k_pages);
+            std::hint::black_box(res.len());
+        }
+        let cpu_flat_l1_us = t_flat.elapsed().as_secs_f64() * 1e6 / (cpu_iters as f64);
+
+        // 3. CPU L2 Super-Box branch-and-bound latency (us/query).
+        idx.reset_stats();
+        let t_l2 = Instant::now();
+        for i in 0..cpu_iters {
+            let res = idx.select_top_k_pages_exact(&queries[i % num_queries], top_k_pages);
+            std::hint::black_box(res.len());
+        }
+        let cpu_l2_superbox_us = t_l2.elapsed().as_secs_f64() * 1e6 / (cpu_iters as f64);
+        let mean_l1_scored = ((idx.stats().l1_pages_scored as f64) / (cpu_iters as f64))
+            .ceil()
+            .max(top_k_pages as f64) as usize;
+
+        // 4. Metal 32-thread SIMD-group kernel (`quest_score_boxes_f16`):
+        //    Verify CPU-vs-GPU max absolute error on BOTH L1 pages and L2 Super-Boxes,
+        //    and benchmark full L1 GPU + L2-hierarchical GPU latency.
+        let q0 = &queries[0];
+        let cpu_l1_scores = idx.score_all_pages_flat(q0);
+        let cpu_l2_scores = idx.score_all_superboxes(q0);
+        let (l1_min, l1_max) = idx.l1_flat_f16_bits();
+        let (l2_min, l2_max) = idx.l2_flat_f16_bits();
+
+        let (gpu_l1_scores, gpu_flat_l1_us) = scorer.bench_score_boxes_us(
+            q0,
+            l1_min,
+            l1_max,
+            None,
+            1,
+            num_pages,
+            num_pages,
+            head_dim,
+            4,
+            64,
+        )?;
+        let (gpu_l2_scores, gpu_l2_stage1_us) = scorer.bench_score_boxes_us(
+            q0,
+            l2_min,
+            l2_max,
+            None,
+            1,
+            idx.num_superboxes(),
+            idx.num_superboxes(),
+            head_dim,
+            4,
+            64,
+        )?;
+
+        let surv_count = mean_l1_scored.min(num_pages);
+        let surv_indices: Vec<u32> = (0..surv_count as u32).collect();
+        let (gpu_stage2_scores, gpu_l2_stage2_us) = scorer.bench_score_boxes_us(
+            q0,
+            l1_min,
+            l1_max,
+            Some(&surv_indices),
+            1,
+            num_pages,
+            surv_count,
+            head_dim,
+            4,
+            64,
+        )?;
+
+        let mut max_abs_err = 0.0f32;
+        for (&c, &g) in cpu_l1_scores.iter().zip(gpu_l1_scores.iter()) {
+            max_abs_err = max_abs_err.max((c - g).abs());
+        }
+        for (&c, &g) in cpu_l2_scores.iter().zip(gpu_l2_scores.iter()) {
+            max_abs_err = max_abs_err.max((c - g).abs());
+        }
+        for (&pid, &g) in surv_indices.iter().zip(gpu_stage2_scores.iter()) {
+            max_abs_err = max_abs_err.max((cpu_l1_scores[pid as usize] - g).abs());
+        }
+
+        let gpu_l2_hier_us = gpu_l2_stage1_us + gpu_l2_stage2_us;
+
+        rows.push(QuestMetalBenchRow {
+            context_tokens: num_pages * HKV_BLOCK_TOKENS,
+            num_pages,
+            num_superboxes: idx.num_superboxes(),
+            head_dim,
+            top_k_pages,
+            admissibility_checks: num_queries,
+            false_prune_violations,
+            l1_skip_ratio,
+            cpu_flat_l1_us,
+            cpu_l2_superbox_us,
+            gpu_flat_l1_us,
+            gpu_l2_hier_us,
+            gpu_cpu_max_abs_err: max_abs_err,
+            amortized_cpu_l2_us_ri16: cpu_l2_superbox_us / ri_f,
+            amortized_gpu_l2_us_ri16: gpu_l2_hier_us / ri_f,
+        });
+    }
+
+    Ok(rows)
+}
+
+// =============================================================================
 // 5. Built-in M1 Pro Benchmark Entry Point (`run_hkv_bench`)
 // =============================================================================
 
@@ -1766,6 +3010,7 @@ impl Drop for ScratchDirGuard {
 ///    top-16 selected + 112 pruned): Exact vs Naive Drop vs Zero-Drop Residual + Theorem 1/2b check
 /// 3. Cold-KV codec comparison (`FP16` vs `Int8` vs `Wht4` vs `Wht3`)
 /// 4. `F_NOCACHE` 4 KiB NVMe L4 spill & fetch latency + AES-256-GCM AEAD throughput
+/// 5. Training-Free Quest Level-2 Super-Box + Staggered Refresh (`ri=16`) + Metal SIMD-Group Kernel
 pub fn run_hkv_bench(encrypt: bool) -> Result<()> {
     println!("================================================================================");
     println!(" HorizonKV v0.7.0 Benchmark (Clean-Room Rust, MIT attribution: ashhart/HKV)");
@@ -1778,7 +3023,7 @@ pub fn run_hkv_bench(encrypt: bool) -> Result<()> {
     // -------------------------------------------------------------------------
     // Section 1: Active GPU KV RAM Table (4K / 32K / 128K / 256K / 1M)
     // -------------------------------------------------------------------------
-    println!("[1/4] Active GPU KV RAM Table (Bounded 4K GPU Window + HorizonKV L4 Cold Store)");
+    println!("[1/5] Active GPU KV RAM Table (Bounded 4K GPU Window + HorizonKV L4 Cold Store)");
     println!(
         "{:<8} | {:>12} {:>12} | {:>12} {:>12} | {:>10} {:>10}",
         "Context",
@@ -2054,7 +3299,7 @@ pub fn run_hkv_bench(encrypt: bool) -> Result<()> {
     let thm2b_viol_pct = 100.0 * (thm2b_violations as f64) / nq;
 
     println!(
-        "[2/4] Multi-Head Attention with 20x Key Channel Offsets (D={dim}, {total_toks} tok = {n_blocks} blks, top-{top_k_blocks} + {} pruned)",
+        "[2/5] Multi-Head Attention with 20x Key Channel Offsets (D={dim}, {total_toks} tok = {n_blocks} blks, top-{top_k_blocks} + {} pruned)",
         n_blocks - top_k_blocks
     );
     println!(
@@ -2092,7 +3337,7 @@ pub fn run_hkv_bench(encrypt: bool) -> Result<()> {
     // -------------------------------------------------------------------------
     // Section 3: Cold-KV Codec Comparison (FP16 vs Int8 vs Wht4 vs Wht3)
     // -------------------------------------------------------------------------
-    println!("[3/4] Cold-KV Codec Comparison ({n_blocks} blocks x {block_toks} tok x D={dim}, K+V)");
+    println!("[3/5] Cold-KV Codec Comparison ({n_blocks} blocks x {block_toks} tok x D={dim}, K+V)");
     println!(
         "{:<8} | {:>10} | {:>7} | {:>8} | {:>8} | {:>11} | {:>11}",
         "Codec", "Bytes/Blk", "vs FP16", "K Cosine", "V Cosine", "Encode MB/s", "Decode MB/s"
@@ -2151,7 +3396,7 @@ pub fn run_hkv_bench(encrypt: bool) -> Result<()> {
     let bench_dir = PathBuf::from("target/scratch").join(format!("hkv_bench_{}", std::process::id()));
     let _guard = ScratchDirGuard(bench_dir.clone());
 
-    println!("[4/4] F_NOCACHE 4 KiB NVMe L4 Spill/Fetch & AES-256-GCM AEAD Throughput ({n_blocks} Wht4 blocks)");
+    println!("[4/5] F_NOCACHE 4 KiB NVMe L4 Spill/Fetch & AES-256-GCM AEAD Throughput ({n_blocks} Wht4 blocks)");
 
     // Pure AEAD microbenchmark on serialized Wht4 payloads
     let sample_enc = encode_block(
@@ -2241,6 +3486,97 @@ pub fn run_hkv_bench(encrypt: bool) -> Result<()> {
             st.prefetch_hits,
             nvme_mb,
             (st.moment_box_bytes as f64) / 1024.0,
+        );
+    }
+    println!();
+
+    // -------------------------------------------------------------------------
+    // Section 5: Quest Level-2 Super-Box + Staggered Refresh (ri=16)
+    //            + 32-Thread SIMD-Group Metal Kernel (64K-256K)
+    // -------------------------------------------------------------------------
+    let ri = quest_ri_from_env();
+    let scorer = MetalQuestScorer::new()?;
+    println!(
+        "[5/5] Quest Level-2 Super-Box (fanout={}) + Staggered Refresh (ri={ri}) + Metal 32-Thread SIMD Kernel ({}, Metal {})",
+        QUEST_SUPERBOX_FANOUT,
+        scorer.device_name(),
+        scorer.metal_target_tag(),
+    );
+    println!(
+        "{:<12} | {:>5} | {:>6} | {:>9} | {:>10} | {:>10} | {:>10} | {:>10} | {:>9} | {:>9}",
+        "Context",
+        "Dim",
+        "False%",
+        "L1 Skip%",
+        "CPU Flat",
+        "CPU L2",
+        "GPU Flat",
+        "GPU L2",
+        "GPU Err",
+        "Amort/tok"
+    );
+    println!("{}", "-".repeat(116));
+
+    let top_k_pages = 16usize;
+    for &(label_dim, head_dim) in &[("D=128", 128usize), ("D=256", 256usize)] {
+        let rows = bench_quest_l2_metal(&scorer, head_dim, top_k_pages, ri)?;
+        for r in &rows {
+            let false_pct =
+                100.0 * (r.false_prune_violations as f64) / (r.admissibility_checks.max(1) as f64);
+            let ctx_lbl = format!("{}K ({}p)", r.context_tokens / 1024, r.num_pages);
+            println!(
+                "{:<12} | {:>5} | {:>5.1}% | {:>8.2}% | {:>7.1} us | {:>7.1} us | {:>7.2} us | {:>7.2} us | {:>9.2e} | {:>6.2} us",
+                ctx_lbl,
+                label_dim,
+                false_pct,
+                r.l1_skip_ratio * 100.0,
+                r.cpu_flat_l1_us,
+                r.cpu_l2_superbox_us,
+                r.gpu_flat_l1_us,
+                r.gpu_l2_hier_us,
+                r.gpu_cpu_max_abs_err,
+                r.amortized_gpu_l2_us_ri16,
+            );
+        }
+    }
+
+    // Staggered refresh (ri=16) simulation across 10 QSA layers & 13 Glimmer layers over 64 steps.
+    let (mut stagger_idx, stagger_qs) = build_coherent_quest_fixture(2048, 256, 64, 0x5354_4147_4745_5231);
+    for &(arch_name, n_layers) in &[("Pack-of-Pups QSA (10L)", 10usize), ("Muse Glimmer (13L)", 13usize)] {
+        let mut sched = QuestStaggerScheduler::new(ri);
+        // Prime step 0 (first query for every layer), then measure steady-state steps 1..=64.
+        for l in 0..n_layers {
+            let _ = sched.select_or_reuse(l, 0, 0, &mut stagger_idx, &stagger_qs[0], 0, top_k_pages, false);
+        }
+        let steady_before = sched.stats();
+        let mut max_layers_refreshed_per_step = 0usize;
+        for step in 1..=64usize {
+            let mut refreshed_this_step = 0usize;
+            for l in 0..n_layers {
+                let (_, refreshed) = sched.select_or_reuse(
+                    l,
+                    0,
+                    step,
+                    &mut stagger_idx,
+                    &stagger_qs[step % stagger_qs.len()],
+                    0,
+                    top_k_pages,
+                    false,
+                );
+                if refreshed {
+                    refreshed_this_step += 1;
+                }
+            }
+            max_layers_refreshed_per_step = max_layers_refreshed_per_step.max(refreshed_this_step);
+        }
+        let steady_after = sched.stats();
+        let hits = steady_after.stagger_cache_hits - steady_before.stagger_cache_hits;
+        let refs = steady_after.stagger_refreshes - steady_before.stagger_refreshes;
+        let hit_pct = 100.0 * (hits as f64) / ((hits + refs).max(1) as f64);
+        println!(
+            "  Stagger ri={ri} [{arch_name}]: steady-state hits={hits}/{}, hit_rate={hit_pct:.2}%, max_layers_refreshed/tok={max_layers_refreshed_per_step}, L1_skip={:.2}%",
+            hits + refs,
+            steady_after.l1_skip_ratio() * 100.0,
         );
     }
 
@@ -2651,5 +3987,376 @@ mod tests {
         drop(store);
         // Backing file must be unlinked cleanly on Drop!
         assert!(!nvme_path.exists());
+    }
+
+    #[test]
+    fn f16_outward_rounding_bounds_are_exact() {
+        let mut rng = SplitMix64(0xF160_CE11_F100_0001);
+        let mut samples = vec![
+            0.0f32,
+            -0.0,
+            1e-10,
+            -1e-10,
+            5.9604645e-8,
+            -5.9604645e-8,
+            1e-5,
+            -1e-5,
+            0.33333334,
+            -0.33333334,
+            1.0001,
+            -1.0001,
+            -0.9999,
+            20.123456,
+            -20.123456,
+            1023.75,
+            -1023.75,
+            65504.0,
+            -65504.0,
+        ];
+        for _ in 0..2048 {
+            samples.push(rng.next_normal() * 25.0);
+        }
+        for &x in &samples {
+            let lo = f16_floor(x);
+            let hi = f16_ceil(x);
+            assert!(
+                lo.to_f32() <= x,
+                "f16_floor({x}) = {} > {x}",
+                lo.to_f32()
+            );
+            assert!(
+                hi.to_f32() >= x,
+                "f16_ceil({x}) = {} < {x}",
+                hi.to_f32()
+            );
+            assert!(
+                lo.to_f32() <= hi.to_f32(),
+                "f16_floor({x}) > f16_ceil({x})"
+            );
+        }
+    }
+
+    #[test]
+    fn quest_l2_admissibility_zero_violations() {
+        let mut rng = SplitMix64(0xADAD_1551_B111_7701);
+        for dim in [128usize, 256] {
+            let n_pages = 64usize; // 4 full L2 Super-Boxes of 16 pages each
+            let n_tok = HKV_BLOCK_TOKENS;
+            let mut idx = QuestL2Index::new(dim);
+            let mut all_pages_k: Vec<Vec<f32>> = Vec::with_capacity(n_pages);
+
+            let bias: Vec<f32> = (0..dim)
+                .map(|j| if j % 8 == 0 { 20.0 } else { 2.0 } * rng.next_normal())
+                .collect();
+
+            for _ in 0..n_pages {
+                let mut page_k = vec![0.0f32; n_tok * dim];
+                for t in 0..n_tok {
+                    for j in 0..dim {
+                        page_k[t * dim + j] = bias[j] + 1.2 * rng.next_normal();
+                    }
+                }
+                idx.push_page_keys(&page_k, n_tok);
+                all_pages_k.push(page_k);
+            }
+
+            // Also test a 1-token edge-case page in a partial trailing Super-Box.
+            let single_k: Vec<f32> = (0..dim).map(|_| rng.next_normal() * 5.0).collect();
+            idx.push_page_keys(&single_k, 1);
+            all_pages_k.push(single_k);
+
+            assert_eq!(idx.num_pages(), n_pages + 1);
+            assert_eq!(idx.num_superboxes(), (n_pages + 1).div_ceil(QUEST_SUPERBOX_FANOUT));
+
+            for _ in 0..40 {
+                let q: Vec<f32> = (0..dim).map(|_| rng.next_normal()).collect();
+                for sb in idx.superboxes() {
+                    let sb_score = sb.score(&q);
+                    for p in sb.page_range.clone() {
+                        let page_score = idx.pages()[p].score(&q);
+                        assert!(
+                            sb_score >= page_score,
+                            "Admissibility violation (dim={dim}, page={p}): sb_score={sb_score} < page_score={page_score}"
+                        );
+                        let page_k = &all_pages_k[p];
+                        let tok_cnt = page_k.len() / dim;
+                        for t in 0..tok_cnt {
+                            let row = &page_k[t * dim..(t + 1) * dim];
+                            let mut dot = 0.0f32;
+                            for j in 0..dim {
+                                dot += q[j] * row[j];
+                            }
+                            assert!(
+                                page_score >= dot,
+                                "Admissibility violation (dim={dim}, page={p}, tok={t}): page_score={page_score} < dot={dot}"
+                            );
+                            assert!(
+                                sb_score >= dot,
+                                "Admissibility violation (dim={dim}, page={p}, tok={t}): sb_score={sb_score} < dot={dot}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quest_l2_exact_topk_recall_parity_with_brute_force() {
+        // 1. Coherent long-context fixture (1,024 pages = 64K ctx): verify 100% exact top-K parity
+        //    AND high L1 page skip ratio (>= 80%).
+        for dim in [128usize, 256] {
+            let (mut idx, queries) = build_coherent_quest_fixture(1024, dim, 24, 0xE2AC_7000 + dim as u64);
+            for q in &queries {
+                let bf = idx.select_top_k_pages_brute_force(q, 16);
+                let l2 = idx.select_top_k_pages_exact(q, 16);
+                assert_eq!(
+                    bf, l2,
+                    "Exact branch-and-bound L2 search must match brute-force L1 scan 100% (dim={dim})"
+                );
+            }
+            let st = idx.stats();
+            assert_eq!(st.l2_superboxes_total, (24 * idx.num_superboxes()) as u64);
+            assert_eq!(st.l1_pages_scored + st.l1_pages_skipped, (24 * idx.num_pages()) as u64);
+            assert!(
+                st.l1_skip_ratio() >= 0.80,
+                "Expected >= 80% L1 page skip ratio on coherent 64K cache (dim={dim}), got {:.2}%",
+                st.l1_skip_ratio() * 100.0
+            );
+        }
+
+        // 2. Adversarial random i.i.d. + partial Super-Box + exact score ties:
+        //    must STILL have 100% exact parity with brute-force L1 scan!
+        let mut rng = SplitMix64(0xBAD5_EED0_1234_5678);
+        let dim = 128usize;
+        let mut idx = QuestL2Index::new(dim);
+        for p in 0..135 {
+            // Deliberately create duplicate identical pages to exercise tie-breaking.
+            let seed_val = if p % 17 == 0 { 0.5f32 } else { rng.next_normal() };
+            let k_min: Vec<f32> = (0..dim).map(|j| seed_val - 0.1 - 0.01 * (j % 4) as f32).collect();
+            let k_max: Vec<f32> = (0..dim).map(|j| seed_val + 0.1 + 0.01 * (j % 4) as f32).collect();
+            idx.push_page(&k_min, &k_max);
+        }
+        for _ in 0..32 {
+            let q: Vec<f32> = (0..dim).map(|_| rng.next_normal()).collect();
+            for top_k in [1usize, 8, 16, 32] {
+                let bf = idx.select_top_k_pages_brute_force(&q, top_k);
+                let l2 = idx.select_top_k_pages_exact(&q, top_k);
+                assert_eq!(bf, l2, "Exact tie-breaking mismatch at top_k={top_k}");
+            }
+        }
+
+        // 3. Verify explicit top_k_superboxes cap honors superbox budget in stats.
+        idx.reset_stats();
+        let q: Vec<f32> = (0..dim).map(|_| rng.next_normal()).collect();
+        let capped = idx.select_top_k_pages(&q, 3, 16);
+        assert_eq!(capped.len(), 16);
+        let st = idx.stats();
+        assert!(st.l2_superboxes_total - st.l2_superboxes_pruned <= 3);
+        assert!(st.l1_pages_scored <= 3 * QUEST_SUPERBOX_FANOUT as u64);
+    }
+
+    #[test]
+    fn quest_stagger_scheduler_ri16_cadence_qsa_and_glimmer() {
+        let (mut idx, queries) = build_coherent_quest_fixture(256, 128, 64, 0x57A6_6E20_0016);
+        let ri = QUEST_DEFAULT_RI;
+        assert_eq!(ri, 16);
+
+        for &n_layers in &[10usize, 13] {
+            let mut sched = QuestStaggerScheduler::new(ri);
+
+            // Step 0: every layer must refresh on its first query.
+            for l in 0..n_layers {
+                let (pages, refreshed) =
+                    sched.select_or_reuse(l, 0, 0, &mut idx, &queries[0], 0, 16, false);
+                assert!(refreshed, "layer {l} must refresh on first query");
+                assert_eq!(pages.len(), 16);
+            }
+            assert_eq!(sched.stats().stagger_refreshes, n_layers as u64);
+            assert_eq!(sched.stats().stagger_cache_hits, 0);
+
+            // Steady-state over 2 complete ri=16 cycles (steps 1..=32):
+            // Each layer refreshes iff (step + layer) % 16 == 0, so:
+            //   - at most 1 layer refreshes on any decode token (since n_layers <= 16),
+            //   - every layer refreshes exactly twice across 32 steps -> 30/32 = 93.75% cache hits!
+            let mut per_layer_refreshes = vec![0usize; n_layers];
+            for step in 1..=32usize {
+                let mut refreshed_this_step = 0usize;
+                for l in 0..n_layers {
+                    let expected = (step + l) % ri == 0;
+                    assert_eq!(
+                        sched.should_refresh(l, 0, step, idx.num_pages(), false),
+                        expected
+                    );
+                    let (pages, refreshed) = sched.select_or_reuse(
+                        l,
+                        0,
+                        step,
+                        &mut idx,
+                        &queries[step % queries.len()],
+                        0,
+                        16,
+                        false,
+                    );
+                    assert_eq!(refreshed, expected);
+                    assert_eq!(pages.len(), 16);
+                    if refreshed {
+                        refreshed_this_step += 1;
+                        per_layer_refreshes[l] += 1;
+                    }
+                }
+                assert!(
+                    refreshed_this_step <= 1,
+                    "With n_layers={n_layers} <= ri={ri}, at most 1 layer should refresh per token (got {refreshed_this_step})"
+                );
+            }
+
+            for (l, &cnt) in per_layer_refreshes.iter().enumerate() {
+                assert_eq!(cnt, 2, "layer {l} should refresh exactly twice in 32 steps");
+            }
+            let st = sched.stats();
+            assert_eq!(st.stagger_refreshes, (n_layers * 3) as u64); // step 0 + 2 cycles
+            assert_eq!(st.stagger_cache_hits, (n_layers * 30) as u64);
+
+            // Forced refresh triggers immediately even off-cadence.
+            let off_step = 33usize;
+            let test_layer = 1usize; // (33 + 1) % 16 = 2 != 0
+            assert!(!sched.should_refresh(test_layer, 0, off_step, idx.num_pages(), false));
+            let (_, forced) = sched.select_or_reuse(
+                test_layer,
+                0,
+                off_step,
+                &mut idx,
+                &queries[1],
+                0,
+                16,
+                true,
+            );
+            assert!(forced, "force_refresh=true must trigger refresh");
+
+            // Appending a new cold page triggers refresh automatically on next query!
+            let k_min = vec![-0.5f32; 128];
+            let k_max = vec![0.5f32; 128];
+            idx.push_page(&k_min, &k_max);
+            assert!(sched.should_refresh(test_layer, 0, off_step, idx.num_pages(), false));
+            let (_, on_new_page) = sched.select_or_reuse(
+                test_layer,
+                0,
+                off_step,
+                &mut idx,
+                &queries[1],
+                0,
+                16,
+                false,
+            );
+            assert!(on_new_page, "appending a new cold page must trigger refresh");
+        }
+    }
+
+    #[test]
+    fn metal_quest_score_boxes_f16_cpu_gpu_parity() {
+        let scorer = MetalQuestScorer::new().expect("Apple Metal GPU required for quest kernel test");
+
+        // 1. Dense & indexed parity on head_dim=128 (Muse Glimmer), head_dim=256 (Pack-of-Pups QSA),
+        //    and non-multiple-of-4 head_dim=130 (scalar tail path).
+        for &(head_dim, n_pages) in &[(128usize, 1024usize), (256, 2048), (130, 128)] {
+            let (mut idx, queries) = build_coherent_quest_fixture(
+                n_pages,
+                head_dim,
+                2,
+                0xAE7A_1000 ^ (head_dim as u64) ^ ((n_pages as u64) << 12),
+            );
+            let q = &queries[0];
+            let cpu_l1 = idx.score_all_pages_flat(q);
+            let cpu_l2 = idx.score_all_superboxes(q);
+            let (l1_min, l1_max) = idx.l1_flat_f16_bits();
+            let (l2_min, l2_max) = idx.l2_flat_f16_bits();
+
+            let gpu_l1 = scorer
+                .score_boxes_f16(q, l1_min, l1_max, 1, n_pages, head_dim)
+                .unwrap();
+            let gpu_l2 = scorer
+                .score_boxes_f16(q, l2_min, l2_max, 1, idx.num_superboxes(), head_dim)
+                .unwrap();
+
+            assert_eq!(gpu_l1.len(), cpu_l1.len());
+            assert_eq!(gpu_l2.len(), cpu_l2.len());
+
+            let mut max_err_l1 = 0.0f32;
+            for (&c, &g) in cpu_l1.iter().zip(gpu_l1.iter()) {
+                max_err_l1 = max_err_l1.max((c - g).abs());
+            }
+            let mut max_err_l2 = 0.0f32;
+            for (&c, &g) in cpu_l2.iter().zip(gpu_l2.iter()) {
+                max_err_l2 = max_err_l2.max((c - g).abs());
+            }
+            assert!(
+                max_err_l1 < 1e-3,
+                "GPU vs CPU L1 max abs err {max_err_l1} >= 1e-3 (dim={head_dim}, pages={n_pages})"
+            );
+            assert!(
+                max_err_l2 < 1e-3,
+                "GPU vs CPU L2 max abs err {max_err_l2} >= 1e-3 (dim={head_dim}, pages={n_pages})"
+            );
+
+            // Stage-2 indexed gather mode (`use_indices = 1`) parity check.
+            let subset: Vec<u32> = (0..n_pages as u32).step_by(7).collect();
+            let gpu_sub = scorer
+                .score_boxes_indexed_f16(q, l1_min, l1_max, &subset, 1, n_pages, subset.len(), head_dim)
+                .unwrap();
+            let mut max_err_sub = 0.0f32;
+            for (&pid, &g) in subset.iter().zip(gpu_sub.iter()) {
+                max_err_sub = max_err_sub.max((cpu_l1[pid as usize] - g).abs());
+            }
+            assert!(
+                max_err_sub < 1e-3,
+                "GPU vs CPU indexed L1 max abs err {max_err_sub} >= 1e-3 (dim={head_dim})"
+            );
+
+            // End-to-end two-stage GPU hierarchical top-K selection.
+            let gpu_topk = idx.select_top_k_pages_metal(&scorer, q, 16, 16).unwrap();
+            assert_eq!(gpu_topk.len(), 16);
+        }
+
+        // 2. Multi-head batch dispatch (`n_heads = 4`, `head_dim = 256`, `n_boxes = 256`).
+        let n_heads = 4usize;
+        let head_dim = 256usize;
+        let n_boxes = 256usize;
+        let mut rng = SplitMix64(0x4EAD_BA7C_0000_0256);
+        let q: Vec<f32> = (0..n_heads * head_dim).map(|_| rng.next_normal() * 0.1).collect();
+        let mut k_min_bits = Vec::with_capacity(n_heads * n_boxes * head_dim);
+        let mut k_max_bits = Vec::with_capacity(n_heads * n_boxes * head_dim);
+        let mut cpu_scores = Vec::with_capacity(n_heads * n_boxes);
+
+        for h in 0..n_heads {
+            let qh = &q[h * head_dim..(h + 1) * head_dim];
+            for _ in 0..n_boxes {
+                let mut lo_v = Vec::with_capacity(head_dim);
+                let mut hi_v = Vec::with_capacity(head_dim);
+                for _ in 0..head_dim {
+                    let c = rng.next_normal() * 2.0;
+                    let w = 0.2 + 0.3 * rng.next_f32_unit();
+                    let lo = f16_floor(c - w);
+                    let hi = f16_ceil(c + w);
+                    lo_v.push(lo);
+                    hi_v.push(hi);
+                    k_min_bits.push(lo.to_bits());
+                    k_max_bits.push(hi.to_bits());
+                }
+                cpu_scores.push(quest_score_box_f16(qh, &lo_v, &hi_v));
+            }
+        }
+
+        let gpu_scores = scorer
+            .score_boxes_f16(&q, &k_min_bits, &k_max_bits, n_heads, n_boxes, head_dim)
+            .unwrap();
+        let mut max_err = 0.0f32;
+        for (&c, &g) in cpu_scores.iter().zip(gpu_scores.iter()) {
+            max_err = max_err.max((c - g).abs());
+        }
+        assert!(
+            max_err < 1e-3,
+            "Multi-head GPU vs CPU max abs err {max_err} >= 1e-3"
+        );
     }
 }

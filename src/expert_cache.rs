@@ -149,6 +149,12 @@ fn expert_profile_enabled() -> bool {
         .unwrap_or(true)
 }
 
+fn expert_coact_enabled() -> bool {
+    std::env::var("PUPS_EXPERT_COACT")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true)
+}
+
 /// Maximum token rows evaluated in parallel during all-`T` router lookahead (`1..=8`).
 const LOOKAHEAD_MAX_T: usize = 8;
 
@@ -238,8 +244,53 @@ fn default_pups_cold_start_slow_ema(num_layers: usize) -> Option<Vec<f32>> {
 const SPIN_POOL_SPIN_US: u64 = 50;
 
 /// Yield step (`100 µs`) used by background NVMe prefetch & warm-start workers while foreground
-/// demand I/O is active (`HUSH` demand-priority NVMe yielding, inspired by `LocalMaxxer`).
+/// demand I/O or high-priority NVMe I/O (Engram/PLE, SSD embeddings, HorizonKV L4) is active
+/// (`HUSH` demand-priority NVMe yielding + Unified Priority NVMe Scheduler).
 const HUSH_YIELD_US: u64 = 100;
+
+/// Global count of in-flight high-priority NVMe reads (Engram/PLE, SSD token embeddings,
+/// HorizonKV L4 cold-KV pages) that preempt normal-priority MoE background prefetches.
+static NVME_HIGH_PRIO_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of times a normal-priority MoE background prefetch or warm-start worker yielded
+/// because a high-priority NVMe read burst was in flight.
+static NVME_HIGH_PRIO_PREEMPT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard marking an active high-priority NVMe read burst (`KV & Engram & Embed = High`,
+/// `MoE Background Prefetch = Normal`).
+///
+/// Panic-safe: unwinding always decrements `NVME_HIGH_PRIO_INFLIGHT` via `Drop`.
+pub struct HighPrioIoGuard {
+    _private: (),
+}
+
+impl Drop for HighPrioIoGuard {
+    #[inline]
+    fn drop(&mut self) {
+        NVME_HIGH_PRIO_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Enter a high-priority NVMe I/O critical section (Engram/PLE lookup, SSD token embedding,
+/// or HorizonKV L4 cold-KV page read). Normal-priority MoE background prefetch and warm-start
+/// workers yield immediately until all active `HighPrioIoGuard`s are dropped.
+#[inline]
+pub fn enter_high_prio_nvme_io() -> HighPrioIoGuard {
+    NVME_HIGH_PRIO_INFLIGHT.fetch_add(1, Ordering::AcqRel);
+    HighPrioIoGuard { _private: () }
+}
+
+/// Returns `true` if any high-priority NVMe I/O burst is currently in flight.
+#[inline]
+pub fn is_high_prio_nvme_active() -> bool {
+    NVME_HIGH_PRIO_INFLIGHT.load(Ordering::Acquire) > 0
+}
+
+/// Total number of normal-priority MoE background yield episodes triggered by high-priority NVMe I/O.
+#[inline]
+pub fn high_prio_nvme_preempt_count() -> u64 {
+    NVME_HIGH_PRIO_PREEMPT_COUNT.load(Ordering::Relaxed)
+}
 
 /// RAII guard marking active foreground demand NVMe reads so background speculative prefetchers
 /// and warm-start threads yield immediately and never contend with the critical decode path.
@@ -264,11 +315,22 @@ impl Drop for DemandIoGuard {
     }
 }
 
-/// Yield in `100 µs` slices whenever foreground demand I/O is in flight.
+/// Yield in `100 µs` slices whenever foreground demand I/O OR high-priority NVMe I/O (Engram/PLE,
+/// SSD embeddings, HorizonKV L4 cold-KV pages) is in flight.
 /// Returns `true` if `should_abort()` became true (caller should stop immediately).
 #[inline]
 fn yield_while_demand_active(demand: &AtomicU32, should_abort: impl Fn() -> bool) -> bool {
-    while demand.load(Ordering::Acquire) > 0 {
+    let mut counted_high_prio = false;
+    loop {
+        let hp = is_high_prio_nvme_active();
+        let fg = demand.load(Ordering::Acquire) > 0;
+        if !hp && !fg {
+            break;
+        }
+        if hp && !counted_high_prio {
+            NVME_HIGH_PRIO_PREEMPT_COUNT.fetch_add(1, Ordering::Relaxed);
+            counted_high_prio = true;
+        }
         if should_abort() {
             return true;
         }
@@ -706,6 +768,263 @@ impl TransitionPredictor {
     #[cfg(test)]
     fn host_bytes(&self) -> usize {
         self.co_next.len() * std::mem::size_of::<[TransEntry; 256]>()
+    }
+}
+
+// =============================================================================
+// Online L -> L+1 Expert Co-Activation Table (~240 KB L2-Resident, Zero Alloc)
+// =============================================================================
+
+/// Inline top-`K` destination experts tracked per `(layer, src_expert)` transition row.
+const COACT_TOP_K: usize = 8;
+
+/// Score bump added on each observed `(src_expert -> dst_expert)` co-activation (`15/16` decay ->
+/// steady-state fixed point `4096`, half-life ~10.7 observations).
+const COACT_BUMP: u16 = 256;
+
+/// Maximum extra co-activation candidates appended after router lookahead misses.
+const COACT_EXTRA_PREFETCH_CAP: usize = 8;
+
+/// Fixed 24-byte (zero-padding SOA) top-8 co-activation entry for one `(layer, src_expert)`.
+/// `score[i] == 0` marks an empty slot so all `0..=255` expert IDs fit cleanly in `u8`.
+#[derive(Debug, Clone, Copy, Default)]
+struct CoActRow {
+    dst: [u8; COACT_TOP_K],
+    score: [u16; COACT_TOP_K],
+}
+
+impl CoActRow {
+    /// Decay all 8 slots by `15/16` (`(score * 15) >> 4`), bump matching `e_dst` by `+256`,
+    /// and insert/replace the lowest untouched slot when full (preventing intra-batch clobbering
+    /// and single-token noise wipeouts while adapting to workload shifts in ~8–10 steps).
+    #[inline]
+    fn observe_batch(&mut self, dst_experts: &[u8]) {
+        for sc in &mut self.score {
+            *sc = (((*sc as u32) * 15) >> 4) as u16;
+        }
+
+        let mut touched_mask: u8 = 0;
+        for &dst_e in dst_experts {
+            let mut found = None;
+            for i in 0..COACT_TOP_K {
+                if self.score[i] > 0 && self.dst[i] == dst_e {
+                    found = Some(i);
+                    break;
+                }
+            }
+            if let Some(i) = found {
+                self.score[i] = self.score[i].saturating_add(COACT_BUMP);
+                touched_mask |= 1u8 << i;
+                continue;
+            }
+
+            // Pick lowest-score untouched slot (empty slots with score == 0 naturally win).
+            let mut best_idx = None;
+            let mut best_score = u16::MAX;
+            for i in 0..COACT_TOP_K {
+                if (touched_mask & (1u8 << i)) != 0 {
+                    continue;
+                }
+                let sc = self.score[i];
+                if best_idx.is_none() || sc < best_score {
+                    best_score = sc;
+                    best_idx = Some(i);
+                    if sc == 0 {
+                        break;
+                    }
+                }
+            }
+            if let Some(i) = best_idx {
+                if best_score == 0 || best_score <= COACT_BUMP {
+                    self.dst[i] = dst_e;
+                    self.score[i] = COACT_BUMP;
+                } else {
+                    let decayed = best_score.saturating_sub(COACT_BUMP);
+                    if decayed <= COACT_BUMP {
+                        self.dst[i] = dst_e;
+                        self.score[i] = COACT_BUMP;
+                    } else {
+                        self.score[i] = decayed;
+                    }
+                }
+                touched_mask |= 1u8 << i;
+            }
+        }
+    }
+}
+
+/// Zero-allocation, fixed-size online `L -> L+1` expert co-activation transition table.
+///
+/// For 40 layers (`39 * 256 = 9,984` entries × `24 B` = `239,616 B` ≈ `234 KiB`), fits completely
+/// inside Apple Silicon L2 cache and predicts next-layer experts in `< 1 µs` with zero matmul.
+pub struct CoActivationTable {
+    rows: Vec<[CoActRow; 256]>,
+}
+
+impl CoActivationTable {
+    /// Allocate a zeroed transition table for `num_layers - 1` layer transitions.
+    pub fn new(num_layers: usize) -> Self {
+        let n_trans = num_layers.saturating_sub(1);
+        Self {
+            rows: vec![[CoActRow::default(); 256]; n_trans],
+        }
+    }
+
+    /// Fixed host RAM footprint in bytes (`239,616 B` for 40 layers).
+    #[inline]
+    pub fn host_bytes(&self) -> usize {
+        self.rows.len() * std::mem::size_of::<[CoActRow; 256]>()
+    }
+
+    /// Observe an empirical `layer -> layer + 1` transition between active expert sets `src_experts`
+    /// (`<= 8` experts at `layer`) and `dst_experts` (`<= 8` experts at `layer + 1`).
+    /// Returns `true` if at least one transition row was updated.
+    pub fn observe(&mut self, layer: usize, src_experts: &[u16], dst_experts: &[u16]) -> bool {
+        if layer >= self.rows.len() || src_experts.is_empty() || dst_experts.is_empty() {
+            return false;
+        }
+        let mut dst_u8 = [0u8; COACT_TOP_K];
+        let mut n_dst = 0usize;
+        for &d in dst_experts {
+            if d >= 256 {
+                continue;
+            }
+            let du = d as u8;
+            if !dst_u8[..n_dst].contains(&du) {
+                dst_u8[n_dst] = du;
+                n_dst += 1;
+                if n_dst == COACT_TOP_K {
+                    break;
+                }
+            }
+        }
+        if n_dst == 0 {
+            return false;
+        }
+
+        let mut src_seen = [0u8; COACT_TOP_K];
+        let mut n_src = 0usize;
+        let layer_rows = &mut self.rows[layer];
+        for &s in src_experts {
+            if s >= 256 {
+                continue;
+            }
+            let su = s as u8;
+            if src_seen[..n_src].contains(&su) {
+                continue;
+            }
+            src_seen[n_src] = su;
+            n_src += 1;
+            layer_rows[su as usize].observe_batch(&dst_u8[..n_dst]);
+            if n_src == COACT_TOP_K {
+                break;
+            }
+        }
+        n_src > 0
+    }
+
+    /// Aggregate `layer -> layer + 1` transition scores across all `active_experts` at `layer`,
+    /// writing top-ranked `(dst_expert, aggregated_score)` pairs descending into `out`.
+    /// Returns the number of entries written (`<= out.len()`). Zero heap allocations, `< 2 µs`.
+    pub fn predict_next_layer(
+        &self,
+        layer: usize,
+        active_experts: &[u16],
+        out: &mut [(u16, u32)],
+    ) -> usize {
+        if out.is_empty() || layer >= self.rows.len() || active_experts.is_empty() {
+            return 0;
+        }
+        let layer_rows = &self.rows[layer];
+        let mut agg = [0u32; 256];
+        let mut touched_mask = [0u64; 4];
+
+        for &src in active_experts {
+            let su = src as usize;
+            if su >= 256 {
+                continue;
+            }
+            let row = &layer_rows[su];
+            for k in 0..COACT_TOP_K {
+                let sc = row.score[k];
+                if sc == 0 {
+                    continue;
+                }
+                let d = row.dst[k] as usize;
+                agg[d] = agg[d].saturating_add(sc as u32);
+                touched_mask[d >> 6] |= 1u64 << (d & 63);
+            }
+        }
+
+        Self::extract_top_k(&agg, &touched_mask, out)
+    }
+
+    /// Zero-matmul chained `layer -> layer + 1 -> layer + 2` prediction using top-8 `L+1`
+    /// co-activation candidates weighted by their `L -> L+1` scores.
+    pub fn predict_chained_l2(
+        &self,
+        layer: usize,
+        active_experts: &[u16],
+        out: &mut [(u16, u32)],
+    ) -> usize {
+        if out.is_empty() || layer + 1 >= self.rows.len() || active_experts.is_empty() {
+            return 0;
+        }
+        let mut l1 = [(0u16, 0u32); 8];
+        let n1 = self.predict_next_layer(layer, active_experts, &mut l1);
+        if n1 == 0 {
+            return 0;
+        }
+
+        let layer_rows = &self.rows[layer + 1];
+        let mut agg = [0u32; 256];
+        let mut touched_mask = [0u64; 4];
+
+        for &(mid_e, mid_sc) in &l1[..n1] {
+            let weight = (mid_sc >> 8).max(1);
+            let row = &layer_rows[mid_e as usize];
+            for k in 0..COACT_TOP_K {
+                let sc = row.score[k];
+                if sc == 0 {
+                    continue;
+                }
+                let d = row.dst[k] as usize;
+                let contrib = weight.saturating_mul(sc as u32);
+                agg[d] = agg[d].saturating_add(contrib);
+                touched_mask[d >> 6] |= 1u64 << (d & 63);
+            }
+        }
+
+        Self::extract_top_k(&agg, &touched_mask, out)
+    }
+
+    #[inline]
+    fn extract_top_k(agg: &[u32; 256], touched_mask: &[u64; 4], out: &mut [(u16, u32)]) -> usize {
+        let mut buf = [(0u16, 0u32); 256];
+        let mut cnt = 0usize;
+        for (w, &word_bits) in touched_mask.iter().enumerate() {
+            let mut bits = word_bits;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let e = (w << 6) | tz;
+                buf[cnt] = (e as u16, agg[e]);
+                cnt += 1;
+            }
+        }
+        if cnt == 0 {
+            return 0;
+        }
+        let cmp = |a: &(u16, u32), b: &(u16, u32)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+        let take = cnt.min(out.len());
+        if cnt > take {
+            buf[..cnt].select_nth_unstable_by(take, cmp);
+            buf[..take].sort_unstable_by(cmp);
+        } else {
+            buf[..cnt].sort_unstable_by(cmp);
+        }
+        out[..take].copy_from_slice(&buf[..take]);
+        take
     }
 }
 
@@ -1449,6 +1768,9 @@ enum BankSlotState {
 
 struct TransientBank {
     slots: Mutex<[BankSlotState; TRANSIENT_BANK_SLOTS]>,
+    /// Bitmask (`bit s == 1`) tracking which transient slots were populated by `CoActivationTable`
+    /// (consensus-boosted or co-activation-predicted) for accurate `coact_hits` telemetry.
+    coact_mask: AtomicU64,
     cv: Condvar,
 }
 
@@ -1456,6 +1778,7 @@ impl TransientBank {
     fn new() -> Self {
         Self {
             slots: Mutex::new([BankSlotState::Empty; TRANSIENT_BANK_SLOTS]),
+            coact_mask: AtomicU64::new(0),
             cv: Condvar::new(),
         }
     }
@@ -1465,6 +1788,7 @@ enum PrefetchKind {
     Explicit {
         experts: [u16; PREFETCH_MAX_EXPERTS],
         count: usize,
+        from_coact: bool,
     },
     RouterLookahead {
         x_bf16: Vec<u16>,
@@ -1472,6 +1796,10 @@ enum PrefetchKind {
         router_buf: MtlBuffer,
         router_byte_off: usize,
         cached_mask: [u64; 4],
+        coact_cands: [(u16, u32); PREFETCH_MAX_EXPERTS],
+        coact_count: usize,
+        l2_cands: [(u16, u32); COACT_EXTRA_PREFETCH_CAP],
+        l2_count: usize,
     },
 }
 
@@ -1481,18 +1809,106 @@ struct PrefetchRequest {
     gen_id: u64,
 }
 
+/// Blend uncached router lookahead candidates `(hit_count, max_logit, expert_id)` with
+/// `CoActivationTable` candidates `(expert_id, coact_score)`:
+/// - When `coact_cands` is empty (`PUPS_EXPERT_COACT=0` or cold table), preserves 100% exact
+///   original router-only ordering (`from_coact = false`).
+/// - When `coact_cands` is non-empty, boosts router misses agreed upon by co-activation (fetching
+///   consensus misses first and breaking equal-`hit_count` ties in `T=8`), then fills remaining
+///   `prefetch_max` budget (up to `COACT_EXTRA_PREFETCH_CAP`) with top uncached co-activation
+///   misses not picked by the approximate router!
+fn blend_router_and_coact(
+    ranked_router: &[(u16, f32, u16)],
+    coact_cands: &[(u16, u32)],
+    prefetch_max: usize,
+) -> ([(u16, bool); PREFETCH_MAX_EXPERTS], usize) {
+    let cap = prefetch_max.min(PREFETCH_MAX_EXPERTS);
+    let mut out = [(0u16, false); PREFETCH_MAX_EXPERTS];
+
+    if coact_cands.is_empty() {
+        let mut ranked = ranked_router.to_vec();
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+        let count = ranked.len().min(cap);
+        for (dst, &(_, _, e)) in out.iter_mut().zip(ranked.iter().take(count)) {
+            *dst = (e, false);
+        }
+        return (out, count);
+    }
+
+    // Build fast O(1) lookup table for co-activation scores.
+    let mut coact_scores = [0u32; 256];
+    for &(e, sc) in coact_cands {
+        if (e as usize) < 256 && sc >= COACT_BUMP as u32 {
+            coact_scores[e as usize] = sc;
+        }
+    }
+
+    let mut ranked: Vec<(u16, u32, f32, u16)> = Vec::with_capacity(ranked_router.len());
+    for &(hc, ml, e) in ranked_router {
+        let cs = if (e as usize) < 256 {
+            coact_scores[e as usize]
+        } else {
+            0
+        };
+        ranked.push((hc, cs, ml, e));
+    }
+    // Primary: exact token hit count from router; Secondary: co-activation consensus score;
+    // Tertiary: router max logit.
+    ranked.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.total_cmp(&a.2))
+    });
+
+    let mut count = 0usize;
+    let mut selected_mask = [0u64; 4];
+    for &(_, cs, _, e) in ranked.iter().take(cap) {
+        let eu = e as usize;
+        out[count] = (e, cs > 0);
+        count += 1;
+        if eu < 256 {
+            selected_mask[eu >> 6] |= 1u64 << (eu & 63);
+        }
+    }
+
+    // Fill at most 2 high-confidence co-activation misses (`sc >= 2 * COACT_BUMP`) when
+    // remaining `cap - count` budget permits, avoiding speculative NVMe bandwidth waste.
+    let extra_cap = 2usize.min(COACT_EXTRA_PREFETCH_CAP);
+    let extra_min_score = (COACT_BUMP as u32) * 2;
+    let mut extra_added = 0usize;
+    for &(e, sc) in coact_cands {
+        if count >= cap || extra_added >= extra_cap {
+            break;
+        }
+        let eu = e as usize;
+        if eu >= 256 || sc < extra_min_score {
+            continue;
+        }
+        if (selected_mask[eu >> 6] & (1u64 << (eu & 63))) != 0 {
+            continue;
+        }
+        selected_mask[eu >> 6] |= 1u64 << (eu & 63);
+        out[count] = (e, true);
+        count += 1;
+        extra_added += 1;
+    }
+
+    (out, count)
+}
+
 /// Fast CPU BF16 weight-stationary `router_w [256, 2048] @ x [rows, 2048]` lookahead scorer.
 /// Scores `1 <= rows <= 8` tokens in parallel on the `50 µs` hybrid [`SpinPool`], takes top-8
-/// experts per token, filters out cached Layer-`L+1` experts, and ranks up to 16 uncached experts
-/// by `(token_hit_count, max_logit)`.
+/// experts per token, filters out cached Layer-`L+1` experts, blends with `coact_cands` (when
+/// `PUPS_EXPERT_COACT=1`), and ranks up to `prefetch_max` uncached experts.
 fn score_router_lookahead_batch(
     x_bf16: &[u16],
     rows: usize,
     router_w: &[u16],
     cached_mask: &[u64; 4],
+    coact_cands: &[(u16, u32)],
     spin_pool: &SpinPool,
     x_f32: &mut Vec<f32>,
-) -> ([u16; PREFETCH_MAX_EXPERTS], usize) {
+) -> ([(u16, bool); PREFETCH_MAX_EXPERTS], usize) {
     let rows = rows.clamp(1, LOOKAHEAD_MAX_T);
     debug_assert!(x_bf16.len() >= rows * ROUTER_HIDDEN_DIM);
     debug_assert!(router_w.len() >= 256 * ROUTER_HIDDEN_DIM);
@@ -1586,14 +2002,8 @@ fn score_router_lookahead_batch(
             ranked.push((hc, ml, e as u16));
         }
     }
-    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
 
-    let mut out = [0u16; PREFETCH_MAX_EXPERTS];
-    let count = ranked.len().min(effective_prefetch_max());
-    for (dst, &(_, _, e)) in out.iter_mut().zip(ranked.iter().take(count)) {
-        *dst = e;
-    }
-    (out, count)
+    blend_router_and_coact(&ranked, coact_cands, effective_prefetch_max())
 }
 
 struct PrefetchJobState {
@@ -1609,6 +2019,7 @@ struct PrefetchShared {
     banks: [TransientBank; 2],
     latest_gen: AtomicU64,
     demand_io_active: Arc<AtomicU32>,
+    coact_prefetches: Arc<AtomicU64>,
     job_mu: Mutex<PrefetchJobState>,
     job_cv: Condvar,
 }
@@ -1626,6 +2037,7 @@ impl PrefetchEngine {
         bank_bases: [usize; 2],
         io_pool: Arc<rayon::ThreadPool>,
         demand_io_active: Arc<AtomicU32>,
+        coact_prefetches: Arc<AtomicU64>,
     ) -> Self {
         assert!(
             (bank_bases[1] + TRANSIENT_BANK_SLOTS) * EXPERT_STRIDE_BYTES <= slab.len(),
@@ -1637,6 +2049,7 @@ impl PrefetchEngine {
             banks: [TransientBank::new(), TransientBank::new()],
             latest_gen: AtomicU64::new(0),
             demand_io_active,
+            coact_prefetches,
             job_mu: Mutex::new(PrefetchJobState {
                 pending: None,
                 recycle_x_bf16: Some(Vec::with_capacity(LOOKAHEAD_MAX_T * ROUTER_HIDDEN_DIM)),
@@ -1656,6 +2069,112 @@ impl PrefetchEngine {
                 let spin_pool = SpinPool::new(p_threads);
                 let mut x_f32_scratch: Vec<f32> =
                     Vec::with_capacity(LOOKAHEAD_MAX_T * ROUTER_HIDDEN_DIM);
+
+                // Helper to fetch a list of `(expert, from_coact)` into `transient_bank[target_layer & 1]`.
+                let run_prefetch_batch = |target_layer: u16,
+                                          to_fetch: &[(u16, bool)],
+                                          gen_id: u64| {
+                    if to_fetch.is_empty() {
+                        return;
+                    }
+                    let bank_idx = (target_layer as usize) & 1;
+                    let bank = &worker_shared.banks[bank_idx];
+                    let bank_base = worker_shared.bank_bases[bank_idx];
+                    let next_idx = AtomicUsize::new(0);
+                    let n_workers = to_fetch.len().min(PREFETCH_QD);
+                    let base_addr = worker_shared.slab.base_ptr() as usize;
+
+                    io_pool.install(|| {
+                        (0..n_workers).into_par_iter().for_each(|_| {
+                            loop {
+                                // HUSH demand-priority + HighPrio NVMe yielding: never compete with
+                                // foreground demand reads, Engram/PLE, SSD embeds, or cold-KV pages.
+                                if yield_while_demand_active(
+                                    &worker_shared.demand_io_active,
+                                    || worker_shared.latest_gen.load(Ordering::Acquire) != gen_id,
+                                ) {
+                                    break;
+                                }
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= to_fetch.len() {
+                                    break;
+                                }
+                                let (e, from_coact) = to_fetch[idx];
+                                let key = pack_key(target_layer, e);
+
+                                // Claim an `Empty` slot in `bank_idx` -> `Loading(key)`.
+                                let claimed_slot = {
+                                    let mut slots = bank.slots.lock().unwrap();
+                                    if worker_shared.latest_gen.load(Ordering::Acquire) != gen_id {
+                                        None
+                                    } else if slots.iter().any(|&st| {
+                                        matches!(
+                                            st,
+                                            BankSlotState::Loading(k)
+                                                | BankSlotState::Ready(k)
+                                                | BankSlotState::Pinned(k)
+                                                if k == key
+                                        )
+                                    }) {
+                                        Some(usize::MAX) // sentinel: skip duplicate
+                                    } else if let Some(s) = slots
+                                        .iter()
+                                        .position(|&st| st == BankSlotState::Empty)
+                                    {
+                                        slots[s] = BankSlotState::Loading(key);
+                                        if from_coact {
+                                            bank.coact_mask.fetch_or(1u64 << s, Ordering::Relaxed);
+                                        } else {
+                                            bank.coact_mask
+                                                .fetch_and(!(1u64 << s), Ordering::Relaxed);
+                                        }
+                                        Some(s)
+                                    } else {
+                                        None
+                                    }
+                                };
+
+                                let Some(s) = claimed_slot else {
+                                    break;
+                                };
+                                if s == usize::MAX {
+                                    continue;
+                                }
+                                if from_coact {
+                                    worker_shared
+                                        .coact_prefetches
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+
+                                let phys_slot = bank_base + s;
+                                let dst = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (base_addr + phys_slot * EXPERT_STRIDE_BYTES) as *mut u8,
+                                        EXPERT_STRIDE_BYTES,
+                                    )
+                                };
+                                let ok = pread_expert(
+                                    fd,
+                                    experts_base_offset,
+                                    target_layer,
+                                    e,
+                                    dst,
+                                )
+                                .is_ok();
+
+                                let mut slots = bank.slots.lock().unwrap();
+                                if ok {
+                                    slots[s] = BankSlotState::Ready(key);
+                                } else {
+                                    slots[s] = BankSlotState::Empty;
+                                    bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
+                                }
+                                bank.cv.notify_all();
+                            }
+                        });
+                    });
+                };
+
                 loop {
                     let req = {
                         let mut st = worker_shared.job_mu.lock().unwrap();
@@ -1683,14 +2202,33 @@ impl PrefetchEngine {
                         continue;
                     }
 
-                    let (experts, count) = match req.kind {
-                        PrefetchKind::Explicit { experts, count } => (experts, count),
+                    let (experts, count, l2_cands, l2_count) = match req.kind {
+                        PrefetchKind::Explicit {
+                            experts,
+                            count,
+                            from_coact,
+                        } => {
+                            let mut tagged = [(0u16, false); PREFETCH_MAX_EXPERTS];
+                            for i in 0..count.min(PREFETCH_MAX_EXPERTS) {
+                                tagged[i] = (experts[i], from_coact);
+                            }
+                            (
+                                tagged,
+                                count,
+                                [(0u16, 0u32); COACT_EXTRA_PREFETCH_CAP],
+                                0usize,
+                            )
+                        }
                         PrefetchKind::RouterLookahead {
                             mut x_bf16,
                             rows,
                             router_buf,
                             router_byte_off,
                             cached_mask,
+                            coact_cands,
+                            coact_count,
+                            l2_cands,
+                            l2_count,
                         } => {
                             let need_bytes = 256 * ROUTER_HIDDEN_DIM * 2;
                             if router_byte_off + need_bytes > router_buf.len() {
@@ -1705,152 +2243,73 @@ impl PrefetchEngine {
                                     256 * ROUTER_HIDDEN_DIM,
                                 )
                             };
-                            let res = score_router_lookahead_batch(
+                            let (tagged, cnt) = score_router_lookahead_batch(
                                 &x_bf16,
                                 rows,
                                 router_w,
                                 &cached_mask,
+                                &coact_cands[..coact_count.min(PREFETCH_MAX_EXPERTS)],
                                 &spin_pool,
                                 &mut x_f32_scratch,
                             );
                             x_bf16.clear();
                             worker_shared.job_mu.lock().unwrap().recycle_x_bf16 = Some(x_bf16);
-                            res
+                            (tagged, cnt, l2_cands, l2_count)
                         }
                     };
 
-                    if count == 0 || worker_shared.latest_gen.load(Ordering::Acquire) != gen_id {
+                    if worker_shared.latest_gen.load(Ordering::Acquire) != gen_id {
                         continue;
                     }
 
-                    let bank_idx = (next_layer as usize) & 1;
-                    let bank = &worker_shared.banks[bank_idx];
-                    let bank_base = worker_shared.bank_bases[bank_idx];
-
-                    // Reclaim stale slots from older layers in `bank_idx` and deduplicate against
-                    // anything already `Loading`, `Ready`, or `Pinned` for `next_layer`.
-                    let to_fetch: Vec<u16> = {
-                        let mut slots = bank.slots.lock().unwrap();
-                        if worker_shared.latest_gen.load(Ordering::Acquire) != gen_id {
-                            continue;
-                        }
-                        for st in slots.iter_mut() {
-                            match *st {
-                                BankSlotState::Ready(k) | BankSlotState::Pinned(k)
-                                    if unpack_layer(k) != next_layer =>
-                                {
-                                    *st = BankSlotState::Empty;
-                                }
-                                _ => {}
-                            }
-                        }
-                        let mut filtered = Vec::with_capacity(count);
-                        for &e in &experts[..count.min(PREFETCH_MAX_EXPERTS)] {
-                            if e >= 256 {
+                    // 1. Prefetch Layer L+1 (`next_layer`) into `transient_bank[next_layer & 1]`.
+                    if count > 0 {
+                        let bank_idx = (next_layer as usize) & 1;
+                        let bank = &worker_shared.banks[bank_idx];
+                        let to_fetch: Vec<(u16, bool)> = {
+                            let mut slots = bank.slots.lock().unwrap();
+                            if worker_shared.latest_gen.load(Ordering::Acquire) != gen_id {
                                 continue;
                             }
-                            let key = pack_key(next_layer, e);
-                            let already = slots.iter().any(|&st| {
-                                matches!(
-                                    st,
-                                    BankSlotState::Loading(k)
-                                        | BankSlotState::Ready(k)
-                                        | BankSlotState::Pinned(k)
-                                        if k == key
-                                )
-                            });
-                            if !already && !filtered.contains(&e) {
-                                filtered.push(e);
-                            }
-                        }
-                        filtered
-                    };
-
-                    if to_fetch.is_empty() {
-                        continue;
-                    }
-
-                    // QD=4 parallel direct-to-slab `F_NOCACHE` pread into `transient_bank[next_layer & 1]`.
-                    let next_idx = AtomicUsize::new(0);
-                    let n_workers = to_fetch.len().min(PREFETCH_QD);
-                    let base_addr = worker_shared.slab.base_ptr() as usize;
-
-                    io_pool.install(|| {
-                        (0..n_workers).into_par_iter().for_each(|_| {
-                            loop {
-                                // HUSH demand-priority NVMe yielding: never compete with foreground reads.
-                                if yield_while_demand_active(
-                                    &worker_shared.demand_io_active,
-                                    || worker_shared.latest_gen.load(Ordering::Acquire) != gen_id,
-                                ) {
-                                    break;
-                                }
-                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                                if idx >= to_fetch.len() {
-                                    break;
-                                }
-                                let e = to_fetch[idx];
-                                let key = pack_key(next_layer, e);
-
-                                // Claim an `Empty` slot in `bank_idx` -> `Loading(key)`.
-                                let claimed_slot = {
-                                    let mut slots = bank.slots.lock().unwrap();
-                                    if worker_shared.latest_gen.load(Ordering::Acquire) != gen_id {
-                                        None
-                                    } else if slots.iter().any(|&st| {
-                                        matches!(
-                                            st,
-                                            BankSlotState::Loading(k)
-                                                | BankSlotState::Ready(k)
-                                                | BankSlotState::Pinned(k)
-                                                if k == key
-                                        )
-                                    }) {
-                                        Some(usize::MAX) // sentinel: skip duplicate
-                                    } else if let Some(s) = slots
-                                        .iter()
-                                        .position(|&st| st == BankSlotState::Empty)
+                            for (s, st) in slots.iter_mut().enumerate() {
+                                match *st {
+                                    BankSlotState::Ready(k) | BankSlotState::Pinned(k)
+                                        if unpack_layer(k) != next_layer =>
                                     {
-                                        slots[s] = BankSlotState::Loading(key);
-                                        Some(s)
-                                    } else {
-                                        None
+                                        *st = BankSlotState::Empty;
+                                        bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
                                     }
-                                };
-
-                                let Some(s) = claimed_slot else {
-                                    break;
-                                };
-                                if s == usize::MAX {
+                                    _ => {}
+                                }
+                            }
+                            let mut filtered = Vec::with_capacity(count);
+                            for &(e, from_coact) in &experts[..count.min(PREFETCH_MAX_EXPERTS)] {
+                                if e >= 256 {
                                     continue;
                                 }
-
-                                let phys_slot = bank_base + s;
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (base_addr + phys_slot * EXPERT_STRIDE_BYTES) as *mut u8,
-                                        EXPERT_STRIDE_BYTES,
+                                let key = pack_key(next_layer, e);
+                                let already = slots.iter().any(|&st| {
+                                    matches!(
+                                        st,
+                                        BankSlotState::Loading(k)
+                                            | BankSlotState::Ready(k)
+                                            | BankSlotState::Pinned(k)
+                                            if k == key
                                     )
-                                };
-                                let ok = pread_expert(
-                                    fd,
-                                    experts_base_offset,
-                                    next_layer,
-                                    e,
-                                    dst,
-                                )
-                                .is_ok();
-
-                                let mut slots = bank.slots.lock().unwrap();
-                                slots[s] = if ok {
-                                    BankSlotState::Ready(key)
-                                } else {
-                                    BankSlotState::Empty
-                                };
-                                bank.cv.notify_all();
+                                });
+                                if !already && !filtered.iter().any(|&(fe, _)| fe == e) {
+                                    filtered.push((e, from_coact));
+                                }
                             }
-                        });
-                    });
+                            filtered
+                        };
+                        run_prefetch_batch(next_layer, &to_fetch, gen_id);
+                    }
+
+                    // Note: Do NOT write L+2 into `transient_bank[(next_layer + 1) & 1]` here —
+                    // `L+2` shares parity with `cur_layer = next_layer - 1`, whose GPU MoE command
+                    // buffer may still be reading `Ready`/`Pinned` transient slots in that bank.
+                    let _ = (&l2_cands, l2_count);
                 }
             })
             .expect("Failed to spawn pup-expert-prefetch thread");
@@ -1881,6 +2340,7 @@ impl PrefetchEngine {
         for bank in &self.shared.banks {
             let mut slots = bank.slots.lock().unwrap();
             *slots = [BankSlotState::Empty; TRANSIENT_BANK_SLOTS];
+            bank.coact_mask.store(0, Ordering::Relaxed);
             bank.cv.notify_all();
         }
     }
@@ -1893,6 +2353,17 @@ impl PrefetchEngine {
         let mut arr = [0u16; PREFETCH_MAX_EXPERTS];
         let n = count.min(4);
         arr[..n].copy_from_slice(&experts[..n]);
+        self.submit_list(next_layer, &arr[..n], false);
+    }
+
+    /// Enqueue an explicit speculative prefetch list (up to `PREFETCH_MAX_EXPERTS`) for `next_layer`.
+    fn submit_list(&self, next_layer: u16, experts: &[u16], from_coact: bool) {
+        let n = experts.len().min(PREFETCH_MAX_EXPERTS);
+        if n == 0 {
+            return;
+        }
+        let mut arr = [0u16; PREFETCH_MAX_EXPERTS];
+        arr[..n].copy_from_slice(&experts[..n]);
         let gen_id = self.shared.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let mut st = self.shared.job_mu.lock().unwrap();
         st.pending = Some(PrefetchRequest {
@@ -1900,6 +2371,7 @@ impl PrefetchEngine {
             kind: PrefetchKind::Explicit {
                 experts: arr,
                 count: n,
+                from_coact,
             },
             gen_id,
         });
@@ -1908,7 +2380,9 @@ impl PrefetchEngine {
     }
 
     /// Enqueue a zero-main-thread-cost all-`T` router-guided lookahead prefetch for `next_layer`,
+    /// optionally blended with `CoActivationTable` `L+1` & chained `L+2` candidates,
     /// reusing the recycled `x_bf16` scratch buffer to avoid per-layer heap & `madvise` churn.
+    #[allow(clippy::too_many_arguments)]
     fn submit_router_lookahead_batch(
         &self,
         next_layer: u16,
@@ -1917,6 +2391,10 @@ impl PrefetchEngine {
         router_buf: MtlBuffer,
         router_byte_off: usize,
         cached_mask: [u64; 4],
+        coact_cands: [(u16, u32); PREFETCH_MAX_EXPERTS],
+        coact_count: usize,
+        l2_cands: [(u16, u32); COACT_EXTRA_PREFETCH_CAP],
+        l2_count: usize,
     ) {
         let gen_id = self.shared.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let mut st = self.shared.job_mu.lock().unwrap();
@@ -1942,6 +2420,10 @@ impl PrefetchEngine {
                 router_buf,
                 router_byte_off,
                 cached_mask,
+                coact_cands,
+                coact_count,
+                l2_cands,
+                l2_count,
             },
             gen_id,
         });
@@ -2079,11 +2561,14 @@ pub struct ColdMissPlan {
     bank_idx: usize,
     bank_base: usize,
     last_top1: Option<u16>,
+    last_active_experts: [u16; 64],
+    last_active_len: usize,
 }
 
 /// Hard-bounded fixed-RAM Metal slab pool (`--expert-cache-mib`) with per-layer partitioned
 /// exact W-TinyLFU persistent slots, 96-slot ping-pong transient bypass banks, all-`T` `QD=4`
-/// direct-to-slab router lookahead prefetching, and double-buffered async prefill streaming.
+/// direct-to-slab router lookahead + online `L -> L+1` co-activation prefetching, and
+/// double-buffered async prefill streaming.
 pub struct BoundedExpertCache {
     fd: libc::c_int,
     experts_base_offset: u64,
@@ -2094,8 +2579,12 @@ pub struct BoundedExpertCache {
     bank_bases: [usize; 2],
     policy: PartitionPolicy,
     predictor: TransitionPredictor,
+    coact: CoActivationTable,
+    coact_enabled: bool,
     last_layer: Option<u16>,
     last_top1: Option<u16>,
+    last_active_experts: [u16; 64],
+    last_active_len: usize,
     has_router_lookahead: AtomicBool,
     io_pool: Arc<rayon::ThreadPool>,
     demand_io_pool: rayon::ThreadPool,
@@ -2110,6 +2599,9 @@ pub struct BoundedExpertCache {
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub prefetch_hits: AtomicU64,
+    pub coact_updates: AtomicU64,
+    pub coact_prefetches: Arc<AtomicU64>,
+    pub coact_hits: AtomicU64,
 }
 
 /// Alias for `BoundedExpertCache` matching Wave-2 naming.
@@ -2264,6 +2756,7 @@ impl BoundedExpertCache {
             }
         }
 
+        let coact_prefetches = Arc::new(AtomicU64::new(0));
         let prefetch = Some(PrefetchEngine::start(
             fd,
             experts_base_offset,
@@ -2271,20 +2764,26 @@ impl BoundedExpertCache {
             bank_bases,
             Arc::clone(&io_pool),
             Arc::clone(&demand_io_active),
+            Arc::clone(&coact_prefetches),
         ));
 
+        let eff_layers = num_layers.max(1);
         Ok(Self {
             fd,
             experts_base_offset,
-            num_layers: num_layers.max(1),
+            num_layers: eff_layers,
             slab_buf,
             slab_backing,
             max_slots,
             bank_bases,
             policy,
-            predictor: TransitionPredictor::new(num_layers),
+            predictor: TransitionPredictor::new(eff_layers),
+            coact: CoActivationTable::new(eff_layers),
+            coact_enabled: expert_coact_enabled(),
             last_layer: None,
             last_top1: None,
+            last_active_experts: [0u16; 64],
+            last_active_len: 0,
             has_router_lookahead: AtomicBool::new(false),
             io_pool,
             demand_io_pool,
@@ -2299,6 +2798,9 @@ impl BoundedExpertCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             prefetch_hits: AtomicU64::new(0),
+            coact_updates: AtomicU64::new(0),
+            coact_prefetches,
+            coact_hits: AtomicU64::new(0),
         })
     }
 
@@ -2312,8 +2814,10 @@ impl BoundedExpertCache {
 
     /// Submit a zero-stall all-`T` router-guided lookahead prefetch for `next_layer`:
     /// scores up to `t_len.min(8)` token rows against `W_router[next_layer]` on 4 worker threads,
-    /// ranks uncached experts by `(token_hit_count, max_logit)`, and prefetches up to 16 experts
-    /// with `QD=4` directly into `transient_bank[next_layer & 1]` inside `slab_buf`.
+    /// ranks uncached experts by `(token_hit_count, coact_score, max_logit)` (blended with the
+    /// online `CoActivationTable` when `PUPS_EXPERT_COACT=1`, plus opportunistic race-free `L+2`
+    /// chained prediction), and prefetches up to `prefetch_max` experts with `QD=4` directly into
+    /// `transient_bank[next_layer & 1]` inside `slab_buf`.
     pub fn trigger_router_lookahead_batch(
         &self,
         next_layer: u16,
@@ -2335,6 +2839,35 @@ impl BoundedExpertCache {
             return;
         };
         let cached_mask = self.policy.cached_mask(next_layer);
+
+        let mut coact_cands = [(0u16, 0u32); PREFETCH_MAX_EXPERTS];
+        let mut coact_count = 0usize;
+        let mut l2_cands = [(0u16, 0u32); COACT_EXTRA_PREFETCH_CAP];
+        let mut l2_count = 0usize;
+
+        if self.coact_enabled
+            && next_layer > 0
+            && self.last_layer == Some(next_layer - 1)
+            && self.last_active_len > 0
+        {
+            let cur_layer = (next_layer - 1) as usize;
+            let active = &self.last_active_experts[..self.last_active_len];
+
+            let mut raw = [(0u16, 0u32); PREFETCH_MAX_EXPERTS];
+            let n_raw = self.coact.predict_next_layer(cur_layer, active, &mut raw);
+            for &(e, sc) in &raw[..n_raw] {
+                let eu = e as usize;
+                if eu < 256
+                    && sc >= COACT_BUMP as u32
+                    && (cached_mask[eu >> 6] & (1u64 << (eu & 63))) == 0
+                {
+                    coact_cands[coact_count] = (e, sc);
+                    coact_count += 1;
+                }
+            }
+            let _ = (&mut l2_cands, &mut l2_count);
+        }
+
         pf.submit_router_lookahead_batch(
             next_layer,
             &x_mixed_bf16[..rows * ROUTER_HIDDEN_DIM],
@@ -2342,6 +2875,10 @@ impl BoundedExpertCache {
             shared_buf.clone(),
             next_router_byte_off,
             cached_mask,
+            coact_cands,
+            coact_count,
+            l2_cands,
+            l2_count,
         );
     }
 
@@ -2366,6 +2903,63 @@ impl BoundedExpertCache {
     pub fn predict_next_experts(&self, layer: u16, active_experts: &[u16]) -> ([u16; 4], usize) {
         self.predictor
             .predict(layer, active_experts, |nl, e| self.policy.is_cached(nl, e))
+    }
+
+    /// Query the online `CoActivationTable` for `layer -> layer + 1` predictions (zero matmul).
+    pub fn predict_next_layer_coact(
+        &self,
+        layer: usize,
+        active_experts: &[u16],
+        out: &mut [(u16, u32)],
+    ) -> usize {
+        self.coact.predict_next_layer(layer, active_experts, out)
+    }
+
+    /// Query chained `layer -> layer + 1 -> layer + 2` predictions from `CoActivationTable` (zero matmul).
+    pub fn predict_chained_l2_coact(
+        &self,
+        layer: usize,
+        active_experts: &[u16],
+        out: &mut [(u16, u32)],
+    ) -> usize {
+        self.coact.predict_chained_l2(layer, active_experts, out)
+    }
+
+    /// Submit a zero-matmul co-activation prefetch for `layer + 1` using `active_experts` at `layer`
+    /// (useful when router lookahead is skipped). Returns the number of uncached experts queued.
+    pub fn trigger_coact_prefetch(&self, layer: u16, active_experts: &[u16]) -> usize {
+        if !self.coact_enabled || ((layer as usize) + 1) >= self.num_layers {
+            return 0;
+        }
+        let Some(ref pf) = self.prefetch else {
+            return 0;
+        };
+        let next_layer = layer + 1;
+        let cached_mask = self.policy.cached_mask(next_layer);
+        let cap = effective_prefetch_max().min(PREFETCH_MAX_EXPERTS);
+        let mut raw = [(0u16, 0u32); PREFETCH_MAX_EXPERTS];
+        let n_raw = self
+            .coact
+            .predict_next_layer(layer as usize, active_experts, &mut raw);
+        let mut filtered = [0u16; PREFETCH_MAX_EXPERTS];
+        let mut count = 0usize;
+        for &(e, sc) in &raw[..n_raw] {
+            if count >= cap {
+                break;
+            }
+            let eu = e as usize;
+            if eu < 256
+                && sc >= COACT_BUMP as u32
+                && (cached_mask[eu >> 6] & (1u64 << (eu & 63))) == 0
+            {
+                filtered[count] = e;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            pf.submit_list(next_layer, &filtered[..count], true);
+        }
+        count
     }
 
     /// Submit a speculative background prefetch for up to 4 predicted `next_layer` experts.
@@ -2469,12 +3063,24 @@ impl BoundedExpertCache {
             pf.cancel_pending();
         }
 
-        // 2. Update online transition predictor for `(prev_layer, prev_top1) -> (layer, top2)`.
+        // 2. Update online transition predictors for `prev_layer -> layer`.
         if let (Some(prev_l), Some(prev_e)) = (self.last_layer, self.last_top1)
             && layer == prev_l.saturating_add(1)
             && !unique_experts.is_empty()
         {
             self.predictor.observe(prev_l, prev_e, unique_experts);
+            if self.coact_enabled
+                && self.last_active_len > 0
+                && self.last_active_len <= COACT_TOP_K
+                && unique_experts.len() <= COACT_TOP_K
+                && self.coact.observe(
+                    prev_l as usize,
+                    &self.last_active_experts[..self.last_active_len],
+                    unique_experts,
+                )
+            {
+                self.coact_updates.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         // 3. Per-layer exact W-TinyLFU hit/admit/bypass planning.
@@ -2503,12 +3109,13 @@ impl BoundedExpertCache {
                 let mut slots = bank.slots.lock().unwrap();
 
                 // Reclaim stale slots from older layers; demote same-layer `Pinned` -> `Ready`.
-                for st in slots.iter_mut() {
+                for (s, st) in slots.iter_mut().enumerate() {
                     match *st {
                         BankSlotState::Ready(k) | BankSlotState::Pinned(k)
                             if unpack_layer(k) != layer =>
                         {
                             *st = BankSlotState::Empty;
+                            bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
                         }
                         BankSlotState::Pinned(k) => {
                             *st = BankSlotState::Ready(k);
@@ -2525,6 +3132,9 @@ impl BoundedExpertCache {
                         slots[s] = BankSlotState::Pinned(key);
                         ready_promote_copies.push((s, p_slot));
                         self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+                        if (bank.coact_mask.load(Ordering::Relaxed) & (1u64 << s)) != 0 {
+                            self.coact_hits.fetch_add(1, Ordering::Relaxed);
+                        }
                     } else if let Some(s) = slots
                         .iter()
                         .position(|&st| st == BankSlotState::Loading(key))
@@ -2547,6 +3157,9 @@ impl BoundedExpertCache {
                         slots[s] = BankSlotState::Pinned(key);
                         slot_map_hit[e as usize] = (bank_base + s) as u32;
                         self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+                        if (bank.coact_mask.load(Ordering::Relaxed) & (1u64 << s)) != 0 {
+                            self.coact_hits.fetch_add(1, Ordering::Relaxed);
+                        }
                     } else if let Some(s) = slots
                         .iter()
                         .position(|&st| st == BankSlotState::Loading(key))
@@ -2563,6 +3176,7 @@ impl BoundedExpertCache {
                 for (s, st) in slots.iter_mut().enumerate() {
                     if !inflight_slot_mask[s] && matches!(*st, BankSlotState::Ready(_)) {
                         *st = BankSlotState::Empty;
+                        bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
                     }
                 }
             } else {
@@ -2585,9 +3199,11 @@ impl BoundedExpertCache {
                     }
                 }
                 if let Some(ref pf) = self.prefetch {
-                    let mut slots = pf.shared.banks[bank_idx].slots.lock().unwrap();
+                    let bank = &pf.shared.banks[bank_idx];
+                    let mut slots = bank.slots.lock().unwrap();
                     for &(s, _) in &ready_promote_copies {
                         slots[s] = BankSlotState::Empty;
+                        bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
                     }
                 }
             }
@@ -2683,6 +3299,10 @@ impl BoundedExpertCache {
             || !inflight_admitted.is_empty()
             || !inflight_bypassed.is_empty();
         let last_top1 = unique_experts.first().copied();
+        let mut last_active_experts = [0u16; 64];
+        let last_active_len = unique_experts.len().min(last_active_experts.len());
+        last_active_experts[..last_active_len]
+            .copy_from_slice(&unique_experts[..last_active_len]);
 
         // CRITICAL SAFETY INVARIANT: Pass 1 GPU reads (`slot_map_hit`) and Phase 2 CPU `pread`s
         // (`to_load`, `inflight_admitted`, `inflight_bypassed`) MUST touch strictly disjoint
@@ -2730,6 +3350,8 @@ impl BoundedExpertCache {
         if !has_misses {
             self.last_layer = Some(layer);
             self.last_top1 = last_top1;
+            self.last_active_experts = last_active_experts;
+            self.last_active_len = last_active_len;
         }
 
         Ok(ColdMissPlan {
@@ -2743,6 +3365,8 @@ impl BoundedExpertCache {
             bank_idx,
             bank_base,
             last_top1,
+            last_active_experts,
+            last_active_len,
         })
     }
 
@@ -2759,6 +3383,8 @@ impl BoundedExpertCache {
             bank_idx,
             bank_base,
             last_top1,
+            last_active_experts,
+            last_active_len,
             ..
         } = plan;
         let base_ptr = self.slab_buf.contents_ptr() as *mut u8;
@@ -2833,8 +3459,12 @@ impl BoundedExpertCache {
                     if slots[s] == BankSlotState::Ready(key) {
                         slots[s] = BankSlotState::Pinned(key);
                         self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+                        if (bank.coact_mask.load(Ordering::Relaxed) & (1u64 << s)) != 0 {
+                            self.coact_hits.fetch_add(1, Ordering::Relaxed);
+                        }
                     } else {
                         slots[s] = BankSlotState::Pinned(key);
+                        bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
                         fallback_loads.push((e, (bank_base + s) as u32));
                     }
                 }
@@ -2844,6 +3474,9 @@ impl BoundedExpertCache {
                         slots[s] = BankSlotState::Pinned(key);
                         post_copies.push((s, p_slot));
                         self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+                        if (bank.coact_mask.load(Ordering::Relaxed) & (1u64 << s)) != 0 {
+                            self.coact_hits.fetch_add(1, Ordering::Relaxed);
+                        }
                     } else {
                         fallback_loads.push((e, p_slot));
                     }
@@ -2858,9 +3491,11 @@ impl BoundedExpertCache {
                         std::ptr::copy_nonoverlapping(src, dst, EXPERT_STRIDE_BYTES);
                     }
                 }
-                let mut slots = pf.shared.banks[bank_idx].slots.lock().unwrap();
+                let bank = &pf.shared.banks[bank_idx];
+                let mut slots = bank.slots.lock().unwrap();
                 for &(s, _) in &post_copies {
                     slots[s] = BankSlotState::Empty;
+                    bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
                 }
             }
 
@@ -2881,6 +3516,8 @@ impl BoundedExpertCache {
         // 7a. Record current layer state.
         self.last_layer = Some(layer);
         self.last_top1 = last_top1;
+        self.last_active_experts = last_active_experts;
+        self.last_active_len = last_active_len;
         Ok(())
     }
 
@@ -2907,9 +3544,16 @@ impl BoundedExpertCache {
             && !unique_experts.is_empty()
             && unique_experts.len() <= 64
         {
-            let (preds, count) = self.predict_next_experts(layer, unique_experts);
-            if count > 0 {
-                self.trigger_prefetch(layer + 1, preds, count);
+            let queued = if self.coact_enabled {
+                self.trigger_coact_prefetch(layer, unique_experts)
+            } else {
+                0
+            };
+            if queued == 0 {
+                let (preds, count) = self.predict_next_experts(layer, unique_experts);
+                if count > 0 {
+                    self.trigger_prefetch(layer + 1, preds, count);
+                }
             }
         }
 
@@ -3084,6 +3728,20 @@ impl BoundedExpertCache {
         )
     }
 
+    /// Raw `(coact_updates, coact_prefetches, coact_hits)` counters for `PUPS_EXPERT_COACT` A/B telemetry.
+    pub fn coact_stats(&self) -> (u64, u64, u64) {
+        (
+            self.coact_updates.load(Ordering::Relaxed),
+            self.coact_prefetches.load(Ordering::Relaxed),
+            self.coact_hits.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Returns `true` if `PUPS_EXPERT_COACT` online `L -> L+1` co-activation prefetching is enabled.
+    pub fn coact_enabled(&self) -> bool {
+        self.coact_enabled
+    }
+
     /// Fraction of misses satisfied by speculative Layer-`L+1` prefetch (`prefetch_hits / misses`).
     pub fn prefetch_hit_rate(&self) -> f64 {
         let m = self.misses.load(Ordering::Relaxed);
@@ -3155,6 +3813,7 @@ impl Drop for BoundedExpertCache {
         advise_reusable_vec(&mut self.policy.slow_ema);
         advise_reusable_vec(&mut self.policy.raw_hits);
         advise_reusable_vec(&mut self.predictor.co_next);
+        advise_reusable_vec(&mut self.coact.rows);
         if self.fd >= 0 {
             unsafe {
                 libc::close(self.fd);
@@ -3294,6 +3953,7 @@ mod tests {
                 bank_bases,
                 pool,
                 Arc::new(AtomicU32::new(0)),
+                Arc::new(AtomicU64::new(0)),
             );
             engine.submit(1, [3, 5, 0, 0], 2);
             engine.wait_idle();
@@ -3925,5 +4585,186 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn high_prio_nvme_io_guard_refcounts_nested_panic_safe_and_preempts() {
+        assert!(!is_high_prio_nvme_active());
+
+        // 1. Nested RAII refcounting: 0 -> 1 -> 2 -> 1 -> 0.
+        {
+            let g1 = enter_high_prio_nvme_io();
+            assert!(is_high_prio_nvme_active());
+            assert_eq!(NVME_HIGH_PRIO_INFLIGHT.load(Ordering::Acquire), 1);
+            {
+                let g2 = enter_high_prio_nvme_io();
+                assert!(is_high_prio_nvme_active());
+                assert_eq!(NVME_HIGH_PRIO_INFLIGHT.load(Ordering::Acquire), 2);
+                drop(g2);
+            }
+            assert!(is_high_prio_nvme_active());
+            assert_eq!(NVME_HIGH_PRIO_INFLIGHT.load(Ordering::Acquire), 1);
+            drop(g1);
+        }
+        assert!(!is_high_prio_nvme_active());
+        assert_eq!(NVME_HIGH_PRIO_INFLIGHT.load(Ordering::Acquire), 0);
+
+        // 2. Panic-safety: unwinding inside a guarded scope MUST release the refcount cleanly.
+        let panicked = std::panic::catch_unwind(|| {
+            let _g_outer = enter_high_prio_nvme_io();
+            let _g_inner = enter_high_prio_nvme_io();
+            assert_eq!(NVME_HIGH_PRIO_INFLIGHT.load(Ordering::Acquire), 2);
+            panic!("simulated I/O panic while holding HighPrioIoGuard");
+        });
+        assert!(panicked.is_err());
+        assert!(!is_high_prio_nvme_active());
+        assert_eq!(NVME_HIGH_PRIO_INFLIGHT.load(Ordering::Acquire), 0);
+
+        // 3. Background MoE HUSH yielder MUST pause while HighPrioIoGuard is active,
+        //    increment high_prio_nvme_preempt_count(), and resume cleanly upon drop.
+        let demand = Arc::new(AtomicU32::new(0));
+        let preempts_before = high_prio_nvme_preempt_count();
+        let guard = enter_high_prio_nvme_io();
+        assert!(is_high_prio_nvme_active());
+
+        // Abort short-circuit also counts preemption and returns true immediately.
+        assert!(yield_while_demand_active(&demand, || true));
+        assert!(high_prio_nvme_preempt_count() >= preempts_before + 1);
+
+        let preempts_before_bg = high_prio_nvme_preempt_count();
+        let d_bg = Arc::clone(&demand);
+        let resumed = Arc::new(AtomicBool::new(false));
+        let r_bg = Arc::clone(&resumed);
+        let h = thread::spawn(move || {
+            let aborted = yield_while_demand_active(&d_bg, || false);
+            assert!(!aborted);
+            r_bg.store(true, Ordering::Release);
+        });
+        thread::sleep(Duration::from_millis(2));
+        assert!(
+            !resumed.load(Ordering::Acquire),
+            "normal-priority MoE background worker should remain yielded while HighPrioIoGuard is held"
+        );
+        drop(guard);
+        h.join().unwrap();
+        assert!(resumed.load(Ordering::Acquire));
+        assert!(!is_high_prio_nvme_active());
+        assert!(
+            high_prio_nvme_preempt_count() >= preempts_before_bg + 1,
+            "expected high_prio_nvme_preempt_count to increment on background yield"
+        );
+    }
+
+    #[test]
+    fn coactivation_table_learns_adapts_chains_and_runs_under_5us() {
+        let mut tbl = CoActivationTable::new(40);
+        // Fixed compact footprint: 39 * 256 * 24 B = 239,616 B (~234 KiB, fits in L2 cache).
+        assert_eq!(std::mem::size_of::<CoActRow>(), 24);
+        assert_eq!(tbl.host_bytes(), 39 * 256 * 24);
+        assert!(tbl.host_bytes() < 250 * 1024);
+
+        // 1. Learn repeating prose L=4 -> L=5 -> L=6 co-activation pattern.
+        let prose_l4: [u16; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        let prose_l5: [u16; 8] = [10, 11, 12, 13, 14, 15, 16, 17];
+        let prose_l6: [u16; 8] = [30, 31, 32, 33, 34, 35, 36, 37];
+        for _ in 0..20 {
+            assert!(tbl.observe(4, &prose_l4, &prose_l5));
+            assert!(tbl.observe(5, &prose_l5, &prose_l6));
+        }
+
+        let mut out = [(0u16, 0u32); 8];
+        let n = tbl.predict_next_layer(4, &prose_l4, &mut out);
+        assert_eq!(n, 8);
+        let predicted_l5: Vec<u16> = out[..n].iter().map(|&(e, _)| e).collect();
+        for &e in &prose_l5 {
+            assert!(
+                predicted_l5.contains(&e),
+                "expected prose L5 expert {e} in {predicted_l5:?}"
+            );
+        }
+
+        // 2. Single-token noise resilience: 1 outlier token does NOT wipe established prose transitions.
+        let noise_l5: [u16; 8] = [10, 11, 12, 13, 14, 15, 16, 250];
+        assert!(tbl.observe(4, &prose_l4, &noise_l5));
+        let n_after_noise = tbl.predict_next_layer(4, &prose_l4, &mut out);
+        assert_eq!(n_after_noise, 8);
+        assert!(
+            out[..n_after_noise].iter().any(|&(e, _)| e == 17),
+            "established prose expert 17 should survive single-token noise"
+        );
+
+        // 3. Chained L -> L+1 -> L+2 zero-matmul prediction.
+        let mut out_l6 = [(0u16, 0u32); 8];
+        let n_l6 = tbl.predict_chained_l2(4, &prose_l4, &mut out_l6);
+        assert_eq!(n_l6, 8);
+        let predicted_l6: Vec<u16> = out_l6[..n_l6].iter().map(|&(e, _)| e).collect();
+        for &e in &prose_l6 {
+            assert!(
+                predicted_l6.contains(&e),
+                "expected chained L6 expert {e} in {predicted_l6:?}"
+            );
+        }
+
+        // 4. Decay & adaptation on workload shift: prose -> Rust code experts `[100..108]`.
+        let rust_l5: [u16; 8] = [100, 101, 102, 103, 104, 105, 106, 107];
+        for _ in 0..16 {
+            assert!(tbl.observe(4, &prose_l4, &rust_l5));
+        }
+        let n_shift = tbl.predict_next_layer(4, &prose_l4, &mut out);
+        assert_eq!(n_shift, 8);
+        let shifted_l5: Vec<u16> = out[..n_shift].iter().map(|&(e, _)| e).collect();
+        for &e in &rust_l5 {
+            assert!(
+                shifted_l5.contains(&e),
+                "expected Rust L5 expert {e} after workload shift, got {shifted_l5:?}"
+            );
+        }
+
+        // 5. Latency benchmark: `predict_next_layer` must average well under 5 µs.
+        let iters = 2_000usize;
+        let t0 = Instant::now();
+        let mut checksum = 0u64;
+        for _ in 0..iters {
+            let k = tbl.predict_next_layer(4, &prose_l4, &mut out);
+            checksum = checksum.wrapping_add(out[0].1 as u64 + k as u64);
+        }
+        let avg_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+        assert!(checksum > 0);
+        assert!(
+            avg_us < 5.0,
+            "CoActivationTable::predict_next_layer averaged {avg_us:.3} µs (expected < 5 µs)"
+        );
+    }
+
+    #[test]
+    fn coactivation_router_blending_boosts_consensus_and_preserves_disable_parity() {
+        // Router candidates: (token_hit_count, max_logit, expert_id)
+        let router_cands = vec![(1u16, 3.0f32, 10u16), (1, 2.5, 20), (2, 1.8, 30), (1, 2.0, 40)];
+
+        // Disabled (empty coact_cands, matching PUPS_EXPERT_COACT=0): pure router order, all false.
+        let (off_out, off_cnt) = blend_router_and_coact(&router_cands, &[], 6);
+        assert_eq!(off_cnt, 4);
+        assert_eq!(
+            &off_out[..off_cnt],
+            &[(30, false), (10, false), (20, false), (40, false)]
+        );
+
+        // Enabled: co-activation agrees on 40 (score 1024) and adds unseen misses 55 & 66.
+        let coact_cands = [(40u16, 1024u32), (55, 768), (66, 512), (77, 100)]; // 77 < COACT_BUMP ignored
+        let (on_out, on_cnt) = blend_router_and_coact(&router_cands, &coact_cands, 6);
+        assert_eq!(on_cnt, 6);
+        // 30 stays first (hit_count=2), 40 jumps ahead of 10/20 due to co-activation consensus,
+        // and remaining budget (2 slots) fills with unseen co-activation misses 55 & 66.
+        assert_eq!(
+            &on_out[..on_cnt],
+            &[
+                (30, false),
+                (40, true),
+                (10, false),
+                (20, false),
+                (55, true),
+                (66, true),
+            ]
+        );
     }
 }

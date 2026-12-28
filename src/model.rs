@@ -1314,6 +1314,7 @@ impl PupEngine {
         //    + Concurrent GPU Engram gather
         // ---------------------------------------------------------------------
         if self.embed.metal_buf().is_none() {
+            let _hp_nvme = crate::expert_cache::enter_high_prio_nvme_io();
             let h_dst = state
                 .scratch
                 .h_4stream

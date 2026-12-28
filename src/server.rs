@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -198,6 +199,99 @@ pub trait InferenceBackend: Send + Sync + 'static {
         req: GenRequest,
         tx: mpsc::UnboundedSender<Result<GenChunk>>,
     ) -> Result<()>;
+
+    /// Optional hook called on server startup when [`ServerConfig::session_dir`] is configured
+    /// to attach crash-safe persistent NVMe session resume to the backend's
+    /// [`crate::checkpoint::PrefixCheckpointBank`].
+    fn attach_session_dir(
+        &self,
+        _dir: PathBuf,
+    ) -> Result<Option<crate::checkpoint::SessionRestoreReport>> {
+        Ok(None)
+    }
+
+    /// Optional hook called after checkpoint saves or on graceful server shutdown to flush
+    /// all in-RAM checkpoints to the configured persistent `--session-dir`.
+    fn persist_sessions(&self) -> Result<usize> {
+        Ok(0)
+    }
+}
+
+/// Consolidated runtime configuration for [`serve_openai_with_server_config`] and
+/// [`serve_on_listener_with_server_config`].
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub stuck_cfg: StuckDetectorConfig,
+    pub result_cache_cfg: ResultCacheConfig,
+    pub think_leash_default: bool,
+    pub quiet_stderr: bool,
+    /// Optional persistent cold-restart NVMe session directory (`--session-dir`).
+    pub session_dir: Option<PathBuf>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            stuck_cfg: StuckDetectorConfig::default(),
+            result_cache_cfg: ResultCacheConfig::from_env(),
+            think_leash_default: crate::think_leash::ThinkLeashConfig::from_env().enabled,
+            quiet_stderr: false,
+            session_dir: None,
+        }
+    }
+}
+
+/// Attach `cfg.session_dir` (when `Some`) to `bank`, logging the resulting
+/// [`crate::checkpoint::SessionRestoreReport`] to stderr and optional telemetry.
+pub fn configure_checkpoint_bank_session_dir(
+    bank: &mut crate::checkpoint::PrefixCheckpointBank,
+    cfg: &ServerConfig,
+    model_fingerprint: String,
+    telemetry: Option<&TelemetryStore>,
+) -> Result<Option<crate::checkpoint::SessionRestoreReport>> {
+    let Some(ref dir) = cfg.session_dir else {
+        return Ok(None);
+    };
+    let report = bank
+        .set_session_dir(dir.clone(), model_fingerprint)
+        .with_context(|| {
+            format!(
+                "Failed to initialize persistent session directory '{}'",
+                dir.display()
+            )
+        })?;
+    log_session_restore_report(dir, &report, telemetry, cfg.quiet_stderr);
+    Ok(Some(report))
+}
+
+fn log_session_restore_report(
+    dir: &std::path::Path,
+    report: &crate::checkpoint::SessionRestoreReport,
+    telemetry: Option<&TelemetryStore>,
+    quiet_stderr: bool,
+) {
+    let msg = format!(
+        "Session resume ({}): loaded={} skipped_other_model={} quarantined_corrupt={} ({:.1}ms)",
+        dir.display(),
+        report.loaded,
+        report.skipped_other_model,
+        report.quarantined_corrupt,
+        report.restore_ms,
+    );
+    if let Some(store) = telemetry {
+        store.log_event(
+            "SESS",
+            msg.clone(),
+            if report.quarantined_corrupt > 0 {
+                "warn"
+            } else {
+                "ok"
+            },
+        );
+    }
+    if !quiet_stderr {
+        eprintln!("[pewter] {msg}");
+    }
 }
 
 // =============================================================================
@@ -2855,6 +2949,21 @@ pub async fn serve_openai_with_options(
     .await
 }
 
+/// Bind `addr` and serve the HTTP API using a consolidated [`ServerConfig`] (including optional
+/// crash-safe persistent `--session-dir` startup resume and graceful-shutdown checkpoint flush).
+pub async fn serve_openai_with_server_config(
+    addr: &str,
+    backend: Arc<dyn InferenceBackend>,
+    cfg: ServerConfig,
+    telemetry: Option<TelemetryStore>,
+    shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<()> {
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("Failed to bind OpenAI HTTP server on '{addr}'"))?;
+    serve_on_listener_with_server_config(listener, backend, cfg, telemetry, shutdown).await
+}
+
 /// Serve the HTTP API on an already-bound [`TcpListener`] (useful for `pewter launch` zero-race startup).
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_on_listener(
@@ -2867,27 +2976,83 @@ pub async fn serve_on_listener(
     result_cache_cfg: ResultCacheConfig,
     think_leash_default: bool,
 ) -> Result<()> {
-    let app = build_router_with_options(
-        backend,
+    let cfg = ServerConfig {
         stuck_cfg,
-        telemetry,
-        quiet_stderr,
         result_cache_cfg,
         think_leash_default,
+        quiet_stderr,
+        session_dir: None,
+    };
+    serve_on_listener_with_server_config(listener, backend, cfg, telemetry, shutdown).await
+}
+
+/// Serve the HTTP API on an already-bound [`TcpListener`] with consolidated [`ServerConfig`],
+/// attaching [`ServerConfig::session_dir`] on startup and persisting RAM checkpoints on shutdown.
+pub async fn serve_on_listener_with_server_config(
+    listener: TcpListener,
+    backend: Arc<dyn InferenceBackend>,
+    cfg: ServerConfig,
+    telemetry: Option<TelemetryStore>,
+    shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<()> {
+    if let Some(ref dir) = cfg.session_dir
+        && let Some(report) = backend.attach_session_dir(dir.clone())?
+    {
+        log_session_restore_report(dir, &report, telemetry.as_ref(), cfg.quiet_stderr);
+    }
+
+    let shutdown_backend = Arc::clone(&backend);
+    let shutdown_telemetry = telemetry.clone();
+    let has_session_dir = cfg.session_dir.is_some();
+    let quiet_stderr = cfg.quiet_stderr;
+
+    let app = build_router_with_options(
+        backend,
+        cfg.stuck_cfg,
+        telemetry,
+        cfg.quiet_stderr,
+        cfg.result_cache_cfg,
+        cfg.think_leash_default,
     );
-    if let Some(rx) = shutdown {
+
+    let serve_res = if let Some(rx) = shutdown {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = rx.await;
             })
             .await
-            .context("OpenAI HTTP server exited with error")?;
+            .context("OpenAI HTTP server exited with error")
     } else {
         axum::serve(listener, app)
             .await
-            .context("OpenAI HTTP server exited with error")?;
+            .context("OpenAI HTTP server exited with error")
+    };
+
+    if has_session_dir {
+        match shutdown_backend.persist_sessions() {
+            Ok(n) if n > 0 => {
+                let msg = format!("Persisted {n} RAM session checkpoint(s) to NVMe on shutdown");
+                if let Some(ref store) = shutdown_telemetry {
+                    store.log_event("SESS", msg.clone(), "ok");
+                }
+                if !quiet_stderr {
+                    eprintln!("[pewter] {msg}");
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let msg = format!("Failed to persist session checkpoints on shutdown: {err:#}");
+                if let Some(ref store) = shutdown_telemetry {
+                    store.log_event("SESS", msg.clone(), "warn");
+                }
+                if !quiet_stderr {
+                    eprintln!("[pewter] {msg}");
+                }
+            }
+        }
     }
-    Ok(())
+
+    serve_res
 }
 
 fn json_bytes_response(bytes: Vec<u8>) -> Response {
@@ -7805,5 +7970,76 @@ mod tests {
         let sargs: Value = serde_json::from_str(&scalls[0].arguments).unwrap();
         assert_eq!(sargs["timeout_ms"].as_i64(), Some(120000));
         assert_eq!(sargs["temperature"].as_f64(), Some(0.75));
+    }
+
+    #[tokio::test]
+    async fn server_config_session_dir_attaches_on_startup_and_persists_on_shutdown() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct SessionHookBackend {
+            attached_dir: std::sync::Mutex<Option<PathBuf>>,
+            persisted_calls: AtomicUsize,
+        }
+
+        impl InferenceBackend for SessionHookBackend {
+            fn model_id(&self) -> &str {
+                "LoyalAI/Pack-of-Pups"
+            }
+            fn generate_stream(
+                &self,
+                _req: GenRequest,
+                _tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn attach_session_dir(
+                &self,
+                dir: PathBuf,
+            ) -> Result<Option<crate::checkpoint::SessionRestoreReport>> {
+                *self.attached_dir.lock().unwrap() = Some(dir);
+                Ok(Some(crate::checkpoint::SessionRestoreReport {
+                    loaded: 2,
+                    skipped_other_model: 1,
+                    quarantined_corrupt: 0,
+                    restore_ms: 4.2,
+                }))
+            }
+            fn persist_sessions(&self) -> Result<usize> {
+                self.persisted_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(2)
+            }
+        }
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_server_session_dir_hook");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let backend = Arc::new(SessionHookBackend {
+            attached_dir: std::sync::Mutex::new(None),
+            persisted_calls: AtomicUsize::new(0),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx_stop, rx_stop) = tokio::sync::oneshot::channel::<()>();
+        let cfg = ServerConfig {
+            session_dir: Some(dir.clone()),
+            quiet_stderr: true,
+            ..Default::default()
+        };
+
+        let srv_backend: Arc<dyn InferenceBackend> = backend.clone();
+        let handle = tokio::spawn(async move {
+            serve_on_listener_with_server_config(listener, srv_backend, cfg, None, Some(rx_stop))
+                .await
+        });
+
+        // Give the server task a moment to attach session_dir and start serving, then shut down.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let _ = tx_stop.send(());
+        handle.await.unwrap().unwrap();
+
+        assert_eq!(*backend.attached_dir.lock().unwrap(), Some(dir.clone()));
+        assert_eq!(backend.persisted_calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -51,6 +51,10 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
   `Kryzern/ember-engine`, `KyaniteLabs/SandRunes`, `haseebeqx/mist`
 - Low-RAM / MoE / KV / Cache engines: `kvmem/kvmem`, `Niko1221/Strata`,
   `RustingStudio/RustingStrata`, `LocalMaxxer/LocalMaxxer`, `ashhart/HKV`,
+  `NakliTechie/mlx-nvme` (`Apache-2.0`, 3-surface Apple Silicon NVMe streaming —
+  Quest L2 Super-Box + staggered `ri=16` KV paging, 32-thread SIMD-group Metal
+  Quest kernel, crash-safe `--session-dir` cold-restart resume, unified priority
+  NVMe I/O scheduler, online `L→L+1` MoE co-activation lookahead),
   `zach0028/oxil`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe` /
   `ouroborosofficial/basalt` (`MIT`, NVFP-Dual lossless DFlash-2 drafter
   compression, Muse Glimmer memory/scratch optimization)
@@ -70,7 +74,7 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
    batches** (~4–6 repos per subagent), e.g.:
    - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `oxinfer`, `nanoattention`, `mist`
    - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`
-   - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `oxil`
+   - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `NakliTechie/mlx-nvme`, `oxil`
    - *Batch D (Serving, Launchers & Telemetry):* `jundot/omlx`, `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`
 2. Spawn one subagent per batch **in parallel** (using `invoke_subagent` with a
    network-capable agent type such as `self`, or `run_workflow` for large repo

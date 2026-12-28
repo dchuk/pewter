@@ -13,10 +13,13 @@ use crate::state::ModelState;
 use aes_gcm::aead::{Aead, OsRng, Payload, rand_core::RngCore};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, compiler_fence};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Default number of cached hybrid prefix checkpoints in CPU RAM (0 disables checkpointing).
 pub const DEFAULT_PREFIX_CACHE_SLOTS: usize = 4;
@@ -30,6 +33,250 @@ const DISK_MAGIC_V1: &[u8; 8] = b"PUPCP001";
 const DISK_MAGIC: &[u8; 8] = b"PUPCP002";
 /// Encrypted `.pupcp` v3 magic: `[PUPCP003 (8B) | nonce (12B) | AES-256-GCM(PUPCP002, aad=PUPCP003)]`.
 pub const PUPCP_MAGIC_ENC: &[u8; 8] = b"PUPCP003";
+
+/// 4 KiB page-aligned Generation Header magic for crash-safe persistent `--session-dir` `.pupcp` files.
+pub const SESSION_GEN_HEADER_MAGIC: &[u8; 8] = b"PUPGH001";
+/// Fixed 4 KiB (4096-byte) aligned header size prefixed to every persisted session checkpoint file.
+pub const SESSION_GEN_HEADER_BYTES: usize = 4096;
+/// Persistent JSON index filename maintained atomically inside `--session-dir`.
+pub const SESSION_INDEX_FILENAME: &str = "session_index.json";
+/// Hard upper bound on `session_index.json` size read at startup (16 MiB, fail-closed guard).
+pub const MAX_SESSION_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Incrementally update a 64-bit FNV-1a digest over `data`.
+#[inline]
+pub fn fnv1a_update(mut hash: u64, data: &[u8]) -> u64 {
+    for &b in data {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+/// Compute a 64-bit FNV-1a digest over `data`.
+#[inline]
+pub fn fnv1a_bytes(data: &[u8]) -> u64 {
+    fnv1a_update(FNV1A_OFFSET_BASIS, data)
+}
+
+/// Deterministic 64-bit hash of a model fingerprint string (stored inside `PUPGH001` headers).
+#[inline]
+pub fn model_fingerprint_hash(model_fingerprint: &str) -> u64 {
+    fnv1a_bytes(model_fingerprint.as_bytes())
+}
+
+/// Compute a deterministic 64-bit FNV-1a hex fingerprint uniquely identifying a model build
+/// and active sequence configuration (`model_path`, file size, architecture, quantization, `max_seq`).
+pub fn compute_model_fingerprint(
+    model_path: &Path,
+    model_size_bytes: u64,
+    arch: &str,
+    quant: &str,
+    max_seq: usize,
+) -> String {
+    let mut h = FNV1A_OFFSET_BASIS;
+    h = fnv1a_update(h, b"pewter-model-fp-v1\0");
+    h = fnv1a_update(h, model_path.to_string_lossy().as_bytes());
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, &model_size_bytes.to_le_bytes());
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, arch.as_bytes());
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, quant.as_bytes());
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, &(max_seq as u64).to_le_bytes());
+    format!("{h:016x}")
+}
+
+/// Convenience wrapper around [`compute_model_fingerprint`] that reads `model_path` file size
+/// from filesystem metadata (falling back to `0` if unavailable).
+pub fn compute_model_fingerprint_from_path(
+    model_path: &Path,
+    arch: &str,
+    quant: &str,
+    max_seq: usize,
+) -> String {
+    let size = fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    compute_model_fingerprint(model_path, size, arch, quant, max_seq)
+}
+
+/// 4 KiB page-aligned crash-safe Generation Header (`PUPGH001`) prefixed to persisted `.pupcp` files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenerationHeader {
+    pub magic: [u8; 8],
+    pub generation: u64,
+    pub payload_len: u64,
+    pub payload_checksum: u64,
+    pub model_fingerprint_hash: u64,
+    pub token_count: u32,
+    pub committed: u32,
+}
+
+impl GenerationHeader {
+    /// Encode into a 4096-byte zero-padded little-endian page.
+    pub fn to_bytes(&self) -> [u8; SESSION_GEN_HEADER_BYTES] {
+        let mut buf = [0u8; SESSION_GEN_HEADER_BYTES];
+        buf[0..8].copy_from_slice(&self.magic);
+        buf[8..16].copy_from_slice(&self.generation.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.payload_len.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.payload_checksum.to_le_bytes());
+        buf[32..40].copy_from_slice(&self.model_fingerprint_hash.to_le_bytes());
+        buf[40..44].copy_from_slice(&self.token_count.to_le_bytes());
+        buf[44..48].copy_from_slice(&self.committed.to_le_bytes());
+        buf
+    }
+
+    /// Decode and validate the `PUPGH001` magic from a 4096-byte header page.
+    pub fn from_bytes(buf: &[u8; SESSION_GEN_HEADER_BYTES]) -> std::io::Result<Self> {
+        let mut magic = [0u8; 8];
+        magic.copy_from_slice(&buf[0..8]);
+        if &magic != SESSION_GEN_HEADER_MAGIC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid PUPGH001 generation header magic",
+            ));
+        }
+        Ok(Self {
+            magic,
+            generation: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+            payload_len: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+            payload_checksum: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+            model_fingerprint_hash: u64::from_le_bytes(buf[32..40].try_into().unwrap()),
+            token_count: u32::from_le_bytes(buf[40..44].try_into().unwrap()),
+            committed: u32::from_le_bytes(buf[44..48].try_into().unwrap()),
+        })
+    }
+}
+
+/// Summary returned when attaching a persistent cold-restart `--session-dir`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionRestoreReport {
+    pub loaded: usize,
+    pub skipped_other_model: usize,
+    pub quarantined_corrupt: usize,
+    pub restore_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionIndexEntry {
+    filename: String,
+    generation: u64,
+    model_fingerprint: String,
+    model_fingerprint_hash: u64,
+    token_count: usize,
+    tokens_hash: u64,
+    file_bytes: usize,
+    payload_len: u64,
+    payload_checksum: u64,
+    last_used_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionIndex {
+    version: u32,
+    next_generation: u64,
+    entries: Vec<SessionIndexEntry>,
+}
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn quarantine_corrupt_file(path: &Path) -> std::io::Result<PathBuf> {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".corrupt");
+    let dest = PathBuf::from(os);
+    fs::rename(path, &dest)?;
+    Ok(dest)
+}
+
+fn is_safe_pupcp_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.ends_with(".pupcp")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+}
+
+struct Fnv1aWriter<W> {
+    inner: W,
+    hash: u64,
+    written: u64,
+}
+
+impl<W: Write> Fnv1aWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hash: FNV1A_OFFSET_BASIS,
+            written: 0,
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<(u64, u64)> {
+        self.inner.flush()?;
+        Ok((self.written, self.hash))
+    }
+}
+
+impl<W: Write> Write for Fnv1aWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hash = fnv1a_update(self.hash, &buf[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct Fnv1aReader<R> {
+    inner: R,
+    hash: u64,
+    bytes_read: u64,
+}
+
+impl<R: Read> Fnv1aReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hash: FNV1A_OFFSET_BASIS,
+            bytes_read: 0,
+        }
+    }
+
+    fn drain_to_eof(&mut self) -> std::io::Result<()> {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = self.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+impl<R: Read> Read for Fnv1aReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hash = fnv1a_update(self.hash, &buf[..n]);
+        self.bytes_read += n as u64;
+        Ok(n)
+    }
+}
 
 /// Read `PEWTER_ENCRYPT_CACHE` environment flag (default `false`).
 pub fn encrypt_cache_from_env() -> bool {
@@ -679,6 +926,174 @@ fn save_checkpoint_file(
     Ok(fs::metadata(path).map(|m| m.len() as usize).unwrap_or(cp.byte_size))
 }
 
+/// Atomically write a crash-safe persistent `.pupcp` file wrapped with a 4 KiB aligned
+/// `PUPGH001` Generation Header (`<file>.tmp` -> `sync_all()` -> `fs::rename()`).
+/// Returns `(total_file_bytes, payload_len, payload_checksum)`.
+fn save_persistent_checkpoint_file(
+    path: &Path,
+    cp: &PrefixCheckpoint,
+    generation: u64,
+    model_fp_hash: u64,
+) -> std::io::Result<(usize, u64, u64)> {
+    let tmp = path.with_extension("pupcp.tmp");
+    let write_res = (|| -> std::io::Result<(usize, u64, u64)> {
+        let mut file = fs::File::create(&tmp)?;
+        // Reserve 4 KiB uncommitted header page (`committed == 0`) until payload finishes.
+        let zero_hdr = [0u8; SESSION_GEN_HEADER_BYTES];
+        file.write_all(&zero_hdr)?;
+
+        let (payload_len, payload_checksum) = {
+            let buf_w = std::io::BufWriter::with_capacity(1 << 20, &mut file);
+            let mut hash_w = Fnv1aWriter::new(buf_w);
+            serialize_checkpoint_v2(&mut hash_w, cp)?;
+            hash_w.finish()?
+        };
+
+        let header = GenerationHeader {
+            magic: *SESSION_GEN_HEADER_MAGIC,
+            generation,
+            payload_len,
+            payload_checksum,
+            model_fingerprint_hash: model_fp_hash,
+            token_count: u32::try_from(cp.tokens.len()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "token count exceeds u32")
+            })?,
+            committed: 1,
+        };
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header.to_bytes())?;
+        file.sync_all()?;
+        drop(file);
+
+        fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent()
+            && let Ok(dir_f) = fs::File::open(parent)
+        {
+            let _ = dir_f.sync_all();
+        }
+        let total_bytes = SESSION_GEN_HEADER_BYTES + payload_len as usize;
+        Ok((total_bytes, payload_len, payload_checksum))
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+/// Atomically persist `session_index.json` (`session_index.json.tmp` -> `sync_all()` -> `fs::rename()`).
+fn write_session_index_atomic(dir: &Path, index: &SessionIndex) -> std::io::Result<()> {
+    let final_path = dir.join(SESSION_INDEX_FILENAME);
+    let tmp_path = dir.join("session_index.json.tmp");
+    let res = (|| -> std::io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(index).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("failed to serialize session_index.json: {e}"),
+            )
+        })?;
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, &final_path)?;
+        if let Ok(dir_f) = fs::File::open(dir) {
+            let _ = dir_f.sync_all();
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+/// Validate a persistent `.pupcp` file on startup: checks 4 KiB `PUPGH001` header magic,
+/// `committed == 1`, `model_fingerprint_hash`, exact `payload_len == file_size - 4096`,
+/// inner `PUPCP002`/`PUPCP001` magic + token prefix, and full-payload FNV-1a checksum.
+fn validate_persistent_checkpoint_file(
+    path: &Path,
+    expected_fp_hash: u64,
+) -> std::io::Result<(GenerationHeader, Vec<u32>, usize)> {
+    let file = fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < SESSION_GEN_HEADER_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "persisted pupcp file shorter than 4 KiB generation header",
+        ));
+    }
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+    let mut hdr_buf = [0u8; SESSION_GEN_HEADER_BYTES];
+    reader.read_exact(&mut hdr_buf)?;
+    let header = GenerationHeader::from_bytes(&hdr_buf)?;
+    if header.committed != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "persisted pupcp generation header is uncommitted",
+        ));
+    }
+    if header.model_fingerprint_hash != expected_fp_hash {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "persisted pupcp model fingerprint hash mismatch",
+        ));
+    }
+    let expected_payload_len = file_len - SESSION_GEN_HEADER_BYTES as u64;
+    if header.payload_len != expected_payload_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "persisted pupcp payload_len {} != actual {}",
+                header.payload_len, expected_payload_len
+            ),
+        ));
+    }
+    if header.token_count == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "persisted pupcp has zero tokens",
+        ));
+    }
+
+    let mut hasher = Fnv1aReader::new(reader);
+    let mut inner_magic = [0u8; 8];
+    hasher.read_exact(&mut inner_magic)?;
+    if &inner_magic != DISK_MAGIC && &inner_magic != DISK_MAGIC_V1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid inner pupcp magic after PUPGH001 header",
+        ));
+    }
+    let n_tok = read_u32(&mut hasher)? as usize;
+    if n_tok != header.token_count as usize
+        || (n_tok as u64).saturating_mul(4) > header.payload_len
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "persisted pupcp token_count mismatch with generation header",
+        ));
+    }
+    let mut tokens = Vec::with_capacity(n_tok);
+    for _ in 0..n_tok {
+        tokens.push(read_u32(&mut hasher)?);
+    }
+    hasher.drain_to_eof()?;
+    if hasher.bytes_read != header.payload_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "persisted pupcp payload truncated during checksum verification",
+        ));
+    }
+    if hasher.finish() != header.payload_checksum {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "persisted pupcp payload checksum mismatch",
+        ));
+    }
+    Ok((header, tokens, file_len as usize))
+}
+
 fn read_checkpoint_header(
     path: &Path,
     aead_key: Option<&[u8; 32]>,
@@ -687,6 +1102,25 @@ fn read_checkpoint_header(
     let mut f = fs::File::open(path)?;
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)?;
+    if &magic == SESSION_GEN_HEADER_MAGIC {
+        if meta.len() < SESSION_GEN_HEADER_BYTES as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated PUPGH001 generation header",
+            ));
+        }
+        let mut hdr_buf = [0u8; SESSION_GEN_HEADER_BYTES];
+        hdr_buf[..8].copy_from_slice(&magic);
+        f.read_exact(&mut hdr_buf[8..])?;
+        let header = GenerationHeader::from_bytes(&hdr_buf)?;
+        if header.committed != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "uncommitted PUPGH001 generation header",
+            ));
+        }
+        f.read_exact(&mut magic)?;
+    }
     if &magic == PUPCP_MAGIC_ENC {
         let Some(key) = aead_key else {
             return Err(std::io::Error::new(
@@ -757,7 +1191,25 @@ pub fn restore_disk_streamed_with_key(
     df_shortlist: Option<&mut DFlashShortlist>,
     aead_key: Option<&[u8; 32]>,
 ) -> std::io::Result<Vec<u32>> {
-    let res = restore_disk_streamed_inner(path, state, df_ring, df_shortlist, aead_key);
+    restore_disk_streamed_checked(path, state, df_ring, df_shortlist, aead_key, None)
+}
+
+fn restore_disk_streamed_checked(
+    path: &Path,
+    state: &mut ModelState,
+    df_ring: Option<&mut DFlashRingState>,
+    df_shortlist: Option<&mut DFlashShortlist>,
+    aead_key: Option<&[u8; 32]>,
+    expected_fp_hash: Option<u64>,
+) -> std::io::Result<Vec<u32>> {
+    let res = restore_disk_streamed_inner(
+        path,
+        state,
+        df_ring,
+        df_shortlist,
+        aead_key,
+        expected_fp_hash,
+    );
     if res.is_err() {
         state.reset();
     }
@@ -770,10 +1222,67 @@ fn restore_disk_streamed_inner(
     df_ring: Option<&mut DFlashRingState>,
     df_shortlist: Option<&mut DFlashShortlist>,
     aead_key: Option<&[u8; 32]>,
+    expected_fp_hash: Option<u64>,
 ) -> std::io::Result<Vec<u32>> {
-    let mut f = std::io::BufReader::with_capacity(1 << 20, fs::File::open(path)?);
+    let file = fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut f = std::io::BufReader::with_capacity(1 << 20, file);
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)?;
+    if &magic == SESSION_GEN_HEADER_MAGIC {
+        if file_len < SESSION_GEN_HEADER_BYTES as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated PUPGH001 generation header",
+            ));
+        }
+        let mut hdr_buf = [0u8; SESSION_GEN_HEADER_BYTES];
+        hdr_buf[..8].copy_from_slice(&magic);
+        f.read_exact(&mut hdr_buf[8..])?;
+        let header = GenerationHeader::from_bytes(&hdr_buf)?;
+        if header.committed != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "uncommitted PUPGH001 generation header",
+            ));
+        }
+        if let Some(exp_fp) = expected_fp_hash
+            && header.model_fingerprint_hash != exp_fp
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "PUPGH001 model fingerprint hash mismatch",
+            ));
+        }
+        let actual_payload_len = file_len - SESSION_GEN_HEADER_BYTES as u64;
+        if header.payload_len != actual_payload_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "PUPGH001 payload_len does not match file size",
+            ));
+        }
+        let mut hasher = Fnv1aReader::new(f);
+        let mut inner_magic = [0u8; 8];
+        hasher.read_exact(&mut inner_magic)?;
+        let tokens = restore_from_reader_after_magic(
+            &mut hasher,
+            inner_magic,
+            state,
+            df_ring,
+            df_shortlist,
+        )?;
+        hasher.drain_to_eof()?;
+        if hasher.bytes_read != header.payload_len
+            || hasher.finish() != header.payload_checksum
+            || tokens.len() as u32 != header.token_count
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "PUPGH001 payload checksum or token_count verification failed",
+            ));
+        }
+        return Ok(tokens);
+    }
     if &magic == PUPCP_MAGIC_ENC {
         let Some(key) = aead_key else {
             return Err(std::io::Error::new(
@@ -992,12 +1501,18 @@ fn restore_from_reader_after_magic(
 struct DiskEntry {
     tokens: Vec<u32>,
     path: PathBuf,
+    filename: String,
     file_bytes: usize,
     last_used_tick: u64,
+    generation: u64,
+    payload_len: u64,
+    payload_checksum: u64,
+    last_used_unix: u64,
 }
 
 /// Bounded LRU bank of hybrid prefix checkpoints (`ModelState` + optional `DFlash2` ring)
-/// with optional NVMe SSD conversation parking (`--session-cache-dir`, Strata-style disk tier)
+/// with optional NVMe SSD conversation parking (`--session-cache-dir`, Strata-style disk tier),
+/// optional crash-safe cold-restart persistent session resume (`--session-dir`, `PUPGH001`),
 /// and optional per-session AES-256-GCM AEAD encryption + crypto-shredding (`PUPCP003`).
 pub struct PrefixCheckpointBank {
     max_slots: usize,
@@ -1012,13 +1527,29 @@ pub struct PrefixCheckpointBank {
     aead_key: Option<[u8; 32]>,
     aead_nonce_salt: [u8; 4],
     aead_nonce_counter: u64,
+    /// Persistent cold-restart directory (`--session-dir`). When `None`, preserves 100%
+    /// identical ephemeral behavior; when `Some`, persisted `.pupcp` + `session_index.json`
+    /// survive across cold restarts and are never deleted on drop.
+    session_dir: Option<PathBuf>,
+    /// Deterministic model identity fingerprint (e.g. from [`compute_model_fingerprint`]).
+    model_fingerprint: String,
+    /// 64-bit FNV-1a hash of `model_fingerprint` embedded in `PUPGH001` generation headers.
+    model_fingerprint_hash: u64,
+    /// Monotonically increasing checkpoint generation counter across cold restarts.
+    next_generation: u64,
+    /// Index entries for other models sharing the same `session_dir`, preserved intact on disk.
+    foreign_index_entries: Vec<SessionIndexEntry>,
+    /// Most recent startup restore summary from [`Self::set_session_dir`] / [`Self::with_session_dir`].
+    last_restore_report: Option<SessionRestoreReport>,
 }
 
 impl Drop for PrefixCheckpointBank {
     fn drop(&mut self) {
+        // Always zeroize ephemeral RAM AEAD keys (never delete persisted `session_dir` files!).
         if let Some(ref mut key) = self.aead_key {
             zeroize_bytes(key);
         }
+        zeroize_bytes(&mut self.aead_nonce_salt);
         self.aead_key = None;
     }
 }
@@ -1038,6 +1569,34 @@ impl PrefixCheckpointBank {
         max_disk_mib: usize,
     ) -> Self {
         Self::with_encryption(max_slots, disk_dir, max_disk_mib, encrypt_cache_from_env())
+    }
+
+    /// Construct a Session Bank configured for crash-safe cold-restart persistent NVMe session
+    /// resume in `session_dir` scoped to `model_fingerprint`.
+    ///
+    /// Fails closed if `PEWTER_ENCRYPT_CACHE` is enabled, because ephemeral per-session AEAD keys
+    /// are crypto-shredded on exit and cannot be decrypted after a cold restart.
+    pub fn with_session_dir(
+        max_ram_slots: usize,
+        max_disk_mib: usize,
+        session_dir: PathBuf,
+        model_fingerprint: String,
+    ) -> std::io::Result<Self> {
+        if encrypt_cache_from_env() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot enable persistent --session-dir while PEWTER_ENCRYPT_CACHE / --encrypt-cache is active (ephemeral AEAD keys are crypto-shredded on exit)",
+            ));
+        }
+        let mut bank = Self::with_encryption_key(
+            max_ram_slots,
+            None,
+            max_disk_mib,
+            None,
+            [0u8; 4],
+        );
+        bank.set_session_dir(session_dir, model_fingerprint)?;
+        Ok(bank)
     }
 
     /// Construct a Session Bank with explicit control over per-session AES-256-GCM AEAD
@@ -1076,12 +1635,22 @@ impl PrefixCheckpointBank {
                             && let Ok((tokens, file_bytes)) =
                                 read_checkpoint_header(&p, aead_key.as_ref())
                         {
+                            let filename = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or_default()
+                                .to_string();
                             tick += 1;
                             disk_entries.push(DiskEntry {
                                 tokens,
                                 path: p,
+                                filename,
                                 file_bytes,
                                 last_used_tick: tick,
+                                generation: 0,
+                                payload_len: 0,
+                                payload_checksum: 0,
+                                last_used_unix: 0,
                             });
                         }
                     }
@@ -1107,7 +1676,306 @@ impl PrefixCheckpointBank {
             aead_key,
             aead_nonce_salt,
             aead_nonce_counter: 1,
+            session_dir: None,
+            model_fingerprint: String::new(),
+            model_fingerprint_hash: 0,
+            next_generation: 1,
+            foreign_index_entries: Vec::new(),
+            last_restore_report: None,
         }
+    }
+
+    /// Attach a crash-safe persistent cold-restart `--session-dir` scoped to `model_fingerprint`.
+    ///
+    /// - Fails closed with `InvalidInput` if ephemeral `--encrypt-cache` AEAD encryption is active,
+    ///   since ephemeral keys are crypto-shredded on drop and cannot decrypt persisted files.
+    /// - Loads `session_index.json` (bounded to `<= 16 MiB`), validates every matching entry's
+    ///   4 KiB `PUPGH001` generation header + full payload checksum, skips other models' entries
+    ///   intact, and quarantines any corrupt/truncated/checksum-mismatched/orphan `.pupcp` files
+    ///   by renaming them to `<name>.corrupt`.
+    pub fn set_session_dir(
+        &mut self,
+        dir: PathBuf,
+        model_fingerprint: String,
+    ) -> std::io::Result<SessionRestoreReport> {
+        if self.aead_key.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot enable persistent --session-dir while --encrypt-cache (ephemeral AEAD key) is active; ephemeral keys are crypto-shredded on exit",
+            ));
+        }
+
+        let t0 = Instant::now();
+        fs::create_dir_all(&dir)?;
+
+        let fp_hash = model_fingerprint_hash(&model_fingerprint);
+        let index_path = dir.join(SESSION_INDEX_FILENAME);
+
+        let mut loaded = 0usize;
+        let mut skipped_other_model = 0usize;
+        let mut quarantined_corrupt = 0usize;
+        let mut index_dirty = false;
+
+        let index: SessionIndex = if index_path.exists() {
+            match fs::metadata(&index_path) {
+                Ok(meta) if meta.len() > MAX_SESSION_INDEX_BYTES => {
+                    let _ = quarantine_corrupt_file(&index_path);
+                    quarantined_corrupt += 1;
+                    index_dirty = true;
+                    SessionIndex::default()
+                }
+                Ok(_) => match fs::read(&index_path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<SessionIndex>(&b).ok())
+                {
+                    Some(parsed) => parsed,
+                    None => {
+                        let _ = quarantine_corrupt_file(&index_path);
+                        quarantined_corrupt += 1;
+                        index_dirty = true;
+                        SessionIndex::default()
+                    }
+                },
+                Err(_) => {
+                    index_dirty = true;
+                    SessionIndex::default()
+                }
+            }
+        } else {
+            SessionIndex::default()
+        };
+
+        let mut next_gen = index.next_generation.max(1);
+        let mut referenced_files: HashSet<String> = HashSet::new();
+        let mut foreign_entries: Vec<SessionIndexEntry> = Vec::new();
+        let mut restored_entries: Vec<DiskEntry> = Vec::new();
+
+        for entry in index.entries {
+            if !is_safe_pupcp_filename(&entry.filename) {
+                index_dirty = true;
+                continue;
+            }
+            let path = dir.join(&entry.filename);
+            if !path.is_file() {
+                index_dirty = true;
+                continue;
+            }
+            next_gen = next_gen.max(entry.generation.saturating_add(1));
+
+            if entry.model_fingerprint_hash != fp_hash {
+                // Keep other models' session files completely intact on disk and in the index.
+                skipped_other_model += 1;
+                referenced_files.insert(entry.filename.clone());
+                foreign_entries.push(entry);
+                continue;
+            }
+
+            match validate_persistent_checkpoint_file(&path, fp_hash) {
+                Ok((header, tokens, file_bytes)) => {
+                    next_gen = next_gen.max(header.generation.saturating_add(1));
+                    referenced_files.insert(entry.filename.clone());
+                    // Deduplicate by token prefix, preferring higher generation if duplicates exist.
+                    if let Some(pos) = restored_entries
+                        .iter()
+                        .position(|e| e.tokens.as_slice() == tokens.as_slice())
+                    {
+                        if header.generation > restored_entries[pos].generation {
+                            restored_entries[pos] = DiskEntry {
+                                tokens,
+                                path,
+                                filename: entry.filename,
+                                file_bytes,
+                                last_used_tick: entry.last_used_unix.max(header.generation),
+                                generation: header.generation,
+                                payload_len: header.payload_len,
+                                payload_checksum: header.payload_checksum,
+                                last_used_unix: entry.last_used_unix,
+                            };
+                        }
+                        index_dirty = true;
+                    } else {
+                        restored_entries.push(DiskEntry {
+                            tokens,
+                            path,
+                            filename: entry.filename,
+                            file_bytes,
+                            last_used_tick: entry.last_used_unix.max(header.generation),
+                            generation: header.generation,
+                            payload_len: header.payload_len,
+                            payload_checksum: header.payload_checksum,
+                            last_used_unix: entry.last_used_unix,
+                        });
+                        loaded += 1;
+                    }
+                }
+                Err(_) => {
+                    if quarantine_corrupt_file(&path).is_ok() {
+                        quarantined_corrupt += 1;
+                    }
+                    index_dirty = true;
+                }
+            }
+        }
+
+        // Quarantine any orphan `.pupcp` files not tracked in `session_index.json`, and remove
+        // any leftover uncommitted `.tmp` staging files from an interrupted write.
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if fname.ends_with(".pupcp.tmp") || fname == "session_index.json.tmp" {
+                    let _ = fs::remove_file(&p);
+                    continue;
+                }
+                if fname.ends_with(".pupcp") && !referenced_files.contains(fname) {
+                    if quarantine_corrupt_file(&p).is_ok() {
+                        quarantined_corrupt += 1;
+                        index_dirty = true;
+                    }
+                }
+            }
+        }
+
+        if self.max_disk_bytes == 0 {
+            self.max_disk_bytes = DEFAULT_SESSION_DISK_MIB * 1024 * 1024;
+        }
+        self.session_dir = Some(dir.clone());
+        self.disk_dir = Some(dir);
+        self.model_fingerprint = model_fingerprint;
+        self.model_fingerprint_hash = fp_hash;
+        self.next_generation = next_gen;
+        self.foreign_index_entries = foreign_entries;
+        self.disk_entries = restored_entries;
+        self.tick = self.tick.max(self.disk_entries.len() as u64);
+
+        if index_dirty {
+            let _ = self.flush_session_index();
+        }
+
+        let report = SessionRestoreReport {
+            loaded,
+            skipped_other_model,
+            quarantined_corrupt,
+            restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        };
+        self.last_restore_report = Some(report.clone());
+        Ok(report)
+    }
+
+    fn flush_session_index(&self) -> std::io::Result<()> {
+        let Some(ref dir) = self.session_dir else {
+            return Ok(());
+        };
+        let mut entries = Vec::with_capacity(
+            self.foreign_index_entries.len() + self.disk_entries.len(),
+        );
+        entries.extend(self.foreign_index_entries.iter().cloned());
+        for ent in &self.disk_entries {
+            entries.push(SessionIndexEntry {
+                filename: ent.filename.clone(),
+                generation: ent.generation,
+                model_fingerprint: self.model_fingerprint.clone(),
+                model_fingerprint_hash: self.model_fingerprint_hash,
+                token_count: ent.tokens.len(),
+                tokens_hash: fnv1a_tokens(&ent.tokens),
+                file_bytes: ent.file_bytes,
+                payload_len: ent.payload_len,
+                payload_checksum: ent.payload_checksum,
+                last_used_unix: ent.last_used_unix,
+            });
+        }
+        let idx = SessionIndex {
+            version: 1,
+            next_generation: self.next_generation,
+            entries,
+        };
+        write_session_index_atomic(dir, &idx)
+    }
+
+    /// Persist all currently resident RAM checkpoint slots into the configured persistent
+    /// `--session-dir` with 4 KiB `PUPGH001` generation headers and an atomic `session_index.json`.
+    /// Returns the number of RAM slots ensured persisted on NVMe (`Ok(0)` when `session_dir` is `None`).
+    pub fn persist_all_ram_slots_to_session_dir(&mut self) -> std::io::Result<usize> {
+        let Some(dir) = self.session_dir.clone() else {
+            return Ok(0);
+        };
+        if self.aead_key.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot persist RAM slots to --session-dir while --encrypt-cache is active",
+            ));
+        }
+        if self.max_disk_bytes == 0 {
+            return Ok(0);
+        }
+        fs::create_dir_all(&dir)?;
+
+        let mut persisted = 0usize;
+        let mut dirty = false;
+        let n_slots = self.slots.len();
+        for idx in 0..n_slots {
+            let already_present = self
+                .disk_entries
+                .iter()
+                .any(|e| e.tokens.as_slice() == self.slots[idx].tokens.as_slice());
+            if already_present {
+                persisted += 1;
+                continue;
+            }
+            let generation = self.next_generation;
+            self.next_generation = self.next_generation.saturating_add(1);
+            let fname = format!(
+                "{:016x}_{:016x}_{}.pupcp",
+                self.model_fingerprint_hash,
+                fnv1a_tokens(&self.slots[idx].tokens),
+                self.slots[idx].tokens.len()
+            );
+            let path = dir.join(&fname);
+            let (file_bytes, payload_len, payload_checksum) = save_persistent_checkpoint_file(
+                &path,
+                &self.slots[idx],
+                generation,
+                self.model_fingerprint_hash,
+            )?;
+            self.tick += 1;
+            self.disk_entries.push(DiskEntry {
+                tokens: self.slots[idx].tokens.clone(),
+                path,
+                filename: fname,
+                file_bytes,
+                last_used_tick: self.tick,
+                generation,
+                payload_len,
+                payload_checksum,
+                last_used_unix: unix_timestamp_secs(),
+            });
+            persisted += 1;
+            dirty = true;
+        }
+        if self.enforce_disk_budget() {
+            dirty = true;
+        }
+        if dirty || !dir.join(SESSION_INDEX_FILENAME).is_file() {
+            self.flush_session_index()?;
+        }
+        Ok(persisted)
+    }
+
+    pub fn model_fingerprint(&self) -> &str {
+        &self.model_fingerprint
+    }
+
+    pub fn session_dir(&self) -> Option<&Path> {
+        self.session_dir.as_deref()
+    }
+
+    pub fn last_restore_report(&self) -> Option<&SessionRestoreReport> {
+        self.last_restore_report.as_ref()
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -1188,10 +2056,28 @@ impl PrefixCheckpointBank {
         (evicted, freed_bytes)
     }
 
+    fn enforce_disk_budget(&mut self) -> bool {
+        let mut evicted = false;
+        let mut total: usize = self.disk_entries.iter().map(|e| e.file_bytes).sum();
+        while total > self.max_disk_bytes && self.disk_entries.len() > 1 {
+            if let Some((idx, _)) = self
+                .disk_entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used_tick)
+            {
+                let removed = self.disk_entries.swap_remove(idx);
+                total = total.saturating_sub(removed.file_bytes);
+                let _ = fs::remove_file(&removed.path);
+                evicted = true;
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
     fn park_to_disk(&mut self, cp: &PrefixCheckpoint) {
-        let Some(ref dir) = self.disk_dir else {
-            return;
-        };
         if self.max_disk_bytes == 0 {
             return;
         }
@@ -1202,8 +2088,47 @@ impl PrefixCheckpointBank {
         {
             return;
         }
+
+        if let Some(ref sdir) = self.session_dir {
+            // Fail-closed: never persist ephemeral-key encrypted files into persistent session_dir.
+            if self.aead_key.is_some() {
+                return;
+            }
+            let generation = self.next_generation;
+            self.next_generation = self.next_generation.saturating_add(1);
+            let fname = format!(
+                "{:016x}_{:016x}_{}.pupcp",
+                self.model_fingerprint_hash,
+                fnv1a_tokens(&cp.tokens),
+                cp.tokens.len()
+            );
+            let path = sdir.join(&fname);
+            if let Ok((file_bytes, payload_len, payload_checksum)) =
+                save_persistent_checkpoint_file(&path, cp, generation, self.model_fingerprint_hash)
+            {
+                self.tick += 1;
+                self.disk_entries.push(DiskEntry {
+                    tokens: cp.tokens.clone(),
+                    path,
+                    filename: fname,
+                    file_bytes,
+                    last_used_tick: self.tick,
+                    generation,
+                    payload_len,
+                    payload_checksum,
+                    last_used_unix: unix_timestamp_secs(),
+                });
+                self.enforce_disk_budget();
+                let _ = self.flush_session_index();
+            }
+            return;
+        }
+
+        let Some(ref dir) = self.disk_dir else {
+            return;
+        };
         let fname = format!("{:016x}_{}.pupcp", fnv1a_tokens(&cp.tokens), cp.tokens.len());
-        let path = dir.join(fname);
+        let path = dir.join(&fname);
         let nonce_opt = self.aead_key.as_ref().map(|_| {
             let ctr = self.aead_nonce_counter;
             self.aead_nonce_counter = self.aead_nonce_counter.wrapping_add(1);
@@ -1221,25 +2146,15 @@ impl PrefixCheckpointBank {
             self.disk_entries.push(DiskEntry {
                 tokens: cp.tokens.clone(),
                 path,
+                filename: fname,
                 file_bytes,
                 last_used_tick: self.tick,
+                generation: 0,
+                payload_len: 0,
+                payload_checksum: 0,
+                last_used_unix: 0,
             });
-            // Enforce disk budget by evicting oldest parked files
-            let mut total: usize = self.disk_entries.iter().map(|e| e.file_bytes).sum();
-            while total > self.max_disk_bytes && self.disk_entries.len() > 1 {
-                if let Some((idx, _)) = self
-                    .disk_entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used_tick)
-                {
-                    let removed = self.disk_entries.swap_remove(idx);
-                    total = total.saturating_sub(removed.file_bytes);
-                    let _ = fs::remove_file(&removed.path);
-                } else {
-                    break;
-                }
-            }
+            self.enforce_disk_budget();
         }
     }
 
@@ -1277,21 +2192,36 @@ impl PrefixCheckpointBank {
                 let path = self.disk_entries[di].path.clone();
                 self.tick += 1;
                 let tick = self.tick;
+                let expected_fp = self
+                    .session_dir
+                    .as_ref()
+                    .map(|_| self.model_fingerprint_hash);
                 // Stream directly from NVMe into target Metal buffers without double-allocating
                 // the entire ~43 MB checkpoint payload on CPU heap (or AEAD-decrypt PUPCP003).
-                if let Ok(toks) = restore_disk_streamed_with_key(
+                if let Ok(toks) = restore_disk_streamed_checked(
                     &path,
                     state,
                     df_ring,
                     df_shortlist,
                     self.aead_key.as_ref(),
+                    expected_fp,
                 ) {
                     self.disk_entries[di].last_used_tick = tick;
+                    if self.session_dir.is_some() {
+                        self.disk_entries[di].last_used_unix = unix_timestamp_secs();
+                    }
                     self.total_restores += 1;
                     self.disk_restores += 1;
                     self.total_saved_tokens += toks.len() as u64;
                     Some((toks, true))
                 } else {
+                    // Fail-closed: if a persisted file became corrupt after startup, quarantine it
+                    // and evict its index entry so future requests cleanly re-prefill.
+                    if self.session_dir.is_some() {
+                        let _ = quarantine_corrupt_file(&path);
+                        self.disk_entries.swap_remove(di);
+                        let _ = self.flush_session_index();
+                    }
                     None
                 }
             }
@@ -1405,7 +2335,7 @@ impl PrefixCheckpointBank {
             model: model_snap,
             dflash: dflash_snap,
         };
-        if pinned {
+        if pinned || self.session_dir.is_some() {
             self.park_to_disk(&cp);
         }
         self.insert_ram_slot(cp);
@@ -1990,6 +2920,390 @@ mod tests {
         drop(bank);
         let bank2 = PrefixCheckpointBank::with_encryption(1, Some(dir.clone()), 64, true);
         assert_eq!(bank2.disk_len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_dir_cold_restart_roundtrip_and_latency() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_session_dir_cold_restart");
+        let _ = fs::remove_dir_all(&dir);
+
+        let fp = compute_model_fingerprint(
+            Path::new("pack-of-pups-d4.pupbin"),
+            19_500_000_000,
+            "qwen4_moe",
+            "d4/lm6/df4+H128",
+            8192,
+        );
+        let fp_hash = model_fingerprint_hash(&fp);
+
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state.seq_pos = 16;
+        state.ple.ngram_ctx = [314, 271];
+        state.ple.conv_state.as_mut_slice::<u16>(8)[3] = 0x41A0;
+        state.gdn[0].conv_state.as_mut_slice::<u16>(8)[2] = 0x3D80;
+        {
+            let ssm = state.gdn[0].ssm_state.as_mut_slice::<f32>(32);
+            ssm[2] = 9.5;
+            ssm[11] = -1.75;
+            ssm[24] = 0.375;
+        }
+        state.qsa[0].offset = 16;
+        state.qsa[0].n_pooled = 4;
+        state.qsa[0].tail_len = 2;
+        let code_stride = state.qsa[0].max_seq * 128;
+        state.qsa[0].k_codes.as_mut_slice::<u8>(code_stride * 2)[55] = 0xBE;
+        state.qsa[0].k_codes.as_mut_slice::<u8>(code_stride * 2)[code_stride + 55] = 0xEF;
+        state.qsa[0].v_codes.as_mut_slice::<u8>(code_stride * 2)[77] = 0x42;
+        state.qsa[0].idx_raw_tail.as_mut_slice::<u8>(2 * 128 * 2)[19] = 0x9A;
+
+        let sys_toks = vec![10u32, 20, 30, 40, 50];
+        let turn_toks = vec![10u32, 20, 30, 40, 50, 60, 70, 80];
+
+        // Bank A: save pinned + non-pinned checkpoints and persist, then drop (cold shutdown).
+        {
+            let mut bank_a =
+                PrefixCheckpointBank::with_session_dir(4, 128, dir.clone(), fp.clone()).unwrap();
+            let rep_a = bank_a.last_restore_report().unwrap();
+            assert_eq!(rep_a.loaded, 0);
+            assert_eq!(rep_a.quarantined_corrupt, 0);
+
+            bank_a.capture_and_store(&sys_toks, true, &state, None, None);
+            bank_a.capture_and_store(&turn_toks, false, &state, None, None);
+            let persisted = bank_a.persist_all_ram_slots_to_session_dir().unwrap();
+            assert_eq!(persisted, 2);
+            assert_eq!(bank_a.disk_len(), 2);
+
+            // Inspect 4 KiB PUPGH001 generation headers on disk.
+            let mut gens = Vec::new();
+            for ent in &bank_a.disk_entries {
+                let raw = fs::read(&ent.path).unwrap();
+                assert!(raw.len() > SESSION_GEN_HEADER_BYTES);
+                let hdr_arr: [u8; SESSION_GEN_HEADER_BYTES] =
+                    raw[..SESSION_GEN_HEADER_BYTES].try_into().unwrap();
+                let hdr = GenerationHeader::from_bytes(&hdr_arr).unwrap();
+                assert_eq!(&hdr.magic, SESSION_GEN_HEADER_MAGIC);
+                assert_eq!(hdr.committed, 1);
+                assert_eq!(hdr.model_fingerprint_hash, fp_hash);
+                assert_eq!(hdr.payload_len as usize, raw.len() - SESSION_GEN_HEADER_BYTES);
+                assert_eq!(hdr.payload_checksum, fnv1a_bytes(&raw[SESSION_GEN_HEADER_BYTES..]));
+                assert_eq!(hdr.token_count as usize, ent.tokens.len());
+                gens.push(hdr.generation);
+            }
+            assert_eq!(gens, vec![1, 2]);
+        }
+
+        // Verify persisted files survived Bank A drop (not deleted!).
+        assert!(dir.join(SESSION_INDEX_FILENAME).is_file());
+
+        // Bank B: cold restart on same session_dir with completely zeroed GPU state.
+        state.reset();
+        assert_eq!(state.seq_pos, 0);
+        assert_eq!(state.gdn[0].ssm_state.as_slice::<f32>(32)[2], 0.0);
+
+        let mut bank_b =
+            PrefixCheckpointBank::with_session_dir(4, 128, dir.clone(), fp.clone()).unwrap();
+        let rep_b = bank_b.last_restore_report().unwrap().clone();
+        assert_eq!(rep_b.loaded, 2);
+        assert_eq!(rep_b.skipped_other_model, 0);
+        assert_eq!(rep_b.quarantined_corrupt, 0);
+        assert!(rep_b.restore_ms >= 0.0);
+        assert_eq!(bank_b.len(), 0);
+        assert_eq!(bank_b.disk_len(), 2);
+
+        // Very first request after cold restart restores longest matching prefix from NVMe.
+        let query = vec![10u32, 20, 30, 40, 50, 60, 70, 80, 90, 91];
+        let t_restore = Instant::now();
+        let (restored_toks, from_disk) = bank_b
+            .restore_longest_prefix(&query, &mut state, None, None)
+            .expect("cold restart must restore longest prefix from NVMe");
+        let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
+        assert!(from_disk);
+        assert_eq!(restored_toks, turn_toks);
+        assert_eq!(bank_b.disk_restores(), 1);
+        assert!(
+            restore_ms < 5_000.0,
+            "unexpectedly slow cold NVMe restore: {restore_ms:.2} ms"
+        );
+
+        // Bit-exact verification of restored state.
+        assert_eq!(state.seq_pos, 16);
+        assert_eq!(state.ple.ngram_ctx, [314, 271]);
+        assert_eq!(state.ple.conv_state.as_slice::<u16>(8)[3], 0x41A0);
+        assert_eq!(state.gdn[0].conv_state.as_slice::<u16>(8)[2], 0x3D80);
+        let ssm = state.gdn[0].ssm_state.as_slice::<f32>(32);
+        assert_eq!(ssm[2], 9.5);
+        assert_eq!(ssm[11], -1.75);
+        assert_eq!(ssm[24], 0.375);
+        assert_eq!(state.qsa[0].offset, 16);
+        assert_eq!(state.qsa[0].n_pooled, 4);
+        assert_eq!(state.qsa[0].tail_len, 2);
+        assert_eq!(state.qsa[0].k_codes.as_slice::<u8>(code_stride * 2)[55], 0xBE);
+        assert_eq!(
+            state.qsa[0].k_codes.as_slice::<u8>(code_stride * 2)[code_stride + 55],
+            0xEF
+        );
+        assert_eq!(state.qsa[0].v_codes.as_slice::<u8>(code_stride * 2)[77], 0x42);
+        assert_eq!(state.qsa[0].idx_raw_tail.as_slice::<u8>(2 * 128 * 2)[19], 0x9A);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_dir_quarantines_corrupt_truncated_and_orphan_files() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_session_dir_quarantine");
+        let _ = fs::remove_dir_all(&dir);
+
+        let fp = compute_model_fingerprint(
+            Path::new("pack-of-pups-q.pupbin"),
+            12_345_678,
+            "qwen4_moe",
+            "d4/lm6/df4",
+            4096,
+        );
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state.seq_pos = 6;
+        state.gdn[0].ssm_state.as_mut_slice::<f32>(16)[0] = 4.25;
+
+        let tok_good = vec![1u32, 2, 3, 4];
+        let tok_trunc = vec![5u32, 6, 7, 8];
+        let tok_flip = vec![9u32, 10, 11, 12];
+        let tok_uncommitted = vec![13u32, 14, 15, 16];
+
+        let (trunc_path, flip_path, uncommitted_path) = {
+            let mut bank =
+                PrefixCheckpointBank::with_session_dir(4, 128, dir.clone(), fp.clone()).unwrap();
+            bank.capture_and_store(&tok_good, true, &state, None, None);
+            bank.capture_and_store(&tok_trunc, true, &state, None, None);
+            bank.capture_and_store(&tok_flip, true, &state, None, None);
+            bank.capture_and_store(&tok_uncommitted, true, &state, None, None);
+            (
+                bank.disk_entries[1].path.clone(),
+                bank.disk_entries[2].path.clone(),
+                bank.disk_entries[3].path.clone(),
+            )
+        };
+
+        // 1. Truncate `tok_trunc` mid-payload.
+        let trunc_bytes = fs::read(&trunc_path).unwrap();
+        fs::write(&trunc_path, &trunc_bytes[..trunc_bytes.len() / 2]).unwrap();
+
+        // 2. Flip 1 bit inside `tok_flip` payload (checksum mismatch).
+        let mut flip_bytes = fs::read(&flip_path).unwrap();
+        let mid = SESSION_GEN_HEADER_BYTES + (flip_bytes.len() - SESSION_GEN_HEADER_BYTES) / 2;
+        flip_bytes[mid] ^= 0x01;
+        fs::write(&flip_path, &flip_bytes).unwrap();
+
+        // 3. Mark `tok_uncommitted` header `committed = 0` (simulated mid-write crash).
+        let mut uncomm_bytes = fs::read(&uncommitted_path).unwrap();
+        uncomm_bytes[44..48].copy_from_slice(&0u32.to_le_bytes());
+        fs::write(&uncommitted_path, &uncomm_bytes).unwrap();
+
+        // 4. Plant an orphan unindexed `.pupcp` file and a leftover `.pupcp.tmp` file.
+        let orphan_path = dir.join("orphan_crash.pupcp");
+        fs::write(&orphan_path, b"ORPHAN_GARBAGE").unwrap();
+        let stale_tmp = dir.join("interrupted.pupcp.tmp");
+        fs::write(&stale_tmp, b"PARTIAL_TMP").unwrap();
+
+        // Restart Bank B: startup must succeed cleanly and quarantine all 4 bad `.pupcp` files!
+        let mut bank_b =
+            PrefixCheckpointBank::with_session_dir(4, 128, dir.clone(), fp.clone()).unwrap();
+        let rep = bank_b.last_restore_report().unwrap().clone();
+        assert_eq!(rep.loaded, 1);
+        assert_eq!(rep.skipped_other_model, 0);
+        assert_eq!(rep.quarantined_corrupt, 4);
+        assert_eq!(bank_b.disk_len(), 1);
+
+        for bad in [&trunc_path, &flip_path, &uncommitted_path, &orphan_path] {
+            assert!(!bad.exists(), "corrupt file should have been moved: {}", bad.display());
+            let mut corrupt_os = bad.as_os_str().to_os_string();
+            corrupt_os.push(".corrupt");
+            assert!(
+                PathBuf::from(&corrupt_os).is_file(),
+                "expected quarantined file {}",
+                PathBuf::from(&corrupt_os).display()
+            );
+        }
+        assert!(!stale_tmp.exists(), "stale .pupcp.tmp must be cleaned up");
+
+        // Good checkpoint restores cleanly; corrupt ones do not exist in bank.
+        state.reset();
+        let (toks, from_disk) = bank_b
+            .restore_longest_prefix(&[1, 2, 3, 4, 99], &mut state, None, None)
+            .expect("good checkpoint must still restore after quarantining bad siblings");
+        assert!(from_disk);
+        assert_eq!(toks, tok_good);
+        assert_eq!(state.gdn[0].ssm_state.as_slice::<f32>(16)[0], 4.25);
+        assert!(
+            bank_b
+                .restore_longest_prefix(&[5, 6, 7, 8, 99], &mut state, None, None)
+                .is_none()
+        );
+
+        // Corrupt `session_index.json` must also quarantine cleanly without crashing startup.
+        drop(bank_b);
+        fs::write(dir.join(SESSION_INDEX_FILENAME), b"{ not valid json").unwrap();
+        let bank_c = PrefixCheckpointBank::with_session_dir(4, 128, dir.clone(), fp).unwrap();
+        let rep_c = bank_c.last_restore_report().unwrap();
+        assert_eq!(rep_c.loaded, 0);
+        assert!(rep_c.quarantined_corrupt >= 1);
+        assert!(dir.join("session_index.json.corrupt").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_dir_isolates_different_model_fingerprints() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_session_dir_model_isolation");
+        let _ = fs::remove_dir_all(&dir);
+
+        let fp_pups = compute_model_fingerprint(
+            Path::new("pack-of-pups.pupbin"),
+            20_000_000_000,
+            "qwen4_moe",
+            "d4/lm6/df4",
+            8192,
+        );
+        let fp_glimmer = compute_model_fingerprint(
+            Path::new("muse-glimmer.gguf"),
+            18_000_000_000,
+            "glimmer_30b",
+            "q4_k_m",
+            8192,
+        );
+        assert_ne!(fp_pups, fp_glimmer);
+        assert_ne!(
+            model_fingerprint_hash(&fp_pups),
+            model_fingerprint_hash(&fp_glimmer)
+        );
+
+        let mut state_a = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state_a.seq_pos = 10;
+        state_a.gdn[0].ssm_state.as_mut_slice::<f32>(16)[0] = 1.5;
+
+        let mut state_b = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state_b.seq_pos = 20;
+        state_b.gdn[0].ssm_state.as_mut_slice::<f32>(16)[0] = 7.5;
+
+        let shared_toks = vec![100u32, 200, 300, 400];
+
+        // Model A (Pack-of-Pups) persists its checkpoint.
+        let pups_file = {
+            let mut bank_a =
+                PrefixCheckpointBank::with_session_dir(4, 128, dir.clone(), fp_pups.clone())
+                    .unwrap();
+            bank_a.capture_and_store(&shared_toks, true, &state_a, None, None);
+            bank_a.disk_entries[0].path.clone()
+        };
+
+        // Model B (Muse Glimmer) opens the SAME session_dir: must skip Model A without
+        // quarantining or deleting it, and persist its own separate checkpoint cleanly.
+        let glimmer_file = {
+            let mut bank_b =
+                PrefixCheckpointBank::with_session_dir(4, 128, dir.clone(), fp_glimmer.clone())
+                    .unwrap();
+            let rep_b = bank_b.last_restore_report().unwrap().clone();
+            assert_eq!(rep_b.loaded, 0);
+            assert_eq!(rep_b.skipped_other_model, 1);
+            assert_eq!(rep_b.quarantined_corrupt, 0);
+            assert!(pups_file.is_file(), "other model's session file must remain intact");
+
+            bank_b.capture_and_store(&shared_toks, true, &state_b, None, None);
+            bank_b.disk_entries[0].path.clone()
+        };
+        assert_ne!(pups_file, glimmer_file);
+
+        // Switching back to Model A loads ONLY Model A's checkpoint and preserves Model B's!
+        let mut bank_a2 =
+            PrefixCheckpointBank::with_session_dir(4, 128, dir.clone(), fp_pups).unwrap();
+        let rep_a2 = bank_a2.last_restore_report().unwrap().clone();
+        assert_eq!(rep_a2.loaded, 1);
+        assert_eq!(rep_a2.skipped_other_model, 1);
+        assert_eq!(rep_a2.quarantined_corrupt, 0);
+        assert!(glimmer_file.is_file());
+
+        let mut check_state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        let (toks, from_disk) = bank_a2
+            .restore_longest_prefix(&[100, 200, 300, 400, 500], &mut check_state, None, None)
+            .expect("Model A must restore its own checkpoint after model switch");
+        assert!(from_disk);
+        assert_eq!(toks, shared_toks);
+        assert_eq!(check_state.seq_pos, 10);
+        assert_eq!(check_state.gdn[0].ssm_state.as_slice::<f32>(16)[0], 1.5);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_dir_atomic_index_and_encrypt_cache_fail_closed() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_session_dir_atomic_and_enc");
+        let _ = fs::remove_dir_all(&dir);
+
+        let fp = compute_model_fingerprint(
+            Path::new("model.pupbin"),
+            1024,
+            "qwen4_moe",
+            "d8",
+            4096,
+        );
+
+        // 1. Fail-closed guard: encrypted (ephemeral AEAD key) bank must reject `--session-dir`.
+        let mut enc_bank = PrefixCheckpointBank::with_encryption(2, None, 64, true);
+        let err = enc_bank
+            .set_session_dir(dir.clone(), fp.clone())
+            .expect_err("encrypted ephemeral bank must fail closed on set_session_dir");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(enc_bank.session_dir().is_none());
+        assert!(!dir.exists());
+
+        // 2. Atomic index replacement & `persist_all_ram_slots_to_session_dir` on pre-populated RAM bank.
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state.seq_pos = 5;
+        let mut bank = PrefixCheckpointBank::new(4);
+        bank.capture_and_store(&[1, 2, 3], false, &state, None, None);
+        assert_eq!(bank.len(), 1);
+        assert_eq!(bank.disk_len(), 0);
+
+        let rep = bank.set_session_dir(dir.clone(), fp.clone()).unwrap();
+        assert_eq!(rep.loaded, 0);
+        let persisted = bank.persist_all_ram_slots_to_session_dir().unwrap();
+        assert_eq!(persisted, 1);
+        assert_eq!(bank.disk_len(), 1);
+        assert!(dir.join(SESSION_INDEX_FILENAME).is_file());
+        assert!(!dir.join("session_index.json.tmp").exists());
+
+        let idx1: SessionIndex =
+            serde_json::from_slice(&fs::read(dir.join(SESSION_INDEX_FILENAME)).unwrap()).unwrap();
+        assert_eq!(idx1.version, 1);
+        assert_eq!(idx1.entries.len(), 1);
+        assert_eq!(idx1.entries[0].generation, 1);
+        assert_eq!(idx1.next_generation, 2);
+
+        // Second checkpoint atomically replaces `session_index.json` with incremented generation.
+        bank.capture_and_store(&[1, 2, 3, 4, 5], false, &state, None, None);
+        let idx2: SessionIndex =
+            serde_json::from_slice(&fs::read(dir.join(SESSION_INDEX_FILENAME)).unwrap()).unwrap();
+        assert_eq!(idx2.entries.len(), 2);
+        assert_eq!(idx2.entries[1].generation, 2);
+        assert_eq!(idx2.next_generation, 3);
+        assert!(!dir.join("session_index.json.tmp").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

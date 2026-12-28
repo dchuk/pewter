@@ -2592,3 +2592,77 @@ kernel void qsa_indexer_score_topk(
         }
     }
 }
+
+// -----------------------------------------------------------------------------
+// 9. Training-Free Quest Level-2 Super-Box & Page Upper-Bound Scoring Kernel
+//    1 SIMD-group of 32 threads per box/superbox, zero threadgroup barriers!
+//    Computes exact admissible upper bound:
+//      score(q, box) = sum_{i=0..head_dim-1} max(q[i] * k_min[i], q[i] * k_max[i])
+//    Works on head_dim=128 (Muse Glimmer), head_dim=256 (Pack-of-Pups QSA),
+//    and arbitrary head_dim. Supports dense scan (use_indices=0) and Stage-2
+//    indexed L1 page gather (use_indices=1) across multi-head batches.
+//    Grid: threadgroups = ((n_boxes + sgs_per_tg - 1) / sgs_per_tg, n_heads, 1)
+//    TG:   threadsPerThreadgroup = (32, 1, 1) or (128, 1, 1) (1..4 SGs/TG)
+// -----------------------------------------------------------------------------
+
+struct QuestScoreParams {
+    uint n_boxes;      // number of boxes (or indexed pages) to score per head
+    uint head_dim;     // e.g. 128 (Muse Glimmer) or 256 (Pack-of-Pups QSA)
+    uint n_heads;      // number of KV heads (1 for single-head dispatch)
+    uint box_stride;   // boxes per head in k_min/k_max (>= n_boxes for dense)
+    uint use_indices;  // 0 = dense 0..n_boxes, 1 = gather via box_indices[head, i]
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+kernel void quest_score_boxes_f16(
+    const device float*  q           [[buffer(0)]], // [n_heads, head_dim]
+    const device half*   k_min       [[buffer(1)]], // [n_heads, box_stride, head_dim]
+    const device half*   k_max       [[buffer(2)]], // [n_heads, box_stride, head_dim]
+    const device uint*   box_indices [[buffer(3)]], // [n_heads, n_boxes] (used if use_indices != 0)
+    device float*        scores      [[buffer(4)]], // [n_heads, n_boxes]
+    constant QuestScoreParams& p     [[buffer(5)]],
+    uint2 tgid       [[threadgroup_position_in_grid]],
+    uint  sg         [[simdgroup_index_in_threadgroup]],
+    uint  sgs_per_tg [[simdgroups_per_threadgroup]],
+    uint  lane       [[thread_index_in_simdgroup]])
+{
+    const uint head = tgid.y;
+    const uint out_idx = tgid.x * sgs_per_tg + sg;
+    if (head >= p.n_heads || out_idx >= p.n_boxes) {
+        return;
+    }
+    const uint box_idx = (p.use_indices != 0u)
+        ? box_indices[ulong(head) * ulong(p.n_boxes) + ulong(out_idx)]
+        : out_idx;
+    const ulong q_base = ulong(head) * ulong(p.head_dim);
+    const ulong box_base = (ulong(head) * ulong(p.box_stride) + ulong(box_idx)) * ulong(p.head_dim);
+
+    float acc = 0.0f;
+    if ((p.head_dim & 3u) == 0u) {
+        const uint dim4 = p.head_dim >> 2;
+        const device float4* q4  = reinterpret_cast<const device float4*>(q + q_base);
+        const device half4*  lo4 = reinterpret_cast<const device half4*>(k_min + box_base);
+        const device half4*  hi4 = reinterpret_cast<const device half4*>(k_max + box_base);
+        for (uint i = lane; i < dim4; i += 32u) {
+            const float4 qv   = q4[i];
+            const float4 mn   = float4(lo4[i]);
+            const float4 mx   = float4(hi4[i]);
+            const float4 best = metal::max(qv * mn, qv * mx);
+            acc += (best.x + best.y) + (best.z + best.w);
+        }
+    } else {
+        for (uint i = lane; i < p.head_dim; i += 32u) {
+            const float qv = q[q_base + ulong(i)];
+            const float mn = float(k_min[box_base + ulong(i)]);
+            const float mx = float(k_max[box_base + ulong(i)]);
+            acc += metal::max(qv * mn, qv * mx);
+        }
+    }
+
+    const float total = metal::simd_sum(acc);
+    if (lane == 0u) {
+        scores[ulong(head) * ulong(p.n_boxes) + ulong(out_idx)] = total;
+    }
+}

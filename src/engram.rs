@@ -613,6 +613,9 @@ impl EngramTable {
                 }
             }
             EngramBacking::SsdStream(guard) => {
+                // Unified Priority NVMe Scheduler: Engram/PLE F_NOCACHE pread bursts preempt
+                // normal-priority MoE background prefetches until this tiny read burst completes.
+                let _hp_nvme = crate::expert_cache::enter_high_prio_nvme_io();
                 let fds = &guard.fds;
                 let read_one = |idx: u32, dst: &mut [u16]| -> Result<()> {
                     let sh = (idx as usize) / rows_per_shard;
