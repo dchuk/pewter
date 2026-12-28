@@ -32,25 +32,25 @@ impl ModelFamily {
 /// Curated, named model + hardware presets so users never need to memorize low-level flag combos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PresetId {
-    /// Pack-of-Pups Q8+DF4 resident (~12.0 GB Metal, ~67 tok/s mean on M1 Pro)
+    /// Pack-of-Pups Q8+DF4 resident (~12.0 GB Metal / 0.3 GB Phys, ~61-67 tok/s mean on M1 Pro)
     #[value(name = "pups-fast", alias = "pups_fast")]
     PupsFast,
     /// Pack-of-Pups Q4H/Q6 4 GiB SLRU (~6.0 GB Metal, ~37-45 tok/s on M1 Pro)
     #[value(name = "pups-balanced", alias = "pups_balanced")]
     PupsBalanced,
-    /// Pack-of-Pups Q4H 1.5 GiB SLRU (~3.3 GB Metal / 2.0 GB Phys, ~30 tok/s on M1 Pro)
+    /// Pack-of-Pups Q4H 1.5 GiB SLRU (~3.3 GB Metal / 1.9 GB Phys, ~20 tok/s on M1 Pro)
     #[value(name = "pups-low-ram", alias = "pups_low_ram")]
     PupsLowRam,
-    /// Pack-of-Pups Q4H 1 GiB SLRU (~2.7 GB Metal / 1.4 GB Phys, ~27 tok/s on M1 Pro)
+    /// Pack-of-Pups Q4H 1 GiB SLRU (~2.7 GB Metal / 1.3 GB Phys, ~18 tok/s on M1 Pro)
     #[value(name = "pups-ultra-low", alias = "pups_ultra_low")]
     PupsUltraLow,
-    /// Muse Glimmer 1.5-30B Resident + DFlash-2 Tree (~16.8 GB Metal, ~14.7 tok/s on M1 Pro)
+    /// Muse Glimmer 1.5-30B Resident + DFlash-2 Tree (~16.8 GB Metal / 0.3 GB Phys, ~14.1-14.7 tok/s on M1 Pro)
     #[value(name = "glimmer-fast", alias = "glimmer_fast")]
     GlimmerFast,
-    /// Muse Glimmer 1.5-30B 8 GiB NVMe layer streaming + DFlash-2 (~11.1 GB Metal / 0.9 GB Phys, ~10.3 tok/s)
+    /// Muse Glimmer 1.5-30B 8 GiB NVMe layer streaming + DFlash-2 (~11.1 GB Metal / 0.9 GB Phys, ~6.9 tok/s mean / 11.3 math)
     #[value(name = "glimmer-low-ram", alias = "glimmer_low_ram")]
     GlimmerLowRam,
-    /// Neutrino-2 26.4B k4v2 + EAGLE-3 Tree16, 32K ctx (~5.5 GB RAM, ~30 tok/s on M1 Pro)
+    /// Neutrino-2 26.4B k4v2 + EAGLE-3 Tree16, 32K ctx (~5.5 GB RAM, ~27-30 tok/s on M1 Pro)
     #[value(name = "neutrino-fast", alias = "neutrino_fast")]
     NeutrinoFast,
     /// Neutrino-2 26.4B k3v2 + block-skipping, 32K ctx (~5.4 GB RAM, smallest KV footprint)
@@ -90,8 +90,8 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         family: ModelFamily::PackOfPups,
         title: "Pack-of-Pups 35B MoE",
         mode_tag: "Fast · Resident Q8 + DFlash-2",
-        ram_summary: "~12.0 GB Metal",
-        speed_summary: "67 tok/s mean · 406 tok/s pp",
+        ram_summary: "~12.0 GB Metal / 0.3 GB Phys",
+        speed_summary: "61–67 tok/s · 390–406 pp",
         description: "Lossless Q8 dense + ternary MoE resident in unified memory. Best coding accuracy & top speed on 24–32+ GB Macs.",
         min_system_ram_gb: 24,
         dflash: true,
@@ -112,7 +112,7 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Pack-of-Pups 35B MoE",
         mode_tag: "Balanced · 4 GiB SLRU + DFlash-2",
         ram_summary: "~6.0 GB Metal",
-        speed_summary: "37–45 tok/s · 381 tok/s pp",
+        speed_summary: "37–45 tok/s · 381 pp",
         description: "4 GiB dual-decay SLRU expert cache with 40 KB warm-start profile. Great fit for 16 GB Macs.",
         min_system_ram_gb: 16,
         dflash: true,
@@ -132,8 +132,8 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         family: ModelFamily::PackOfPups,
         title: "Pack-of-Pups 35B MoE",
         mode_tag: "Low RAM · 1.5 GiB SLRU + DFlash-2",
-        ram_summary: "~3.3 GB Metal / 2.0 GB Phys",
-        speed_summary: "30 tok/s · 378 tok/s pp",
+        ram_summary: "~3.3 GB Metal / 1.9 GB Phys",
+        speed_summary: "20.0 tok/s · 320 pp",
         description: "3.4 GB tier streaming MoE + Engram + embeddings via F_NOCACHE NVMe. Runs comfortably alongside heavy apps on 8–16 GB Macs.",
         min_system_ram_gb: 8,
         dflash: true,
@@ -153,9 +153,9 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         family: ModelFamily::PackOfPups,
         title: "Pack-of-Pups 35B MoE",
         mode_tag: "Ultra-Low RAM · 1 GiB SLRU + DFlash-2",
-        ram_summary: "~2.7 GB Metal / 1.4 GB Phys",
-        speed_summary: "27 tok/s · 404 tok/s pp1024",
-        description: "Minimum-RAM 35B MoE mode with persistent 40 KB expert warm-start profile. Ideal for base 8 GB Macs.",
+        ram_summary: "~2.7 GB Metal / 1.3 GB Phys",
+        speed_summary: "18.0 tok/s · 318 pp",
+        description: "Minimum-RAM 35B MoE mode with persistent 40 KB expert warm-start profile (~97 ms sync). Ideal for base 8 GB Macs.",
         min_system_ram_gb: 8,
         dflash: true,
         engram: "ssd",
@@ -174,9 +174,9 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         family: ModelFamily::MuseGlimmer,
         title: "Muse Glimmer 1.5-30B",
         mode_tag: "Fast · Resident Q4_K + DFlash-2 Tree",
-        ram_summary: "~16.8 GB Metal / 0.4 GB Phys",
-        speed_summary: "14.7 tok/s · 63 tok/s pp",
-        description: "All 52 dense layers pinned zero-copy with Spine-First DFlash-2 draft-tree verification. Best on 24–32+ GB Macs.",
+        ram_summary: "~16.8 GB Metal / 0.3 GB Phys",
+        speed_summary: "14.1–14.7 tok/s · 58–63 pp",
+        description: "All 52 dense layers pinned zero-copy with Spine-First DFlash-2 draft-tree verification (1.47x vs standalone). Best on 24–32+ GB Macs.",
         min_system_ram_gb: 24,
         dflash: true,
         engram: "ssd",
@@ -196,8 +196,8 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Muse Glimmer 1.5-30B",
         mode_tag: "Low RAM · 8 GiB NVMe Stream + DFlash-2",
         ram_summary: "~11.1 GB Metal / 0.9 GB Phys",
-        speed_summary: "10.3 tok/s · 59 tok/s pp",
-        description: "29/52 layers pinned + 519 MiB double-buffered NVMe staging with DFlash-2 (3.75x vs standalone). Fits 16 GB Macs.",
+        speed_summary: "6.9 tok/s (11.3 math) · 58 pp",
+        description: "29/52 layers pinned + 519 MiB double-buffered NVMe staging with DFlash-2 (2.71x vs standalone, up to 11.3 tok/s math). Fits 16 GB Macs.",
         min_system_ram_gb: 16,
         dflash: true,
         engram: "ssd",
@@ -217,8 +217,8 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Neutrino-2 26.4B",
         mode_tag: "Fast · k4v2 + EAGLE-3 Tree16 (32K)",
         ram_summary: "~5.5 GB Resident",
-        speed_summary: "30.0 tok/s · 201 tok/s pp",
-        description: "Compressed looped 26.4B reasoning model with 32K context, 0.08 s load, and Fermion-KV k4v2. Powered by Neutrino, Fermion Research.",
+        speed_summary: "26.8–30.0 tok/s · 184–201 pp",
+        description: "Compressed looped 26.4B reasoning model with 32K context, ~0.1 s load, and Fermion-KV k4v2. Powered by Neutrino, Fermion Research.",
         min_system_ram_gb: 16,
         dflash: true,
         engram: "ssd",
@@ -238,7 +238,7 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Neutrino-2 26.4B",
         mode_tag: "Compact KV · k3v2 + Block-Skip (32K)",
         ram_summary: "~5.4 GB Resident (-42 MB KV)",
-        speed_summary: "~30 tok/s · 201 tok/s pp",
+        speed_summary: "~27–30 tok/s · 184–201 pp",
         description: "Lowest-RAM 32K Neutrino-2 setup with k3v2 KV compression and Fermion-KV block skipping. Powered by Neutrino, Fermion Research.",
         min_system_ram_gb: 8,
         dflash: true,
@@ -568,28 +568,30 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
     let eff_scale = 1.0 / (0.85 / bw_scale + 0.15);
 
     match spec.id {
-        PresetId::PupsFast => format!("~{:.0} tok/s", 67.0 * eff_scale),
+        PresetId::PupsFast => format!("~{:.0} tok/s", 61.3 * eff_scale),
         PresetId::PupsBalanced | PresetId::PupsLowRam | PresetId::PupsUltraLow => {
             let mib = spec.expert_cache_mib.unwrap_or(1536);
             let total_slots = (mib * 1024 * 1024) / crate::format::EXPERT_STRIDE_BYTES;
             let persist_slots = total_slots.saturating_sub(96);
             let residency = (persist_slots as f64) / 10_240.0;
             let hit = predict_slru_hit_rate(residency);
-            // Calibrated to M1 Pro (200 GB/s DRAM + ~5.5 GB/s NVMe): DRAM scales with chip BW,
-            // while NVMe miss latency stays anchored to SSD I/O.
-            let t_dram_ms = 16.0 / eff_scale;
-            let t_nvme_ms = 34.0 * (1.0 - hit);
+            // Calibrated to reproducible 3-domain `pewter bench` on M1 Pro (200 GB/s DRAM +
+            // ~5.5 GB/s NVMe): DRAM compute scales with chip BW, while NVMe miss latency stays
+            // anchored to SSD I/O.
+            let t_dram_ms = 24.5 / eff_scale;
+            let t_nvme_ms = 51.0 * (1.0 - hit);
             let tps = 1000.0 / (t_dram_ms + t_nvme_ms);
             format!("~{:.0} tok/s ({:.0}% hit)", tps, hit * 100.0)
         }
-        PresetId::GlimmerFast => format!("~{:.1} tok/s", 14.7 * eff_scale),
+        PresetId::GlimmerFast => format!("~{:.1} tok/s", 14.1 * eff_scale),
         PresetId::GlimmerLowRam => {
-            // 29/52 layers pinned in unified RAM + 23/52 streamed from NVMe.
-            let t_ms = (48.0 / eff_scale) + 49.0;
+            // 29/52 layers pinned in unified RAM + 23/52 streamed from NVMe (calibrated to 3-domain
+            // `pewter bench` mean on M1 Pro).
+            let t_ms = (72.0 / eff_scale) + 74.0;
             format!("~{:.1} tok/s", 1000.0 / t_ms)
         }
         PresetId::NeutrinoFast | PresetId::NeutrinoCompact => {
-            format!("~{:.0} tok/s", 30.0 * eff_scale)
+            format!("~{:.0} tok/s", 27.0 * eff_scale)
         }
     }
 }

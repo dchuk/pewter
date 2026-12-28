@@ -18,11 +18,11 @@ A standalone, zero-Python, zero-MLX **Rust + direct Apple Metal 4.0** *(auto-fal
 
 ### Supported Models (Auto-Detected in One Binary)
 
-| Model | Architecture & Footprint | Resident M1 Pro Speed *(pp512 / Decode)* | Low-RAM Mode *(Active Metal / Dirty Phys)* | Speculative Decoding |
+| Model | Architecture & Footprint | Resident M1 Pro Speed *(pp512 / 3-Domain tg128)* | Low-RAM Mode *(Active Metal / Dirty Phys)* | Speculative Decoding |
 | :--- | :--- | :---: | :---: | :--- |
-| **[LoyalAI/Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups)** | 40L Qwen4-35B-A3B ternary MoE (`9.31 GB` experts) + 4-stream HC + PLE/Engram + 30L GDN / 10L QSA | **`406.5 tok/s`** pp / **`67.0 tok/s`** mean (**`97.1`** math, **`107.9`** peak) in **`11.97 GB`** | **`2.46–3.46 GB`** Metal (**`1.15–2.04 GB`** Phys): **`30.2 tok/s`** (`1536 MiB`), **`26.9 tok/s`** (`1024 MiB`, `pp1024` **`404.2 tok/s`**) | Hybrid Prompt-Lookup + Q4 **DFlash-2** (`L=4..8`, SSD-streamed selector) |
-| **[Meta Muse Glimmer 1.5-30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)** | 52L dense 30B `UD-Q4_K_XL` GGUF (`39` local SWA `w=2048` NORM RoPE + `13` global NoPE, Q8 KV = `79.4 MB`) | **`63.3 tok/s`** pp / **`14.72 tok/s`** mean (**`19.64`** math, **`13.21`** code, `1.44×` vs `10.20` std) in **`16.76 GB`** | **`11.05 GB`** Metal (**`0.89 GB`** Phys, `29/52` pinned + `519 MiB` double-buffered NVMe staging): **`10.31 tok/s`** (**`3.75×`** vs `2.75` std) | Hybrid Prompt-Lookup + **DFlash-2** (`k<=15`, full 202k vocab, `nanoattention` Spine-First Draft Tree + `Q4_K T=2..4` & `B<=8` kernels) |
-| **[Fermion Research Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2)** | 26.4B compressed looped reasoning model (`4.84 GB`, Fermion-KV `k4v2` = `303.3 MB` @ 32K ctx) | **`201.4 tok/s`** pp / **`30.01 tok/s`** mean (**`33.26`** code, **`30.51`** math, **`26.28`** prose, `1.17×` vs `25.61` std) in **`5.47 GB`** | **`5.47 GB`** Res / **`5.52 GB`** Phys (**`0.08 s`** cold load, `k3v2` saves `-41.6 MB` KV) | Zero-Python Rust FFI + **EAGLE-3 Tree16** + live M1 Pro calibration + strict suffix lookup |
+| **[LoyalAI/Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups)** | 40L Qwen4-35B-A3B ternary MoE (`9.31 GB` experts) + 4-stream HC + PLE/Engram + 30L GDN / 10L QSA | **`390–406 tok/s`** pp / **`61.3 tok/s`** mean @ 8K (**`85.6`** math; **`67.0`** @ 4K) in **`12.00 GB`** (`0.28 GB` Phys) | **`2.73–3.26 GB`** Metal (**`1.33–1.86 GB`** Phys): **`20.0 tok/s`** (`1536 MiB`, `320` pp), **`18.0 tok/s`** (`1024 MiB`, `318` pp, `97 ms` warm-start) | Hybrid Prompt-Lookup + Q4 **DFlash-2** (`L=4..8`, SSD-streamed selector) |
+| **[Meta Muse Glimmer 1.5-30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)** | 52L dense 30B `UD-Q4_K_XL` GGUF (`39` local SWA `w=2048` NORM RoPE + `13` global NoPE, Q8 KV = `79.4 MB`) | **`57.6–63.3 tok/s`** pp / **`14.1–14.7 tok/s`** mean (**`18.5–19.6`** math, **`12.5–13.2`** code, **`1.47×`** vs std) in **`16.76 GB`** (`0.26 GB` Phys) | **`11.05 GB`** Metal (**`0.90 GB`** Phys, `29/52` pinned + `519 MiB` double-buffered NVMe staging): **`6.87 tok/s`** 3-domain mean (**`11.33`** math, **`2.71×`** vs `2.54` std) | Hybrid Prompt-Lookup + **DFlash-2** (`k<=15`, full 202k vocab, `nanoattention` Spine-First Draft Tree + `Q4_K T=2..4` & `B<=8` kernels) |
+| **[Fermion Research Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2)** | 26.4B compressed looped reasoning model (`4.84 GB`, Fermion-KV `k4v2` = `303.3 MB` @ 32K ctx) | **`184–201 tok/s`** pp / **`26.8–30.0 tok/s`** mean (**`27.9–33.3`** code, **`28.3–30.5`** math, **`24.3–26.3`** prose) in **`5.47 GB`** | **`5.47 GB`** Res / **`5.52 GB`** Phys (**`0.08–0.11 s`** cold load, `k3v2` saves `-41.6 MB` KV) | Zero-Python Rust FFI + **EAGLE-3 Tree16** + live M1 Pro calibration + strict suffix lookup |
 
 > **Powered by Neutrino, Fermion Research.** Neutrino-2 weights and runtime libraries are licensed under the Fermion Community License v1.1 (see [Acknowledgments & Attribution](#acknowledgments--attribution)).
 
@@ -40,30 +40,29 @@ Launch with `--tui` (alias `--dashboard`) on `pewter serve` or `pewter bench`, o
 
 ## Detailed Benchmarks (Apple M1 Pro, 14-Core G13 GPU, 32 GiB Unified RAM, 200 GB/s DRAM)
 
-### 1. Pack-of-Pups (Qwen4-35B-A3B Ternary MoE, `kv=tq4`, `max_seq=4096`)
+Measured via reproducible `pewter bench` runs (`code / math / prose` 3-domain suite, `tg128`, Metal 4.0 + `MTLResidencySet`, Rust `1.101.0`, `malloc_zone_pressure_relief` active).
 
-All runs use `--engram ssd --embed ssd` (zero-bloat `F_NOCACHE` NVMe streaming) and SSD-streamed DFlash-2 selector tables (`-129.1 MB`) + ephemeral prefill scratch reclamation (`-83.2 MB`).
+### 1. Pack-of-Pups (Qwen4-35B-A3B Ternary MoE, `kv=tq4`, `thinking=true`)
 
-| Pack / Mode | Active Metal RAM *(Std / DFlash2)* | Dirty Phys RAM | Cold Load | `pp512` *(or `pp1024`)* | Standalone `tg128` | DFlash2 `tg128` *(Code / Math / Prose → Mean)* |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Q8` target + `Q4` DFlash2** *(Recommended Default)* | **11.67 / 11.97 GB** | **0.35–0.43 GB** | **0.25 s** | **406.5 tok/s** | **39.09 tok/s** | 58.8 / **97.1** / 45.0 → **66.97 tok/s** |
-| **`Q6_0` dense + `Q6` LM + `Q4` DFlash2** | **11.11 / 11.41 GB** | **0.38–0.43 GB** | **0.27 s** | **392.9 tok/s** | **44.19 tok/s** | **59.4** / 74.3 / 47.1 → **60.26 tok/s** |
-| **`Hadamard-Q4` dense + `Q6` LM + `Q4` DFlash2** | **10.66 / 10.96 GB** | **0.39–0.43 GB** | **0.26 s** | **404.3 tok/s** | **45.90 tok/s** | 58.5 / 53.6 / **48.0** → **53.35 tok/s** |
-| **`Hadamard-Q4` + `--expert-cache-mib 4096`** *(Low RAM)* | **~5.65 / 5.95 GB** | 4.72 GB | **0.25 s** | **380.9 tok/s** | — | 30.1 / **48.9** / 30.7 → **36.57 tok/s** (`72.6%` cold; `45.2` warm) |
-| **`Hadamard-Q4` + `--expert-cache-mib 1536`** *(3.4 GB Tier)* | **~2.96 / 3.26 GB** | **2.04 GB** | **0.25 s** | **377.6 tok/s** | — | 25.4 / **41.0** / 24.3 → **30.21 tok/s** (`46.1%` hit, `27.0%` pf) |
-| **`Hadamard-Q4` + `--expert-cache-mib 1024`** *(Ultra-Low RAM)* | **2.43 / 2.72 GB** | **1.32–1.42 GB** | **0.25 s** | **396.3** *(**`404.2`** pp1024)* | **14.75 tok/s** | 22.3 / **35.9** / 22.6 → **26.91 tok/s** *(stale-admit `+5.6 pp` hit / `+8.9%` A/B)* |
-| **`Hadamard-Q4` + `--expert-cache-mib 768`** *(Extreme Low RAM)* | **~2.16 / 2.46 GB** | **1.15 GB** | **0.27 s** | **387.2 tok/s** | — | 22.6 / **33.5** / 21.3 → **25.78 tok/s** (`32.7%` hit, `32.3%` pf) |
+All runs use `--engram ssd --embed ssd` (zero-bloat `F_NOCACHE` NVMe streaming), SSD-streamed DFlash-2 selector tables (`-129.1 MB`), ephemeral prefill scratch reclamation (`-83.2 MB`), and immediate `malloc_zone_pressure_relief` host arena trimming.
+
+| Preset / Mode | Active Metal RAM | Dirty Phys RAM *(Load → Post)* | Load / Warm-Start | `pp512` | DFlash2 3-Domain `tg128` *(Code / Math / Prose → Mean)* | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`--pups-fast`** (`Q8+DF4`, `8K` ctx) | **12.00 GB** | **0.11 → 0.28 GB** | **0.25 s** | **390.5 tok/s** *(406.5 @ 4K)* | 53.5 / **85.6** / 44.8 → **61.26 tok/s** *(66.97 @ 4K)* | Recommended default; `0.14 GB` RSS |
+| **`--pups-balanced`** (`Q4H`, `4096 MiB` SLRU) | **5.95 GB** | ~4.5 GB | **0.25 s** | **380.9 tok/s** | 30.1 / **48.9** / 30.7 → **36.57 tok/s** | `72.6%` cold / `45.2` warm |
+| **`--pups-low-ram`** (`Q4H`, `1536 MiB` SLRU) | **3.26 GB** | **1.72 → 1.86 GB** | **201.7 ms** warm | **320.1 tok/s** | 21.1 / **21.6** / 17.5 → **20.03 tok/s** | `48.9%` SLRU hit, `23.0%` pf-hit *(3.4 GB tier)* |
+| **`--pups-ultra-low`** (`Q4H`, `1024 MiB` SLRU) | **2.73 GB** | **1.18 → 1.33 GB** | **96.8 ms** warm *(427 ms total)* | **318.5 tok/s** | 17.0 / **20.5** / 16.6 → **18.00 tok/s** | `40.8%` SLRU hit, `25.9%` pf-hit *(base 8 GB Macs)* |
 
 - **Peak Metal 4.0 / 3.1 efficiency:** `q8_gemm_prefill` (SWAR `0x64006400u` dequant) hits **3.509 TFLOPS** (81.1% of M1 Pro register-only MMA peak, beating Apple `MPSMatrixMultiplication` FP16 by +2.8% to +8.2% with `0.000e+00` diff); `q8_lm_head_t1_shortk` & `q6_lm_head_t1` hit **190.1 / 190.0 GB/s** (95% of DRAM bus).
 
-### 2. Meta Muse Glimmer 1.5-30B (`UD-Q4_K_XL.gguf` + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`)
+### 2. Meta Muse Glimmer 1.5-30B (`UD-Q4_K_XL.gguf` + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, `4K` ctx)
 
 Zero-copy GGUF v3 reader with SSD-streamed `token_embd` (`-756.5 MB`), SSD-streamed DFlash-2 selectors (`-206.9 MB`), Q8 4-group KV (`79.4 MB` @ 4K), ephemeral prefill scratch, startup GPU pre-wiring, and 100% bit-exact greedy parity across Standalone, Linear DFlash-2, Spine-First Draft Tree, and Low-RAM 8192 MiB modes.
 
-| Mode | Active Metal RAM | Dirty Phys RAM | Cold Load | Prefill | Standalone `tg128` | DFlash-2 `tg128` *(Code / Math / Prose → Mean)* | Speedup |
+| Preset / Mode | Active Metal RAM | Dirty Phys RAM *(Load → Post)* | Cold Load | Prefill | Standalone `tg128` | DFlash-2 3-Domain `tg128` *(Code / Math / Prose → Mean)* | Speedup |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Resident (`52/52` pinned)** | **15.03 / 16.76 GB** | **0.35 GB** | **0.42–0.51 s** | **63.29 tok/s** *(pp512)* | **10.20 tok/s** *(`91.7 ms/tok`, `162 GB/s`)* | **13.21** / **19.64** / 11.51 → **14.72 tok/s** *(Spine-First Tree + `T=2..4` & `B<=8` kernels)* | **1.44×** |
-| **Low-RAM (`--layer-cache-mib 8192`, `29/52` pinned + `519 MiB` staging)** | **11.05 GB** | **0.89 GB** | **0.47 s** | **59.02 tok/s** *(pp256)* | **2.75 tok/s** | **10.31 tok/s** *(faster than Resident standalone in `-5.71 GB` less RAM!)* | **3.75×** |
+| **`--glimmer-fast`** (`52/52` pinned) | **16.76 GB** | **0.17 → 0.26 GB** | **0.51 s** | **57.6 tok/s** *(63.3 cool)* | **9.55 tok/s** *(10.20 cool)* | **12.48** / **18.49** / 11.29 → **14.09 tok/s** *(14.72 cool)* | **1.47×** |
+| **`--glimmer-low-ram`** (`--layer-cache-mib 8192`, `29/52` pinned + `519 MiB` stage) | **11.05 GB** | **0.17 → 0.90 GB** | **0.48 s** | **58.3 tok/s** *(pp256)* | **2.54 tok/s** | 5.35 / **11.33** / 3.92 → **6.87 tok/s** *(math up to `11.33 tok/s` in `-5.71 GB` less RAM)* | **2.71×** |
 
 - **Custom `Q4_K` Metal 4.0 / 3.1 kernel wins (`shaders/q4k_gemv.metal`, `0` BF16 ULP error):**
   - `q4k_gemv_t24`, fused `q4k_swiglu_pair_t24`, and `q4k_lm_head_t24` smash the `T=2..4` MMA cliff: **`T=2` `225.4 → ~124 ms` (`1.88×`)**, **`T=3` `225.8 → ~158 ms` (`1.45×`)**, **`T=4` `226.5 → ~199 ms` (`1.14×`)**.
@@ -73,9 +72,9 @@ Zero-copy GGUF v3 reader with SSD-streamed `token_embd` (`-756.5 MB`), SSD-strea
 
 Zero-Python Rust `dlopen` FFI bridge (`libfermion_n2.dylib` + Metal 4 `fermion_n2.metallib`) with native chat template, UTF-8/tool-call streaming, Fermion-KV (`k4v2`/`k3v2`) dual seal-boundary guard (`64*b` sliding, `4+128*b` global), live M1 Pro `verify_tree(M=1..12)` calibration, and turn KV snapshots.
 
-| Mode | KV Cache (`32K`) | Resident / Phys RAM | Cold Load | `pp512` | Standalone `tg128` | Speculative `tg128` *(Code / Math / Prose → Mean)* | Speedup |
+| Preset / Mode | KV Cache (`32K`) | Resident / Phys RAM | Cold Load | `pp512` | Standalone `tg128` | Speculative 3-Domain `tg128` *(Code / Math / Prose → Mean)* | Speedup |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`k4v2` + EAGLE-3 Tree16 + PromptLookup** | **303.3 MB** | **5.47 / 5.52 GB** | **0.08 s** | **201.4 tok/s** *(beats Python server `156–174`)* | **25.61 tok/s** | **33.26** / **30.51** / **26.28** → **30.01 tok/s** | **1.17×** |
+| **`--neutrino-fast`** (`k4v2` + EAGLE-3 Tree16 + PromptLookup) | **303.3 MB** | **5.47 / 5.52 GB** | **0.08–0.11 s** | **183.8 tok/s** *(201.4 cool)* | **23.88 tok/s** *(25.61 cool)* | **27.89** / **28.25** / **24.29** → **26.81 tok/s** *(30.01 cool)* | **1.12–1.17×** |
 
 ---
 
@@ -115,7 +114,7 @@ Tested end-to-end by hooking the [`pi`](https://github.com/badlogic/pi-mono) cod
 
 ### Prerequisites
 - macOS on Apple Silicon (M1 / M2 / M3 / M4 / M5)
-- Rust toolchain (`rustup` / `cargo` 1.85+)
+- Rust toolchain (`rustup` / `cargo` 1.85+ for CLI; 1.101+ for `pewter-gui` with GPUI 0.3.0)
 - HuggingFace CLI (`hf` / `huggingface-cli`) to download model weights
 
 ### Build
@@ -148,32 +147,32 @@ Don't want to memorize flags? Run `pewter` with **no arguments** (or run `pewter
 ./target/release/pewter presets
 
 # One-flag serving, chat, benchmarking, or agent launching:
-./target/release/pewter serve --pups-low-ram --tui         # ~3.3 GB Metal / 2.0 GB Phys (alias: --pups_low_ram)
-./target/release/pewter chat --pups-fast                   # ~12.0 GB Metal, 67 tok/s mean
+./target/release/pewter serve --pups-low-ram --tui         # ~3.3 GB Metal / 1.9 GB Phys (alias: --pups_low_ram)
+./target/release/pewter chat --pups-fast                   # ~12.0 GB Metal / 0.3 GB Phys, 61–67 tok/s mean
 ./target/release/pewter serve --glimmer-low-ram --tui      # ~11.1 GB Metal / 0.9 GB Phys
 ./target/release/pewter launch claude --neutrino-fast      # ~5.5 GB Resident, 32K ctx
 ```
 
-| Preset Flag *(or `--preset <name>`)* | RAM Footprint | M1 Pro Speed | Under the Hood |
+| Preset Flag *(or `--preset <name>`)* | RAM Footprint *(Metal / Dirty Phys)* | M1 Pro 3-Domain Speed | Under the Hood |
 | :--- | :---: | :---: | :--- |
-| `--pups-fast` *(`--pups_fast`)* | `~12.0 GB` Metal | `67 tok/s` · `406 pp` | Pack-of-Pups Q8+DF4 resident, `max-seq 8192`, SSD Engram/embed |
+| `--pups-fast` *(`--pups_fast`)* | `~12.0 GB` Metal / `0.3 GB` Phys | `61–67 tok/s` · `390–406 pp` | Pack-of-Pups Q8+DF4 resident, `max-seq 8192`, SSD Engram/embed |
 | `--pups-balanced` *(`--pups_balanced`)* | `~6.0 GB` Metal | `37–45 tok/s` · `381 pp` | Pack-of-Pups Q4H + `4096 MiB` dual-decay SLRU + DFlash-2 |
-| `--pups-low-ram` *(`--pups_low_ram`)* | `~3.3 GB` Metal / `2.0 GB` Phys | `30 tok/s` · `378 pp` | Pack-of-Pups Q4H + `1536 MiB` SLRU + 40 KB warm-start |
-| `--pups-ultra-low` *(`--pups_ultra_low`)* | `~2.7 GB` Metal / `1.4 GB` Phys | `27 tok/s` · `404 pp1024` | Pack-of-Pups Q4H + `1024 MiB` SLRU + 40 KB warm-start |
-| `--glimmer-fast` *(`--glimmer_fast`)* | `~16.8 GB` Metal / `0.4 GB` Phys | `14.7 tok/s` · `63 pp` | Muse Glimmer 1.5-30B resident + Spine-First DFlash-2 Tree |
-| `--glimmer-low-ram` *(`--glimmer_low_ram`)* | `~11.1 GB` Metal / `0.9 GB` Phys | `10.3 tok/s` · `59 pp` | Muse Glimmer 1.5-30B `8192 MiB` NVMe stream + DFlash-2 |
-| `--neutrino-fast` *(`--neutrino_fast`)* | `~5.5 GB` Resident | `30.0 tok/s` · `201 pp` | Neutrino-2 `k4v2` + EAGLE-3 Tree16, `max-seq 32768` |
-| `--neutrino-compact` *(`--neutrino_compact`)* | `~5.4 GB` Resident | `~30 tok/s` · `201 pp` | Neutrino-2 `k3v2` + block-skipping, `max-seq 32768` |
+| `--pups-low-ram` *(`--pups_low_ram`)* | `~3.3 GB` Metal / `1.9 GB` Phys | `20.0 tok/s` · `320 pp` | Pack-of-Pups Q4H + `1536 MiB` SLRU + 40 KB warm-start |
+| `--pups-ultra-low` *(`--pups_ultra_low`)* | `~2.7 GB` Metal / `1.3 GB` Phys | `18.0 tok/s` · `318 pp` | Pack-of-Pups Q4H + `1024 MiB` SLRU + 40 KB warm-start (`97 ms` sync) |
+| `--glimmer-fast` *(`--glimmer_fast`)* | `~16.8 GB` Metal / `0.3 GB` Phys | `14.1–14.7 tok/s` · `58–63 pp` | Muse Glimmer 1.5-30B resident + Spine-First DFlash-2 Tree |
+| `--glimmer-low-ram` *(`--glimmer_low_ram`)* | `~11.1 GB` Metal / `0.9 GB` Phys | `6.9 tok/s` mean (`11.3` math) · `58 pp` | Muse Glimmer 1.5-30B `8192 MiB` NVMe stream + DFlash-2 |
+| `--neutrino-fast` *(`--neutrino_fast`)* | `~5.5 GB` Resident / `5.5 GB` Phys | `26.8–30.0 tok/s` · `184–201 pp` | Neutrino-2 `k4v2` + EAGLE-3 Tree16, `max-seq 32768` |
+| `--neutrino-compact` *(`--neutrino_compact`)* | `~5.4 GB` Resident (-42 MB KV) | `~27–30 tok/s` · `184–201 pp` | Neutrino-2 `k3v2` + block-skipping, `max-seq 32768` |
 
 ### 1. Run Pack-of-Pups (35B MoE)
 ```bash
 huggingface-cli download LoyalAI/Pack-of-Pups
 huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2
 
-# One-time pack: lossless Q8 target + Q4 DFlash2 + SSD-streamable embed (~11.97 GB Metal RAM, 67 tok/s mean)
+# One-time pack: lossless Q8 target + Q4 DFlash2 + SSD-streamable embed (~12.00 GB Metal / 0.28 GB Phys, 61-67 tok/s mean)
 ./target/release/pewter pack
 
-# Optional Hadamard-Q4 pack for ultra-low RAM (2.46-5.95 GB Metal RAM with --expert-cache-mib)
+# Optional Hadamard-Q4 pack for ultra-low RAM (2.73-5.95 GB Metal RAM with --expert-cache-mib)
 ./target/release/pewter pack --dense-bits 4 --out ~/.cache/pewter/pack-of-pups-q4h.pupbin
 
 # Chat, benchmark, or serve (auto-discovers ~/.cache/pewter or legacy ~/.cache/pups-metal)
@@ -181,7 +180,7 @@ huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2
 ./target/release/pewter bench --engram ssd --embed ssd --dflash --tui
 ./target/release/pewter serve --engram ssd --embed ssd --dflash --max-seq 8192 --addr 127.0.0.1:8080 --tui
 
-# Ultra-low RAM (2.72 GB Metal RAM, ~26.9 tok/s decode, 404 tok/s pp1024)
+# Ultra-low RAM (2.73 GB Metal / 1.33 GB Phys, ~18.0 tok/s 3-domain mean, 318 tok/s pp512)
 ./target/release/pewter chat ~/.cache/pewter/pack-of-pups-q4h.pupbin \
   --engram ssd --embed ssd --expert-cache-mib 1024 --dflash
 ```
@@ -191,11 +190,11 @@ huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2
 huggingface-cli download unsloth/Muse-Glimmer-1.5-30B-GGUF \
   Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
 
-# Resident (16.76 GB Metal RAM, ~14.7 tok/s mean / 19.6 tok/s math)
+# Resident (16.76 GB Metal / 0.26 GB Phys, ~14.1-14.7 tok/s mean / 18.5-19.6 tok/s math)
 ./target/release/pewter chat glimmer --dflash
 ./target/release/pewter bench glimmer --dflash --pp-len 512 --tg-len 128
 
-# Low-RAM NVMe streaming (11.05 GB Metal / 0.89 GB Phys, ~10.3 tok/s)
+# Low-RAM NVMe streaming (11.05 GB Metal / 0.90 GB Phys, 6.9 tok/s 3-domain mean / 11.3 tok/s math)
 ./target/release/pewter serve glimmer --layer-cache-mib 8192 --dflash --addr 127.0.0.1:8080 --tui
 ```
 
