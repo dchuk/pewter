@@ -3181,3 +3181,129 @@ kernel void quest_score_boxes_f16(
         scores[ulong(head) * ulong(p.n_boxes) + ulong(out_idx)] = total;
     }
 }
+
+// =============================================================================
+// 11. In-CB GPU Grammar Bitmask + Exact ArgMax (`pups_grammar_mask_argmax_f32`)
+// =============================================================================
+// Takes FP32 logits `[B, vocab_stride]` and compact u32 bitmask `[B, mask_words]`
+// where bit `(i & 31)` of `mask[row * mask_words + (i >> 5)]` is 1 iff token `i`
+// is allowed by the active grammar. Disallowed tokens are conceptually masked to
+// -INFINITY and skipped at word granularity (`m == 0u`), then reduced to the exact
+// lowest-index argmax token ID (`0xFFFFFFFFu` if no token is allowed).
+//
+// Grid: (B, 1, 1) threadgroups of (256, 1, 1) threads.
+
+struct GrammarMaskArgmaxParams {
+    uint B;
+    uint vocab_stride;
+    uint valid_vocab;
+    uint mask_words;
+};
+
+static inline bool pups_grammar_is_nan_f32(float x) {
+    return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+static inline bool pups_grammar_better(float cur_v, uint cur_i, float best_v, uint best_i) {
+    if (cur_i == 0xFFFFFFFFu) {
+        return false;
+    }
+    if (best_i == 0xFFFFFFFFu) {
+        return true;
+    }
+    const bool cur_nan = pups_grammar_is_nan_f32(cur_v);
+    const bool best_nan = pups_grammar_is_nan_f32(best_v);
+    if (cur_nan != best_nan) {
+        // Non-NaN (including -INFINITY) always beats NaN.
+        return !cur_nan;
+    }
+    if (cur_nan) {
+        // Both NaN: lowest allowed token index wins.
+        return cur_i < best_i;
+    }
+    return (cur_v > best_v) || ((cur_v == best_v) && (cur_i < best_i));
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void pups_grammar_mask_argmax_f32(
+    const device float*                logits  [[buffer(0)]],
+    const device uint*                 bitmask [[buffer(1)]],
+    device uint*                       out_ids [[buffer(2)]],
+    constant GrammarMaskArgmaxParams&  p       [[buffer(3)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (row >= p.B) {
+        return;
+    }
+    const device float* rptr = logits  + ulong(row) * ulong(p.vocab_stride);
+    const device uint*  mptr = bitmask + ulong(row) * ulong(p.mask_words);
+    const uint valid_v = p.valid_vocab;
+    const uint n_words = p.mask_words;
+
+    float best_v = -INFINITY;
+    uint  best_i = 0xFFFFFFFFu;
+
+    for (uint w = tid; w < n_words; w += 256u) {
+        uint m = mptr[w];
+        if (m == 0u) {
+            continue;
+        }
+        const uint base = w << 5;
+        if (base >= valid_v) {
+            continue;
+        }
+        const uint rem = valid_v - base;
+        if (rem < 32u) {
+            m &= (1u << rem) - 1u;
+        }
+        while (m != 0u) {
+            const uint bit = metal::ctz(m);
+            m &= (m - 1u);
+            const uint idx = base + bit;
+            const float v = rptr[idx];
+            if (pups_grammar_better(v, idx, best_v, best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+    }
+
+    // Simdgroup reduction (32 lanes)
+    #pragma unroll
+    for (ushort s = 16; s >= 1; s >>= 1) {
+        const float ov = metal::simd_shuffle_xor(best_v, s);
+        const uint  oi = metal::simd_shuffle_xor(best_i, s);
+        if (pups_grammar_better(ov, oi, best_v, best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    threadgroup float tg_v[8];
+    threadgroup uint  tg_i[8];
+    if (lane == 0u) {
+        tg_v[sg] = best_v;
+        tg_i[sg] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float sv = (lane < 8u) ? tg_v[lane] : -INFINITY;
+        uint  si = (lane < 8u) ? tg_i[lane] : 0xFFFFFFFFu;
+        #pragma unroll
+        for (ushort s = 4; s >= 1; s >>= 1) {
+            const float ov = metal::simd_shuffle_xor(sv, s);
+            const uint  oi = metal::simd_shuffle_xor(si, s);
+            if (pups_grammar_better(ov, oi, sv, si)) {
+                sv = ov;
+                si = oi;
+            }
+        }
+        if (lane == 0u) {
+            out_ids[row] = si;
+        }
+    }
+}

@@ -747,6 +747,52 @@ pub fn dflash_ring_start(ctx_len: usize, cap: usize, write_head: usize) -> usize
     if ctx_len < cap { 0 } else { write_head % cap }
 }
 
+/// Maximum active KV length (`eff_keys`) eligible for single-pass GQA decode/verify
+/// (`glimmer_gqa_attn_gated_1pass`), covering all 39 SWA `w=2048` layers and all 13 global
+/// layers up to 4K context (`#11819`).
+pub const GLIMMER_ATTN_1PASS_MAX_KV: usize = 4096;
+
+/// Returns `true` when decode/verify (`1 <= t_len <= 16`) should dispatch the dedicated 1-pass
+/// `glimmer_gqa_attn_gated_1pass` kernel instead of Split-K `p1 + p2`.
+/// Respects `GLIMMER_ATTN_1PASS=0|1` for clean A/B benchmarking.
+#[inline]
+pub fn use_glimmer_attn_1pass(t_len: usize, eff_keys: usize) -> bool {
+    if t_len == 0 || t_len > GLIMMER_MAX_VERIFY_T || eff_keys > GLIMMER_ATTN_1PASS_MAX_KV {
+        return false;
+    }
+    static ENV_1PASS: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let enabled = ENV_1PASS
+        .get_or_init(|| parse_env_bool("GLIMMER_ATTN_1PASS"))
+        .unwrap_or(true);
+    enabled
+}
+
+/// Returns `true` when the final transformer layer (`layer_idx == num_layers - 1`) on a
+/// non-final prefill chunk (`logits_mode == LogitsMode::None`) only needs to populate its
+/// KV cache, allowing us to skip Q/Gate projections, Attention, `O_proj`, post-norms, and
+/// the entire dense SwiGLU MLP with exact 0-ULP parity (provided no DFlash-2 tap reads its
+/// output) (`#11820`).
+#[inline]
+pub fn can_skip_final_layer_post_kv(
+    layer_idx: usize,
+    num_layers: usize,
+    logits_mode: LogitsMode,
+    has_tap_out: bool,
+    tap_layers: &[usize],
+    tap_after: bool,
+) -> bool {
+    if layer_idx + 1 != num_layers || logits_mode != LogitsMode::None {
+        return false;
+    }
+    if has_tap_out {
+        let match_layer = if tap_after { layer_idx } else { layer_idx + 1 };
+        if tap_layers.contains(&match_layer) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Wave-aligned Split-K count for GQA 32Q/2KV attention, scaled strictly to active `eff_keys`
 /// (never `max_seq`) and lifted up to `GLIMMER_MAX_ATTN_SPLITS` (`28`) at long context (`4K–32K`).
 #[inline]
@@ -2896,6 +2942,20 @@ impl GlimmerEngine {
             for lay in &layer_layouts {
                 layers.push(gguf.map_range_metal(lay.file_offset, lay.span_bytes, &ctx.device)?);
             }
+            // Pin resident weight buffers in MTLResidencySet when they fit within
+            // recommendedMaxWorkingSetSize so macOS keeps weights wired across wide prefills.
+            let total_w_bytes: u64 = output_norm.buf.len() as u64
+                + output_weight.buf.len() as u64
+                + layers.iter().map(|s| s.buf.len() as u64).sum::<u64>();
+            if total_w_bytes <= ctx.max_working_set_bytes() {
+                let mut res_bufs: Vec<&MtlBuffer> = Vec::with_capacity(layers.len() + 2);
+                res_bufs.push(&output_norm.buf);
+                res_bufs.push(&output_weight.buf);
+                for s in &layers {
+                    res_bufs.push(&s.buf);
+                }
+                ctx.register_resident(&res_bufs);
+            }
             GlimmerWeightStore::Resident { layers }
         } else {
             let mut pinned = Vec::with_capacity(num_pinned);
@@ -2948,6 +3008,15 @@ impl GlimmerEngine {
     #[inline]
     pub fn is_streamed(&self) -> bool {
         self.weights.is_streamed()
+    }
+
+    /// Refresh `MTLResidencySet` (`requestResidency()`) between prefill chunks when weights
+    /// are pinned resident so macOS never unwires weight pages mid-prefill (`#2725`).
+    #[inline]
+    pub fn keep_residency_warm(&self) {
+        if !self.is_streamed() {
+            self.ctx.register_resident(&[&self.iq_tables]);
+        }
     }
 
     #[inline]
@@ -3175,6 +3244,7 @@ impl GlimmerEngine {
         tree: Option<&GlimmerTreeSpec>,
         prenorm_ready: bool,
         next_norm: Option<(&ProtocolObject<dyn MTLBuffer>, usize, u32)>,
+        skip_post_kv: bool,
     ) -> Result<()> {
         let offs = &self.layer_layouts[layer_idx].offsets;
         let dtypes = &self.layer_layouts[layer_idx].dtypes;
@@ -3197,6 +3267,7 @@ impl GlimmerEngine {
         let pso_rms = self.ctx.pipeline("glimmer_rmsnorm")?;
         let pso_post_pre = self.ctx.pipeline("glimmer_post_norm_add_prenorm")?;
         let pso_qk_rope = self.ctx.pipeline("glimmer_qk_norm_rope_kv_write")?;
+        let pso_attn_1pass = self.ctx.pipeline("glimmer_gqa_attn_gated_1pass")?;
         let pso_attn_p1 = self.ctx.pipeline("glimmer_gqa_attn_gated_p1")?;
         let pso_attn_p2 = self.ctx.pipeline("glimmer_gqa_attn_gated_p2")?;
         let pso_swiglu = self.ctx.pipeline("glimmer_swiglu")?;
@@ -3224,20 +3295,24 @@ impl GlimmerEngine {
             MetalContext::barrier_all(enc);
         }
 
-        // 2. CONCURRENT Q, K, V, Gate projections reading immutable `x_norm` into disjoint buffers
-        self.encode_quant_proj(
-            enc,
-            sc.x_norm.raw(),
-            0,
-            w_buf,
-            w_base + offs.attn_q,
-            dtypes.attn_q,
-            sc.q_buf.raw(),
-            0,
-            hp.q_dim,
-            hp.hidden,
-            t_len,
-        )?;
+        // 2. CONCURRENT Q, K, V, Gate projections reading immutable `x_norm` into disjoint buffers.
+        //    When `skip_post_kv` is active on the final untapped layer of a non-final prefill chunk
+        //    (`#11820`), only K and V are needed to populate the KV cache.
+        if !skip_post_kv {
+            self.encode_quant_proj(
+                enc,
+                sc.x_norm.raw(),
+                0,
+                w_buf,
+                w_base + offs.attn_q,
+                dtypes.attn_q,
+                sc.q_buf.raw(),
+                0,
+                hp.q_dim,
+                hp.hidden,
+                t_len,
+            )?;
+        }
         self.encode_quant_proj(
             enc,
             sc.x_norm.raw(),
@@ -3264,19 +3339,21 @@ impl GlimmerEngine {
             hp.hidden,
             t_len,
         )?;
-        self.encode_quant_proj(
-            enc,
-            sc.x_norm.raw(),
-            0,
-            w_buf,
-            w_base + offs.attn_gate,
-            dtypes.attn_gate,
-            sc.gate_buf.raw(),
-            0,
-            hp.q_dim,
-            hp.hidden,
-            t_len,
-        )?;
+        if !skip_post_kv {
+            self.encode_quant_proj(
+                enc,
+                sc.x_norm.raw(),
+                0,
+                w_buf,
+                w_base + offs.attn_gate,
+                dtypes.attn_gate,
+                sc.gate_buf.raw(),
+                0,
+                hp.q_dim,
+                hp.hidden,
+                t_len,
+            )?;
+        }
         MetalContext::barrier_all(enc);
 
         // 3. Fused QK-RMSNorm + Conditional NORM RoPE (local) / NoPE (global) + Q8_0 KV Write
@@ -3325,14 +3402,27 @@ impl GlimmerEngine {
         );
         MetalContext::barrier_all(enc);
 
+        // `#11820`: On non-final prefill chunks, the final untapped layer only needs its KV
+        // cache populated — skip Attention, O_proj, post-norms, and the entire dense MLP!
+        if skip_post_kv {
+            return Ok(());
+        }
+
         // 4. Hardware MMA GQA 32Q/2KV FlashAttention over Q8_0 KV + fused sigmoid(gate) * attn_out
-        //    Wave-aligned BK=16 balanced Split-K scaled strictly to active `eff_keys` (up to 28 splits at 16K-32K).
+        //    - Single-pass `glimmer_gqa_attn_gated_1pass` for decode/verify (`T=1..16`, `eff_keys <= 4096`),
+        //      eliminating p2 merge dispatches, inter-pass barriers, and partial-buffer traffic (`#11819`).
+        //    - Wave-aligned BK=16 balanced Split-K (`p1 + p2`) for `eff_keys > 4096` and prefill `T > 16`.
         let eff_keys = if kv.window > 0 {
             (pos0 + t_len).min(kv.window as usize)
         } else {
             pos0 + t_len
         };
-        let splits: u32 = choose_glimmer_attn_splits(t_len, eff_keys);
+        let use_1pass = use_glimmer_attn_1pass(t_len, eff_keys);
+        let splits: u32 = if use_1pass {
+            1
+        } else {
+            choose_glimmer_attn_splits(t_len, eff_keys)
+        };
         let attn_p = GlimmerGqaAttnParams {
             t: t_len as u32,
             pos0: pos0 as u32,
@@ -3349,42 +3439,62 @@ impl GlimmerEngine {
             tree_depths,
             tree_anc_mask,
         };
-        MetalContext::dispatch_3d(
-            enc,
-            pso_attn_p1,
-            &[
-                (sc.q_buf.raw(), 0),
-                (kv.k_q.raw(), 0),
-                (kv.k_s.raw(), 0),
-                (kv.v_q.raw(), 0),
-                (kv.v_s.raw(), 0),
-                (sc.gate_buf.raw(), 0),
-                (sc.attn_out.raw(), 0),
-                (sc.part_o.raw(), 0),
-                (sc.part_m.raw(), 0),
-                (sc.part_l.raw(), 0),
-            ],
-            &[(10, bytemuck::bytes_of(&attn_p))],
-            (1, hp.n_kv_heads, t_len * splits as usize),
-            (32, 4, 1),
-        );
-        MetalContext::barrier_all(enc);
-        if splits > 1 {
+        if use_1pass {
             MetalContext::dispatch_3d(
                 enc,
-                pso_attn_p2,
+                pso_attn_1pass,
                 &[
-                    (sc.part_o.raw(), 0),
-                    (sc.part_m.raw(), 0),
-                    (sc.part_l.raw(), 0),
+                    (sc.q_buf.raw(), 0),
+                    (kv.k_q.raw(), 0),
+                    (kv.k_s.raw(), 0),
+                    (kv.v_q.raw(), 0),
+                    (kv.v_s.raw(), 0),
                     (sc.gate_buf.raw(), 0),
                     (sc.attn_out.raw(), 0),
                 ],
-                &[(5, bytemuck::bytes_of(&attn_p))],
-                (1, hp.n_heads, t_len),
-                (32, 1, 1),
+                &[(7, bytemuck::bytes_of(&attn_p))],
+                (1, hp.n_kv_heads, t_len),
+                (32, 4, 1),
             );
             MetalContext::barrier_all(enc);
+        } else {
+            MetalContext::dispatch_3d(
+                enc,
+                pso_attn_p1,
+                &[
+                    (sc.q_buf.raw(), 0),
+                    (kv.k_q.raw(), 0),
+                    (kv.k_s.raw(), 0),
+                    (kv.v_q.raw(), 0),
+                    (kv.v_s.raw(), 0),
+                    (sc.gate_buf.raw(), 0),
+                    (sc.attn_out.raw(), 0),
+                    (sc.part_o.raw(), 0),
+                    (sc.part_m.raw(), 0),
+                    (sc.part_l.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&attn_p))],
+                (1, hp.n_kv_heads, t_len * splits as usize),
+                (32, 4, 1),
+            );
+            MetalContext::barrier_all(enc);
+            if splits > 1 {
+                MetalContext::dispatch_3d(
+                    enc,
+                    pso_attn_p2,
+                    &[
+                        (sc.part_o.raw(), 0),
+                        (sc.part_m.raw(), 0),
+                        (sc.part_l.raw(), 0),
+                        (sc.gate_buf.raw(), 0),
+                        (sc.attn_out.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&attn_p))],
+                    (1, hp.n_heads, t_len),
+                    (32, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+            }
         }
 
         // 5. o_proj -> post_attention_norm + residual add into h
@@ -3885,6 +3995,14 @@ impl GlimmerEngine {
                     } else {
                         final_norm_opt
                     };
+                    let skip_post_kv = can_skip_final_layer_post_kv(
+                        l,
+                        n_layers,
+                        logits_mode,
+                        tap_out.is_some(),
+                        &self.tap_layers,
+                        self.tap_after,
+                    );
                     self.encode_layer(
                         &cb,
                         &mut enc,
@@ -3898,6 +4016,7 @@ impl GlimmerEngine {
                         tree,
                         l > 0,
                         next_norm,
+                        skip_post_kv,
                     )?;
                 }
 
@@ -3951,6 +4070,14 @@ impl GlimmerEngine {
                     } else {
                         None
                     };
+                    let skip_post_kv = can_skip_final_layer_post_kv(
+                        l,
+                        n_layers,
+                        logits_mode,
+                        tap_out.is_some(),
+                        &self.tap_layers,
+                        self.tap_after,
+                    );
                     self.encode_layer(
                         &cb_init,
                         &mut enc_init,
@@ -3964,6 +4091,7 @@ impl GlimmerEngine {
                         tree,
                         l > 0,
                         next_norm,
+                        skip_post_kv,
                     )?;
                 }
                 enc_init.endEncoding();
@@ -3991,6 +4119,14 @@ impl GlimmerEngine {
                     } else {
                         None
                     };
+                    let skip_post_kv = can_skip_final_layer_post_kv(
+                        l,
+                        n_layers,
+                        logits_mode,
+                        tap_out.is_some(),
+                        &self.tap_layers,
+                        self.tap_after,
+                    );
                     self.encode_layer(
                         &cb,
                         &mut enc,
@@ -4004,6 +4140,7 @@ impl GlimmerEngine {
                         tree,
                         false,
                         next_norm,
+                        skip_post_kv,
                     )?;
                     if l + 1 == n_layers {
                         final_logit_rows =
@@ -7778,6 +7915,10 @@ impl GlimmerRuntime {
         let mut pos = 0usize;
         let mut first_tok = 0u32;
         while pos < slice.len() {
+            if pos > 0 {
+                // Keep MTLResidencySet warm across wide multi-chunk prompt prefills (`#2725`).
+                self.engine.keep_residency_warm();
+            }
             let end = (pos + chunk_sz).min(slice.len());
             let is_last = end == slice.len();
             let chunk = &slice[pos..end];
@@ -11125,6 +11266,461 @@ mod tests {
             assert!(
                 rel_l2 < 5e-3 && max_diff < 5e-2,
                 "direct_l1 parity failed for B={b}, M={m}, K={k}: rel_l2={rel_l2:.3e}, max_diff={max_diff:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn skip_final_untapped_layer_post_kv_gating_and_zero_ulp_parity() {
+        // 1. Exhaustive gating logic checks (`#11820`)
+        let n_layers = 52usize;
+        for l in 0..51 {
+            assert!(!can_skip_final_layer_post_kv(
+                l,
+                n_layers,
+                LogitsMode::None,
+                false,
+                &GLIMMER_DEFAULT_TAP_LAYERS,
+                false,
+            ));
+        }
+        assert!(!can_skip_final_layer_post_kv(
+            51,
+            n_layers,
+            LogitsMode::LastTokenOnly,
+            false,
+            &GLIMMER_DEFAULT_TAP_LAYERS,
+            false,
+        ));
+        assert!(!can_skip_final_layer_post_kv(
+            51,
+            n_layers,
+            LogitsMode::AllTokens,
+            false,
+            &GLIMMER_DEFAULT_TAP_LAYERS,
+            false,
+        ));
+        // Default taps [2, 14, 26, 38, 50] with tap_after=false never tap layer 51
+        assert!(can_skip_final_layer_post_kv(
+            51,
+            n_layers,
+            LogitsMode::None,
+            false,
+            &GLIMMER_DEFAULT_TAP_LAYERS,
+            false,
+        ));
+        assert!(can_skip_final_layer_post_kv(
+            51,
+            n_layers,
+            LogitsMode::None,
+            true,
+            &GLIMMER_DEFAULT_TAP_LAYERS,
+            false,
+        ));
+        // Custom tap_after=true tapping layer 51 must disable skip when tap_out is active
+        let custom_taps = [2, 14, 26, 38, 51];
+        assert!(!can_skip_final_layer_post_kv(
+            51,
+            n_layers,
+            LogitsMode::None,
+            true,
+            &custom_taps,
+            true,
+        ));
+        assert!(can_skip_final_layer_post_kv(
+            51,
+            n_layers,
+            LogitsMode::None,
+            false,
+            &custom_taps,
+            true,
+        ));
+
+        // 2. GPU 0-ULP parity: 2-chunk prefill (chunk 0 LogitsMode::None, chunk 1 LogitsMode::LastTokenOnly)
+        //    Verify KV cache and chunk-1 attention output are bit-for-bit identical whether chunk 0
+        //    executes full layer 51 post-KV work or skips it after writing K/V.
+        let mut ctx = MetalContext::new().expect("MetalContext");
+        ctx.compile_library(&[("glimmer", include_str!("../shaders/glimmer.metal"))], None)
+            .expect("compile glimmer.metal");
+        let pso_qk = ctx.pipeline("glimmer_qk_norm_rope_kv_write").unwrap();
+        let pso_attn = ctx.pipeline("glimmer_gqa_attn_gated_1pass").unwrap();
+
+        let n_q = 32usize;
+        let n_kv = 2usize;
+        let d = 128usize;
+        let k_cap = 64usize;
+        let t0 = 4usize;
+        let t1 = 2usize;
+        let mut rng = Rng64::new(0x1182_0001_CAFE_BABEu64);
+        let mut rand_bf16 = |n: usize| -> Vec<u16> {
+            (0..n)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 0.5))
+                .collect()
+        };
+        let q0_data = rand_bf16(t0 * n_q * d);
+        let q0_stale = rand_bf16(t0 * n_q * d);
+        let k0_data = rand_bf16(t0 * n_kv * d);
+        let v0_data = rand_bf16(t0 * n_kv * d);
+        let g0_data = rand_bf16(t0 * n_q * d);
+        let q1_data = rand_bf16(t1 * n_q * d);
+        let k1_data = rand_bf16(t1 * n_kv * d);
+        let v1_data = rand_bf16(t1 * n_kv * d);
+        let g1_data = rand_bf16(t1 * n_q * d);
+        let q_norm: Vec<f32> = (0..d).map(|i| 0.8 + 0.002 * i as f32).collect();
+        let k_norm: Vec<f32> = (0..d).map(|i| 1.1 - 0.002 * i as f32).collect();
+
+        let q_norm_buf = MtlBuffer::from_slice(&ctx.device, &q_norm).unwrap();
+        let k_norm_buf = MtlBuffer::from_slice(&ctx.device, &k_norm).unwrap();
+
+        let run_path = |skip_chunk0_post_kv: bool| -> (Vec<i8>, Vec<u16>, Vec<i8>, Vec<u16>, Vec<u16>) {
+            let k_q = MtlBuffer::alloc(&ctx.device, n_kv * k_cap * d).unwrap();
+            let k_s = MtlBuffer::alloc(&ctx.device, n_kv * k_cap * 4 * 2).unwrap();
+            let v_q = MtlBuffer::alloc(&ctx.device, n_kv * k_cap * d).unwrap();
+            let v_s = MtlBuffer::alloc(&ctx.device, n_kv * k_cap * 4 * 2).unwrap();
+            k_q.as_mut_slice::<i8>(n_kv * k_cap * d).fill(0);
+            k_s.as_mut_slice::<u16>(n_kv * k_cap * 4).fill(0);
+            v_q.as_mut_slice::<i8>(n_kv * k_cap * d).fill(0);
+            v_s.as_mut_slice::<u16>(n_kv * k_cap * 4).fill(0);
+
+            let q0_buf = MtlBuffer::from_slice(
+                &ctx.device,
+                if skip_chunk0_post_kv { &q0_stale } else { &q0_data },
+            )
+            .unwrap();
+            let k0_buf = MtlBuffer::from_slice(&ctx.device, &k0_data).unwrap();
+            let v0_buf = MtlBuffer::from_slice(&ctx.device, &v0_data).unwrap();
+            let g0_buf = MtlBuffer::from_slice(&ctx.device, &g0_data).unwrap();
+            let o0_buf = MtlBuffer::alloc(&ctx.device, t0 * n_q * d * 2).unwrap();
+
+            let q1_buf = MtlBuffer::from_slice(&ctx.device, &q1_data).unwrap();
+            let k1_buf = MtlBuffer::from_slice(&ctx.device, &k1_data).unwrap();
+            let v1_buf = MtlBuffer::from_slice(&ctx.device, &v1_data).unwrap();
+            let g1_buf = MtlBuffer::from_slice(&ctx.device, &g1_data).unwrap();
+            let o1_buf = MtlBuffer::alloc(&ctx.device, t1 * n_q * d * 2).unwrap();
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+
+            let qk0_p = GlimmerQkRopeKvParams {
+                t: t0 as u32,
+                pos0: 0,
+                k_cap: k_cap as u32,
+                window: 0,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                q_row_stride: (n_q * d) as u32,
+                k_row_stride: (n_kv * d) as u32,
+                v_row_stride: (n_kv * d) as u32,
+                rope_mode: 0,
+                eps: 1e-5,
+                neg_log2_step: -0.29580576,
+                tree_depths: [0; 4],
+                is_tree: 0,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_qk,
+                &[
+                    (q0_buf.raw(), 0),
+                    (k0_buf.raw(), 0),
+                    (v0_buf.raw(), 0),
+                    (q_norm_buf.raw(), 0),
+                    (k_norm_buf.raw(), 0),
+                    (q0_buf.raw(), 0),
+                    (k_q.raw(), 0),
+                    (k_s.raw(), 0),
+                    (v_q.raw(), 0),
+                    (v_s.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&qk0_p))],
+                (n_q + 2 * n_kv, t0, 1),
+                (32, 1, 1),
+            );
+            if !skip_chunk0_post_kv {
+                let attn0_p = GlimmerGqaAttnParams {
+                    t: t0 as u32,
+                    pos0: 0,
+                    k_cap: k_cap as u32,
+                    window: 0,
+                    num_q_heads: n_q as u32,
+                    num_kv_heads: n_kv as u32,
+                    splits: 1,
+                    has_gate: 1,
+                    scale: 1.0 / (d as f32).sqrt(),
+                    is_tree: 0,
+                    pad1: 0,
+                    pad2: 0,
+                    tree_depths: [0; 4],
+                    tree_anc_mask: [0; 8],
+                };
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_attn,
+                    &[
+                        (q0_buf.raw(), 0),
+                        (k_q.raw(), 0),
+                        (k_s.raw(), 0),
+                        (v_q.raw(), 0),
+                        (v_s.raw(), 0),
+                        (g0_buf.raw(), 0),
+                        (o0_buf.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&attn0_p))],
+                    (1, n_kv, t0),
+                    (32, 4, 1),
+                );
+            }
+
+            let qk1_p = GlimmerQkRopeKvParams {
+                t: t1 as u32,
+                pos0: t0 as u32,
+                ..qk0_p
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_qk,
+                &[
+                    (q1_buf.raw(), 0),
+                    (k1_buf.raw(), 0),
+                    (v1_buf.raw(), 0),
+                    (q_norm_buf.raw(), 0),
+                    (k_norm_buf.raw(), 0),
+                    (q1_buf.raw(), 0),
+                    (k_q.raw(), 0),
+                    (k_s.raw(), 0),
+                    (v_q.raw(), 0),
+                    (v_s.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&qk1_p))],
+                (n_q + 2 * n_kv, t1, 1),
+                (32, 1, 1),
+            );
+            let attn1_p = GlimmerGqaAttnParams {
+                t: t1 as u32,
+                pos0: t0 as u32,
+                k_cap: k_cap as u32,
+                window: 0,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                splits: 1,
+                has_gate: 1,
+                scale: 1.0 / (d as f32).sqrt(),
+                is_tree: 0,
+                pad1: 0,
+                pad2: 0,
+                tree_depths: [0; 4],
+                tree_anc_mask: [0; 8],
+            };
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_attn,
+                &[
+                    (q1_buf.raw(), 0),
+                    (k_q.raw(), 0),
+                    (k_s.raw(), 0),
+                    (v_q.raw(), 0),
+                    (v_s.raw(), 0),
+                    (g1_buf.raw(), 0),
+                    (o1_buf.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&attn1_p))],
+                (1, n_kv, t1),
+                (32, 4, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error: {:?}", cb.error());
+
+            (
+                k_q.as_slice::<i8>(n_kv * k_cap * d).to_vec(),
+                k_s.as_slice::<u16>(n_kv * k_cap * 4).to_vec(),
+                v_q.as_slice::<i8>(n_kv * k_cap * d).to_vec(),
+                v_s.as_slice::<u16>(n_kv * k_cap * 4).to_vec(),
+                o1_buf.as_slice::<u16>(t1 * n_q * d).to_vec(),
+            )
+        };
+
+        let (kq_full, ks_full, vq_full, vs_full, o1_full) = run_path(false);
+        let (kq_skip, ks_skip, vq_skip, vs_skip, o1_skip) = run_path(true);
+        assert_eq!(kq_full, kq_skip, "K_q mismatch (must be 0-ULP exact)");
+        assert_eq!(ks_full, ks_skip, "K_s mismatch (must be 0-ULP exact)");
+        assert_eq!(vq_full, vq_skip, "V_q mismatch (must be 0-ULP exact)");
+        assert_eq!(vs_full, vs_skip, "V_s mismatch (must be 0-ULP exact)");
+        assert_eq!(o1_full, o1_skip, "Chunk-1 output mismatch (must be 0-ULP exact)");
+    }
+
+    #[test]
+    fn glimmer_gqa_attn_gated_1pass_gpu_parity_swa_and_full() {
+        let mut ctx = MetalContext::new().expect("MetalContext");
+        ctx.compile_library(&[("glimmer", include_str!("../shaders/glimmer.metal"))], None)
+            .expect("compile glimmer.metal");
+
+        let pso_1pass = ctx.pipeline("glimmer_gqa_attn_gated_1pass").unwrap();
+        let pso_p1 = ctx.pipeline("glimmer_gqa_attn_gated_p1").unwrap();
+        let pso_p2 = ctx.pipeline("glimmer_gqa_attn_gated_p2").unwrap();
+
+        let n_q = 32usize;
+        let n_kv = 2usize;
+        let d = 128usize;
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let mut rng = Rng64::new(0x1181_9001_DEAD_BEEFu64);
+
+        // Cover SWA (T=1, T=8 w/ circular wrap), Full (T=4), and Full tree-verify (T=6)
+        let cases: &[(usize, usize, usize, u32, bool)] = &[
+            (1, 640, 2560, 2048, false),
+            (8, 2200, 2560, 2048, false),
+            (4, 1024, 4096, 0, false),
+            (6, 700, 4096, 0, true),
+        ];
+
+        for &(t_len, pos0, k_cap, window, is_tree) in cases {
+            let eff_keys = if window > 0 {
+                (pos0 + t_len).min(window as usize)
+            } else {
+                pos0 + t_len
+            };
+            let splits = choose_glimmer_attn_splits(t_len, eff_keys).max(2);
+
+            let q_bf16: Vec<u16> = (0..t_len * n_q * d)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 0.4))
+                .collect();
+            let g_bf16: Vec<u16> = (0..t_len * n_q * d)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 1.5))
+                .collect();
+            let k_q: Vec<i8> = (0..n_kv * k_cap * d)
+                .map(|_| ((rng.next_u64() % 251) as i32 - 125) as i8)
+                .collect();
+            let v_q: Vec<i8> = (0..n_kv * k_cap * d)
+                .map(|_| ((rng.next_u64() % 251) as i32 - 125) as i8)
+                .collect();
+            let k_s: Vec<u16> = (0..n_kv * k_cap * 4)
+                .map(|_| f16::from_f32(0.005 + rng.next_f32() * 0.015).to_bits())
+                .collect();
+            let v_s: Vec<u16> = (0..n_kv * k_cap * 4)
+                .map(|_| f16::from_f32(0.005 + rng.next_f32() * 0.015).to_bits())
+                .collect();
+
+            let q_buf = MtlBuffer::from_slice(&ctx.device, &q_bf16).unwrap();
+            let g_buf = MtlBuffer::from_slice(&ctx.device, &g_bf16).unwrap();
+            let kq_buf = MtlBuffer::from_slice(&ctx.device, &k_q).unwrap();
+            let ks_buf = MtlBuffer::from_slice(&ctx.device, &k_s).unwrap();
+            let vq_buf = MtlBuffer::from_slice(&ctx.device, &v_q).unwrap();
+            let vs_buf = MtlBuffer::from_slice(&ctx.device, &v_s).unwrap();
+
+            let out_1pass = MtlBuffer::alloc(&ctx.device, t_len * n_q * d * 2).unwrap();
+            let out_split = MtlBuffer::alloc(&ctx.device, t_len * n_q * d * 2).unwrap();
+            let part_o = MtlBuffer::alloc(&ctx.device, n_q * t_len * splits as usize * d * 4).unwrap();
+            let part_m = MtlBuffer::alloc(&ctx.device, n_q * t_len * splits as usize * 4).unwrap();
+            let part_l = MtlBuffer::alloc(&ctx.device, n_q * t_len * splits as usize * 4).unwrap();
+
+            let (is_tree_u32, tree_depths, tree_anc_mask) = if is_tree {
+                let spec = GlimmerTreeSpec::from_parents_and_depths(
+                    &[-1, 0, 1, 0, 3, 2],
+                    &[0, 1, 2, 1, 2, 3],
+                );
+                (1u32, spec.tree_depths, spec.tree_anc_mask)
+            } else {
+                (0u32, [0u32; 4], [0u32; 8])
+            };
+
+            let p_1pass = GlimmerGqaAttnParams {
+                t: t_len as u32,
+                pos0: pos0 as u32,
+                k_cap: k_cap as u32,
+                window,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                splits: 1,
+                has_gate: 1,
+                scale,
+                is_tree: is_tree_u32,
+                pad1: 0,
+                pad2: 0,
+                tree_depths,
+                tree_anc_mask,
+            };
+            let p_split = GlimmerGqaAttnParams { splits, ..p_1pass };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_1pass,
+                &[
+                    (q_buf.raw(), 0),
+                    (kq_buf.raw(), 0),
+                    (ks_buf.raw(), 0),
+                    (vq_buf.raw(), 0),
+                    (vs_buf.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_1pass.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&p_1pass))],
+                (1, n_kv, t_len),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_p1,
+                &[
+                    (q_buf.raw(), 0),
+                    (kq_buf.raw(), 0),
+                    (ks_buf.raw(), 0),
+                    (vq_buf.raw(), 0),
+                    (vs_buf.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_split.raw(), 0),
+                    (part_o.raw(), 0),
+                    (part_m.raw(), 0),
+                    (part_l.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&p_split))],
+                (1, n_kv, t_len * splits as usize),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_p2,
+                &[
+                    (part_o.raw(), 0),
+                    (part_m.raw(), 0),
+                    (part_l.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_split.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&p_split))],
+                (1, n_q, t_len),
+                (32, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error: {:?}", cb.error());
+
+            let a = out_1pass.as_slice::<u16>(t_len * n_q * d);
+            let b = out_split.as_slice::<u16>(t_len * n_q * d);
+            let mut max_diff = 0.0f32;
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for (&ua, &ub) in a.iter().zip(b.iter()) {
+                let fa = bf16_to_f32(ua);
+                let fb = bf16_to_f32(ub);
+                assert!(fa.is_finite(), "NaN/Inf in 1pass output");
+                let diff = (fa - fb).abs();
+                if diff > max_diff {
+                    max_diff = diff;
+                }
+                num += ((fa - fb) as f64).powi(2);
+                den += (fb as f64).powi(2);
+            }
+            let rel_l2 = (num / den.max(1e-12)).sqrt();
+            assert!(
+                rel_l2 < 1e-3 && max_diff < 1e-2,
+                "1pass vs p1+p2 parity failed for T={t_len}, pos0={pos0}, w={window}, tree={is_tree}: rel_l2={rel_l2:.3e}, max_diff={max_diff:.3e}"
             );
         }
     }

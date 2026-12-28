@@ -2214,8 +2214,13 @@ impl InferenceBackend for PupsServerBackend {
         let mut grammar_st = req.response_format.as_ref().map(|spec| {
             JsonGrammarState::new_with_thinking(spec, effective_thinking, json_think_budget)
         });
-        let use_df =
-            req.use_dflash && guard.drafter.is_some() && grammar_st.is_none() && !req.logprobs;
+        // Skip DFlash-2 prompt-row absorption & propose_block when `max_tokens <= 1`
+        // (only the prefill's first token is emitted; TensorFold #7057).
+        let use_df = req.use_dflash
+            && guard.drafter.is_some()
+            && grammar_st.is_none()
+            && !req.logprobs
+            && req.max_tokens > 1;
         let sampling = SamplingParams {
             temperature: req.temperature,
             top_p: req.top_p,
@@ -3080,8 +3085,9 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let ids = bundle.tokenizer.encode(&text_in, false)?;
             let sampling = SamplingParams { temperature, top_p };
             let mut rng = Rng64::from_entropy();
+            let use_df = dflash && max_tokens > 1;
             let (first_tok, pp_sec, _) =
-                bundle.prefill_impl(&ids, dflash, false, None, sampling, &mut rng, None)?;
+                bundle.prefill_impl(&ids, use_df, false, None, sampling, &mut rng, None)?;
             let mut printed = String::new();
             let mut acc_ids = Vec::new();
             let tok = bundle.tokenizer.clone();
@@ -3090,7 +3096,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let stats = bundle.decode_with_sampling_leashed(
                 first_tok,
                 max_tokens,
-                dflash,
+                use_df,
                 true,
                 sampling,
                 &mut rng,
@@ -3246,9 +3252,10 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 history.push(("user".to_string(), line));
                 let prompt = bundle.tokenizer.apply_chat_template(&history, thinking)?;
                 let ids = bundle.tokenizer.encode(&prompt, false)?;
+                let use_df = dflash && max_tokens > 1;
                 let (first_tok, _, _) = bundle.prefill_cached_with_sampling(
                     &ids,
-                    dflash,
+                    use_df,
                     None,
                     sampling,
                     &mut rng,
@@ -3264,7 +3271,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 let stats = bundle.decode_with_sampling_leashed(
                     first_tok,
                     max_tokens,
-                    dflash,
+                    use_df,
                     true,
                     sampling,
                     &mut rng,

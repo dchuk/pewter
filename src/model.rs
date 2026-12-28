@@ -34,6 +34,27 @@ use crate::state::{GdnLayerState, MAX_VERIFY_LEN, ModelState, QSA_K_SEL};
 /// (`post_next_hc_mix` for `k in [19, 23, 27, 31, 35]` -> layers `[20, 24, 28, 32, 36]`).
 pub const DFLASH_TAP_LAYERS: [usize; 5] = [20, 24, 28, 32, 36];
 
+/// Returns `true` when the final layer's post-KV/SSM work (`attn`/`o_proj`, HC inject/mix,
+/// and MoE FFN) can be safely skipped with 0-ULP parity (TensorFold `#11820`):
+/// - Must be the final transformer layer (`layer_idx + 1 == num_layers`).
+/// - Must be a non-final prefill chunk (`compute_logits == LogitsMode::None`).
+/// - Must not be capturing speculative verification snapshots (`!capture_snapshots`).
+/// - Must not be tapped for DFlash2 on this chunk.
+#[inline]
+pub(crate) fn should_skip_final_layer_post_kv(
+    layer_idx: usize,
+    num_layers: usize,
+    compute_logits: LogitsMode,
+    has_tap_out: bool,
+    capture_snapshots: bool,
+) -> bool {
+    num_layers > 0
+        && layer_idx + 1 == num_layers
+        && compute_logits == LogitsMode::None
+        && !capture_snapshots
+        && !(has_tap_out && DFLASH_TAP_LAYERS.contains(&layer_idx))
+}
+
 /// Exact QSA RoPE log2 frequency step: `-log2(1e7) / 32.0` (`rotary_dim = 64, base = 1e7`).
 const QSA_NEG_LOG2_STEP: f32 = -0.726_671_76_f32;
 
@@ -73,6 +94,15 @@ struct ArgmaxVocabParams {
     vocab_stride: u32,
     valid_vocab: u32,
     parts: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GrammarMaskArgmaxParams {
+    b: u32,
+    vocab_stride: u32,
+    valid_vocab: u32,
+    mask_words: u32,
 }
 
 #[repr(C)]
@@ -1280,6 +1310,12 @@ impl PupEngine {
         let use_t1_fast = t_len == 1 && !capture_snapshots;
         let is_prefill = t_len > MAX_VERIFY_LEN;
 
+        // Keep `MTLResidencySet` warm at prefill chunk boundaries so macOS never unwires
+        // resident weights during multi-second wide prompt prefills (TensorFold `#2725`).
+        if is_prefill && self.expert_store.is_resident() {
+            self.ctx.register_resident(&[&self.shared_buf]);
+        }
+
         if t_len >= 16 && state.pending_gdn_accept.is_some() {
             self.flush_pending_gdn(state)?;
         }
@@ -1477,6 +1513,13 @@ impl PupEngine {
             }
 
             // B. Sequence Mixing: GDN (30 layers) or QSA (10 layers) -> sub_out
+            let skip_post_kv = should_skip_final_layer_post_kv(
+                layer_idx,
+                num_layers,
+                compute_logits,
+                tap_out.is_some(),
+                capture_snapshots,
+            );
             match lw.attn {
                 AttnWeights::Gdn(gdn_w) => {
                     self.encode_gdn_layer(
@@ -1489,6 +1532,7 @@ impl PupEngine {
                         capture_snapshots,
                         cur_gdn_bank,
                         pending_gdn,
+                        skip_post_kv,
                     )?;
                 }
                 AttnWeights::Qsa(qsa_w) => {
@@ -1500,8 +1544,16 @@ impl PupEngine {
                         t_len,
                         is_prefill,
                         capture_snapshots,
+                        skip_post_kv,
                     )?;
                 }
+            }
+
+            // TensorFold `#11820`: on non-final prefill chunks (`LogitsMode::None`), after
+            // layer `num_layers - 1` has committed its KV/GDN state, its post-KV residual
+            // and MoE FFN are never read by any subsequent layer or LM head — skip with 0-ULP!
+            if skip_post_kv {
+                continue;
             }
 
             // C + D. Fused residual inject (`h_4stream += hc_inj_w * sub_out`) + `mlp_hyper_connection`
@@ -1509,6 +1561,14 @@ impl PupEngine {
             self.encode_hc_inject_and_mix(&enc, state, lw.mlp_hc, t_len, true)?;
 
             // E. MoE (8 routed 9-bit LUT experts || Q8 shared expert) + fused 4-stream HC inject!
+            let prefetch_next_moe = layer_idx + 1 < num_layers
+                && !should_skip_final_layer_post_kv(
+                    layer_idx + 1,
+                    num_layers,
+                    compute_logits,
+                    tap_out.is_some(),
+                    capture_snapshots,
+                );
             (cb, enc) = self.encode_moe_layer(
                 cb,
                 enc,
@@ -1518,6 +1578,7 @@ impl PupEngine {
                 t_len,
                 use_t1_fast,
                 is_prefill,
+                prefetch_next_moe,
             )?;
         }
 
@@ -1658,7 +1719,7 @@ impl PupEngine {
                 for l in 0..eng.layers.len() {
                     if let AttnWeights::Gdn(gdn_w) = eng.layers[l].attn {
                         eng.encode_gdn_layer(
-                            &enc, st, gdn_w, t_len, use_t1, is_prefill, false, 0, None,
+                            &enc, st, gdn_w, t_len, use_t1, is_prefill, false, 0, None, false,
                         )?;
                     }
                 }
@@ -1684,7 +1745,7 @@ impl PupEngine {
                 let mut enc = MetalContext::new_concurrent_encoder(&cb);
                 for l in 0..eng.layers.len() {
                     if let AttnWeights::Qsa(qsa_w) = eng.layers[l].attn {
-                        enc = eng.encode_qsa_layer(&cb, enc, st, qsa_w, t_len, is_prefill, false)?;
+                        enc = eng.encode_qsa_layer(&cb, enc, st, qsa_w, t_len, is_prefill, false, false)?;
                     }
                 }
                 enc.endEncoding();
@@ -1704,8 +1765,17 @@ impl PupEngine {
                 let mut enc = MetalContext::new_concurrent_encoder(&cb);
                 for l in 0..eng.layers.len() {
                     let moe_w = eng.layers[l].moe;
-                    (cb, enc) =
-                        eng.encode_moe_layer(cb, enc, st, l, moe_w, t_len, use_t1, is_prefill)?;
+                    (cb, enc) = eng.encode_moe_layer(
+                        cb,
+                        enc,
+                        st,
+                        l,
+                        moe_w,
+                        t_len,
+                        use_t1,
+                        is_prefill,
+                        l + 1 < eng.layers.len(),
+                    )?;
                 }
                 enc.endEncoding();
                 cb.commit();
@@ -2661,6 +2731,7 @@ impl PupEngine {
         capture_snapshots: bool,
         cur_gdn_bank: usize,
         pending_gdn: Option<(usize, usize)>,
+        kv_only: bool,
     ) -> Result<()> {
         // 1. Concurrent `in_proj_qkvz [12288, 2048]` || `in_proj_ab [64, 2048]` BF16
         let use_hadamard = self.manifest.dense_bits == 4 && self.manifest.hadamard_q4;
@@ -2875,29 +2946,31 @@ impl PupEngine {
                     rec_grid,
                     rec_tg,
                 );
-                MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+                if !kv_only {
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
 
-                let pso_norm = self.ctx.pipeline("gdn_norm_sigmoid_128")?;
-                let norm_p = GdnNormGatedParams {
-                    t: t_len as u32,
-                    z_stride: 12288,
-                    z_offset: 8192,
-                    eps: NORM_EPS,
-                };
-                MetalContext::dispatch_1d(
-                    enc,
-                    pso_norm,
-                    &[
-                        (state.scratch.attn_y.raw(), 0),
-                        (state.scratch.qkvz.raw(), 0),
-                        (self.shared_buf.raw(), w.norm_w),
-                        (state.scratch.attn_y.raw(), 0),
-                    ],
-                    &[(4, bytemuck::bytes_of(&norm_p))],
-                    (t_len * 32, 1, 1),
-                    (32, 1, 1),
-                );
-                MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+                    let pso_norm = self.ctx.pipeline("gdn_norm_sigmoid_128")?;
+                    let norm_p = GdnNormGatedParams {
+                        t: t_len as u32,
+                        z_stride: 12288,
+                        z_offset: 8192,
+                        eps: NORM_EPS,
+                    };
+                    MetalContext::dispatch_1d(
+                        enc,
+                        pso_norm,
+                        &[
+                            (state.scratch.attn_y.raw(), 0),
+                            (state.scratch.qkvz.raw(), 0),
+                            (self.shared_buf.raw(), w.norm_w),
+                            (state.scratch.attn_y.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&norm_p))],
+                        (t_len * 32, 1, 1),
+                        (32, 1, 1),
+                    );
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+                }
             } else if t_len <= 8 {
                 // Fused T=1..8 recurrence + lazy commit + Gated RMSNorm (1 dispatch instead of 2).
                 let pso_multi = self.ctx.pipeline("gdn_step_multi_fused")?;
@@ -2964,33 +3037,38 @@ impl PupEngine {
                     (1, 8, 32),
                     (32, 4, 1),
                 );
-                MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+                if !kv_only {
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
 
-                let pso_norm = self.ctx.pipeline("gdn_norm_sigmoid_128")?;
-                let norm_p = GdnNormGatedParams {
-                    t: t_len as u32,
-                    z_stride: 12288,
-                    z_offset: 8192,
-                    eps: NORM_EPS,
-                };
-                MetalContext::dispatch_1d(
-                    enc,
-                    pso_norm,
-                    &[
-                        (state.scratch.attn_y.raw(), 0),
-                        (state.scratch.qkvz.raw(), 0),
-                        (self.shared_buf.raw(), w.norm_w),
-                        (state.scratch.attn_y.raw(), 0),
-                    ],
-                    &[(4, bytemuck::bytes_of(&norm_p))],
-                    (t_len * 32, 1, 1),
-                    (32, 1, 1),
-                );
-                MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+                    let pso_norm = self.ctx.pipeline("gdn_norm_sigmoid_128")?;
+                    let norm_p = GdnNormGatedParams {
+                        t: t_len as u32,
+                        z_stride: 12288,
+                        z_offset: 8192,
+                        eps: NORM_EPS,
+                    };
+                    MetalContext::dispatch_1d(
+                        enc,
+                        pso_norm,
+                        &[
+                            (state.scratch.attn_y.raw(), 0),
+                            (state.scratch.qkvz.raw(), 0),
+                            (self.shared_buf.raw(), w.norm_w),
+                            (state.scratch.attn_y.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&norm_p))],
+                        (t_len * 32, 1, 1),
+                        (32, 1, 1),
+                    );
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+                }
             }
         }
 
-        // 4. `out_proj [2048, 4096]` -> `sub_out`
+        // 4. `out_proj [2048, 4096]` -> `sub_out` (skipped when `kv_only`)
+        if kv_only {
+            return Ok(());
+        }
         if use_hadamard {
             self.encode_wht128_bf16(
                 enc,
@@ -3032,6 +3110,7 @@ impl PupEngine {
         t_len: usize,
         is_prefill: bool,
         capture_snapshots: bool,
+        kv_only: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>> {
         // 1. Concurrent `in_proj_qkv [9216, 2048]` || `index_qk_proj [640, 2048]` BF16
         let use_hadamard = self.manifest.dense_bits == 4 && self.manifest.hadamard_q4;
@@ -3328,6 +3407,13 @@ impl PupEngine {
 
         qsa.offset = pos0 + t_len;
 
+        // TensorFold `#11820`: KV cache (`k_codes/k_scales/v_codes/v_scales`) and sparse
+        // indexer pooled K (`idx_pooled_k`, `idx_raw_tail`, `n_pooled`, `tail_len`, `offset`)
+        // are fully committed. When `kv_only`, skip query-side indexer/attention/`o_proj`.
+        if kv_only {
+            return Ok(enc);
+        }
+
         // 4. Sparse Indexer Block Selection (activates automatically once `n_pooled > 512`)
         let has_sparse = qsa.n_pooled > QSA_K_SEL;
         if has_sparse {
@@ -3552,6 +3638,7 @@ impl PupEngine {
         t_len: usize,
         use_t1_fast: bool,
         is_prefill: bool,
+        prefetch_next_moe: bool,
     ) -> Result<(
         Retained<ProtocolObject<dyn objc2_metal::MTLCommandBuffer>>,
         Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
@@ -5089,11 +5176,10 @@ impl PupEngine {
 
                 let n_tiles = state.scratch.moe_prefill_n_tiles.as_slice::<u32>(3)[2] as usize;
                 let mut slot_map = [0u32; 256];
-                let num_layers = self.layers.len();
                 if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
                     if t_len >= 64 {
                         cache.wait_prefill_layer(layer_idx as u16, &mut slot_map)?;
-                        if layer_idx + 1 < num_layers {
+                        if prefetch_next_moe {
                             cache.start_prefill_layer_async((layer_idx + 1) as u16);
                         }
                     } else {
@@ -5341,6 +5427,43 @@ impl PupEngine {
             &[(3, bytemuck::bytes_of(&params))],
             (batch, 1, 1),
             (32, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Encode in-CB GPU grammar bitmask + exact lowest-index argmax (`pups_grammar_mask_argmax_f32`).
+    ///
+    /// - `logits_f32`: `[batch, vocab_stride]` FP32 logits buffer.
+    /// - `bitmask_u32`: `[batch, ceil(valid_vocab / 32)]` compact bitmask (`bit (i & 31)` of word `i >> 5` = 1 if token `i` is allowed).
+    /// - `out_ids_u32`: `[batch]` output winning token IDs (`0xFFFFFFFF` if no token is allowed).
+    #[allow(dead_code)]
+    pub fn encode_grammar_mask_argmax(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        logits_f32: &MtlBuffer,
+        bitmask_u32: &MtlBuffer,
+        out_ids_u32: &MtlBuffer,
+        batch: usize,
+    ) -> Result<()> {
+        let valid_vocab = self.manifest.valid_vocab;
+        let params = GrammarMaskArgmaxParams {
+            b: batch as u32,
+            vocab_stride: self.manifest.vocab_size as u32,
+            valid_vocab: valid_vocab as u32,
+            mask_words: valid_vocab.div_ceil(32) as u32,
+        };
+        let pso = self.ctx.pipeline("pups_grammar_mask_argmax_f32")?;
+        MetalContext::dispatch_1d(
+            enc,
+            pso,
+            &[
+                (logits_f32.raw(), 0),
+                (bitmask_u32.raw(), 0),
+                (out_ids_u32.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&params))],
+            (batch, 1, 1),
+            (256, 1, 1),
         );
         Ok(())
     }
@@ -7037,6 +7160,247 @@ mod tests {
             assert_eq!(
                 ref_bits, split_bits,
                 "Small-B split-pass MoE output must be 0.0 bit-identical to single-pass"
+            );
+        }
+    }
+
+    #[test]
+    fn final_layer_post_kv_skip_gating_rules() {
+        // 40-layer Pack-of-Pups: layer 39 is untapped (DFLASH_TAP_LAYERS = [20, 24, 28, 32, 36]).
+        // Non-final prefill chunk (LogitsMode::None) skips post-KV work on layer 39 regardless of tap_out.
+        assert!(should_skip_final_layer_post_kv(
+            39,
+            40,
+            LogitsMode::None,
+            false,
+            false
+        ));
+        assert!(should_skip_final_layer_post_kv(
+            39,
+            40,
+            LogitsMode::None,
+            true,
+            false
+        ));
+
+        // Non-final layers (0..38) MUST NEVER skip post-KV work.
+        for l in 0..39 {
+            assert!(!should_skip_final_layer_post_kv(
+                l,
+                40,
+                LogitsMode::None,
+                false,
+                false
+            ));
+        }
+
+        // Final chunk (LastTokenOnly / AllTokens) MUST NOT skip.
+        assert!(!should_skip_final_layer_post_kv(
+            39,
+            40,
+            LogitsMode::LastTokenOnly,
+            false,
+            false
+        ));
+        assert!(!should_skip_final_layer_post_kv(
+            39,
+            40,
+            LogitsMode::AllTokens,
+            false,
+            false
+        ));
+
+        // Speculative verify with snapshots MUST NOT skip.
+        assert!(!should_skip_final_layer_post_kv(
+            39,
+            40,
+            LogitsMode::None,
+            false,
+            true
+        ));
+
+        // If a hypothetical 37-layer model had layer 36 as its final layer AND DFlash tap_out
+        // was active, layer 36 IS in DFLASH_TAP_LAYERS so it MUST NOT skip (when tap_out=true),
+        // whereas when tap_out=false (e.g. DFlash prefill elision) it CAN skip.
+        assert!(DFLASH_TAP_LAYERS.contains(&36));
+        assert!(!should_skip_final_layer_post_kv(
+            36,
+            37,
+            LogitsMode::None,
+            true,
+            false
+        ));
+        assert!(should_skip_final_layer_post_kv(
+            36,
+            37,
+            LogitsMode::None,
+            false,
+            false
+        ));
+
+        // Empty model guard.
+        assert!(!should_skip_final_layer_post_kv(
+            0,
+            0,
+            LogitsMode::None,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn gpu_grammar_mask_argmax_f32_exact_parity() {
+        let mut ctx = MetalContext::new().expect("MetalContext::new");
+        ctx.compile_library(SHADER_SOURCES, None)
+            .expect("compile shaders");
+        let pso = ctx
+            .pipeline("pups_grammar_mask_argmax_f32")
+            .expect("pups_grammar_mask_argmax_f32 pipeline");
+
+        fn cpu_grammar_argmax(logits: &[f32], mask: &[u32], valid_vocab: usize) -> u32 {
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_i = u32::MAX;
+            for i in 0..valid_vocab {
+                let allowed = ((mask[i >> 5] >> (i & 31)) & 1) != 0;
+                if !allowed {
+                    continue;
+                }
+                let v = logits[i];
+                let better = if best_i == u32::MAX {
+                    true
+                } else {
+                    let cur_nan = v.is_nan();
+                    let best_nan = best_v.is_nan();
+                    if cur_nan != best_nan {
+                        !cur_nan
+                    } else if cur_nan {
+                        (i as u32) < best_i
+                    } else {
+                        v > best_v || (v == best_v && (i as u32) < best_i)
+                    }
+                };
+                if better {
+                    best_v = v;
+                    best_i = i as u32;
+                }
+            }
+            best_i
+        }
+
+        let valid_vocab = 248_077usize;
+        let vocab_stride = 248_320usize;
+        let mask_words = valid_vocab.div_ceil(32);
+
+        // Build 6 tricky batch rows:
+        // Row 0: Dense random-ish logits with exact ties at indices 17 and 99_001 -> must pick 17.
+        // Row 1: Disallowed +1e9 vs allowed -INFINITY at 123_456 and 200_000 -> must pick 123_456.
+        // Row 2: Allowed NaN at 5, allowed -INFINITY at 42, disallowed +50.0 at 0 -> must pick 42.
+        // Row 3: All allowed tokens are NaN (at 1000 and 500) -> must pick lowest index 500.
+        // Row 4: Sparse single-bit mask at last valid token (valid_vocab - 1) + stale high bits >= valid_vocab set!
+        // Row 5: All-zero bitmask -> must return 0xFFFFFFFF.
+        let batch = 6usize;
+        let mut logits = vec![-10.0f32; batch * vocab_stride];
+        let mut masks = vec![0u32; batch * mask_words];
+
+        // Row 0: all bits enabled + deterministic pseudo-random values + exact tie
+        let mut st = 0x1234_5678_9abc_def0u64;
+        for w in 0..mask_words {
+            masks[w] = u32::MAX;
+        }
+        for i in 0..valid_vocab {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((st >> 40) as f32) / ((1u32 << 24) as f32);
+            logits[i] = u * 10.0 - 5.0;
+        }
+        logits[17] = 12.25;
+        logits[99_001] = 12.25;
+        logits[248_076] = 12.25;
+        // Out-of-range padding slot has huge value; must be ignored!
+        logits[valid_vocab] = 9999.0;
+
+        // Row 1: disallowed huge logit, only 123_456 and 200_000 allowed with -INFINITY
+        let r1 = vocab_stride;
+        let m1 = mask_words;
+        for i in 0..valid_vocab {
+            logits[r1 + i] = 1e9;
+        }
+        logits[r1 + 123_456] = f32::NEG_INFINITY;
+        logits[r1 + 200_000] = f32::NEG_INFINITY;
+        masks[m1 + (123_456 >> 5)] |= 1u32 << (123_456 & 31);
+        masks[m1 + (200_000 >> 5)] |= 1u32 << (200_000 & 31);
+
+        // Row 2: allowed NaN at 5, allowed -INFINITY at 42, disallowed +50.0 at 0
+        let r2 = 2 * vocab_stride;
+        let m2 = 2 * mask_words;
+        logits[r2] = 50.0;
+        logits[r2 + 5] = f32::NAN;
+        logits[r2 + 42] = f32::NEG_INFINITY;
+        masks[m2 + (5 >> 5)] |= 1u32 << (5 & 31);
+        masks[m2 + (42 >> 5)] |= 1u32 << (42 & 31);
+
+        // Row 3: all allowed tokens are NaN (500 and 1000) -> lowest index 500
+        let r3 = 3 * vocab_stride;
+        let m3 = 3 * mask_words;
+        logits[r3 + 500] = f32::NAN;
+        logits[r3 + 1000] = f32::NAN;
+        logits[r3 + 10] = 100.0; // disallowed
+        masks[m3 + (500 >> 5)] |= 1u32 << (500 & 31);
+        masks[m3 + (1000 >> 5)] |= 1u32 << (1000 & 31);
+
+        // Row 4: sparse single-bit at valid_vocab - 1, plus illegal bits >= valid_vocab set in last word
+        let r4 = 4 * vocab_stride;
+        let m4 = 4 * mask_words;
+        let last_tok = valid_vocab - 1;
+        logits[r4 + last_tok] = -123.5;
+        logits[r4 + valid_vocab] = 999.0; // out of range!
+        logits[r4 + valid_vocab + 1] = 999.0; // out of range!
+        masks[m4 + (last_tok >> 5)] = 0xFFFF_FFFFu32 << (last_tok & 31);
+
+        // Row 5: all-zero mask -> sentinel 0xFFFFFFFF
+
+        let logits_buf = MtlBuffer::alloc(&ctx.device, logits.len() * 4).unwrap();
+        let mask_buf = MtlBuffer::alloc(&ctx.device, masks.len() * 4).unwrap();
+        let out_buf = MtlBuffer::alloc(&ctx.device, batch * 4).unwrap();
+        logits_buf.as_mut_slice::<f32>(logits.len()).copy_from_slice(&logits);
+        mask_buf.as_mut_slice::<u32>(masks.len()).copy_from_slice(&masks);
+
+        let params = GrammarMaskArgmaxParams {
+            b: batch as u32,
+            vocab_stride: vocab_stride as u32,
+            valid_vocab: valid_vocab as u32,
+            mask_words: mask_words as u32,
+        };
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_concurrent_encoder(&cb);
+        MetalContext::dispatch_1d(
+            &enc,
+            pso,
+            &[
+                (logits_buf.raw(), 0),
+                (mask_buf.raw(), 0),
+                (out_buf.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&params))],
+            (batch, 1, 1),
+            (256, 1, 1),
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        let gpu_ids = out_buf.as_slice::<u32>(batch);
+        let expected_explicit = [17u32, 123_456u32, 42u32, 500u32, last_tok as u32, u32::MAX];
+        for row in 0..batch {
+            let cpu_id = cpu_grammar_argmax(
+                &logits[row * vocab_stride..(row + 1) * vocab_stride],
+                &masks[row * mask_words..(row + 1) * mask_words],
+                valid_vocab,
+            );
+            assert_eq!(cpu_id, expected_explicit[row], "CPU reference mismatch on row {row}");
+            assert_eq!(
+                gpu_ids[row], cpu_id,
+                "GPU pups_grammar_mask_argmax_f32 mismatch on row {row}: gpu={} cpu={}",
+                gpu_ids[row], cpu_id
             );
         }
     }

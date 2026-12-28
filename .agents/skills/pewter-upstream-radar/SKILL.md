@@ -47,8 +47,11 @@ Parse every `https://github.com/<owner>/<repo>` URL from `README.md` under
 as `pewter` adds new inspirations. Typical tracked repositories include:
 
 - Core Metal / GGUF / MLX engines: `ggml-org/llama.cpp`, `ml-explore/mlx`,
-  `ashhart/TensorFold` (`Apache-2.0`, native Zig + Metal/CUDA/HIP engine for
-  Qwen4/GDN/QSA/Engram, Inkling-2, DFlash-2 — super-fused 1-dispatch GDN decode,
+  `ashhart/TensorFold` & `mrv777/TensorFold` (`Apache-2.0`, native Zig +
+  Metal/CUDA/HIP engine for Qwen4/GDN/QSA/Engram, Muse Glimmer 1.5-30B,
+  Inkling-2, DFlash-2 — super-fused 1-dispatch GDN decode, 1-pass GQA verify
+  attention, skip final untapped layer post-KV on non-final prefill chunks,
+  in-CB GPU grammar mask + argmax, prefill-chunk `MTLResidencySet` keep-warm,
   indexed verbatim copy-only suffix drafts + exponential backoff, Claude Code
   prefix-cache & `CLAUDE_CODE_MAX_CONTEXT_TOKENS` hygiene, OpenAI `/v1/responses`,
   `mcp` mode, chunk-boundary memory-pressure governor, lossless exponent-plane
@@ -100,7 +103,7 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
 
 1. Partition the discovered GitHub repositories into **3–5 balanced domain
    batches** (~4–6 repos per subagent), e.g.:
-   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `ashhart/TensorFold`, `Neroued/ninfer`, `a2o-labs/zipsr-mlx`, `Anemll/anemll-forge`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `oxinfer`, `nanoattention`, `mist`
+   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `ashhart/TensorFold`, `mrv777/TensorFold`, `Neroued/ninfer`, `a2o-labs/zipsr-mlx`, `Anemll/anemll-forge`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `oxinfer`, `nanoattention`, `mist`
    - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`
    - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `NakliTechie/mlx-nvme`, `oxil`
    - *Batch D (Serving, Launchers & Telemetry):* `jundot/omlx`, `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`
