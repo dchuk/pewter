@@ -1,10 +1,13 @@
-//! Native macOS GPUI desktop interface for `pewter`:
-//! 1. Card-based Model Family -> Preset Configuration picker & 1-click HTTP server launcher
-//! 2. Built-in streaming Chat UI backed by the running `pewter serve` API
-//! 3. Live Telemetry Dashboard with 100% data-point parity to `pewter --tui` / `pewter monitor`,
-//!    updating in real time for both built-in Chat and external API requests.
+//! Native macOS GPUI desktop interface for `pewter` built on `gpui-kit`:
+//! 1. Native macOS app icon (runtime Dock icon + `.icns` bundle)
+//! 2. Card-based Model Family -> Preset Configuration picker & 1-click HTTP server launcher
+//! 3. Streaming Chat UI with processed Markdown + syntax-highlighted code blocks,
+//!    collapsible Reasoning/Thinking traces, tail-following auto-scroll (`MessageScroller`),
+//!    and a multi-line `Textarea` composer
+//! 4. Live Telemetry Dashboard with 100% data-point parity to `pewter --tui` / `pewter monitor`
 
 mod api;
+mod icon;
 mod types;
 
 use std::path::PathBuf;
@@ -12,12 +15,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{
-    App, Bounds, ClipboardItem, Context, FocusHandle, KeyBinding, KeyDownEvent, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, relative,
-    rgb, size,
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Theme,
+    ThemeMode,
+    bubble::{Bubble, BubbleVariant},
+    button::{Button, ButtonVariants as _},
+    clipboard::Clipboard,
+    collapsible::Collapsible,
+    h_flex,
+    input::{InputEvent, Textarea, TextareaState},
+    message::MessageAlignment,
+    message_scroller::{MessageScroller, MessageScrollerState},
+    progress::Progress,
+    scroll::ScrollableElement as _,
+    shimmer::ShimmerText,
+    switch::Switch,
+    tab::{Tab, TabBar},
+    tag::Tag,
+    text::TextView,
+    v_flex,
 };
-use gpui_platform::application;
+use gpui_kit::{
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable, Hsla, Image, ImageFormat,
+    KeyBinding, SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    actions, div, img, prelude::*, px, rgb, size,
+};
 
 use crate::api::{
     ManagedServer, StreamEvent, connect_host_port, discover_pewter_binary, fetch_metrics,
@@ -30,15 +52,7 @@ use crate::types::{
 
 actions!(pewter_gui, [CloseWindow, QuitApp]);
 
-// Brushed Pewter Dark Palette (matches `pewter --tui` visual identity)
-const BG_ROOT: u32 = 0x0d1117;
-const BG_SURFACE: u32 = 0x151b23;
-const BG_ELEVATED: u32 = 0x1c2430;
-const BG_SELECTED: u32 = 0x1e2c3a;
-const BG_TRACK: u32 = 0x242a36;
-const BORDER_SUBTLE: u32 = 0x2d3748;
-const TEXT_PRIMARY: u32 = 0xe6ecf4;
-const TEXT_MUTED: u32 = 0x848e9e;
+// Accent colors aligned with Pewter's brushed-metal dark palette
 const ACCENT_CYAN: u32 = 0x56d4dd;
 const ACCENT_GREEN: u32 = 0x57d992;
 const ACCENT_AMBER: u32 = 0xf5c25c;
@@ -48,11 +62,44 @@ const ACCENT_PURPLE: u32 = 0xb294f5;
 const ADDR_PRESETS: &[&str] = &["127.0.0.1:8080", "127.0.0.1:8081", "0.0.0.0:8080"];
 const CTX_PRESETS: &[usize] = &[4096, 8192, 16384, 32768];
 
+const STARTER_PROMPTS: &[(&str, &str)] = &[
+    (
+        "Metal Unified Memory",
+        "Explain how Apple Silicon unified memory speeds up local LLM inference in 4 concise bullets with a small comparison table.",
+    ),
+    (
+        "Rust Binary Search",
+        "Write a clean generic binary search in Rust with unit tests and briefly explain its time complexity.",
+    ),
+    (
+        "Speculative Decoding",
+        "Summarize how DFlash-2 speculative decoding accelerates token generation while staying mathematically lossless.",
+    ),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Models,
     Chat,
     Dashboard,
+}
+
+impl ActiveTab {
+    fn index(self) -> usize {
+        match self {
+            Self::Models => 0,
+            Self::Chat => 1,
+            Self::Dashboard => 2,
+        }
+    }
+
+    fn from_index(ix: usize) -> Self {
+        match ix {
+            1 => Self::Chat,
+            2 => Self::Dashboard,
+            _ => Self::Models,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +142,7 @@ impl SharedRuntime {
 struct PewterApp {
     focus_handle: FocusHandle,
     pewter_bin: PathBuf,
+    brand_image: Arc<Image>,
     catalog: PresetsCatalog,
     active_tab: ActiveTab,
 
@@ -109,10 +157,13 @@ struct PewterApp {
 
     // Chat state
     messages: Vec<ChatTurn>,
-    composer_text: String,
+    next_turn_id: u64,
+    scroller_state: Entity<MessageScrollerState>,
+    composer_state: Entity<TextareaState>,
     enable_thinking: bool,
     is_streaming: bool,
     stream_cancel: Option<Arc<AtomicBool>>,
+    _subscriptions: Vec<Subscription>,
 
     // Live shared runtime (managed child process + background /v1/metrics + SSE deltas)
     shared: Arc<SharedRuntime>,
@@ -125,9 +176,15 @@ impl PewterApp {
         pewter_bin: PathBuf,
         catalog: PresetsCatalog,
         shared: Arc<SharedRuntime>,
-        focus_handle: FocusHandle,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let brand_image = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            icon::BRAND_ICON_PNG.to_vec(),
+        ));
+
         // Pick the first installed preset that fits RAM as default selection.
         let default_preset = catalog
             .presets
@@ -145,6 +202,24 @@ impl PewterApp {
             .map(|p| p.slug.clone())
             .unwrap_or_else(|| "pups-low-ram".to_string());
         let max_seq = default_preset.map(|p| p.default_max_seq).unwrap_or(4096);
+
+        let scroller_state = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let composer_state = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .submit_on_enter(true)
+                .placeholder("Ask anything… (Enter to send, Shift+Enter for newline)")
+        });
+
+        let sub_composer = cx.subscribe_in(
+            &composer_state,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.send_from_composer(window, cx);
+                }
+            },
+        );
 
         // Background OS thread polling `/v1/metrics` every 250ms so GPUI rendering never blocks.
         let poll_shared = Arc::clone(&shared);
@@ -174,7 +249,7 @@ impl PewterApp {
         // UI refresh timer pulling live metrics & streaming SSE chat deltas onto the GPUI entity.
         cx.spawn(async move |this, cx| loop {
             let alive = this.update(cx, |app, cx| {
-                if app.sync_from_shared() {
+                if app.sync_from_shared(cx) {
                     cx.notify();
                 }
             });
@@ -182,7 +257,7 @@ impl PewterApp {
                 break;
             }
             cx.background_executor()
-                .timer(Duration::from_millis(80))
+                .timer(Duration::from_millis(50))
                 .await;
         })
         .detach();
@@ -190,6 +265,7 @@ impl PewterApp {
         Self {
             focus_handle,
             pewter_bin,
+            brand_image,
             catalog,
             active_tab: ActiveTab::Models,
             selected_family,
@@ -200,18 +276,22 @@ impl PewterApp {
             server_status: ServerStatus::Stopped,
             status_notice: None,
             messages: Vec::new(),
-            composer_text: String::new(),
+            next_turn_id: 1,
+            scroller_state,
+            composer_state,
             enable_thinking: true,
             is_streaming: false,
             stream_cancel: None,
+            _subscriptions: vec![sub_composer],
             shared,
             last_snapshot: None,
             recent_server_logs: Vec::new(),
         }
     }
 
-    fn sync_from_shared(&mut self) -> bool {
+    fn sync_from_shared(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
+        let mut last_row_dirty = false;
 
         // 1. Drain any incoming chat SSE deltas.
         let drained: Vec<StreamEvent> = self
@@ -222,13 +302,20 @@ impl PewterApp {
             .unwrap_or_default();
         if !drained.is_empty() {
             changed = true;
+            last_row_dirty = true;
             for ev in drained {
                 match ev {
                     StreamEvent::Delta(piece) => {
                         if let Some(last) = self.messages.last_mut()
                             && last.role == "assistant"
                         {
+                            let was_thinking = last.is_thinking_in_progress();
                             last.raw_content.push_str(&piece);
+                            // Automatically collapse thinking once visible answer starts streaming
+                            // so the user immediately sees the answer without extra scrolling.
+                            if was_thinking && !last.is_thinking_in_progress() {
+                                last.thinking_expanded = false;
+                            }
                         }
                     }
                     StreamEvent::Done {
@@ -241,6 +328,10 @@ impl PewterApp {
                             last.streaming = false;
                             last.tok_per_sec = tok_per_sec;
                             last.completion_tokens = completion_tokens;
+                            let (_, vis) = last.split_thinking();
+                            if !vis.is_empty() {
+                                last.thinking_expanded = false;
+                            }
                         }
                         self.is_streaming = false;
                         self.stream_cancel = None;
@@ -250,9 +341,9 @@ impl PewterApp {
                             && last.role == "assistant"
                         {
                             if last.raw_content.is_empty() {
-                                last.raw_content = format!("[Error: {msg}]");
+                                last.raw_content = format!("**Error:** {msg}");
                             } else {
-                                last.raw_content.push_str(&format!("\n[Error: {msg}]"));
+                                last.raw_content.push_str(&format!("\n\n**Error:** {msg}"));
                             }
                             last.streaming = false;
                         }
@@ -262,6 +353,14 @@ impl PewterApp {
                     }
                 }
             }
+        }
+
+        // Trigger MessageScroller to re-measure the growing assistant bubble and
+        // stay pinned to the bottom whenever FollowMode::Tail is active.
+        if last_row_dirty && let Some(last_ix) = self.messages.len().checked_sub(1) {
+            self.scroller_state.update(cx, |s, cx| {
+                s.remeasure_items(last_ix..last_ix + 1, cx);
+            });
         }
 
         // 2. Check managed child process state & stderr logs.
@@ -388,7 +487,6 @@ impl PewterApp {
             return;
         }
 
-        // Stop any existing managed server before starting a new one.
         self.stop_generation();
         self.shared.stop_server();
         self.last_snapshot = None;
@@ -410,7 +508,7 @@ impl PewterApp {
                 }
                 self.server_status = ServerStatus::Starting;
                 self.status_notice = Some(format!(
-                    "Starting `pewter serve {} --addr {} --max-seq {}`...",
+                    "Starting `pewter serve {} --addr {} --max-seq {}`…",
                     preset.flag, self.bind_addr, self.max_seq
                 ));
             }
@@ -447,10 +545,26 @@ impl PewterApp {
             cancel.store(true, Ordering::Release);
         }
         self.is_streaming = false;
+        if let Some(last) = self.messages.last_mut()
+            && last.role == "assistant"
+            && last.streaming
+        {
+            last.streaming = false;
+        }
     }
 
-    fn send_chat_message(&mut self, cx: &mut Context<Self>) {
-        let prompt = self.composer_text.trim().to_string();
+    fn clear_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_generation();
+        self.messages.clear();
+        self.scroller_state.update(cx, |s, cx| s.reset(0, cx));
+        self.composer_state.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    fn send_from_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.composer_state.read(cx).value().trim().to_string();
         if prompt.is_empty() || self.is_streaming {
             return;
         }
@@ -460,15 +574,28 @@ impl PewterApp {
             cx.notify();
             return;
         }
+        self.composer_state.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.send_prompt(prompt, cx);
+    }
 
-        self.composer_text.clear();
+    fn send_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        if prompt.trim().is_empty() || self.is_streaming || !self.server_ready() {
+            return;
+        }
+
         self.status_notice = None;
+        let user_id = self.next_turn_id;
+        self.next_turn_id += 1;
         self.messages.push(ChatTurn {
+            id: user_id,
             role: "user".to_string(),
             raw_content: prompt,
             tok_per_sec: None,
             completion_tokens: None,
             streaming: false,
+            thinking_expanded: false,
         });
 
         let wire_messages: Vec<(String, String)> = self
@@ -484,12 +611,22 @@ impl PewterApp {
             })
             .collect();
 
+        let asst_id = self.next_turn_id;
+        self.next_turn_id += 1;
         self.messages.push(ChatTurn {
+            id: asst_id,
             role: "assistant".to_string(),
             raw_content: String::new(),
             tok_per_sec: None,
             completion_tokens: None,
             streaming: true,
+            thinking_expanded: true,
+        });
+
+        // Append the 2 new rows and lock tail-follow to the streaming assistant reply.
+        self.scroller_state.update(cx, |s, cx| {
+            s.append(2, cx);
+            s.scroll_to_end(cx);
         });
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -515,69 +652,23 @@ impl PewterApp {
         cx.notify();
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab != ActiveTab::Chat {
-            return;
-        }
-        let ks = &event.keystroke;
-        if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("v") {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.composer_text.push_str(&text);
-                cx.notify();
-            }
-            return;
-        }
-        if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("k") {
-            self.composer_text.clear();
-            cx.notify();
-            return;
-        }
-        match ks.key.as_str() {
-            "backspace" => {
-                self.composer_text.pop();
-                cx.notify();
-            }
-            "enter" => {
-                if ks.modifiers.shift {
-                    self.composer_text.push('\n');
-                    cx.notify();
-                } else {
-                    self.send_chat_message(cx);
-                }
-            }
-            "escape" => {
-                if self.is_streaming {
-                    self.stop_generation();
-                    cx.notify();
-                }
-            }
-            _ => {
-                if !ks.modifiers.platform
-                    && !ks.modifiers.control
-                    && !ks.modifiers.alt
-                    && let Some(ref ch) = ks.key_char
-                {
-                    // Ignore non-printable control characters.
-                    if !ch.chars().all(|c| c.is_control()) {
-                        self.composer_text.push_str(ch);
-                        cx.notify();
-                    }
-                }
-            }
-        }
+    fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let fh = self.composer_state.read(cx).focus_handle(cx);
+        fh.focus(window, cx);
     }
 
     // =========================================================================
-    // Top Header & Navigation
+    // Top Header & Navigation Bar
     // =========================================================================
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (status_label, status_color) = match &self.server_status {
-            ServerStatus::Running => ("RUNNING", ACCENT_GREEN),
-            ServerStatus::External => ("CONNECTED", ACCENT_CYAN),
-            ServerStatus::Starting => ("STARTING...", ACCENT_AMBER),
-            ServerStatus::Stopped => ("STOPPED", TEXT_MUTED),
-            ServerStatus::Error(_) => ("ERROR", ACCENT_RED),
+        let theme = cx.theme();
+        let status_tag = match &self.server_status {
+            ServerStatus::Running => Tag::success().outline().small().child("RUNNING"),
+            ServerStatus::External => Tag::info().outline().small().child("CONNECTED"),
+            ServerStatus::Starting => Tag::warning().outline().small().child("STARTING…"),
+            ServerStatus::Stopped => Tag::secondary().outline().small().child("STOPPED"),
+            ServerStatus::Error(_) => Tag::danger().outline().small().child("ERROR"),
         };
 
         let hw_label = format!(
@@ -595,49 +686,16 @@ impl PewterApp {
         let live_pill = if let Some(ref snap) = self.last_snapshot {
             format!(
                 "{} · {:.1} tok/s · {:.2} GB Metal",
-                if snap.phase.is_empty() { "IDLE" } else { &snap.phase },
+                if snap.phase.is_empty() {
+                    "IDLE"
+                } else {
+                    &snap.phase
+                },
                 snap.live_decode_tps,
                 snap.config.metal_active_gb
             )
         } else {
             format!("http://{}", connect_host_port(&self.bind_addr))
-        };
-
-        let tab_btn = |id: &'static str, label: &'static str, tab: ActiveTab| {
-            let active = self.active_tab == tab;
-            div()
-                .id(id)
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .text_sm()
-                .font_weight(if active {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
-                .bg(if active { rgb(BG_SELECTED) } else { rgb(BG_SURFACE) })
-                .border_1()
-                .border_color(if active {
-                    rgb(ACCENT_CYAN)
-                } else {
-                    rgb(BORDER_SUBTLE)
-                })
-                .text_color(if active {
-                    rgb(ACCENT_CYAN)
-                } else {
-                    rgb(TEXT_MUTED)
-                })
-                .hover(|s| s.bg(rgb(BG_ELEVATED)).text_color(rgb(TEXT_PRIMARY)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.active_tab = tab;
-                    if tab == ActiveTab::Chat {
-                        this.focus_handle.focus(window, cx);
-                    }
-                    cx.notify();
-                }))
-                .child(label)
         };
 
         let has_managed = self
@@ -647,95 +705,99 @@ impl PewterApp {
             .map(|g| g.is_some())
             .unwrap_or(false);
 
-        div()
-            .flex()
-            .flex_row()
+        h_flex()
+            .w_full()
             .items_center()
             .justify_between()
             .px_4()
-            .py_3()
-            .bg(rgb(BG_SURFACE))
+            .py_2p5()
+            .bg(theme.title_bar)
             .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(theme.border)
             .child(
-                div()
-                    .flex()
-                    .flex_row()
+                h_flex()
                     .items_center()
-                    .gap_3()
+                    .gap_4()
+                    // Brand mark + chip subtitle
                     .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(ACCENT_CYAN))
-                            .text_color(rgb(BG_ROOT))
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("PEWTER"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(hw_label),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
+                        h_flex()
                             .items_center()
-                            .gap_2()
-                            .ml_4()
-                            .child(tab_btn("tab-models", "Models & Server", ActiveTab::Models))
-                            .child(tab_btn("tab-chat", "Chat", ActiveTab::Chat))
-                            .child(tab_btn("tab-dash", "Live Dashboard", ActiveTab::Dashboard)),
+                            .gap_2p5()
+                            .child(
+                                img(Arc::clone(&self.brand_image))
+                                    .size(px(28.0))
+                                    .rounded_md(),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::BOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Pewter"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(hw_label),
+                                    ),
+                            ),
+                    )
+                    // Primary Tab Navigation
+                    .child(
+                        TabBar::new("main-tabs")
+                            .segmented()
+                            .small()
+                            .selected_index(self.active_tab.index())
+                            .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                                let tab = ActiveTab::from_index(*ix);
+                                this.active_tab = tab;
+                                if tab == ActiveTab::Chat {
+                                    this.focus_composer(window, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                Tab::new()
+                                    .prefix(Icon::new(IconName::Cpu).xsmall())
+                                    .label("Models & Server"),
+                            )
+                            .child(
+                                Tab::new()
+                                    .prefix(Icon::new(IconName::Bot).xsmall())
+                                    .label("Chat"),
+                            )
+                            .child(
+                                Tab::new()
+                                    .prefix(Icon::new(IconName::LayoutDashboard).xsmall())
+                                    .label("Live Dashboard"),
+                            ),
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
+                h_flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2p5()
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(theme.muted_foreground)
                             .child(live_pill),
                     )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(BG_ELEVATED))
-                            .border_1()
-                            .border_color(rgb(status_color))
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(status_color))
-                            .child(status_label),
-                    )
+                    .child(status_tag)
                     .when(has_managed, |this| {
                         this.child(
-                            div()
-                                .id("top-stop-btn")
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(rgb(BG_ELEVATED))
-                                .border_1()
-                                .border_color(rgb(ACCENT_RED))
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(ACCENT_RED))
-                                .hover(|s| s.bg(rgb(0x3a1d24)))
+                            Button::new("top-stop-btn")
+                                .danger()
+                                .small()
+                                .icon(IconName::Square)
+                                .label("Stop")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.stop_server(cx);
-                                }))
-                                .child("Stop Server"),
+                                })),
                         )
                     }),
             )
@@ -746,86 +808,102 @@ impl PewterApp {
     // =========================================================================
 
     fn render_models_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let card_bg = theme.secondary;
+        let card_bg_selected = theme.accent;
+        let border_default = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+
         let family_cards = FamilyKey::ALL.iter().map(|&fam| {
             let selected = self.selected_family == fam;
             let presets = self.family_presets(fam);
             let ready_cnt = presets.iter().filter(|p| p.installed).count();
             let total_cnt = presets.len();
-            let badge_color = if ready_cnt > 0 { ACCENT_GREEN } else { TEXT_MUTED };
-            let badge_txt = if ready_cnt > 0 {
-                format!("{ready_cnt}/{total_cnt} READY")
+            let badge = if ready_cnt > 0 {
+                Tag::success()
+                    .outline()
+                    .xsmall()
+                    .child(format!("{ready_cnt}/{total_cnt} READY"))
             } else {
-                "NOT DOWNLOADED".to_string()
+                Tag::secondary().outline().xsmall().child("NOT DOWNLOADED")
             };
 
-            div()
+            v_flex()
                 .id(SharedString::from(format!("fam-{}", fam.slug())))
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap_2()
+                .min_w_0()
+                .h_full()
+                .justify_between()
+                .gap_3()
                 .p_4()
-                .rounded_lg()
+                .rounded_xl()
                 .cursor_pointer()
-                .bg(if selected {
-                    rgb(BG_SELECTED)
-                } else {
-                    rgb(BG_SURFACE)
-                })
+                .bg(if selected { card_bg_selected } else { card_bg })
                 .border_1()
                 .border_color(if selected {
-                    rgb(ACCENT_CYAN)
+                    rgb(ACCENT_CYAN).into()
                 } else {
-                    rgb(BORDER_SUBTLE)
+                    border_default
                 })
-                .hover(|s| s.bg(rgb(BG_ELEVATED)))
+                .hover(|s| s.bg(card_bg_selected))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_family(fam, cx);
                 }))
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
+                    v_flex()
+                        .min_w_0()
+                        .gap_1p5()
                         .child(
-                            div()
-                                .text_base()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .child(fam.title()),
+                            h_flex()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when(selected, |el| {
+                                            el.child(
+                                                Icon::new(IconName::CircleCheck)
+                                                    .xsmall()
+                                                    .text_color(rgb(ACCENT_CYAN)),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                                .text_color(fg)
+                                                .child(fam.title()),
+                                        ),
+                                )
+                                .child(div().flex_shrink_0().child(badge)),
                         )
                         .child(
                             div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(BG_ROOT))
                                 .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(badge_color))
-                                .child(badge_txt),
+                                .text_color(rgb(ACCENT_PURPLE))
+                                .child(fam.subtitle()),
+                        )
+                        .child(div().text_xs().text_color(muted).child(fam.blurb())),
+                )
+                .child(
+                    h_flex()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(border_default)
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().text_color(muted).child("RAM Footprint"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(rgb(ACCENT_CYAN))
+                                .child(fam.ram_range()),
                         ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(ACCENT_PURPLE))
-                        .child(fam.subtitle()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(fam.blurb()),
-                )
-                .child(
-                    div()
-                        .pt_1()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(ACCENT_CYAN))
-                        .child(format!("RAM Range: {}", fam.ram_range())),
                 )
         });
 
@@ -837,119 +915,121 @@ impl PewterApp {
                 let selected = self.selected_preset_slug == p.slug;
                 let slug = p.slug.clone();
                 let def_ctx = p.default_max_seq;
-                let ram_badge_color = if p.fits_ram { ACCENT_CYAN } else { ACCENT_AMBER };
-                let ram_badge_txt = if p.fits_ram {
-                    format!("FITS {} GB MAC", self.catalog.sys_ram_gb.round() as u32)
+                let ram_tag = if p.fits_ram {
+                    Tag::info().outline().xsmall().child(format!(
+                        "Fits {} GB Mac",
+                        self.catalog.sys_ram_gb.round() as u32
+                    ))
                 } else {
-                    format!("NEEDS {}+ GB", p.min_system_ram_gb)
+                    Tag::warning()
+                        .outline()
+                        .xsmall()
+                        .child(format!("Needs {}+ GB", p.min_system_ram_gb))
+                };
+                let ready_tag = if p.installed {
+                    Tag::success().outline().xsmall().child("READY")
+                } else {
+                    Tag::secondary().outline().xsmall().child("MISSING")
                 };
 
-                div()
+                v_flex()
                     .id(SharedString::from(format!("preset-{}", p.slug)))
-                    .w(px(340.0))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                    .min_w_0()
+                    .h_full()
+                    .justify_between()
+                    .gap_3()
                     .p_4()
-                    .rounded_lg()
+                    .rounded_xl()
                     .cursor_pointer()
-                    .bg(if selected {
-                        rgb(BG_SELECTED)
-                    } else {
-                        rgb(BG_SURFACE)
-                    })
+                    .bg(if selected { card_bg_selected } else { card_bg })
                     .border_1()
                     .border_color(if selected {
-                        rgb(ACCENT_GREEN)
+                        rgb(ACCENT_GREEN).into()
                     } else {
-                        rgb(BORDER_SUBTLE)
+                        border_default
                     })
-                    .hover(|s| s.bg(rgb(BG_ELEVATED)))
+                    .hover(|s| s.bg(card_bg_selected))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_preset(slug.clone(), def_ctx, cx);
                     }))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child(p.mode_tag.clone()),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(BG_ROOT))
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(if p.installed {
-                                        rgb(ACCENT_GREEN)
-                                    } else {
-                                        rgb(TEXT_MUTED)
-                                    })
-                                    .child(if p.installed { "READY" } else { "MISSING" }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                        v_flex()
+                            .min_w_0()
                             .gap_2()
                             .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(BG_ROOT))
-                                    .text_xs()
-                                    .text_color(rgb(ACCENT_PURPLE))
-                                    .child(p.flag.clone()),
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(selected, |el| {
+                                                el.child(
+                                                    Icon::new(IconName::CircleCheck)
+                                                        .xsmall()
+                                                        .text_color(rgb(ACCENT_GREEN)),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                                    .text_color(fg)
+                                                    .child(p.mode_tag.clone()),
+                                            ),
+                                    )
+                                    .child(div().flex_shrink_0().child(ready_tag)),
                             )
                             .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(BG_ROOT))
-                                    .text_xs()
-                                    .text_color(rgb(ram_badge_color))
-                                    .child(ram_badge_txt),
-                            ),
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(Tag::secondary().outline().xsmall().child(p.flag.clone()))
+                                    .child(ram_tag),
+                            )
+                            .child(div().text_xs().text_color(muted).child(p.description.clone())),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .pt_1()
+                            .grid()
+                            .grid_cols(2)
+                            .gap_3()
+                            .p_2p5()
+                            .rounded_lg()
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(border_default)
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ACCENT_CYAN))
-                                    .child(p.ram_summary.clone()),
+                                v_flex()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(div().text_xs().text_color(muted).child("Memory"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(ACCENT_CYAN))
+                                            .child(p.ram_summary.clone()),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(ACCENT_GREEN))
-                                    .child(format!("Est: {}", p.this_mac_est)),
+                                v_flex()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(div().text_xs().text_color(muted).child("This Mac Est."))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::BOLD)
+                                            .text_color(rgb(ACCENT_GREEN))
+                                            .child(p.this_mac_est.clone()),
+                                    ),
                             ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(p.description.clone()),
                     )
             })
             .collect();
@@ -960,62 +1040,29 @@ impl PewterApp {
             .unwrap_or("--pups-low-ram")
             .to_string();
         let api_url = format!("http://{}/v1", connect_host_port(&self.bind_addr));
-        let api_url_copy = api_url.clone();
 
         let addr_pills = ADDR_PRESETS.iter().map(|&addr| {
             let active = self.bind_addr == addr;
             let addr_s = addr.to_string();
-            div()
-                .id(SharedString::from(format!("addr-{addr}")))
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .text_xs()
-                .bg(if active { rgb(BG_SELECTED) } else { rgb(BG_ROOT) })
-                .border_1()
-                .border_color(if active {
-                    rgb(ACCENT_CYAN)
-                } else {
-                    rgb(BORDER_SUBTLE)
-                })
-                .text_color(if active {
-                    rgb(ACCENT_CYAN)
-                } else {
-                    rgb(TEXT_MUTED)
-                })
+            let btn = Button::new(SharedString::from(format!("addr-{addr}")))
+                .xsmall()
+                .label(addr)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_bind_addr(addr_s.clone(), cx);
-                }))
-                .child(addr)
+                }));
+            if active { btn.secondary() } else { btn.ghost() }
         });
 
         let ctx_pills = CTX_PRESETS.iter().map(|&seq| {
             let active = self.max_seq == seq;
-            div()
-                .id(SharedString::from(format!("ctx-{seq}")))
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .text_xs()
-                .bg(if active { rgb(BG_SELECTED) } else { rgb(BG_ROOT) })
-                .border_1()
-                .border_color(if active {
-                    rgb(ACCENT_CYAN)
-                } else {
-                    rgb(BORDER_SUBTLE)
-                })
-                .text_color(if active {
-                    rgb(ACCENT_CYAN)
-                } else {
-                    rgb(TEXT_MUTED)
-                })
+            let btn = Button::new(SharedString::from(format!("ctx-{seq}")))
+                .xsmall()
+                .label(format!("{}K", seq / 1024))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.max_seq = seq;
                     cx.notify();
-                }))
-                .child(format!("{}K", seq / 1024))
+                }));
+            if active { btn.secondary() } else { btn.ghost() }
         });
 
         let has_managed = self
@@ -1025,258 +1072,172 @@ impl PewterApp {
             .map(|g| g.is_some())
             .unwrap_or(false);
 
-        div()
+        v_flex()
             .id("models-scroll")
             .flex_1()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .p_5()
-            .flex()
-            .flex_col()
+            .pb_8()
             .gap_5()
-            // Section 1: Model Families
+            // Section 1: Model Families (3 equal-width grid columns)
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                v_flex()
+                    .w_full()
+                    .gap_2p5()
+                    .child(section_heading(
+                        IconName::Cpu,
+                        "1. Select Model Family",
+                        cx,
+                    ))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child("1. Select Model Family"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
+                            .grid()
+                            .grid_cols(3)
                             .gap_3()
+                            .w_full()
                             .children(family_cards),
                     ),
             )
-            // Section 2: Presets for Selected Family
+            // Section 2: Presets for Selected Family (2 equal-width grid columns)
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                v_flex()
+                    .w_full()
+                    .gap_2p5()
+                    .child(section_heading(
+                        IconName::Settings2,
+                        format!(
+                            "2. Select Configuration Preset — {}",
+                            self.selected_family.title()
+                        ),
+                        cx,
+                    ))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(format!(
-                                "2. Select Configuration Preset — {}",
-                                self.selected_family.title()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
+                            .grid()
+                            .grid_cols(2)
                             .gap_3()
+                            .w_full()
                             .children(preset_cards),
                     ),
             )
             // Section 3: Server Launch & Options Bar
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                v_flex()
                     .gap_3()
                     .p_4()
                     .rounded_lg()
-                    .bg(rgb(BG_SURFACE))
+                    .bg(card_bg)
                     .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
+                    .border_color(border_default)
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
+                        h_flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child("3. Local Inference Server (OpenAI · Anthropic · Ollama)"),
-                            )
+                            .flex_wrap()
+                            .gap_2()
+                            .child(section_heading(
+                                IconName::SquareTerminal,
+                                "3. Local Inference Server (OpenAI · Anthropic · Ollama)",
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(muted)
                                     .child(format!(
-                                        "CLI: pewter serve {selected_flag} --addr {} --max-seq {}{}",
+                                        "pewter serve {selected_flag} --addr {} --max-seq {}{}",
                                         self.bind_addr,
                                         self.max_seq,
-                                        if self.think_leash { " --think-leash" } else { "" }
+                                        if self.think_leash {
+                                            " --think-leash"
+                                        } else {
+                                            ""
+                                        }
                                     )),
                             ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
+                        h_flex()
                             .flex_wrap()
                             .items_center()
                             .gap_5()
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
+                                h_flex()
                                     .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .child("Bind:"),
-                                    )
+                                    .gap_1p5()
+                                    .child(div().text_xs().text_color(muted).child("Bind:"))
                                     .children(addr_pills),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
+                                h_flex()
                                     .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .child("Context:"),
-                                    )
+                                    .gap_1p5()
+                                    .child(div().text_xs().text_color(muted).child("Context:"))
                                     .children(ctx_pills),
                             )
                             .child(
-                                div()
-                                    .id("toggle-think-leash")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .bg(if self.think_leash {
-                                        rgb(BG_SELECTED)
-                                    } else {
-                                        rgb(BG_ROOT)
-                                    })
-                                    .border_1()
-                                    .border_color(if self.think_leash {
-                                        rgb(ACCENT_AMBER)
-                                    } else {
-                                        rgb(BORDER_SUBTLE)
-                                    })
-                                    .text_color(if self.think_leash {
-                                        rgb(ACCENT_AMBER)
-                                    } else {
-                                        rgb(TEXT_MUTED)
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.think_leash = !this.think_leash;
+                                Switch::new("toggle-think-leash")
+                                    .small()
+                                    .checked(self.think_leash)
+                                    .label("Think Leash")
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.think_leash = *checked;
                                         cx.notify();
-                                    }))
-                                    .child(if self.think_leash {
-                                        "Think Leash: ON"
-                                    } else {
-                                        "Think Leash: OFF"
-                                    }),
+                                    })),
                             ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
+                        h_flex()
                             .items_center()
-                            .gap_3()
+                            .flex_wrap()
+                            .gap_2p5()
                             .pt_1()
                             .child(
-                                div()
-                                    .id("start-server-btn")
-                                    .px_4()
-                                    .py_2()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(rgb(ACCENT_GREEN))
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(BG_ROOT))
-                                    .hover(|s| s.bg(rgb(0x6ee4a3)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_server(cx);
-                                    }))
-                                    .child(if has_managed {
+                                Button::new("start-server-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Play)
+                                    .label(if has_managed {
                                         "Restart with Selected Preset"
                                     } else {
                                         "Start Server"
-                                    }),
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_server(cx);
+                                    })),
                             )
                             .when(has_managed, |el| {
                                 el.child(
-                                    div()
-                                        .id("stop-server-btn")
-                                        .px_4()
-                                        .py_2()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(rgb(BG_ELEVATED))
-                                        .border_1()
-                                        .border_color(rgb(ACCENT_RED))
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(ACCENT_RED))
+                                    Button::new("stop-server-btn")
+                                        .danger()
+                                        .small()
+                                        .icon(IconName::Square)
+                                        .label("Stop Server")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.stop_server(cx);
-                                        }))
-                                        .child("Stop Server"),
+                                        })),
                                 )
                             })
                             .when(self.server_ready(), |el| {
                                 el.child(
-                                    div()
-                                        .id("open-chat-btn")
-                                        .px_4()
-                                        .py_2()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(rgb(BG_ELEVATED))
-                                        .border_1()
-                                        .border_color(rgb(ACCENT_CYAN))
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(ACCENT_CYAN))
+                                    Button::new("open-chat-btn")
+                                        .info()
+                                        .small()
+                                        .icon(IconName::Bot)
+                                        .label("Open Chat →")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.active_tab = ActiveTab::Chat;
-                                            this.focus_handle.focus(window, cx);
+                                            this.focus_composer(window, cx);
                                             cx.notify();
-                                        }))
-                                        .child("Open Chat →"),
+                                        })),
                                 )
                             })
                             .child(
-                                div()
-                                    .id("copy-api-btn")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(rgb(BG_ROOT))
-                                    .border_1()
-                                    .border_color(rgb(BORDER_SUBTLE))
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            api_url_copy.clone(),
-                                        ));
-                                        this.status_notice =
-                                            Some(format!("Copied API base URL: {api_url_copy}"));
-                                        cx.notify();
-                                    }))
-                                    .child(format!("Copy API URL ({api_url})")),
+                                Clipboard::new("copy-api-btn")
+                                    .small()
+                                    .value(api_url.clone())
+                                    .label(format!("Copy API URL ({api_url})"))
+                                    .tooltip("Copy OpenAI-compatible base URL"),
                             ),
                     )
                     .when_some(self.status_notice.clone(), |el, note| {
@@ -1291,19 +1252,17 @@ impl PewterApp {
                         let log_rows = self.recent_server_logs.iter().map(|line| {
                             div()
                                 .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(muted)
                                 .child(line.clone())
                         });
                         el.child(
-                            div()
+                            v_flex()
                                 .mt_1()
-                                .p_2()
+                                .p_2p5()
                                 .rounded_md()
-                                .bg(rgb(BG_ROOT))
+                                .bg(theme.background)
                                 .border_1()
-                                .border_color(rgb(BORDER_SUBTLE))
-                                .flex()
-                                .flex_col()
+                                .border_color(border_default)
                                 .gap_0p5()
                                 .children(log_rows),
                         )
@@ -1312,336 +1271,228 @@ impl PewterApp {
     }
 
     // =========================================================================
-    // View 2: Built-In Streaming Chat (+ Live Mini-Dashboard Sidebar)
+    // View 2: Built-In Streaming Chat (Markdown + Auto-Scroll + Telemetry Rail)
     // =========================================================================
 
     fn render_chat_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let msg_items: Vec<_> = if self.messages.is_empty() {
-            vec![
-                div()
-                    .p_5()
-                    .rounded_lg()
-                    .bg(rgb(BG_SURFACE))
-                    .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(if self.server_ready() {
-                                "Ready to chat directly with your running pewter server"
-                            } else {
-                                "No server running yet"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(if self.server_ready() {
-                                "Type a message below and press Enter (Shift+Enter for newline, Cmd+V to paste). Live performance, GPU, and RAM telemetry updates on the right in real time."
-                            } else {
-                                "Switch to the Models & Server tab, pick a model family + preset card, and click Start Server."
-                            }),
-                    ),
-            ]
-        } else {
-            self.messages
-                .iter()
-                .map(|m| {
-                    let is_user = m.role == "user";
-                    let (think_opt, visible) = if is_user {
-                        (None, m.raw_content.clone())
-                    } else {
-                        m.split_thinking()
-                    };
-                    let meta = match (m.tok_per_sec, m.completion_tokens, m.streaming) {
-                        (_, _, true) => "streaming...".to_string(),
-                        (Some(tps), Some(toks), false) => format!("{tps:.1} tok/s · {toks} tok"),
-                        _ => String::new(),
-                    };
+        let theme = cx.theme();
+        let bg_root = theme.background;
+        let bg_surface = theme.secondary;
+        let border_color = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
 
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p_3()
-                        .rounded_lg()
-                        .bg(if is_user {
-                            rgb(BG_SELECTED)
-                        } else {
-                            rgb(BG_SURFACE)
-                        })
+        let chat_body: AnyElement = if self.messages.is_empty() {
+            let ready = self.server_ready();
+            let prompt_chips = STARTER_PROMPTS.iter().enumerate().map(|(i, &(title, prompt))| {
+                let prompt_owned = prompt.to_string();
+                Button::new(SharedString::from(format!("starter-{i}")))
+                    .small()
+                    .ghost()
+                    .disabled(!ready)
+                    .label(title)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send_prompt(prompt_owned.clone(), cx);
+                    }))
+            });
+
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .child(
+                    v_flex()
+                        .max_w(px(560.0))
+                        .p_6()
+                        .rounded_xl()
+                        .bg(bg_surface)
                         .border_1()
-                        .border_color(if is_user {
-                            rgb(ACCENT_CYAN)
-                        } else {
-                            rgb(BORDER_SUBTLE)
-                        })
+                        .border_color(border_color)
+                        .gap_3()
                         .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_between()
+                            h_flex()
                                 .items_center()
+                                .gap_2p5()
+                                .child(
+                                    img(Arc::clone(&self.brand_image))
+                                        .size(px(32.0))
+                                        .rounded_md(),
+                                )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(if is_user {
-                                            rgb(ACCENT_CYAN)
+                                        .text_base()
+                                        .font_weight(gpui_kit::FontWeight::BOLD)
+                                        .text_color(fg)
+                                        .child(if ready {
+                                            "Ready to chat with your local pewter model"
                                         } else {
-                                            rgb(ACCENT_GREEN)
-                                        })
-                                        .child(if is_user { "You" } else { "Assistant" }),
-                                )
-                                .when(!meta.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .child(meta),
-                                    )
+                                            "No local model server running yet"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(if ready {
+                                    "Responses stream with full Markdown rendering, syntax-highlighted code blocks, collapsible reasoning traces, and automatic tail-following scroll."
+                                } else {
+                                    "Switch to Models & Server, pick a model family + preset card, and click Start Server."
                                 }),
                         )
-                        .when_some(think_opt, |el, think| {
+                        .when(ready, |el| {
                             el.child(
-                                div()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(rgb(BG_ROOT))
-                                    .border_l_2()
-                                    .border_color(rgb(ACCENT_PURPLE))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(ACCENT_PURPLE))
-                                            .child("Thinking"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .child(think),
-                                    ),
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .pt_1()
+                                    .children(prompt_chips),
                             )
                         })
-                        .when(!visible.is_empty() || m.streaming, |el| {
-                            let body = if m.streaming && visible.is_empty() {
-                                "▍".to_string()
-                            } else if m.streaming {
-                                format!("{visible}▍")
-                            } else {
-                                visible
-                            };
+                        .when(!ready, |el| {
                             el.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child(body),
-                            )
-                        })
-                })
-                .collect()
-        };
-
-        let composer_display = if self.composer_text.is_empty() {
-            "Type your message... (Enter to send, Shift+Enter newline, Cmd+V paste)".to_string()
-        } else {
-            format!("{}▍", self.composer_text)
-        };
-        let composer_is_placeholder = self.composer_text.is_empty();
-
-        div()
-            .flex_1()
-            .flex()
-            .flex_row()
-            .overflow_hidden()
-            // Left: Chat pane
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .p_4()
-                    .gap_3()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id("chat-messages-scroll")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .pr_2()
-                            .children(msg_items),
-                    )
-                    // Composer box
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .p_3()
-                            .rounded_lg()
-                            .bg(rgb(BG_SURFACE))
-                            .border_1()
-                            .border_color(rgb(ACCENT_CYAN))
-                            .child(
-                                div()
-                                    .id("chat-composer-input")
-                                    .min_h(px(56.0))
-                                    .max_h(px(140.0))
-                                    .overflow_y_scroll()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(rgb(BG_ROOT))
-                                    .text_sm()
-                                    .text_color(if composer_is_placeholder {
-                                        rgb(TEXT_MUTED)
-                                    } else {
-                                        rgb(TEXT_PRIMARY)
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.focus_handle.focus(window, cx);
+                                Button::new("empty-go-models")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Cpu)
+                                    .label("Go to Models & Server")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = ActiveTab::Models;
                                         cx.notify();
-                                    }))
-                                    .child(composer_display),
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element()
+        } else {
+            let app_entity = cx.entity();
+            let scroller_for_rows = self.scroller_state.clone();
+            MessageScroller::new(
+                "chat-message-scroller",
+                self.scroller_state.clone(),
+                move |ix, _window, cx| {
+                    render_chat_row(ix, &app_entity, &scroller_for_rows, cx)
+                },
+            )
+            .flex_1()
+            .with_bottom_fade(bg_root)
+            .with_jump_button_label("Jump to latest")
+            .into_any_element()
+        };
+
+        h_flex()
+            .flex_1()
+            .overflow_hidden()
+            // Left: Chat transcript + composer
+            .child(
+                v_flex()
+                    .flex_1()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(chat_body)
+                    // Composer container
+                    .child(
+                        v_flex()
+                            .mx_4()
+                            .mb_4()
+                            .mt_2()
+                            .p_3()
+                            .gap_2()
+                            .rounded_xl()
+                            .bg(bg_surface)
+                            .border_1()
+                            .border_color(border_color)
+                            .child(
+                                Textarea::new(&self.composer_state)
+                                    .appearance(false)
+                                    .bordered(false),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
+                                h_flex()
                                     .items_center()
                                     .justify_between()
+                                    .pt_1()
                                     .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap_2()
+                                        h_flex()
+                                            .items_center()
+                                            .gap_3()
                                             .child(
-                                                div()
-                                                    .id("chat-toggle-thinking")
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(rgb(BG_ROOT))
-                                                    .border_1()
-                                                    .border_color(if self.enable_thinking {
-                                                        rgb(ACCENT_PURPLE)
-                                                    } else {
-                                                        rgb(BORDER_SUBTLE)
-                                                    })
-                                                    .text_color(if self.enable_thinking {
-                                                        rgb(ACCENT_PURPLE)
-                                                    } else {
-                                                        rgb(TEXT_MUTED)
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.enable_thinking = !this.enable_thinking;
-                                                        cx.notify();
-                                                    }))
-                                                    .child(if self.enable_thinking {
-                                                        "Thinking: ON"
-                                                    } else {
-                                                        "Thinking: OFF"
-                                                    }),
+                                                Switch::new("chat-toggle-thinking")
+                                                    .small()
+                                                    .checked(self.enable_thinking)
+                                                    .label("Thinking")
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.enable_thinking = *checked;
+                                                            cx.notify();
+                                                        },
+                                                    )),
                                             )
                                             .child(
-                                                div()
-                                                    .id("chat-new-btn")
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(rgb(BG_ROOT))
-                                                    .border_1()
-                                                    .border_color(rgb(BORDER_SUBTLE))
-                                                    .text_color(rgb(TEXT_MUTED))
-                                                    .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.stop_generation();
-                                                        this.messages.clear();
-                                                        this.composer_text.clear();
-                                                        cx.notify();
-                                                    }))
-                                                    .child("New Chat"),
+                                                Button::new("chat-new-btn")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Plus)
+                                                    .label("New Chat")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.clear_chat(window, cx);
+                                                    })),
                                             ),
                                     )
                                     .child(if self.is_streaming {
-                                        div()
-                                            .id("chat-stop-btn")
-                                            .px_4()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(rgb(ACCENT_RED))
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(rgb(BG_ROOT))
+                                        Button::new("chat-stop-btn")
+                                            .danger()
+                                            .small()
+                                            .icon(IconName::Square)
+                                            .label("Stop")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.stop_generation();
                                                 cx.notify();
                                             }))
-                                            .child("Stop")
                                     } else {
-                                        div()
-                                            .id("chat-send-btn")
-                                            .px_4()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(rgb(ACCENT_CYAN))
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(rgb(BG_ROOT))
-                                            .hover(|s| s.bg(rgb(0x72e2ea)))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.send_chat_message(cx);
+                                        Button::new("chat-send-btn")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::ArrowUp)
+                                            .label("Send")
+                                            .disabled(!self.server_ready())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.send_from_composer(window, cx);
                                             }))
-                                            .child("Send ↵")
                                     }),
                             ),
                     ),
             )
             // Right: Compact Live Telemetry Rail
-            .child(self.render_live_sidebar())
+            .child(self.render_live_sidebar(cx))
     }
 
-    fn render_live_sidebar(&self) -> gpui::AnyElement {
+    fn render_live_sidebar(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let bg_surface = theme.secondary;
+        let bg_root = theme.background;
+        let border_color = theme.border;
+        let muted = theme.muted_foreground;
+
         let Some(ref snap) = self.last_snapshot else {
-            return div()
-                .w(px(330.0))
+            return v_flex()
+                .w(px(320.0))
+                .h_full()
                 .border_l_1()
-                .border_color(rgb(BORDER_SUBTLE))
-                .bg(rgb(BG_SURFACE))
+                .border_color(border_color)
+                .bg(bg_surface)
                 .p_4()
-                .flex()
-                .flex_col()
                 .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgb(ACCENT_CYAN))
-                        .child("Live Telemetry"),
-                )
+                .child(section_heading(
+                    IconName::LayoutDashboard,
+                    "Live Telemetry",
+                    cx,
+                ))
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(muted)
                         .child("Start a server (or connect to a running `pewter serve`) to view live GPU, Unified Memory, NVMe, and tok/s telemetry."),
                 )
                 .into_any_element();
@@ -1661,7 +1512,8 @@ impl PewterApp {
             format!(
                 "{:.1}% ({:.2}/cyc)",
                 100.0 * snap.dflash_accepted as f64 / snap.dflash_drafted as f64,
-                (snap.dflash_accepted + snap.dflash_cycles) as f64 / snap.dflash_cycles.max(1) as f64
+                (snap.dflash_accepted + snap.dflash_cycles) as f64
+                    / snap.dflash_cycles.max(1) as f64
             )
         } else if snap.config.dflash_enabled {
             "ready".to_string()
@@ -1669,106 +1521,104 @@ impl PewterApp {
             "off".to_string()
         };
 
-        div()
+        v_flex()
             .id("chat-telemetry-sidebar")
-            .w(px(330.0))
+            .w(px(320.0))
+            .h_full()
             .border_l_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .bg(rgb(BG_SURFACE))
+            .border_color(border_color)
+            .bg(bg_surface)
             .p_4()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
+            .overflow_y_scrollbar()
             .gap_3()
             .child(
-                div()
-                    .flex()
-                    .flex_row()
+                h_flex()
                     .justify_between()
                     .items_center()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(ACCENT_CYAN))
-                            .child("Live Telemetry"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(phase_color(&snap.phase)))
-                            .child(snap.phase.clone()),
-                    ),
+                    .child(section_heading(
+                        IconName::LayoutDashboard,
+                        "Live Telemetry",
+                        cx,
+                    ))
+                    .child(phase_tag(&snap.phase)),
             )
             .child(
-                div()
+                v_flex()
                     .p_3()
                     .rounded_md()
-                    .bg(rgb(BG_ROOT))
-                    .flex()
-                    .flex_col()
+                    .bg(bg_root)
+                    .border_1()
+                    .border_color(border_color)
                     .gap_1()
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
+                        h_flex()
                             .justify_between()
+                            .items_baseline()
                             .child(
                                 div()
                                     .text_lg()
-                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
                                     .text_color(rgb(ACCENT_GREEN))
                                     .child(format!("{:.1} tok/s", snap.live_decode_tps)),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(muted)
                                     .child(format!("Peak {:.1}", snap.peak_decode_tps)),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(format!(
-                                "PP {:.1} tok/s · TTFT {:.0} ms · Reqs {}",
-                                snap.last_prefill_tps, snap.last_ttft_ms, snap.requests_total
-                            )),
-                    )
-                    .child(render_sparkline(&snap.decode_tps_hist, ACCENT_CYAN, 36.0)),
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "PP {:.1} tok/s · TTFT {:.0} ms · Reqs {}",
+                        snap.last_prefill_tps, snap.last_ttft_ms, snap.requests_total
+                    )))
+                    .child(render_sparkline(
+                        &snap.decode_tps_hist,
+                        ACCENT_CYAN,
+                        36.0,
+                        bg_surface,
+                    )),
             )
             .child(render_bar_row(
+                "side-gpu",
                 "GPU Device",
                 format!("{}% · GPU {gpu_pwr}", snap.hw.gpu_device_util_pct),
                 gpu_pct,
                 pct_color(gpu_pct),
+                cx,
             ))
             .child(render_bar_row(
+                "side-metal",
                 "Metal Active",
                 format!("{:.2} / {:.1} GB", snap.config.metal_active_gb, max_ws),
                 metal_pct,
                 ACCENT_PURPLE,
+                cx,
             ))
             .child(render_bar_row(
+                "side-ctx",
                 "Context KV",
                 format!("{} / {} ({:.0}%)", snap.ctx_pos, max_seq, ctx_pct),
                 ctx_pct,
                 ACCENT_CYAN,
+                cx,
             ))
             .child(
-                div()
+                v_flex()
                     .p_3()
                     .rounded_md()
-                    .bg(rgb(BG_ROOT))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
+                    .bg(bg_root)
+                    .border_1()
+                    .border_color(border_color)
+                    .gap_1p5()
                     .child(kv_line(
                         "Phys / RSS",
-                        format!("{:.2} / {:.2} GB", snap.hw.proc_phys_gb, snap.hw.proc_rss_gb),
-                        ACCENT_CYAN,
+                        format!(
+                            "{:.2} / {:.2} GB",
+                            snap.hw.proc_phys_gb, snap.hw.proc_rss_gb
+                        ),
+                        rgb(ACCENT_CYAN).into(),
+                        cx,
                     ))
                     .child(kv_line(
                         "NVMe I/O",
@@ -1776,9 +1626,10 @@ impl PewterApp {
                             "↓{:.1} / ↑{:.1} MB/s",
                             snap.hw.nvme_read_mbs, snap.hw.nvme_write_mbs
                         ),
-                        ACCENT_AMBER,
+                        rgb(ACCENT_AMBER).into(),
+                        cx,
                     ))
-                    .child(kv_line("DFlash-2", dflash_acc, ACCENT_GREEN))
+                    .child(kv_line("DFlash-2", dflash_acc, rgb(ACCENT_GREEN).into(), cx))
                     .when(snap.slru_enabled, |el| {
                         let tot = snap.slru_hits + snap.slru_misses;
                         let hit = if tot > 0 {
@@ -1789,7 +1640,8 @@ impl PewterApp {
                         el.child(kv_line(
                             "SLRU Cache",
                             format!("{hit:.1}% hit · {} pf", snap.slru_prefetch_hits),
-                            ACCENT_CYAN,
+                            rgb(ACCENT_CYAN).into(),
+                            cx,
                         ))
                     })
                     .child(kv_line(
@@ -1799,7 +1651,8 @@ impl PewterApp {
                         } else {
                             snap.hw.thermal_state.clone()
                         },
-                        thermal_color(&snap.hw.thermal_state),
+                        rgb(thermal_color(&snap.hw.thermal_state)).into(),
+                        cx,
                     )),
             )
             .into_any_element()
@@ -1809,27 +1662,33 @@ impl PewterApp {
     // View 3: Full Live Dashboard (100% TUI Data-Point Parity)
     // =========================================================================
 
-    fn render_dashboard_view(&self) -> gpui::AnyElement {
+    fn render_dashboard_view(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let bg_surface = theme.secondary;
+        let bg_root = theme.background;
+        let border_color = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+
         let Some(ref snap) = self.last_snapshot else {
-            return div()
+            return v_flex()
                 .flex_1()
                 .p_6()
-                .flex()
-                .flex_col()
                 .items_center()
                 .justify_center()
                 .gap_3()
+                .child(Icon::new(IconName::LayoutDashboard).large().text_color(muted))
                 .child(
                     div()
                         .text_lg()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .text_color(fg)
                         .child("Waiting for live pewter telemetry"),
                 )
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(muted)
                         .child(format!(
                             "Polling http://{}/v1/metrics — start a server in Models & Server or run `pewter serve` in any terminal.",
                             connect_host_port(&self.bind_addr)
@@ -1838,7 +1697,6 @@ impl PewterApp {
                 .into_any_element();
         };
 
-        // 1. Header strip
         let chip_str = if snap.hw.chip_model.is_empty() {
             "Apple Silicon".to_string()
         } else {
@@ -1850,7 +1708,6 @@ impl PewterApp {
             &snap.hw.thermal_state
         };
 
-        // 2. GPU & Power details
         let gpu_util = snap.hw.gpu_device_util_pct.min(100) as f64;
         let power_str = match (snap.hw.gpu_power_w, snap.hw.cpu_power_w, snap.hw.ane_power_w) {
             (Some(g), c, a) => {
@@ -1863,21 +1720,22 @@ impl PewterApp {
                 };
                 format!("GPU {g:.1}W · CPU {cs} · ANE {as_}{eff}")
             }
-            _ => "IOReport sampling...".to_string(),
+            _ => "IOReport sampling…".to_string(),
         };
 
-        // 3. Memory details
         let max_ws = snap.config.metal_max_working_set_gb.max(1.0);
         let metal_pct = ((snap.config.metal_active_gb / max_ws) * 100.0).clamp(0.0, 100.0);
         let total_ram = snap.hw.sys_ram_total_gb.max(1.0);
         let ram_pct = ((snap.hw.sys_ram_used_gb / total_ram) * 100.0).clamp(0.0, 100.0);
         let wts_kv_str = if snap.weights_gb > 0.0 || snap.kv_cache_gb > 0.0 {
-            format!("Wts {:.2} GB · KV {:.2} GB", snap.weights_gb, snap.kv_cache_gb)
+            format!(
+                "Wts {:.2} GB · KV {:.2} GB",
+                snap.weights_gb, snap.kv_cache_gb
+            )
         } else {
             format!("KV {:.1} MB", snap.config.kv_cache_mb)
         };
 
-        // 4. Engine Internals
         let max_seq = snap.config.max_seq.max(1);
         let ctx_pct = ((snap.ctx_pos as f64 / max_seq as f64) * 100.0).clamp(0.0, 100.0);
         let pfx_total = snap.prefix_cache_hits + snap.prefix_cache_misses;
@@ -1949,88 +1807,54 @@ impl PewterApp {
                 "warn" => ACCENT_AMBER,
                 _ => ACCENT_CYAN,
             };
-            div()
-                .flex()
-                .flex_row()
+            h_flex()
                 .gap_3()
                 .text_xs()
                 .child(
                     div()
-                        .w(px(64.0))
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .w(px(68.0))
+                        .font_weight(gpui_kit::FontWeight::BOLD)
                         .text_color(rgb(lvl_col))
                         .child(format!("[{}]", ev.label)),
                 )
-                .child(
-                    div()
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .child(ev.detail.clone()),
-                )
+                .child(div().text_color(fg).child(ev.detail.clone()))
         });
 
-        div()
+        v_flex()
             .id("dashboard-scroll")
             .flex_1()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .p_5()
-            .flex()
-            .flex_col()
             .gap_4()
             // Telemetry Header Strip
             .child(
-                div()
+                h_flex()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(BG_SURFACE))
+                    .bg(bg_surface)
                     .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .flex()
-                    .flex_row()
+                    .border_color(border_color)
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
+                        h_flex()
                             .items_center()
                             .gap_3()
                             .child(
                                 div()
                                     .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .text_color(fg)
                                     .child(snap.config.model_id.clone()),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(ACCENT_PURPLE))
-                                    .child(format!("[{}]", snap.config.quant_label)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(chip_str),
-                            ),
+                            .child(Tag::secondary().xsmall().child(snap.config.quant_label.clone()))
+                            .child(div().text_xs().text_color(muted).child(chip_str)),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
+                        h_flex()
                             .items_center()
                             .gap_3()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(BG_ROOT))
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(phase_color(&snap.phase)))
-                                    .child(snap.phase.clone()),
-                            )
+                            .child(phase_tag(&snap.phase))
                             .child(
                                 div()
                                     .text_xs()
@@ -2040,7 +1864,7 @@ impl PewterApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(muted)
                                     .child(format!("Up: {}", format_uptime(snap.uptime_sec))),
                             )
                             .child(
@@ -2054,22 +1878,22 @@ impl PewterApp {
             // Row 1: Throughput & Latency | Apple Silicon GPU & Power
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .grid()
+                    .grid_cols(2)
                     .gap_4()
+                    .w_full()
                     .child(
-                        dash_card("Throughput & Latency", ACCENT_CYAN)
-                            .flex_1()
+                        dash_card(IconName::ChartPie, "Throughput & Latency", ACCENT_CYAN, cx)
+                            .min_w_0()
+                            .h_full()
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
+                                h_flex()
                                     .items_baseline()
                                     .gap_4()
                                     .child(
                                         div()
                                             .text_xl()
-                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .font_weight(gpui_kit::FontWeight::BOLD)
                                             .text_color(rgb(ACCENT_GREEN))
                                             .child(format!("{:.1} tok/s", snap.live_decode_tps)),
                                     )
@@ -2082,7 +1906,7 @@ impl PewterApp {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(fg)
                                             .child(format!("Avg {:.1}", snap.avg_decode_tps)),
                                     ),
                             )
@@ -2092,7 +1916,8 @@ impl PewterApp {
                                     "{:.1} tok/s  ·  {:.0} ms",
                                     snap.last_prefill_tps, snap.last_ttft_ms
                                 ),
-                                ACCENT_AMBER,
+                                rgb(ACCENT_AMBER).into(),
+                                cx,
                             ))
                             .child(kv_line(
                                 "Requests / Tokens",
@@ -2103,14 +1928,22 @@ impl PewterApp {
                                     format_tokens(snap.total_generated_tokens),
                                     format_tokens(snap.total_prompt_tokens)
                                 ),
-                                TEXT_PRIMARY,
+                                fg,
+                                cx,
                             ))
-                            .child(render_sparkline(&snap.decode_tps_hist, ACCENT_CYAN, 52.0)),
+                            .child(render_sparkline(
+                                &snap.decode_tps_hist,
+                                ACCENT_CYAN,
+                                52.0,
+                                bg_root,
+                            )),
                     )
                     .child(
-                        dash_card("Apple Silicon GPU & Power", ACCENT_GREEN)
-                            .flex_1()
+                        dash_card(IconName::Cpu, "Apple Silicon GPU & Power", ACCENT_GREEN, cx)
+                            .min_w_0()
+                            .h_full()
                             .child(render_bar_row(
+                                "dash-gpu",
                                 "GPU Device",
                                 format!(
                                     "{}% (Ren {}% / Tile {}%)",
@@ -2120,128 +1953,363 @@ impl PewterApp {
                                 ),
                                 gpu_util,
                                 pct_color(gpu_util),
+                                cx,
                             ))
-                            .child(kv_line("Power", power_str, ACCENT_AMBER))
+                            .child(kv_line("Power", power_str, rgb(ACCENT_AMBER).into(), cx))
                             .child(kv_line(
                                 "IOAccel Mem",
                                 format!(
                                     "In-Use {:.2} GB  ·  Alloc {:.2} GB",
                                     snap.hw.gpu_in_use_mem_gb, snap.hw.gpu_alloc_mem_gb
                                 ),
-                                TEXT_PRIMARY,
+                                fg,
+                                cx,
                             ))
-                            .child(render_sparkline(&snap.gpu_util_hist, ACCENT_GREEN, 52.0)),
+                            .child(render_sparkline(
+                                &snap.gpu_util_hist,
+                                ACCENT_GREEN,
+                                52.0,
+                                bg_root,
+                            )),
                     ),
             )
             // Row 2: Unified Memory & Metal Footprint | Engine Internals
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .grid()
+                    .grid_cols(2)
                     .gap_4()
+                    .w_full()
                     .child(
-                        dash_card("Unified Memory & Metal Footprint", ACCENT_PURPLE)
-                            .flex_1()
-                            .child(render_bar_row(
-                                "Metal Active",
-                                format!(
-                                    "{:.2} / {:.1} GB ({:.0}%)",
-                                    snap.config.metal_active_gb, max_ws, metal_pct
-                                ),
-                                metal_pct,
-                                ACCENT_PURPLE,
-                            ))
-                            .child(render_bar_row(
-                                "Unified RAM",
-                                format!(
-                                    "{:.2} / {:.0} GiB ({:.0}%)",
-                                    snap.hw.sys_ram_used_gb, total_ram, ram_pct
-                                ),
-                                ram_pct,
-                                pct_color(ram_pct),
-                            ))
-                            .child(kv_line(
-                                "Dirty Phys / RSS / Load",
-                                format!(
-                                    "{:.2} GB  ·  {:.2} GB  ·  {:.0} ms",
-                                    snap.hw.proc_phys_gb, snap.hw.proc_rss_gb, snap.config.load_ms
-                                ),
-                                ACCENT_CYAN,
-                            ))
-                            .child(kv_line(
-                                "Swap / Avail / Pressure",
-                                format!(
-                                    "{:.2}/{:.2} GiB · {:.1} GiB avail · {}",
-                                    snap.hw.swap_used_gb,
-                                    snap.hw.swap_total_gb,
-                                    snap.hw.sys_ram_avail_gb,
-                                    if snap.hw.mem_pressure.is_empty() {
-                                        "Normal"
-                                    } else {
-                                        snap.hw.mem_pressure.as_str()
-                                    }
-                                ),
-                                match snap.hw.mem_pressure.as_str() {
-                                    "Critical" => ACCENT_RED,
-                                    "Warn" => ACCENT_AMBER,
-                                    _ => TEXT_PRIMARY,
-                                },
-                            ))
-                            .child(kv_line(
-                                "NVMe I/O / Breakdown",
-                                format!(
-                                    "↓{:>5.1} ↑{:>4.1} MB/s · {wts_kv_str}",
-                                    snap.hw.nvme_read_mbs, snap.hw.nvme_write_mbs
-                                ),
-                                ACCENT_AMBER,
-                            )),
+                        dash_card(
+                            IconName::MemoryStick,
+                            "Unified Memory & Metal Footprint",
+                            ACCENT_PURPLE,
+                            cx,
+                        )
+                        .min_w_0()
+                        .h_full()
+                        .child(render_bar_row(
+                            "dash-metal",
+                            "Metal Active",
+                            format!(
+                                "{:.2} / {:.1} GB ({:.0}%)",
+                                snap.config.metal_active_gb, max_ws, metal_pct
+                            ),
+                            metal_pct,
+                            ACCENT_PURPLE,
+                            cx,
+                        ))
+                        .child(render_bar_row(
+                            "dash-ram",
+                            "Unified RAM",
+                            format!(
+                                "{:.2} / {:.0} GiB ({:.0}%)",
+                                snap.hw.sys_ram_used_gb, total_ram, ram_pct
+                            ),
+                            ram_pct,
+                            pct_color(ram_pct),
+                            cx,
+                        ))
+                        .child(kv_line(
+                            "Dirty Phys / RSS / Load",
+                            format!(
+                                "{:.2} GB  ·  {:.2} GB  ·  {:.0} ms",
+                                snap.hw.proc_phys_gb, snap.hw.proc_rss_gb, snap.config.load_ms
+                            ),
+                            rgb(ACCENT_CYAN).into(),
+                            cx,
+                        ))
+                        .child(kv_line(
+                            "Swap / Avail / Pressure",
+                            format!(
+                                "{:.2}/{:.2} GiB · {:.1} GiB avail · {}",
+                                snap.hw.swap_used_gb,
+                                snap.hw.swap_total_gb,
+                                snap.hw.sys_ram_avail_gb,
+                                if snap.hw.mem_pressure.is_empty() {
+                                    "Normal"
+                                } else {
+                                    snap.hw.mem_pressure.as_str()
+                                }
+                            ),
+                            match snap.hw.mem_pressure.as_str() {
+                                "Critical" => rgb(ACCENT_RED).into(),
+                                "Warn" => rgb(ACCENT_AMBER).into(),
+                                _ => fg,
+                            },
+                            cx,
+                        ))
+                        .child(kv_line(
+                            "NVMe I/O / Breakdown",
+                            format!(
+                                "↓{:>5.1} ↑{:>4.1} MB/s · {wts_kv_str}",
+                                snap.hw.nvme_read_mbs, snap.hw.nvme_write_mbs
+                            ),
+                            rgb(ACCENT_AMBER).into(),
+                            cx,
+                        )),
                     )
                     .child(
-                        dash_card("Engine Internals (DFlash-2 / KV / SLRU / Guard)", ACCENT_AMBER)
-                            .flex_1()
-                            .child(render_bar_row(
-                                "Context Window",
-                                format!(
-                                    "{} / {} ({:.0}%) · KV {:.1} MB",
-                                    snap.ctx_pos, max_seq, ctx_pct, snap.config.kv_cache_mb
-                                ),
-                                ctx_pct,
-                                ACCENT_CYAN,
-                            ))
-                            .child(kv_line("Prefix Cache", pfx_str, ACCENT_GREEN))
-                            .child(kv_line("DFlash-2", dflash_str, ACCENT_GREEN))
-                            .child(kv_line(
-                                if snap.slru_enabled {
-                                    "SLRU Experts"
-                                } else {
-                                    "Backing"
-                                },
-                                slru_str,
-                                ACCENT_CYAN,
-                            ))
-                            .child(kv_line(
-                                "Stuck Guard",
-                                stuck_str,
-                                if snap.stuck.trips > 0 {
-                                    ACCENT_AMBER
-                                } else {
-                                    TEXT_PRIMARY
-                                },
-                            )),
+                        dash_card(
+                            IconName::HardDrive,
+                            "Engine Internals (DFlash-2 / KV / SLRU / Guard)",
+                            ACCENT_AMBER,
+                            cx,
+                        )
+                        .min_w_0()
+                        .h_full()
+                        .child(render_bar_row(
+                            "dash-ctx",
+                            "Context Window",
+                            format!(
+                                "{} / {} ({:.0}%) · KV {:.1} MB",
+                                snap.ctx_pos, max_seq, ctx_pct, snap.config.kv_cache_mb
+                            ),
+                            ctx_pct,
+                            ACCENT_CYAN,
+                            cx,
+                        ))
+                        .child(kv_line("Prefix Cache", pfx_str, rgb(ACCENT_GREEN).into(), cx))
+                        .child(kv_line("DFlash-2", dflash_str, rgb(ACCENT_GREEN).into(), cx))
+                        .child(kv_line(
+                            if snap.slru_enabled {
+                                "SLRU Experts"
+                            } else {
+                                "Backing"
+                            },
+                            slru_str,
+                            rgb(ACCENT_CYAN).into(),
+                            cx,
+                        ))
+                        .child(kv_line(
+                            "Stuck Guard",
+                            stuck_str,
+                            if snap.stuck.trips > 0 {
+                                rgb(ACCENT_AMBER).into()
+                            } else {
+                                fg
+                            },
+                            cx,
+                        )),
                     ),
             )
             // Row 3: Recent Inference Activity
             .child(
-                dash_card("Recent Inference Activity (Chat + External API)", ACCENT_CYAN)
-                    .children(event_rows),
+                dash_card(
+                    IconName::SquareTerminal,
+                    "Recent Inference Activity (Chat + External API)",
+                    ACCENT_CYAN,
+                    cx,
+                )
+                .children(event_rows),
             )
             .into_any_element()
     }
 }
 
+/// Render a single chat message row inside `MessageScroller`:
+/// - User turns: right-aligned tinted `Bubble` with processed Markdown.
+/// - Assistant turns: full-width clean layout with collapsible Thinking trace
+///   (`Collapsible` + `ShimmerText`), processed Markdown (`TextView::markdown` with
+///   `syntect` code syntax highlighting + streaming word fade), and a Copy footer.
+fn render_chat_row(
+    ix: usize,
+    app_entity: &Entity<PewterApp>,
+    scroller_state: &Entity<MessageScrollerState>,
+    cx: &App,
+) -> AnyElement {
+    let Some(turn) = app_entity.read(cx).messages.get(ix).cloned() else {
+        return div().into_any_element();
+    };
+    let theme = cx.theme();
+    let is_user = turn.role == "user";
+
+    if is_user {
+        return v_flex()
+            .w_full()
+            .items_end()
+            .child(
+                Bubble::new()
+                    .alignment(MessageAlignment::End)
+                    .with_variant(BubbleVariant::Tinted)
+                    .child(
+                        TextView::markdown(("user-md", turn.id), turn.raw_content.clone())
+                            .selectable(true)
+                            .scrollable(false),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    let (think_opt, visible) = turn.split_thinking();
+    let thinking_now = turn.is_thinking_in_progress();
+    let meta = match (turn.tok_per_sec, turn.completion_tokens, turn.streaming) {
+        (_, _, true) => "streaming…".to_string(),
+        (Some(tps), Some(toks), false) => format!("{tps:.1} tok/s · {toks} tok"),
+        _ => String::new(),
+    };
+
+    let mut card = v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .p_4()
+        .rounded_xl()
+        .bg(theme.secondary)
+        .border_1()
+        .border_color(theme.border);
+
+    // Header row (Assistant icon + label + live/completed speed metadata + Copy button)
+    card = card.child(
+        h_flex()
+            .items_center()
+            .justify_between()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::Bot)
+                            .xsmall()
+                            .text_color(rgb(ACCENT_GREEN)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::BOLD)
+                            .text_color(rgb(ACCENT_GREEN))
+                            .child("Assistant"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .when(!meta.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(meta),
+                        )
+                    })
+                    .when(!turn.streaming && !visible.is_empty(), |el| {
+                        el.child(
+                            Clipboard::new(("copy-msg", turn.id))
+                                .xsmall()
+                                .value(visible.clone())
+                                .tooltip("Copy markdown response"),
+                        )
+                    }),
+            ),
+    );
+
+    // Collapsible Thinking / Reasoning trace (gpui-ai inspired)
+    if let Some(think) = think_opt {
+        let expanded = turn.thinking_expanded;
+        let ent = app_entity.clone();
+        let scroller = scroller_state.clone();
+        let chevron = if expanded {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+
+        let header_label: AnyElement = if thinking_now {
+            ShimmerText::new("Thinking…")
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(rgb(ACCENT_PURPLE))
+                .into_any_element()
+        } else {
+            div()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(rgb(ACCENT_PURPLE))
+                .child(format!(
+                    "Thought process ({} chars)",
+                    think.chars().count()
+                ))
+                .into_any_element()
+        };
+
+        card = card.child(
+            div()
+                .rounded_lg()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .border_l_2()
+                .p_2p5()
+                .child(
+                    Collapsible::new()
+                        .open(expanded)
+                        .child(
+                            h_flex()
+                                .id(("think-toggle", turn.id))
+                                .cursor_pointer()
+                                .items_center()
+                                .gap_1p5()
+                                .on_click(move |_, _, cx| {
+                                    ent.update(cx, |app, cx| {
+                                        if let Some(m) = app.messages.get_mut(ix) {
+                                            m.thinking_expanded = !m.thinking_expanded;
+                                        }
+                                        cx.notify();
+                                    });
+                                    scroller.update(cx, |s, cx| {
+                                        s.remeasure_items(ix..ix + 1, cx);
+                                    });
+                                })
+                                .child(Icon::new(chevron).xsmall().text_color(rgb(ACCENT_PURPLE)))
+                                .child(header_label),
+                        )
+                        .content(
+                            div()
+                                .pt_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    TextView::markdown(("think-md", turn.id), think)
+                                        .selectable(true)
+                                        .scrollable(false),
+                                ),
+                        ),
+                ),
+        );
+    }
+
+    // Rendered Markdown answer body (or shimmer placeholder while waiting for first answer token)
+    if !visible.is_empty() {
+        card = card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_sm()
+                .text_color(theme.foreground)
+                .child(
+                    TextView::markdown(("asst-md", turn.id), visible)
+                        .selectable(true)
+                        .scrollable(false)
+                        .stream_fade(turn.streaming),
+                ),
+        );
+    } else if turn.streaming && !thinking_now {
+        card = card.child(
+            ShimmerText::new("Generating response…")
+                .text_sm()
+                .text_color(theme.muted_foreground),
+        );
+    }
+
+    card.into_any_element()
+}
+
 impl Render for PewterApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let theme = cx.theme();
+        v_flex()
             .id("pewter-root")
             .track_focus(&self.focus_handle)
             .on_action(|_: &CloseWindow, window, _| {
@@ -2250,84 +2318,96 @@ impl Render for PewterApp {
             .on_action(|_: &QuitApp, _, cx| {
                 cx.quit();
             })
-            .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
-            .bg(rgb(BG_ROOT))
-            .text_color(rgb(TEXT_PRIMARY))
-            .flex()
-            .flex_col()
+            .bg(theme.background)
+            .text_color(theme.foreground)
             .child(self.render_top_bar(cx))
             .child(match self.active_tab {
                 ActiveTab::Models => self.render_models_view(cx).into_any_element(),
                 ActiveTab::Chat => self.render_chat_view(cx).into_any_element(),
-                ActiveTab::Dashboard => self.render_dashboard_view().into_any_element(),
+                ActiveTab::Dashboard => self.render_dashboard_view(cx),
             })
     }
 }
 
-fn dash_card(title: &'static str, title_color: u32) -> gpui::Div {
-    div()
+fn section_heading(icon: IconName, title: impl Into<SharedString>, cx: &App) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .gap_2()
+        .child(Icon::new(icon).small().text_color(rgb(ACCENT_CYAN)))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui_kit::FontWeight::BOLD)
+                .text_color(cx.theme().foreground)
+                .child(title.into()),
+        )
+}
+
+fn dash_card(
+    icon: IconName,
+    title: &'static str,
+    title_color: u32,
+    cx: &App,
+) -> gpui_kit::Div {
+    let theme = cx.theme();
+    v_flex()
         .p_4()
         .rounded_lg()
-        .bg(rgb(BG_SURFACE))
+        .bg(theme.secondary)
         .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
-        .flex()
-        .flex_col()
-        .gap_2()
+        .border_color(theme.border)
+        .gap_2p5()
         .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(rgb(title_color))
-                .child(title),
-        )
-}
-
-fn kv_line(label: &'static str, val: String, val_color: u32) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_row()
-        .justify_between()
-        .gap_2()
-        .text_xs()
-        .child(div().text_color(rgb(TEXT_MUTED)).child(label))
-        .child(div().text_color(rgb(val_color)).child(val))
-}
-
-fn render_bar_row(label: &'static str, right_text: String, pct: f64, color: u32) -> impl IntoElement {
-    let frac = (pct / 100.0).clamp(0.0, 1.0) as f32;
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_between()
-                .text_xs()
-                .child(div().text_color(rgb(TEXT_MUTED)).child(label))
-                .child(div().text_color(rgb(TEXT_PRIMARY)).child(right_text)),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(px(8.0))
-                .rounded_sm()
-                .bg(rgb(BG_TRACK))
-                .overflow_hidden()
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(Icon::new(icon).xsmall().text_color(rgb(title_color)))
                 .child(
                     div()
-                        .h_full()
-                        .w(relative(frac))
-                        .bg(rgb(color))
-                        .rounded_sm(),
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .text_color(rgb(title_color))
+                        .child(title),
                 ),
         )
 }
 
-fn render_sparkline(data: &[u64], color: u32, height_px: f32) -> impl IntoElement {
+fn kv_line(label: &'static str, val: String, val_color: Hsla, cx: &App) -> impl IntoElement {
+    h_flex()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .child(div().text_color(cx.theme().muted_foreground).child(label))
+        .child(div().text_color(val_color).child(val))
+}
+
+fn render_bar_row(
+    id: &'static str,
+    label: &'static str,
+    right_text: String,
+    pct: f64,
+    color: u32,
+    cx: &App,
+) -> impl IntoElement {
+    v_flex()
+        .gap_1()
+        .child(
+            h_flex()
+                .justify_between()
+                .text_xs()
+                .child(div().text_color(cx.theme().muted_foreground).child(label))
+                .child(div().text_color(cx.theme().foreground).child(right_text)),
+        )
+        .child(
+            Progress::new(id)
+                .small()
+                .value(pct.clamp(0.0, 100.0) as f32)
+                .color(rgb(color)),
+        )
+}
+
+fn render_sparkline(data: &[u64], color: u32, height_px: f32, track_bg: Hsla) -> impl IntoElement {
     let tail_start = data.len().saturating_sub(48);
     let slice = &data[tail_start..];
     let max_v = slice.iter().copied().max().unwrap_or(100).max(1) as f32;
@@ -2339,24 +2419,25 @@ fn render_sparkline(data: &[u64], color: u32, height_px: f32) -> impl IntoElemen
             .bg(rgb(color))
             .rounded_t_sm()
     });
-    div()
+    h_flex()
         .w_full()
         .h(px(height_px + 4.0))
         .p_1()
         .rounded_sm()
-        .bg(rgb(BG_ROOT))
-        .flex()
-        .flex_row()
+        .bg(track_bg)
         .items_end()
         .gap(px(2.0))
         .children(bars)
 }
 
-fn phase_color(phase: &str) -> u32 {
+fn phase_tag(phase: &str) -> Tag {
     match phase {
-        "DECODE" => ACCENT_GREEN,
-        "PREFILL" => ACCENT_AMBER,
-        _ => TEXT_MUTED,
+        "DECODE" => Tag::success().outline().xsmall().child("DECODE"),
+        "PREFILL" => Tag::warning().outline().xsmall().child("PREFILL"),
+        other => Tag::secondary()
+            .outline()
+            .xsmall()
+            .child(if other.is_empty() { "IDLE" } else { other }.to_string()),
     }
 }
 
@@ -2385,47 +2466,50 @@ fn main() {
     let app_cleanup = Arc::clone(&shared);
     let final_cleanup = Arc::clone(&shared);
 
-    application().run(move |cx: &mut App| {
-        cx.bind_keys([
-            KeyBinding::new("cmd-w", CloseWindow, None),
-            KeyBinding::new("cmd-q", QuitApp, None),
-        ]);
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            icon::install_macos_dock_icon();
 
-        let close_shared = Arc::clone(&app_cleanup);
-        cx.on_window_closed(move |cx, _| {
-            if cx.windows().is_empty() {
-                close_shared.stop_server();
-                cx.quit();
-            }
-        })
-        .detach();
+            cx.bind_keys([
+                KeyBinding::new("cmd-w", CloseWindow, None),
+                KeyBinding::new("cmd-q", QuitApp, None),
+            ]);
 
-        let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
-        let init_shared = Arc::clone(&shared);
-        let init_bin = pewter_bin.clone();
-        let init_cat = catalog.clone();
+            let close_shared = Arc::clone(&app_cleanup);
+            cx.on_window_closed(move |cx, _| {
+                if cx.windows().is_empty() {
+                    close_shared.stop_server();
+                    cx.quit();
+                }
+            })
+            .detach();
 
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("pewter — Apple Silicon Inference Studio".into()),
-                    appears_transparent: false,
+            let bounds = Bounds::centered(None, size(px(1280.0), px(840.0)), cx);
+            let init_shared = Arc::clone(&shared);
+            let init_bin = pewter_bin.clone();
+            let init_cat = catalog.clone();
+
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Pewter — Apple Silicon Inference Studio".into()),
+                        appears_transparent: false,
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-            move |window, cx| {
-                cx.new(|cx| {
-                    let focus_handle = cx.focus_handle();
-                    focus_handle.focus(window, cx);
-                    PewterApp::new(init_bin, init_cat, init_shared, focus_handle, cx)
-                })
-            },
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| PewterApp::new(init_bin, init_cat, init_shared, window, cx))
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 
     // Final safety guarantee: never leave a spawned `pewter serve` process running on exit.
     final_cleanup.stop_server();

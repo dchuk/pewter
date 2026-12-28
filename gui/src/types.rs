@@ -281,16 +281,27 @@ pub struct TelemetrySnapshot {
 
 #[derive(Debug, Clone)]
 pub struct ChatTurn {
+    pub id: u64,
     pub role: String, // "user" | "assistant"
     pub raw_content: String,
     pub tok_per_sec: Option<f64>,
     pub completion_tokens: Option<usize>,
     pub streaming: bool,
+    pub thinking_expanded: bool,
 }
 
 impl ChatTurn {
     pub fn split_thinking(&self) -> (Option<String>, String) {
         split_thinking_blocks(&self.raw_content)
+    }
+
+    /// True while the model is actively streaming inside an unclosed `<think>` block.
+    pub fn is_thinking_in_progress(&self) -> bool {
+        if !self.streaming || self.role != "assistant" {
+            return false;
+        }
+        let trimmed = self.raw_content.trim_start();
+        trimmed.starts_with("<think>") && !trimmed.contains("</think>")
     }
 }
 
@@ -339,5 +350,30 @@ pub fn format_tokens(n: u64) -> String {
         format!("{:.1}k", n as f64 / 1_000.0)
     } else {
         n.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_progress_detection() {
+        let mut turn = ChatTurn {
+            id: 1,
+            role: "assistant".to_string(),
+            raw_content: "<think>step 1".to_string(),
+            tok_per_sec: None,
+            completion_tokens: None,
+            streaming: true,
+            thinking_expanded: true,
+        };
+        assert!(turn.is_thinking_in_progress());
+
+        turn.raw_content.push_str("</think>\nHello **world**!");
+        assert!(!turn.is_thinking_in_progress());
+        let (think, vis) = turn.split_thinking();
+        assert_eq!(think.as_deref(), Some("step 1"));
+        assert_eq!(vis, "Hello **world**!");
     }
 }
