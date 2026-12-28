@@ -26,13 +26,8 @@ static inline float pups_silu_f32(float x) {
 }
 
 static inline float pups_softplus_f32(float x) {
-    if (x > 20.0f) {
-        return x;
-    }
-    if (x < -20.0f) {
-        return metal::exp(x);
-    }
-    return metal::log(1.0f + metal::exp(x));
+    // Overflow-proof branchless softplus (Anemll/anemll-forge): relu(x) + log(1 + exp(-|x|))
+    return metal::max(x, 0.0f) + metal::log(1.0f + metal::exp(-metal::fabs(x)));
 }
 
 constant float kTq4Centroids[16] = {
@@ -1602,11 +1597,25 @@ kernel void gdn_recurrence_prefill_wy16(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Weight KK (strictly lower triangular) and QK (lower triangular incl. diagonal) by G[i, j].
+        // Weight KK (strictly lower triangular) and QK (lower triangular incl. diagonal) by G[i, j],
+        // and prepare 256-thread parallel closed-form Neumann inverse (Anemll/anemll-forge):
+        //   (I + N)^-1 = (I - N)(I + N^2)(I + N^4)(I + N^8)  for 16x16 strictly lower-triangular N.
+        // Zero extra TG SRAM: reuses free smem_main[320..1088) for M, P, and tmp!
+        threadgroup float* tg_M   = smem_main + 320u; // [256] floats: (I + N)^-1
+        threadgroup float* tg_P   = smem_main + 576u; // [256] floats: A^(2^s) where A = -N
+        threadgroup float* tg_tmp = smem_main + 832u; // [256] floats: scratch / U[16, 16]
         {
             const float gij = tg_G[tid];
-            tg_kk[tid] = (v_col < v_row)  ? (gij * tg_kk[tid]) : 0.0f;
-            tg_qk[tid] = (v_col <= v_row) ? (gij * tg_qk[tid]) : 0.0f;
+            const float a_val = (v_col < v_row && v_row < cnt)
+                ? -(tg_b[v_row] * gij * tg_kk[tid])
+                : 0.0f;
+            tg_P[tid] = a_val;
+            tg_M[tid] = (v_row == v_col) ? 1.0f : a_val;
+            tg_qk[tid] = (v_col <= v_row && v_row < cnt) ? (gij * tg_qk[tid]) : 0.0f;
+            // Store RHS[i=v_row, r=v_col] in-place into tg_kk (already consumed above).
+            tg_kk[tid] = (v_row < cnt)
+                ? (tg_v[tid] - tg_gamma[v_row] * tg_sk[v_col * 16u + v_row]) * tg_b[v_row]
+                : 0.0f;
         }
         // Build 8x8 diagonal matrix for gamma[cnt - 1] in tg_diag[0..63] simultaneously.
         if (tid < 64u) {
@@ -1616,29 +1625,98 @@ kernel void gdn_recurrence_prefill_wy16(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Exact FP32 WY forward substitution for all 16 dv-rows in parallel (lanes 0..15 of SG 0).
-        // Overwrites tg_v[i, r] in-place with y[i, r], and tg_sk[r, j] with U_dec^T[r, j].
-        if (tid < 16u) {
-            const uint r = tid;
-            float u_col[16];
-            const uint last = cnt - 1u;
-            for (uint i = 0u; i < cnt; ++i) {
-                float acc = tg_gamma[i] * tg_sk[r * 16u + i];
-                for (uint j = 0u; j < i; ++j) {
-                    acc = metal::fma(tg_kk[i * 16u + j], u_col[j], acc);
+        // Pass 1: P2 = A^2, M = M + M @ P2 (exact for distances < 4).
+        {
+            float p2 = 0.0f;
+            if (v_row >= v_col + 2u && v_row < cnt) {
+                for (uint k = v_col + 1u; k < v_row; ++k) {
+                    p2 = metal::fma(tg_P[v_row * 16u + k], tg_P[k * 16u + v_col], p2);
                 }
-                const float ui = (tg_v[i * 16u + r] - acc) * tg_b[i];
-                u_col[i] = ui;
+            }
+            tg_tmp[tid] = p2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            float m1 = tg_M[tid];
+            if (v_row >= v_col + 2u && v_row < cnt) {
+                for (uint k = v_col + 2u; k <= v_row; ++k) {
+                    m1 = metal::fma(tg_M[v_row * 16u + k], tg_tmp[k * 16u + v_col], m1);
+                }
+            }
+            tg_P[tid] = tg_tmp[tid];
+            tg_M[tid] = m1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                float yi = tg_gamma[i] * tg_sq[r * 16u + i];
-                for (uint j = 0u; j <= i; ++j) {
-                    yi = metal::fma(tg_qk[i * 16u + j], u_col[j], yi);
+        // Pass 2: P4 = A^4, M = M + M @ P4 (exact for distances < 8).
+        {
+            float p4 = 0.0f;
+            if (v_row >= v_col + 4u && v_row < cnt) {
+                for (uint k = v_col + 2u; k <= v_row - 2u; ++k) {
+                    p4 = metal::fma(tg_P[v_row * 16u + k], tg_P[k * 16u + v_col], p4);
                 }
-                tg_v[i * 16u + r] = yi;
             }
-            for (uint j = 0u; j < 16u; ++j) {
-                tg_sk[r * 16u + j] = (j < cnt) ? (tg_G[last * 16u + j] * u_col[j]) : 0.0f;
+            tg_tmp[tid] = p4;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            float m2 = tg_M[tid];
+            if (v_row >= v_col + 4u && v_row < cnt) {
+                for (uint k = v_col + 4u; k <= v_row; ++k) {
+                    m2 = metal::fma(tg_M[v_row * 16u + k], tg_tmp[k * 16u + v_col], m2);
+                }
             }
+            tg_P[tid] = tg_tmp[tid];
+            tg_M[tid] = m2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Pass 3: P8 = A^8, M = M + M @ P8 (exact 16x16 inverse (I + N)^-1).
+        {
+            float p8 = 0.0f;
+            if (v_row >= v_col + 8u && v_row < cnt) {
+                for (uint k = v_col + 4u; k <= v_row - 4u; ++k) {
+                    p8 = metal::fma(tg_P[v_row * 16u + k], tg_P[k * 16u + v_col], p8);
+                }
+            }
+            tg_tmp[tid] = p8;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            float m3 = tg_M[tid];
+            if (v_row >= v_col + 8u && v_row < cnt) {
+                for (uint k = v_col + 8u; k <= v_row; ++k) {
+                    m3 = metal::fma(tg_M[v_row * 16u + k], tg_tmp[k * 16u + v_col], m3);
+                }
+            }
+            tg_M[tid] = m3;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Parallel U[i, r] = sum_{j<=i} M[i, j] * RHS[j, r] across all 256 threads.
+        {
+            float u_ir = 0.0f;
+            if (v_row < cnt) {
+                for (uint j = 0u; j <= v_row; ++j) {
+                    u_ir = metal::fma(tg_M[v_row * 16u + j], tg_kk[j * 16u + v_col], u_ir);
+                }
+            }
+            tg_tmp[tid] = u_ir;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Parallel Y[i, r] and U_dec^T[r, j] across all 256 threads (100% thread utilization).
+        {
+            const uint last = cnt - 1u;
+            float y_ir = 0.0f;
+            if (v_row < cnt) {
+                y_ir = tg_gamma[v_row] * tg_sq[v_col * 16u + v_row];
+                for (uint j = 0u; j <= v_row; ++j) {
+                    y_ir = metal::fma(tg_qk[v_row * 16u + j], tg_tmp[j * 16u + v_col], y_ir);
+                }
+            }
+            tg_v[tid] = y_ir;
+            tg_sk[v_col * 16u + v_row] = (v_row < cnt) ? (tg_G[last * 16u + v_row] * tg_tmp[tid]) : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

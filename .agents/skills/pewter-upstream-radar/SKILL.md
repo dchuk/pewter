@@ -62,6 +62,11 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
   `[[max_total_threads_per_threadgroup]]` occupancy tuning, `union` threadgroup
   scratch aliasing, M3+ Dynamic Caching `direct_l1` zero-barrier MMA, exact
   `16 KiB` page-aligned `plan_memory()`, and static Metal shader hygiene checks),
+  `Anemll/anemll-forge` (`MIT`, Apple Silicon ANE/CoreAI + hybrid GPU research
+  for Qwen3.8/GDN & DFlash-2 — exact closed-form Neumann WY inverse
+  `(I+N)^-1 = (I-N)(I+N^2)(I+N^4)(I+N^8)`, branchless overflow-safe softplus
+  `relu(x) + log(1 + exp(-|x|))`, growing context-ladder KV allocation, and
+  M5/M6 ANE+GPU / Thunderbolt RDMA research),
   `magnitudedev/magnitude` (`Apache-2.0`, Rust + Metal/CUDA/Vulkan engine with
   `qwen4exp`, `muse_glimmer` + `dflash`, `inkling2`, full GGML `IQ1_M..IQ4_XS`
   & `Q5_K` tables/kernels, flexing/elastic KV memory, cost-model tiering solver,
@@ -95,7 +100,7 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
 
 1. Partition the discovered GitHub repositories into **3–5 balanced domain
    batches** (~4–6 repos per subagent), e.g.:
-   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `ashhart/TensorFold`, `Neroued/ninfer`, `a2o-labs/zipsr-mlx`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `oxinfer`, `nanoattention`, `mist`
+   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `ashhart/TensorFold`, `Neroued/ninfer`, `a2o-labs/zipsr-mlx`, `Anemll/anemll-forge`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `oxinfer`, `nanoattention`, `mist`
    - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`
    - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `NakliTechie/mlx-nvme`, `oxil`
    - *Batch D (Serving, Launchers & Telemetry):* `jundot/omlx`, `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`
