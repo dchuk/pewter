@@ -51,14 +51,24 @@ pub fn parse_apple_silicon_arch_gen(device_name: &str) -> Option<u32> {
     None
 }
 
+/// Raw `MTLGPUFamilyApple10` enum value (Apple M5 family hardware Neural Accelerators / Metal 4.1 MPP).
+pub const MTL_GPU_FAMILY_APPLE10_RAW: isize = 1010;
+
+/// Probe whether `device` supports Apple10 (M5 family Neural Accelerators / Metal 4.1 MPP).
+pub fn supports_apple10_mpp_for_device(device: &ProtocolObject<dyn MTLDevice>) -> bool {
+    device.supportsFamily(MTLGPUFamily(MTL_GPU_FAMILY_APPLE10_RAW))
+}
+
 /// Detect Apple Silicon GPU architecture generation (`M1=13`, `M2=14`, `M3=15`, `M4=16`, `M5=17`)
-/// via device name with `MTLGPUFamily` fallback (`Apple9` -> 15, `Apple8` -> 14, `Apple7` -> 13).
+/// via device name with `MTLGPUFamily` fallback (`Apple10` -> 17, `Apple9` -> 15, `Apple8` -> 14, `Apple7` -> 13).
 pub fn metal_arch_gen_for_device(device: &ProtocolObject<dyn MTLDevice>) -> u32 {
     let name = device.name().to_string();
     if let Some(arch_gen) = parse_apple_silicon_arch_gen(&name) {
         return arch_gen;
     }
-    if device.supportsFamily(MTLGPUFamily::Apple9) {
+    if supports_apple10_mpp_for_device(device) {
+        17
+    } else if device.supportsFamily(MTLGPUFamily::Apple9) {
         15
     } else if device.supportsFamily(MTLGPUFamily::Apple8) {
         14
@@ -540,6 +550,7 @@ pub struct MetalContext {
     pub lang_version: MTLLanguageVersion,
     pub lang_version_str: &'static str,
     pub metal4_supported: bool,
+    pub apple10_mpp_supported: bool,
     pub arch_gen: u32,
     pub unretained_cb: bool,
     pub pipelines: HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
@@ -557,6 +568,7 @@ impl MetalContext {
             .context("Failed to create auxiliary Metal command queue")?;
 
         let metal4_supported = device.supportsFamily(MTLGPUFamily::Metal4);
+        let apple10_mpp_supported = supports_apple10_mpp_for_device(&device);
         let arch_gen = metal_arch_gen_for_device(&device);
         let (lang_version, lang_version_str) = select_metal_language_version(&device);
         let unretained_cb = unretained_cb_enabled();
@@ -588,6 +600,7 @@ impl MetalContext {
             lang_version,
             lang_version_str,
             metal4_supported,
+            apple10_mpp_supported,
             arch_gen,
             unretained_cb,
             pipelines: HashMap::new(),
@@ -598,6 +611,12 @@ impl MetalContext {
     #[inline]
     pub fn metal_arch_gen(&self) -> u32 {
         self.arch_gen
+    }
+
+    /// Whether this GPU supports `MTLGPUFamilyApple10` (M5 Neural Accelerators / Metal 4.1 MPP).
+    #[inline]
+    pub fn supports_apple10_mpp(&self) -> bool {
+        self.apple10_mpp_supported
     }
 
     /// Short display tag for active Metal target (e.g. `4.0+res` or `3.1`).
@@ -1181,6 +1200,10 @@ mod tests {
         if let Ok(ctx) = MetalContext::new() {
             let arch_gen = ctx.metal_arch_gen();
             assert_eq!(arch_gen, metal_arch_gen_for_device(&ctx.device));
+            assert_eq!(
+                ctx.supports_apple10_mpp(),
+                supports_apple10_mpp_for_device(&ctx.device)
+            );
             if ctx.device_name().contains("Apple M") {
                 assert!(
                     arch_gen >= 13,

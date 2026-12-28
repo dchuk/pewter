@@ -353,6 +353,37 @@ fn parse_env_f32(key: &str) -> Option<f32> {
     raw.trim().parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
+/// KV cache quantization format for Muse Glimmer 1.5-30B (`GLIMMER_KV_QUANT=q8|tq4`, default `q8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlimmerKvQuant {
+    /// Default 4-group Q8_0 KV (`128 B` codes + `8 B` scales per head/token -> `79.4 MB` @ 4K).
+    Q8,
+    /// Opt-in Block-H64 4-bit FWHT-TurboQuant KV (`64 B` codes + `4 B` scales -> `39.7 MB` @ 4K, exact 2.0x smaller).
+    Tq4,
+}
+
+impl GlimmerKvQuant {
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Q8 => "q8",
+            Self::Tq4 => "tq4",
+        }
+    }
+}
+
+/// Parse `GLIMMER_KV_QUANT=tq4|q8` (default `q8` so existing 0-ULP behavior is 100% preserved).
+pub fn glimmer_kv_quant() -> GlimmerKvQuant {
+    match std::env::var("GLIMMER_KV_QUANT")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("tq4" | "4" | "turboquant") => GlimmerKvQuant::Tq4,
+        _ => GlimmerKvQuant::Q8,
+    }
+}
+
 /// Resolve draft-tree temperature calibration (`GLIMMER_TREE_TEMP`, default `1.5`).
 pub fn glimmer_tree_temp() -> f32 {
     parse_env_f32("GLIMMER_TREE_TEMP")
@@ -2483,11 +2514,13 @@ impl GlimmerWeightStore {
     }
 }
 
-/// Per-layer Q8_0 4-group KV cache (`[n_kv_heads, k_cap, 128]` int8 + `[n_kv_heads, k_cap, 4]` fp16).
+/// Per-layer KV cache supporting Q8_0 (`[n_kv_heads, k_cap, 128]` int8 + `[n_kv_heads, k_cap, 4]` fp16)
+/// and opt-in Block-H64 4-bit FWHT-TurboQuant (`[n_kv_heads, k_cap, 64]` uchar + `[n_kv_heads, k_cap, 2]` fp16).
 pub struct GlimmerKvLayer {
     pub is_local: bool,
     pub k_cap: usize,
     pub window: u32,
+    pub quant: GlimmerKvQuant,
     pub k_q: MtlBuffer,
     pub k_s: MtlBuffer,
     pub v_q: MtlBuffer,
@@ -2495,25 +2528,32 @@ pub struct GlimmerKvLayer {
 }
 
 impl GlimmerKvLayer {
-    fn new(
+    fn new_with_quant(
         device: &ProtocolObject<dyn MTLDevice>,
         n_kv_heads: usize,
         head_dim: usize,
         is_local: bool,
         sliding_window: usize,
         max_seq: usize,
+        quant: GlimmerKvQuant,
     ) -> Result<Self> {
         let (k_cap, window) = if is_local {
             (sliding_window + GLIMMER_MAX_PREFILL_CHUNK, sliding_window as u32)
         } else {
             (max_seq, 0)
         };
-        let q_bytes = n_kv_heads * k_cap * head_dim;
-        let s_bytes = n_kv_heads * k_cap * 4 * 2;
+        let (q_bytes, s_bytes) = match quant {
+            GlimmerKvQuant::Q8 => (n_kv_heads * k_cap * head_dim, n_kv_heads * k_cap * 4 * 2),
+            GlimmerKvQuant::Tq4 => (
+                n_kv_heads * k_cap * (head_dim / 2),
+                n_kv_heads * k_cap * (head_dim / 64) * 2,
+            ),
+        };
         Ok(Self {
             is_local,
             k_cap,
             window,
+            quant,
             k_q: MtlBuffer::alloc(device, q_bytes)?,
             k_s: MtlBuffer::alloc(device, s_bytes)?,
             v_q: MtlBuffer::alloc(device, q_bytes)?,
@@ -2731,6 +2771,7 @@ impl GlimmerScratch {
 /// Complete session KV + scratch state for Muse Glimmer 1.5-30B.
 pub struct GlimmerState {
     pub kv_layers: Vec<GlimmerKvLayer>,
+    pub kv_quant: GlimmerKvQuant,
     pub scratch: GlimmerScratch,
     pub seq_pos: usize,
     pub max_seq: usize,
@@ -2743,21 +2784,33 @@ impl GlimmerState {
         max_seq: usize,
         enable_dflash: bool,
     ) -> Result<Self> {
+        Self::new_with_quant(device, hp, max_seq, enable_dflash, glimmer_kv_quant())
+    }
+
+    pub fn new_with_quant(
+        device: &ProtocolObject<dyn MTLDevice>,
+        hp: &GlimmerHyperParams,
+        max_seq: usize,
+        enable_dflash: bool,
+        kv_quant: GlimmerKvQuant,
+    ) -> Result<Self> {
         let max_seq = max_seq.max(64);
         let mut kv_layers = Vec::with_capacity(hp.num_layers);
         for l in 0..hp.num_layers {
-            kv_layers.push(GlimmerKvLayer::new(
+            kv_layers.push(GlimmerKvLayer::new_with_quant(
                 device,
                 hp.n_kv_heads,
                 hp.head_dim,
                 hp.is_local_layer[l],
                 hp.sliding_window,
                 max_seq,
+                kv_quant,
             )?);
         }
         let scratch = GlimmerScratch::new(device, hp, enable_dflash)?;
         Ok(Self {
             kv_layers,
+            kv_quant,
             scratch,
             seq_pos: 0,
             max_seq,
@@ -3266,9 +3319,20 @@ impl GlimmerEngine {
 
         let pso_rms = self.ctx.pipeline("glimmer_rmsnorm")?;
         let pso_post_pre = self.ctx.pipeline("glimmer_post_norm_add_prenorm")?;
-        let pso_qk_rope = self.ctx.pipeline("glimmer_qk_norm_rope_kv_write")?;
-        let pso_attn_1pass = self.ctx.pipeline("glimmer_gqa_attn_gated_1pass")?;
-        let pso_attn_p1 = self.ctx.pipeline("glimmer_gqa_attn_gated_p1")?;
+        let (pso_qk_rope, pso_attn_1pass, pso_attn_p1, attn_tg) = match kv.quant {
+            GlimmerKvQuant::Q8 => (
+                self.ctx.pipeline("glimmer_qk_norm_rope_kv_write")?,
+                self.ctx.pipeline("glimmer_gqa_attn_gated_1pass")?,
+                self.ctx.pipeline("glimmer_gqa_attn_gated_p1")?,
+                (32, 4, 1),
+            ),
+            GlimmerKvQuant::Tq4 => (
+                self.ctx.pipeline("glimmer_qk_norm_rope_kv_write_tq4")?,
+                self.ctx.pipeline("glimmer_gqa_attn_gated_tq4_1pass")?,
+                self.ctx.pipeline("glimmer_gqa_attn_gated_tq4_p1")?,
+                (32, 8, 1),
+            ),
+        };
         let pso_attn_p2 = self.ctx.pipeline("glimmer_gqa_attn_gated_p2")?;
         let pso_swiglu = self.ctx.pipeline("glimmer_swiglu")?;
 
@@ -3454,7 +3518,7 @@ impl GlimmerEngine {
                 ],
                 &[(7, bytemuck::bytes_of(&attn_p))],
                 (1, hp.n_kv_heads, t_len),
-                (32, 4, 1),
+                attn_tg,
             );
             MetalContext::barrier_all(enc);
         } else {
@@ -3475,7 +3539,7 @@ impl GlimmerEngine {
                 ],
                 &[(10, bytemuck::bytes_of(&attn_p))],
                 (1, hp.n_kv_heads, t_len * splits as usize),
-                (32, 4, 1),
+                attn_tg,
             );
             MetalContext::barrier_all(enc);
             if splits > 1 {
@@ -4225,7 +4289,10 @@ impl GlimmerEngine {
         }
         let keep = win_path.len();
         let win_nodes = pack_u8_16(win_path);
-        let pso = self.ctx.pipeline("glimmer_compact_kv_tree")?;
+        let pso = match state.kv_quant {
+            GlimmerKvQuant::Q8 => self.ctx.pipeline("glimmer_compact_kv_tree")?,
+            GlimmerKvQuant::Tq4 => self.ctx.pipeline("glimmer_compact_kv_tree_tq4")?,
+        };
         let cb = self.ctx.new_command_buffer();
         let enc = MetalContext::new_concurrent_encoder(&cb);
         for kv in &state.kv_layers {
@@ -7770,13 +7837,18 @@ impl GlimmerRuntime {
             } else {
                 String::new()
             };
+            let kv_tag = match rt.state.kv_quant {
+                GlimmerKvQuant::Q8 => "",
+                GlimmerKvQuant::Tq4 => " (tq4)",
+            };
             eprintln!(
-                "[glimmer-metal] Loaded in {:.1} ms | layers={}/{} pinned{} | kv={:.1} MB | dflash={} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
+                "[glimmer-metal] Loaded in {:.1} ms | layers={}/{} pinned{} | kv={:.1} MB{} | dflash={} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
                 load_ms,
                 rt.engine.num_pinned_layers(),
                 rt.engine.hp.num_layers,
                 stage_note,
                 rt.state.kv_bytes() as f64 / (1024.0 * 1024.0),
+                kv_tag,
                 if let Some(ref dr) = rt.drafter {
                     format!(
                         "on(k={}, weights={}, vocab={}, rope={}, tap={})",
@@ -9265,14 +9337,19 @@ pub fn run_bench(cfg: GlimmerConfig, pp_len: usize, tg_len: usize) -> Result<()>
     } else {
         String::new()
     };
+    let kv_tag = match rt.state.kv_quant {
+        GlimmerKvQuant::Q8 => "",
+        GlimmerKvQuant::Tq4 => " (tq4)",
+    };
     println!("========================================================================");
     println!(
-        "pewter Muse Glimmer 1.5-30B Benchmark — {}\n  layers={}/{} pinned{} | kv={:.1} MB | max_seq={} | dflash={}",
+        "pewter Muse Glimmer 1.5-30B Benchmark — {}\n  layers={}/{} pinned{} | kv={:.1} MB{} | max_seq={} | dflash={}",
         rt.engine.ctx.device_name(),
         rt.engine.num_pinned_layers(),
         rt.engine.hp.num_layers,
         stage_hdr,
         rt.state.kv_bytes() as f64 / (1024.0 * 1024.0),
+        kv_tag,
         rt.state.max_seq,
         rt.drafter.is_some(),
     );
@@ -11721,6 +11798,335 @@ mod tests {
             assert!(
                 rel_l2 < 1e-3 && max_diff < 1e-2,
                 "1pass vs p1+p2 parity failed for T={t_len}, pos0={pos0}, w={window}, tree={is_tree}: rel_l2={rel_l2:.3e}, max_diff={max_diff:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn glimmer_tq4_kv_memory_and_attention_parity() {
+        let mut ctx = MetalContext::new().expect("MetalContext");
+        ctx.compile_library(&[("glimmer", include_str!("../shaders/glimmer.metal"))], None)
+            .expect("compile glimmer.metal");
+
+        let n_q = 32usize;
+        let n_kv = 2usize;
+        let d = 128usize;
+        let scale = 1.0f32 / (d as f32).sqrt();
+
+        // 1. Verify exact 2.0x KV buffer size reduction vs Q8 (SWA, Full, and full 52-layer model @ 4K)
+        let swa_q8 = GlimmerKvLayer::new_with_quant(
+            &ctx.device,
+            n_kv,
+            d,
+            true,
+            GLIMMER_DEFAULT_SLIDING_WINDOW,
+            GLIMMER_DEFAULT_MAX_SEQ,
+            GlimmerKvQuant::Q8,
+        )
+        .unwrap();
+        let swa_tq4 = GlimmerKvLayer::new_with_quant(
+            &ctx.device,
+            n_kv,
+            d,
+            true,
+            GLIMMER_DEFAULT_SLIDING_WINDOW,
+            GLIMMER_DEFAULT_MAX_SEQ,
+            GlimmerKvQuant::Tq4,
+        )
+        .unwrap();
+        let full_q8 = GlimmerKvLayer::new_with_quant(
+            &ctx.device,
+            n_kv,
+            d,
+            false,
+            GLIMMER_DEFAULT_SLIDING_WINDOW,
+            GLIMMER_DEFAULT_MAX_SEQ,
+            GlimmerKvQuant::Q8,
+        )
+        .unwrap();
+        let full_tq4 = GlimmerKvLayer::new_with_quant(
+            &ctx.device,
+            n_kv,
+            d,
+            false,
+            GLIMMER_DEFAULT_SLIDING_WINDOW,
+            GLIMMER_DEFAULT_MAX_SEQ,
+            GlimmerKvQuant::Tq4,
+        )
+        .unwrap();
+        assert_eq!(swa_q8.resident_bytes(), swa_tq4.resident_bytes() * 2);
+        assert_eq!(full_q8.resident_bytes(), full_tq4.resident_bytes() * 2);
+        let total_q8_4k = 39 * swa_q8.resident_bytes() + 13 * full_q8.resident_bytes();
+        let total_tq4_4k = 39 * swa_tq4.resident_bytes() + 13 * full_tq4.resident_bytes();
+        assert_eq!(total_q8_4k, total_tq4_4k * 2);
+        assert!(
+            (total_tq4_4k as f64 / (1024.0 * 1024.0) - 39.71).abs() < 0.1,
+            "unexpected 4K TQ4 KV size: {:.2} MB",
+            total_tq4_4k as f64 / (1024.0 * 1024.0)
+        );
+
+        // 2. Verify TQ4 vs Q8 attention parity (cosine similarity >= 0.990) on SWA & Full layers,
+        //    T=1 and T=4, plus Split-K `tq4_p1 + p2` exact parity with `tq4_1pass`!
+        let pso_qk_q8 = ctx.pipeline("glimmer_qk_norm_rope_kv_write").unwrap();
+        let pso_qk_tq4 = ctx.pipeline("glimmer_qk_norm_rope_kv_write_tq4").unwrap();
+        let pso_attn_q8 = ctx.pipeline("glimmer_gqa_attn_gated_1pass").unwrap();
+        let pso_attn_tq4 = ctx.pipeline("glimmer_gqa_attn_gated_tq4_1pass").unwrap();
+        let pso_attn_tq4_p1 = ctx.pipeline("glimmer_gqa_attn_gated_tq4_p1").unwrap();
+        let pso_attn_p2 = ctx.pipeline("glimmer_gqa_attn_gated_p2").unwrap();
+
+        let mut rng = Rng64::new(0x7040_2026_CAFE_1234u64);
+        let q_norm: Vec<f32> = (0..d).map(|i| 0.85 + 0.002 * i as f32).collect();
+        let k_norm: Vec<f32> = (0..d).map(|i| 1.05 - 0.002 * i as f32).collect();
+        let q_norm_buf = MtlBuffer::from_slice(&ctx.device, &q_norm).unwrap();
+        let k_norm_buf = MtlBuffer::from_slice(&ctx.device, &k_norm).unwrap();
+
+        // Cover SWA (window=2048, NORM RoPE) and Full (window=0, NoPE), for T=1 and T=4
+        let cases: &[(usize, usize, usize, u32, u32)] = &[
+            (1, 256, 2560, 2048, 1), // SWA T=1
+            (4, 256, 2560, 2048, 1), // SWA T=4
+            (1, 320, 4096, 0, 0),    // Full T=1
+            (4, 320, 4096, 0, 0),    // Full T=4
+        ];
+
+        for &(t_len, pos0, k_cap, window, rope_mode) in cases {
+            let total_t = pos0 + t_len;
+            // Realistic structured activations (mix of smooth + random components)
+            let mut rand_bf16 = |n: usize, amp: f32| -> Vec<u16> {
+                (0..n)
+                    .map(|i| {
+                        let base = ((i as f32) * 0.017).sin() * 0.15;
+                        f32_to_bf16_rne(base + (rng.next_f32() * 2.0 - 1.0) * amp)
+                    })
+                    .collect()
+            };
+            let q_all = rand_bf16(total_t * n_q * d, 0.5);
+            let k_all = rand_bf16(total_t * n_kv * d, 0.5);
+            let v_all = rand_bf16(total_t * n_kv * d, 0.5);
+            let g_cur = rand_bf16(t_len * n_q * d, 1.2);
+
+            let q_in_q8 = MtlBuffer::from_slice(&ctx.device, &q_all).unwrap();
+            let q_in_tq4 = MtlBuffer::from_slice(&ctx.device, &q_all).unwrap();
+            let k_in_buf = MtlBuffer::from_slice(&ctx.device, &k_all).unwrap();
+            let v_in_buf = MtlBuffer::from_slice(&ctx.device, &v_all).unwrap();
+            let g_buf = MtlBuffer::from_slice(&ctx.device, &g_cur).unwrap();
+
+            let kv_q8 = GlimmerKvLayer::new_with_quant(
+                &ctx.device,
+                n_kv,
+                d,
+                window > 0,
+                GLIMMER_DEFAULT_SLIDING_WINDOW,
+                k_cap,
+                GlimmerKvQuant::Q8,
+            )
+            .unwrap();
+            let kv_tq4 = GlimmerKvLayer::new_with_quant(
+                &ctx.device,
+                n_kv,
+                d,
+                window > 0,
+                GLIMMER_DEFAULT_SLIDING_WINDOW,
+                k_cap,
+                GlimmerKvQuant::Tq4,
+            )
+            .unwrap();
+
+            let out_q8 = MtlBuffer::alloc(&ctx.device, t_len * n_q * d * 2).unwrap();
+            let out_tq4_1p = MtlBuffer::alloc(&ctx.device, t_len * n_q * d * 2).unwrap();
+            let out_tq4_sp = MtlBuffer::alloc(&ctx.device, t_len * n_q * d * 2).unwrap();
+            let splits = 4u32;
+            let part_o = MtlBuffer::alloc(&ctx.device, n_q * t_len * splits as usize * d * 4).unwrap();
+            let part_m = MtlBuffer::alloc(&ctx.device, n_q * t_len * splits as usize * 4).unwrap();
+            let part_l = MtlBuffer::alloc(&ctx.device, n_q * t_len * splits as usize * 4).unwrap();
+
+            let qk_p = GlimmerQkRopeKvParams {
+                t: total_t as u32,
+                pos0: 0,
+                k_cap: kv_q8.k_cap as u32,
+                window,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                q_row_stride: (n_q * d) as u32,
+                k_row_stride: (n_kv * d) as u32,
+                v_row_stride: (n_kv * d) as u32,
+                rope_mode,
+                eps: GLIMMER_DEFAULT_RMS_EPS,
+                neg_log2_step: -0.29580576,
+                tree_depths: [0; 4],
+                is_tree: 0,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+
+            let attn_p = GlimmerGqaAttnParams {
+                t: t_len as u32,
+                pos0: pos0 as u32,
+                k_cap: kv_q8.k_cap as u32,
+                window,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                splits: 1,
+                has_gate: 1,
+                scale,
+                is_tree: 0,
+                pad1: 0,
+                pad2: 0,
+                tree_depths: [0; 4],
+                tree_anc_mask: [0; 8],
+            };
+            let attn_sp_p = GlimmerGqaAttnParams { splits, ..attn_p };
+            let q_cur_byte_off = pos0 * n_q * d * 2;
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+
+            // Populate Q8 and TQ4 KV caches from identical BF16 Q/K/V inputs
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_qk_q8,
+                &[
+                    (q_in_q8.raw(), 0),
+                    (k_in_buf.raw(), 0),
+                    (v_in_buf.raw(), 0),
+                    (q_norm_buf.raw(), 0),
+                    (k_norm_buf.raw(), 0),
+                    (q_in_q8.raw(), 0),
+                    (kv_q8.k_q.raw(), 0),
+                    (kv_q8.k_s.raw(), 0),
+                    (kv_q8.v_q.raw(), 0),
+                    (kv_q8.v_s.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&qk_p))],
+                (n_q + 2 * n_kv, total_t, 1),
+                (32, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_qk_tq4,
+                &[
+                    (q_in_tq4.raw(), 0),
+                    (k_in_buf.raw(), 0),
+                    (v_in_buf.raw(), 0),
+                    (q_norm_buf.raw(), 0),
+                    (k_norm_buf.raw(), 0),
+                    (q_in_tq4.raw(), 0),
+                    (kv_tq4.k_q.raw(), 0),
+                    (kv_tq4.k_s.raw(), 0),
+                    (kv_tq4.v_q.raw(), 0),
+                    (kv_tq4.v_s.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&qk_p))],
+                (n_q + 2 * n_kv, total_t, 1),
+                (32, 1, 1),
+            );
+
+            // Q8 1-pass attention
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_attn_q8,
+                &[
+                    (q_in_q8.raw(), q_cur_byte_off),
+                    (kv_q8.k_q.raw(), 0),
+                    (kv_q8.k_s.raw(), 0),
+                    (kv_q8.v_q.raw(), 0),
+                    (kv_q8.v_s.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_q8.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&attn_p))],
+                (1, n_kv, t_len),
+                (32, 4, 1),
+            );
+            // TQ4 1-pass attention
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_attn_tq4,
+                &[
+                    (q_in_tq4.raw(), q_cur_byte_off),
+                    (kv_tq4.k_q.raw(), 0),
+                    (kv_tq4.k_s.raw(), 0),
+                    (kv_tq4.v_q.raw(), 0),
+                    (kv_tq4.v_s.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_tq4_1p.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&attn_p))],
+                (1, n_kv, t_len),
+                (32, 8, 1),
+            );
+            // TQ4 Split-K p1 + existing p2 merge
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_attn_tq4_p1,
+                &[
+                    (q_in_tq4.raw(), q_cur_byte_off),
+                    (kv_tq4.k_q.raw(), 0),
+                    (kv_tq4.k_s.raw(), 0),
+                    (kv_tq4.v_q.raw(), 0),
+                    (kv_tq4.v_s.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_tq4_sp.raw(), 0),
+                    (part_o.raw(), 0),
+                    (part_m.raw(), 0),
+                    (part_l.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&attn_sp_p))],
+                (1, n_kv, t_len * splits as usize),
+                (32, 8, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_attn_p2,
+                &[
+                    (part_o.raw(), 0),
+                    (part_m.raw(), 0),
+                    (part_l.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_tq4_sp.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&attn_sp_p))],
+                (1, n_q, t_len),
+                (32, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error: {:?}", cb.error());
+
+            let o_q8 = out_q8.as_slice::<u16>(t_len * n_q * d);
+            let o_1p = out_tq4_1p.as_slice::<u16>(t_len * n_q * d);
+            let o_sp = out_tq4_sp.as_slice::<u16>(t_len * n_q * d);
+
+            let cosine = |a: &[u16], b: &[u16]| -> f64 {
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&ua, &ub) in a.iter().zip(b.iter()) {
+                    let fa = bf16_to_f32(ua) as f64;
+                    let fb = bf16_to_f32(ub) as f64;
+                    assert!(fa.is_finite() && fb.is_finite(), "NaN/Inf in TQ4 output");
+                    dot += fa * fb;
+                    na += fa * fa;
+                    nb += fb * fb;
+                }
+                dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+            };
+
+            let cos_1p = cosine(o_q8, o_1p);
+            let cos_sp = cosine(o_q8, o_sp);
+            let cos_1p_vs_sp = cosine(o_1p, o_sp);
+            assert!(
+                cos_1p >= 0.990,
+                "TQ4 1pass vs Q8 cosine too low for T={t_len}, pos0={pos0}, w={window}: {cos_1p:.6}"
+            );
+            assert!(
+                cos_sp >= 0.990,
+                "TQ4 p1+p2 vs Q8 cosine too low for T={t_len}, pos0={pos0}, w={window}: {cos_sp:.6}"
+            );
+            assert!(
+                cos_1p_vs_sp >= 0.9999,
+                "TQ4 1pass vs TQ4 p1+p2 mismatch for T={t_len}, pos0={pos0}, w={window}: {cos_1p_vs_sp:.6}"
             );
         }
     }

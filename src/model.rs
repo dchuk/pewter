@@ -7404,4 +7404,317 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn qsa_tq4_attn_decode_dense_sparse_tail_hkv_parity() {
+        const TQ4_CENTROIDS: [f32; 16] = [
+            -2.7325896, -2.0690172, -1.6180464, -1.2562312,
+            -0.9423405, -0.6567591, -0.3880483, -0.1283950,
+             0.1283950,  0.3880483,  0.6567591,  0.9423405,
+             1.2562312,  1.6180464,  2.0690172,  2.7325896,
+        ];
+        fn tq4_sign(g: u32) -> f32 {
+            let mut h = g.wrapping_mul(0x9E37_79B9).wrapping_add(0x7F4A_7C15);
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x85EB_CA6B);
+            h ^= h >> 13;
+            if (h & 1) != 0 { 1.0 } else { -1.0 }
+        }
+        fn fwht_64_scaled_cpu(v: &mut [f32; 64]) {
+            let mut step = 1usize;
+            while step < 64 {
+                for base in (0..64).step_by(step * 2) {
+                    for i in 0..step {
+                        let a = v[base + i];
+                        let b = v[base + i + step];
+                        v[base + i] = a + b;
+                        v[base + i + step] = a - b;
+                    }
+                }
+                step <<= 1;
+            }
+            for x in v.iter_mut() {
+                *x *= 0.125;
+            }
+        }
+        fn sigmoid_f32(x: f32) -> f32 {
+            let y = 1.0 / (1.0 + x.abs().exp());
+            if x < 0.0 { y } else { 1.0 - y }
+        }
+
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_dec = ctx.pipeline("qsa_tq4_attn_decode").unwrap();
+        let pso_p2 = ctx.pipeline("qsa_tq4_attn_decode_p2").unwrap();
+        let pso_p2_hkv = ctx.pipeline("qsa_tq4_attn_decode_p2_hkv").unwrap();
+
+        // Bounded GPU KV capacity > active past_len (verifies HorizonKV k_cap striding)
+        let k_cap = 512usize;
+        let max_t = 4usize;
+        let max_splits = 8usize;
+        let k_sel = 24usize;
+
+        let mut seed = 0xD3C0_DE44_7A11_5EEDu64;
+        let mut q_host = vec![0u16; 16 * max_t * 256];
+        for v in &mut q_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.4);
+        }
+        let mut gate_host = vec![0u16; max_t * 4096];
+        for v in &mut gate_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 1.2);
+        }
+        let mut kc_host = vec![0u8; 2 * k_cap * 128];
+        let mut vc_host = vec![0u8; 2 * k_cap * 128];
+        for b in &mut kc_host {
+            *b = ((lcg_next(&mut seed) * 0.5 + 0.5) * 255.0) as u8;
+        }
+        for b in &mut vc_host {
+            *b = ((lcg_next(&mut seed) * 0.5 + 0.5) * 255.0) as u8;
+        }
+        let mut ks_host = vec![0u16; 2 * k_cap * 4];
+        let mut vs_host = vec![0u16; 2 * k_cap * 4];
+        for s in &mut ks_host {
+            *s = f16::from_f32(0.05 + 0.20 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+        }
+        for s in &mut vs_host {
+            *s = f16::from_f32(0.05 + 0.20 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+        }
+
+        let q_buf = MtlBuffer::from_slice(&ctx.device, &q_host).unwrap();
+        let gate_buf = MtlBuffer::from_slice(&ctx.device, &gate_host).unwrap();
+        let kc_buf = MtlBuffer::from_slice(&ctx.device, &kc_host).unwrap();
+        let ks_buf = MtlBuffer::from_slice(&ctx.device, &ks_host).unwrap();
+        let vc_buf = MtlBuffer::from_slice(&ctx.device, &vc_host).unwrap();
+        let vs_buf = MtlBuffer::from_slice(&ctx.device, &vs_host).unwrap();
+        let sel_buf = MtlBuffer::alloc(&ctx.device, max_t * k_sel * 4).unwrap();
+        let out_buf = MtlBuffer::alloc(&ctx.device, max_t * 4096 * 2).unwrap();
+        let out_hkv = MtlBuffer::alloc(&ctx.device, max_t * 4096 * 2).unwrap();
+        let part_o = MtlBuffer::alloc(&ctx.device, 16 * max_t * max_splits * 256 * 4).unwrap();
+        let part_m = MtlBuffer::alloc(&ctx.device, 16 * max_t * max_splits * 4).unwrap();
+        let part_l = MtlBuffer::alloc(&ctx.device, 16 * max_t * max_splits * 4).unwrap();
+        let res_v = MtlBuffer::alloc(&ctx.device, 16 * max_t * 256 * 4).unwrap();
+        let res_log2z = MtlBuffer::from_slice(&ctx.device, &vec![f32::NEG_INFINITY; 16 * max_t]).unwrap();
+
+        // Cover tails 0/1/2/3, splits=1/4/8 (including splits > complete_blks empty splits),
+        // dense + sparse with -1 & out-of-range sentinels, and has_gate=0/1.
+        let cases: [(usize, usize, u32, u32, u32); 7] = [
+            (1, 0,   1, 0, 1), // q_end=1  (tail=1, 0 complete blks, splits=1)
+            (1, 14,  1, 0, 1), // q_end=15 (tail=3, dense, splits=1)
+            (1, 3,   8, 0, 1), // q_end=4  (splits=8 > complete_blks=1 -> empty splits!)
+            (1, 130, 8, 0, 1), // q_end=131 (tail=3, dense, splits=8)
+            (4, 96,  4, 0, 0), // q_end=97..100 (tails 1,2,3,0, dense, no gate)
+            (1, 258, 8, 1, 1), // q_end=259 (tail=3, sparse + sentinels, splits=8)
+            (4, 254, 4, 1, 1), // q_end=255..258 (sparse + sentinels, splits=4)
+        ];
+
+        for &(t_len, past_len, splits, has_sparse, has_gate) in &cases {
+            let mut sel_host = vec![-1i32; t_len * k_sel];
+            if has_sparse != 0 {
+                for qi in 0..t_len {
+                    let complete = (past_len + qi + 1) / 4;
+                    for j in 0..k_sel {
+                        sel_host[qi * k_sel + j] = if j % 7 == 2 {
+                            -1
+                        } else if j % 11 == 5 {
+                            (complete + 3) as i32
+                        } else if complete > 0 {
+                            ((j * 13 + qi * 5 + 1) % complete) as i32
+                        } else {
+                            -1
+                        };
+                    }
+                }
+                sel_buf.as_mut_slice::<i32>(t_len * k_sel).copy_from_slice(&sel_host);
+            }
+
+            let p = QsaTq4AttnParams {
+                l_q: t_len as u32,
+                k_cap: k_cap as u32,
+                k_sel: k_sel as i32,
+                past_len: past_len as i32,
+                splits,
+                has_sparse,
+                has_gate,
+                scale: QSA_ATTN_SCALE,
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_dec,
+                &[
+                    (q_buf.raw(), 0),
+                    (kc_buf.raw(), 0),
+                    (ks_buf.raw(), 0),
+                    (vc_buf.raw(), 0),
+                    (vs_buf.raw(), 0),
+                    (sel_buf.raw(), 0),
+                    (gate_buf.raw(), 0),
+                    (out_buf.raw(), 0),
+                    (part_o.raw(), 0),
+                    (part_m.raw(), 0),
+                    (part_l.raw(), 0),
+                ],
+                &[(11, bytemuck::bytes_of(&p))],
+                (1, 2, t_len * (splits as usize)),
+                (32, 8, 1),
+            );
+            if splits > 1 {
+                MetalContext::barrier_buffers(&enc, &[part_o.raw(), part_m.raw(), part_l.raw()]);
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_p2,
+                    &[
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                        (gate_buf.raw(), 0),
+                        (out_buf.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&p))],
+                    (1, 16, t_len),
+                    (32, 4, 1),
+                );
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_p2_hkv,
+                    &[
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                        (res_v.raw(), 0),
+                        (res_log2z.raw(), 0),
+                        (gate_buf.raw(), 0),
+                        (out_hkv.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&p))],
+                    (1, 16, t_len),
+                    (32, 4, 1),
+                );
+            }
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+
+            let gpu_out = out_buf.as_slice::<u16>(t_len * 4096);
+            if splits > 1 {
+                let gpu_hkv = out_hkv.as_slice::<u16>(t_len * 4096);
+                assert_eq!(
+                    gpu_out, gpu_hkv,
+                    "p2_hkv (res_log2z=-inf) must be bit-exact with p2 (T={t_len}, past={past_len}, sp={splits})"
+                );
+            }
+
+            // Exact CPU FP32 reference in Hadamard domain
+            let mut max_err = 0.0f32;
+            for q_h in 0..16usize {
+                let kv_h = q_h / 8;
+                for qi in 0..t_len {
+                    let q_end = past_len + qi + 1;
+                    let complete_blks = q_end / 4;
+                    let mut toks = Vec::new();
+                    if has_sparse == 0 {
+                        for t in 0..q_end {
+                            toks.push(t);
+                        }
+                    } else {
+                        for j in 0..k_sel {
+                            let blk = sel_host[qi * k_sel + j];
+                            if blk >= 0 && (blk as usize) < complete_blks {
+                                let b0 = (blk as usize) * 4;
+                                toks.extend_from_slice(&[b0, b0 + 1, b0 + 2, b0 + 3]);
+                            }
+                        }
+                        for t in (complete_blks * 4)..q_end {
+                            toks.push(t);
+                        }
+                    }
+
+                    // Transform Q into Hadamard domain
+                    let q_off = (q_h * t_len + qi) * 256;
+                    let mut qh = [0.0f32; 256];
+                    for b in 0..4usize {
+                        let mut blk = [0.0f32; 64];
+                        for i in 0..64 {
+                            let g = b * 64 + i;
+                            blk[i] = bf16_to_f32(q_host[q_off + g]) * tq4_sign(g as u32);
+                        }
+                        fwht_64_scaled_cpu(&mut blk);
+                        qh[b * 64..(b + 1) * 64].copy_from_slice(&blk);
+                    }
+
+                    // Scores
+                    let mut scores = Vec::with_capacity(toks.len());
+                    let mut m_max = f32::NEG_INFINITY;
+                    for &tok in &toks {
+                        let kc_base = (kv_h * k_cap + tok) * 128;
+                        let ks_base = (kv_h * k_cap + tok) * 4;
+                        let mut dot = 0.0f32;
+                        for b in 0..4usize {
+                            let sk = f16::from_bits(ks_host[ks_base + b]).to_f32();
+                            let mut bd = 0.0f32;
+                            for lane in 0..32usize {
+                                let byte = kc_host[kc_base + b * 32 + lane];
+                                bd += qh[b * 64 + lane * 2] * TQ4_CENTROIDS[(byte & 0x0F) as usize]
+                                    + qh[b * 64 + lane * 2 + 1] * TQ4_CENTROIDS[(byte >> 4) as usize];
+                            }
+                            dot += bd * sk;
+                        }
+                        let sc = dot * QSA_ATTN_SCALE;
+                        if sc > m_max {
+                            m_max = sc;
+                        }
+                        scores.push(sc);
+                    }
+
+                    let mut acc = [0.0f32; 256];
+                    let mut l_sum = 0.0f32;
+                    for (&tok, &sc) in toks.iter().zip(scores.iter()) {
+                        let w = (sc - m_max).exp();
+                        l_sum += w;
+                        let vc_base = (kv_h * k_cap + tok) * 128;
+                        let vs_base = (kv_h * k_cap + tok) * 4;
+                        for b in 0..4usize {
+                            let sv = w * f16::from_bits(vs_host[vs_base + b]).to_f32();
+                            for lane in 0..32usize {
+                                let byte = vc_host[vc_base + b * 32 + lane];
+                                acc[b * 64 + lane * 2] += sv * TQ4_CENTROIDS[(byte & 0x0F) as usize];
+                                acc[b * 64 + lane * 2 + 1] += sv * TQ4_CENTROIDS[(byte >> 4) as usize];
+                            }
+                        }
+                    }
+
+                    let inv_l = if l_sum > 0.0 { 1.0 / l_sum } else { 0.0 };
+                    let gate_base = (qi * 16 + q_h) * 256;
+                    let out_base = if has_gate != 0 {
+                        gate_base
+                    } else {
+                        (q_h * t_len + qi) * 256
+                    };
+                    for b in 0..4usize {
+                        let mut blk = [0.0f32; 64];
+                        for i in 0..64 {
+                            blk[i] = acc[b * 64 + i] * inv_l;
+                        }
+                        fwht_64_scaled_cpu(&mut blk);
+                        for i in 0..64 {
+                            let g = b * 64 + i;
+                            let mut val = blk[i] * tq4_sign(g as u32);
+                            if has_gate != 0 {
+                                val *= sigmoid_f32(bf16_to_f32(gate_host[gate_base + g]));
+                            }
+                            let got = bf16_to_f32(gpu_out[out_base + g]);
+                            max_err = max_err.max((val - got).abs());
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_err < 5e-3,
+                "QSA decode parity failed (T={t_len}, past={past_len}, splits={splits}, sparse={has_sparse}, gate={has_gate}): max_err={max_err:.3e}"
+            );
+        }
+    }
 }

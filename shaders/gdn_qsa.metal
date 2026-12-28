@@ -2060,7 +2060,10 @@ kernel void qsa_qk_norm_rope_tq4_pack(
 
 // -----------------------------------------------------------------------------
 // 6. qsa_tq4_attn_decode (+ qsa_tq4_attn_decode_p2 for Split-KV)
-//    Fused Hadamard-Domain TQ4 GQA-8 Attention (D=256, 4-block staged, 4.25 KB SRAM)
+//    Fused Hadamard-Domain TQ4 GQA-8 Attention (D=256, Direct-L1 0 B SRAM,
+//    0 TG barriers, 4-token unrolled branchless KV decode + clean <4 tail,
+//    token-outer/block-inner 128B L1 cache-line locality, inspired by
+//    Kith-Precision-Services/annul metal_attn.metal)
 //    + Fused attn * sigmoid(gate) -> [T, 4096] BF16!
 // -----------------------------------------------------------------------------
 // Pass 1 Grid: threadgroups = (1, 2, T * splits), threadsPerThreadgroup = (32, 8, 1) (256 threads)
@@ -2068,7 +2071,7 @@ kernel void qsa_qk_norm_rope_tq4_pack(
 
 struct QsaTq4AttnParams {
     uint  l_q;        // T
-    uint  k_cap;      // KV buffer token capacity
+    uint  k_cap;      // KV buffer token capacity (bounded HorizonKV gpu_cap or full ctx)
     int   k_sel;      // number of selected blocks per query (e.g. 512 when sparse)
     int   past_len;   // number of tokens preceding query 0
     uint  splits;     // split-KV count (1 for short ctx, 4/8/16 for long ctx decode)
@@ -2076,6 +2079,115 @@ struct QsaTq4AttnParams {
     uint  has_gate;   // 1 -> fuse attn * sigmoid(gate) -> [T, 4096]; 0 -> [16, T, 256]
     float scale;      // 0.0625f = 1 / sqrt(256)
 };
+
+// Single-token Hadamard-domain K dot across all 4 H64 blocks (one 128B L1 cache line).
+static inline float qsa_tq4_kdot_tok(
+    const device uchar* kcp,
+    float4 sk,
+    const thread float (&qa)[4],
+    const thread float (&qb)[4])
+{
+    const uchar b0 = kcp[0u];
+    const uchar b1 = kcp[32u];
+    const uchar b2 = kcp[64u];
+    const uchar b3 = kcp[96u];
+    float dot = metal::fma(qa[0], kTq4Centroids[b0 & 0x0Fu], qb[0] * kTq4Centroids[b0 >> 4]) * sk.x;
+    dot = metal::fma(metal::fma(qa[1], kTq4Centroids[b1 & 0x0Fu], qb[1] * kTq4Centroids[b1 >> 4]), sk.y, dot);
+    dot = metal::fma(metal::fma(qa[2], kTq4Centroids[b2 & 0x0Fu], qb[2] * kTq4Centroids[b2 >> 4]), sk.z, dot);
+    dot = metal::fma(metal::fma(qa[3], kTq4Centroids[b3 & 0x0Fu], qb[3] * kTq4Centroids[b3 >> 4]), sk.w, dot);
+    return dot;
+}
+
+// Single-token Hadamard-domain V accumulation across all 4 H64 blocks (one 128B L1 cache line).
+static inline void qsa_tq4_vacc_tok(
+    const device uchar* vcp,
+    float4 sv,
+    thread float (&acca)[4],
+    thread float (&accb)[4])
+{
+    const uchar b0 = vcp[0u];
+    const uchar b1 = vcp[32u];
+    const uchar b2 = vcp[64u];
+    const uchar b3 = vcp[96u];
+    acca[0] = metal::fma(sv.x, kTq4Centroids[b0 & 0x0Fu], acca[0]);
+    accb[0] = metal::fma(sv.x, kTq4Centroids[b0 >> 4],    accb[0]);
+    acca[1] = metal::fma(sv.y, kTq4Centroids[b1 & 0x0Fu], acca[1]);
+    accb[1] = metal::fma(sv.y, kTq4Centroids[b1 >> 4],    accb[1]);
+    acca[2] = metal::fma(sv.z, kTq4Centroids[b2 & 0x0Fu], acca[2]);
+    accb[2] = metal::fma(sv.z, kTq4Centroids[b2 >> 4],    accb[2]);
+    acca[3] = metal::fma(sv.w, kTq4Centroids[b3 & 0x0Fu], acca[3]);
+    accb[3] = metal::fma(sv.w, kTq4Centroids[b3 >> 4],    accb[3]);
+}
+
+// Branchless 4-token unrolled online base-2 softmax + V accumulation step.
+// Uses finite-math-safe `l > 0.0f` guard (-ffast-math / MTLMathMode::Fast safe).
+static inline void qsa_tq4_step4_branchless(
+    const device uchar* kc0,
+    const device half4* ks4,
+    const device uchar* vc0,
+    const device half4* vs4,
+    const thread float (&qa)[4],
+    const thread float (&qb)[4],
+    thread float (&acca)[4],
+    thread float (&accb)[4],
+    thread float& m,
+    thread float& l)
+{
+    const float d0 = metal::simd_sum(qsa_tq4_kdot_tok(kc0 +   0ul, float4(ks4[0]), qa, qb));
+    const float d1 = metal::simd_sum(qsa_tq4_kdot_tok(kc0 + 128ul, float4(ks4[1]), qa, qb));
+    const float d2 = metal::simd_sum(qsa_tq4_kdot_tok(kc0 + 256ul, float4(ks4[2]), qa, qb));
+    const float d3 = metal::simd_sum(qsa_tq4_kdot_tok(kc0 + 384ul, float4(ks4[3]), qa, qb));
+
+    const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));
+    const bool has_m = (l > 0.0f);
+    const float new_m = has_m ? metal::max(m, m4) : m4;
+    const float alpha = has_m ? metal::fast::exp2(m - new_m) : 0.0f;
+    const float p0 = metal::fast::exp2(d0 - new_m);
+    const float p1 = metal::fast::exp2(d1 - new_m);
+    const float p2 = metal::fast::exp2(d2 - new_m);
+    const float p3 = metal::fast::exp2(d3 - new_m);
+    l = metal::fma(l, alpha, (p0 + p1) + (p2 + p3));
+    m = new_m;
+
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        acca[b] *= alpha;
+        accb[b] *= alpha;
+    }
+    qsa_tq4_vacc_tok(vc0 +   0ul, float4(vs4[0]) * p0, acca, accb);
+    qsa_tq4_vacc_tok(vc0 + 128ul, float4(vs4[1]) * p1, acca, accb);
+    qsa_tq4_vacc_tok(vc0 + 256ul, float4(vs4[2]) * p2, acca, accb);
+    qsa_tq4_vacc_tok(vc0 + 384ul, float4(vs4[3]) * p3, acca, accb);
+}
+
+// Clean single-token online base-2 softmax + V step for remaining <4 causal tail tokens.
+static inline void qsa_tq4_step1_tail(
+    const device uchar* kcp,
+    const device half4* ksp,
+    const device uchar* vcp,
+    const device half4* vsp,
+    const thread float (&qa)[4],
+    const thread float (&qb)[4],
+    thread float (&acca)[4],
+    thread float (&accb)[4],
+    thread float& m,
+    thread float& l)
+{
+    const float dot = metal::simd_sum(qsa_tq4_kdot_tok(kcp, float4(*ksp), qa, qb));
+    const bool has_m = (l > 0.0f);
+    const float new_m = has_m ? metal::max(m, dot) : dot;
+    const float alpha = has_m ? metal::fast::exp2(m - new_m) : 0.0f;
+    const float pr = metal::fast::exp2(dot - new_m);
+    l = metal::fma(l, alpha, pr);
+    m = new_m;
+
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        acca[b] *= alpha;
+        accb[b] *= alpha;
+    }
+    qsa_tq4_vacc_tok(vcp, float4(*vsp) * pr, acca, accb);
+}
 
 [[max_total_threads_per_threadgroup(256)]]
 kernel void qsa_tq4_attn_decode(
@@ -2099,9 +2211,6 @@ kernel void qsa_tq4_attn_decode(
     constexpr int NB = 4;
     constexpr int C_TOK = 128;
     constexpr int COMPRESS = 4;
-    constexpr int STAGE_BLKS = 4;
-    constexpr int STAGE_TOKS = STAGE_BLKS * COMPRESS; // 16
-    constexpr int U4_PER_TOK = 8;                     // 128 / 16
 
     const uint kv_h = tgid.y;
     const uint q_sp = tgid.z;
@@ -2110,19 +2219,10 @@ kernel void qsa_tq4_attn_decode(
     if (kv_h >= 2u || q_idx >= p.l_q) {
         return;
     }
-    const uint tid = sg * 32u + lane;
     const uint q_h = kv_h * 8u + sg;
     const float scale_log2 = p.scale * M_LOG2E_F;
 
-    // 4.25 KB TG SRAM for 4-block (16-token) coalesced staging
-    threadgroup uint4 kc_u4[STAGE_TOKS * U4_PER_TOK];
-    threadgroup uint4 vc_u4[STAGE_TOKS * U4_PER_TOK];
-    threadgroup half  ks[STAGE_TOKS * NB];
-    threadgroup half  vs[STAGE_TOKS * NB];
-    threadgroup uchar* kc = reinterpret_cast<threadgroup uchar*>(kc_u4);
-    threadgroup uchar* vc = reinterpret_cast<threadgroup uchar*>(vc_u4);
-
-    // Transform Q ONCE via Rademacher signs + orthonormal H_64
+    // Transform Q ONCE via Rademacher signs + orthonormal H_64 and pre-fold scale * log2(e).
     const device bfloat* qp = q + (ulong(q_h) * ulong(p.l_q) + ulong(q_idx)) * ulong(D);
     float qa[NB], qb[NB], acca[NB], accb[NB];
     #pragma unroll
@@ -2131,171 +2231,67 @@ kernel void qsa_tq4_attn_decode(
         qa[b] = float(qp[g0]) * tq4_sign(g0);
         qb[b] = float(qp[g0 + 1u]) * tq4_sign(g0 + 1u);
         fwht_64_scaled(qa[b], qb[b], lane);
+        qa[b] *= scale_log2;
+        qb[b] *= scale_log2;
         acca[b] = 0.0f;
         accb[b] = 0.0f;
     }
-    float m = -INFINITY;
+    float m = -1e30f;
     float l = 0.0f;
 
-    const device uchar* kc_head = k_codes  + ulong(kv_h) * ulong(p.k_cap) * ulong(C_TOK);
-    const device half*  ks_head = k_scales + ulong(kv_h) * ulong(p.k_cap) * ulong(NB);
-    const device uchar* vc_head = v_codes  + ulong(kv_h) * ulong(p.k_cap) * ulong(C_TOK);
-    const device half*  vs_head = v_scales + ulong(kv_h) * ulong(p.k_cap) * ulong(NB);
-    const ulong blk_base = ulong(q_idx) * ulong(p.k_sel);
+    const device uchar* kc_head = k_codes  + ulong(kv_h) * ulong(p.k_cap) * ulong(C_TOK) + ulong(lane);
+    const device half4* ks_head = reinterpret_cast<const device half4*>(
+        k_scales + ulong(kv_h) * ulong(p.k_cap) * ulong(NB));
+    const device uchar* vc_head = v_codes  + ulong(kv_h) * ulong(p.k_cap) * ulong(C_TOK) + ulong(lane);
+    const device half4* vs_head = reinterpret_cast<const device half4*>(
+        v_scales + ulong(kv_h) * ulong(p.k_cap) * ulong(NB));
 
     const int q_end = p.past_len + int(q_idx) + 1;
     const int complete_blks = q_end / COMPRESS;
-    const int n_iter = (p.has_sparse != 0u) ? p.k_sel : complete_blks;
-    const int b_start = (int(sp) * n_iter) / int(p.splits);
-    const int b_end   = ((int(sp) + 1) * n_iter) / int(p.splits);
 
-    for (int bi = b_start; bi < b_end; bi += STAGE_BLKS) {
-        int valid_blk[STAGE_BLKS];
-        int n_staged = 0;
-        #pragma unroll
-        for (int sb = 0; sb < STAGE_BLKS; ++sb) {
-            const int cur_bi = bi + sb;
-            if (cur_bi >= b_end) break;
-            const int blk = (p.has_sparse != 0u) ? sel_blocks[blk_base + ulong(cur_bi)] : cur_bi;
+    if (p.has_sparse == 0u) {
+        // Dense causal path: contiguous token range [b_start*4 .. tok_end), branchless 4-token
+        // unrolled main loop + clean <4 tail loop on the last split.
+        const int b_start = (int(sp) * complete_blks) / int(p.splits);
+        const int b_end   = ((int(sp) + 1) * complete_blks) / int(p.splits);
+        const int tok_end = (sp + 1u == p.splits) ? q_end : (b_end * COMPRESS);
+        int tok = b_start * COMPRESS;
+        const device uchar* kc_p = kc_head + ulong(tok) * ulong(C_TOK);
+        const device half4* ks_p = ks_head + ulong(tok);
+        const device uchar* vc_p = vc_head + ulong(tok) * ulong(C_TOK);
+        const device half4* vs_p = vs_head + ulong(tok);
+        for (; tok + 4 <= tok_end; tok += 4, kc_p += 512ul, ks_p += 4ul, vc_p += 512ul, vs_p += 4ul) {
+            qsa_tq4_step4_branchless(kc_p, ks_p, vc_p, vs_p, qa, qb, acca, accb, m, l);
+        }
+        for (; tok < tok_end; ++tok, kc_p += 128ul, ks_p += 1ul, vc_p += 128ul, vs_p += 1ul) {
+            qsa_tq4_step1_tail(kc_p, ks_p, vc_p, vs_p, qa, qb, acca, accb, m, l);
+        }
+    } else {
+        // Sparse top-k block traversal: each valid block holds 4 contiguous tokens [blk*4..blk*4+3].
+        const ulong blk_base = ulong(q_idx) * ulong(p.k_sel);
+        const int b_start = (int(sp) * p.k_sel) / int(p.splits);
+        const int b_end   = ((int(sp) + 1) * p.k_sel) / int(p.splits);
+        for (int bi = b_start; bi < b_end; ++bi) {
+            const int blk = sel_blocks[blk_base + ulong(bi)];
             if (blk >= 0 && blk < complete_blks) {
-                valid_blk[n_staged++] = blk;
+                const ulong tok0 = ulong(blk) * 4ul;
+                qsa_tq4_step4_branchless(
+                    kc_head + tok0 * ulong(C_TOK),
+                    ks_head + tok0,
+                    vc_head + tok0 * ulong(C_TOK),
+                    vs_head + tok0,
+                    qa, qb, acca, accb, m, l);
             }
         }
-        if (n_staged == 0) continue;
-        const int n_toks = n_staged * COMPRESS;
-
-        const uint total_u4 = uint(n_toks) * uint(U4_PER_TOK);
-        for (uint idx = tid; idx < 2u * total_u4; idx += 256u) {
-            const bool is_v = idx >= total_u4;
-            const uint local_idx = is_v ? (idx - total_u4) : idx;
-            const uint tok_i = local_idx >> 3;
-            const uint w4    = local_idx & 7u;
-            const uint sb    = tok_i >> 2;
-            const uint lt    = tok_i & 3u;
-            const ulong tok_pos = ulong(valid_blk[sb]) * 4ul + ulong(lt);
-            const device uint4* src_u4 = reinterpret_cast<const device uint4*>(
-                (is_v ? vc_head : kc_head) + tok_pos * ulong(C_TOK));
-            if (is_v) {
-                vc_u4[local_idx] = src_u4[w4];
-            } else {
-                kc_u4[local_idx] = src_u4[w4];
-            }
-        }
-        const uint total_scales = uint(n_toks) * uint(NB);
-        for (uint idx = tid; idx < total_scales; idx += 256u) {
-            const uint tok_i = idx >> 2;
-            const uint sb_dim = idx & 3u;
-            const uint sb = tok_i >> 2;
-            const uint lt = tok_i & 3u;
-            const ulong tok_pos = ulong(valid_blk[sb]) * 4ul + ulong(lt);
-            ks[idx] = ks_head[tok_pos * 4ul + ulong(sb_dim)];
-            vs[idx] = vs_head[tok_pos * 4ul + ulong(sb_dim)];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (int t = 0; t + 4 <= n_toks; t += 4) {
-            float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
-            #pragma unroll
-            for (int b = 0; b < NB; ++b) {
-                const ulong k_off = ulong(b) * 32ul + ulong(lane);
-                const uchar bk0 = kc[ulong(t + 0) * ulong(C_TOK) + k_off];
-                const uchar bk1 = kc[ulong(t + 1) * ulong(C_TOK) + k_off];
-                const uchar bk2 = kc[ulong(t + 2) * ulong(C_TOK) + k_off];
-                const uchar bk3 = kc[ulong(t + 3) * ulong(C_TOK) + k_off];
-                const float sk0 = float(ks[ulong(t + 0) * ulong(NB) + ulong(b)]);
-                const float sk1 = float(ks[ulong(t + 1) * ulong(NB) + ulong(b)]);
-                const float sk2 = float(ks[ulong(t + 2) * ulong(NB) + ulong(b)]);
-                const float sk3 = float(ks[ulong(t + 3) * ulong(NB) + ulong(b)]);
-                dot0 = metal::fma(metal::fma(qa[b], kTq4Centroids[bk0 & 0x0Fu], qb[b] * kTq4Centroids[bk0 >> 4]), sk0, dot0);
-                dot1 = metal::fma(metal::fma(qa[b], kTq4Centroids[bk1 & 0x0Fu], qb[b] * kTq4Centroids[bk1 >> 4]), sk1, dot1);
-                dot2 = metal::fma(metal::fma(qa[b], kTq4Centroids[bk2 & 0x0Fu], qb[b] * kTq4Centroids[bk2 >> 4]), sk2, dot2);
-                dot3 = metal::fma(metal::fma(qa[b], kTq4Centroids[bk3 & 0x0Fu], qb[b] * kTq4Centroids[bk3 >> 4]), sk3, dot3);
-            }
-            const float d0 = metal::simd_sum(dot0) * scale_log2;
-            const float d1 = metal::simd_sum(dot1) * scale_log2;
-            const float d2 = metal::simd_sum(dot2) * scale_log2;
-            const float d3 = metal::simd_sum(dot3) * scale_log2;
-            const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));
-            const float new_m = metal::max(m, m4);
-            const float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - new_m);
-            const float p0 = metal::fast::exp2(d0 - new_m);
-            const float p1 = metal::fast::exp2(d1 - new_m);
-            const float p2 = metal::fast::exp2(d2 - new_m);
-            const float p3 = metal::fast::exp2(d3 - new_m);
-            l = l * alpha + (p0 + p1 + p2 + p3);
-            m = new_m;
-
-            #pragma unroll
-            for (int b = 0; b < NB; ++b) {
-                const ulong v_off = ulong(b) * 32ul + ulong(lane);
-                const uchar bv0 = vc[ulong(t + 0) * ulong(C_TOK) + v_off];
-                const uchar bv1 = vc[ulong(t + 1) * ulong(C_TOK) + v_off];
-                const uchar bv2 = vc[ulong(t + 2) * ulong(C_TOK) + v_off];
-                const uchar bv3 = vc[ulong(t + 3) * ulong(C_TOK) + v_off];
-                const float ps0 = p0 * float(vs[ulong(t + 0) * ulong(NB) + ulong(b)]);
-                const float ps1 = p1 * float(vs[ulong(t + 1) * ulong(NB) + ulong(b)]);
-                const float ps2 = p2 * float(vs[ulong(t + 2) * ulong(NB) + ulong(b)]);
-                const float ps3 = p3 * float(vs[ulong(t + 3) * ulong(NB) + ulong(b)]);
-                float va = ps0 * kTq4Centroids[bv0 & 0x0Fu];
-                va = metal::fma(ps1, kTq4Centroids[bv1 & 0x0Fu], va);
-                va = metal::fma(ps2, kTq4Centroids[bv2 & 0x0Fu], va);
-                va = metal::fma(ps3, kTq4Centroids[bv3 & 0x0Fu], va);
-                float vb = ps0 * kTq4Centroids[bv0 >> 4];
-                vb = metal::fma(ps1, kTq4Centroids[bv1 >> 4], vb);
-                vb = metal::fma(ps2, kTq4Centroids[bv2 >> 4], vb);
-                vb = metal::fma(ps3, kTq4Centroids[bv3 >> 4], vb);
-                acca[b] = metal::fma(acca[b], alpha, va);
-                accb[b] = metal::fma(accb[b], alpha, vb);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    // Last split handles the incomplete causal tail [complete_blks * 4 .. q_end).
-    if (sp + 1u == p.splits) {
-        const int tail_start = complete_blks * COMPRESS;
-        const int tail_len = q_end - tail_start;
-        if (tail_len > 0) {
-            const uint total_u4 = uint(tail_len) * uint(U4_PER_TOK);
-            for (uint idx = tid; idx < 2u * total_u4; idx += 256u) {
-                const bool is_v = idx >= total_u4;
-                const uint local_idx = is_v ? (idx - total_u4) : idx;
-                const uint lt = local_idx >> 3;
-                const uint w4 = local_idx & 7u;
-                const ulong tok_pos = ulong(tail_start) + ulong(lt);
-                const device uint4* src_u4 = reinterpret_cast<const device uint4*>(
-                    (is_v ? vc_head : kc_head) + tok_pos * ulong(C_TOK));
-                if (is_v) vc_u4[local_idx] = src_u4[w4];
-                else      kc_u4[local_idx] = src_u4[w4];
-            }
-            for (uint idx = tid; idx < uint(tail_len * NB); idx += 256u) {
-                const ulong idx_s = ulong(tail_start) * ulong(NB) + ulong(idx);
-                ks[idx] = ks_head[idx_s];
-                vs[idx] = vs_head[idx_s];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            for (int t = 0; t < tail_len; ++t) {
-                float dot = 0.0f;
-                #pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    const uchar bk = kc[ulong(t) * ulong(C_TOK) + ulong(b) * 32ul + ulong(lane)];
-                    const float sk = float(ks[ulong(t) * ulong(NB) + ulong(b)]);
-                    dot = metal::fma(metal::fma(qa[b], kTq4Centroids[bk & 0x0Fu], qb[b] * kTq4Centroids[bk >> 4]), sk, dot);
-                }
-                dot = metal::simd_sum(dot) * scale_log2;
-                const float new_m = metal::max(m, dot);
-                const float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - new_m);
-                const float pr = metal::fast::exp2(dot - new_m);
-                l = l * alpha + pr;
-                m = new_m;
-                #pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    const uchar bv = vc[ulong(t) * ulong(C_TOK) + ulong(b) * 32ul + ulong(lane)];
-                    const float ps = pr * float(vs[ulong(t) * ulong(NB) + ulong(b)]);
-                    acca[b] = metal::fma(acca[b], alpha, ps * kTq4Centroids[bv & 0x0Fu]);
-                    accb[b] = metal::fma(accb[b], alpha, ps * kTq4Centroids[bv >> 4]);
-                }
+        // Last split handles the incomplete causal tail [complete_blks * 4 .. q_end).
+        if (sp + 1u == p.splits) {
+            const int tail_start = complete_blks * COMPRESS;
+            const device uchar* kc_p = kc_head + ulong(tail_start) * ulong(C_TOK);
+            const device half4* ks_p = ks_head + ulong(tail_start);
+            const device uchar* vc_p = vc_head + ulong(tail_start) * ulong(C_TOK);
+            const device half4* vs_p = vs_head + ulong(tail_start);
+            for (int tok = tail_start; tok < q_end; ++tok, kc_p += 128ul, ks_p += 1ul, vc_p += 128ul, vs_p += 1ul) {
+                qsa_tq4_step1_tail(kc_p, ks_p, vc_p, vs_p, qa, qb, acca, accb, m, l);
             }
         }
     }
@@ -2331,7 +2327,7 @@ kernel void qsa_tq4_attn_decode(
             po[g0 + 1u] = accb[b];
         }
         if (lane == 0u) {
-            part_m[slot] = m;
+            part_m[slot] = (l > 0.0f) ? m : -INFINITY;
             part_l[slot] = l;
         }
     }
