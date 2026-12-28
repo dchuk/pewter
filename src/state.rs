@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use anyhow::{Result, bail};
 use objc2::runtime::ProtocolObject;
-use objc2_metal::MTLDevice;
+use objc2_metal::{MTLDevice, MTLResource};
 
 use crate::engram::ENGRAM_EOS_ID;
 use crate::metal::MtlBuffer;
@@ -42,6 +42,84 @@ fn zero_buf(buf: &MtlBuffer) {
         unsafe {
             std::ptr::write_bytes(buf.contents_ptr() as *mut u8, 0, len);
         }
+    }
+}
+
+/// Advise macOS VM that strictly interior full OS pages within `buf[byte_start..byte_end]`
+/// may be lazily reclaimed (`MADV_FREE_REUSABLE`) without unmapping or reallocating the
+/// backing `StorageModeShared` Metal buffer.
+///
+/// Only touches pages strictly contained inside `[byte_start..byte_end)` so adjacent live
+/// KV data sharing a boundary page is never touched. Returns the exact number of page-aligned
+/// bytes advised (`0` if no complete OS page fits inside the range, on non-macOS targets, or
+/// if the kernel declines `madvise`).
+#[inline]
+fn advise_reusable_mtl_range(buf: &MtlBuffer, byte_start: usize, byte_end: usize) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        let end = byte_end.min(buf.len());
+        if byte_start >= end {
+            return 0;
+        }
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return 0;
+        }
+        let ps = page_size as usize;
+        let base = buf.contents_ptr() as usize;
+        if base == 0 {
+            return 0;
+        }
+        let raw_start = base.saturating_add(byte_start);
+        let raw_end = base.saturating_add(end);
+        let aligned_start = raw_start.next_multiple_of(ps);
+        let aligned_end = raw_end & !(ps - 1);
+        if aligned_end <= aligned_start {
+            return 0;
+        }
+        let aligned_len = aligned_end - aligned_start;
+        let rc = unsafe {
+            libc::madvise(
+                aligned_start as *mut libc::c_void,
+                aligned_len,
+                libc::MADV_FREE_REUSABLE,
+            )
+        };
+        if rc == 0 { aligned_len } else { 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (buf, byte_start, byte_end);
+        0
+    }
+}
+
+/// Advise unused tail pages of a `[2, cap, row_bytes]` 2-KV-head `StorageModeShared` buffer.
+#[inline]
+fn advise_reusable_2head_tail(
+    buf: &MtlBuffer,
+    cap: usize,
+    live_tokens: usize,
+    row_bytes: usize,
+) -> usize {
+    if live_tokens == 0 {
+        // Completely idle: full interior pages across both KV heads are safe to advise.
+        advise_reusable_mtl_range(buf, 0, buf.len())
+    } else if live_tokens < cap {
+        let head_stride = cap.saturating_mul(row_bytes);
+        let live_bytes = live_tokens.saturating_mul(row_bytes);
+        let mut advised = 0usize;
+        for h in 0..2usize {
+            let head_base = h.saturating_mul(head_stride);
+            advised += advise_reusable_mtl_range(
+                buf,
+                head_base.saturating_add(live_bytes),
+                head_base.saturating_add(head_stride),
+            );
+        }
+        advised
+    } else {
+        0
     }
 }
 
@@ -309,6 +387,29 @@ impl QsaLayerState {
                 .as_mut_slice::<f32>(n_log2z)
                 .fill(f32::NEG_INFINITY);
         }
+    }
+
+    /// Advise macOS `MADV_FREE_REUSABLE` on strictly interior unused tail OS pages of this
+    /// layer's `StorageModeShared` TQ4 KV (`k_codes`, `v_codes`, `k_scales`, `v_scales`) and
+    /// sparse indexer (`idx_pooled_k`) buffers beyond the live populated prefix.
+    ///
+    /// Live populated KV tokens `[0..offset)` (and snapshot prefix `[0..snap_offset)`) as well
+    /// as live pooled indexer blocks `[0..n_pooled)` are never touched. Returns the exact number
+    /// of page-aligned bytes advised.
+    pub fn trim_unused_tail(&self) -> usize {
+        let live_tokens = self.offset.max(self.snap_offset).min(self.gpu_cap);
+        let total_blks = self.max_seq / 4;
+        let live_blks = self.n_pooled.max(self.snap_n_pooled).min(total_blks);
+
+        let mut advised = 0usize;
+        advised += advise_reusable_2head_tail(&self.k_codes, self.gpu_cap, live_tokens, 128);
+        advised += advise_reusable_2head_tail(&self.v_codes, self.gpu_cap, live_tokens, 128);
+        advised += advise_reusable_2head_tail(&self.k_scales, self.gpu_cap, live_tokens, 8);
+        advised += advise_reusable_2head_tail(&self.v_scales, self.gpu_cap, live_tokens, 8);
+
+        let idx_start = live_blks.saturating_mul(128 * 2);
+        advised += advise_reusable_mtl_range(&self.idx_pooled_k, idx_start, self.idx_pooled_k.len());
+        advised
     }
 
     /// Exact resident bytes for the GPU KV cache payload (`k/v_codes`, `k/v_scales`, and HKV
@@ -1082,6 +1183,10 @@ impl ModelState {
     }
 
     /// Zero all recurrent states, KV cache cursors, and reset PLE n-gram context to `[248044, 248044]`.
+    ///
+    /// For production-sized contexts (`max_seq >= 4096`), automatically invokes
+    /// [`Self::trim_idle_memory`] so idle sessions immediately release unused prefill scratch
+    /// and advise unused KV/indexer pages as `MADV_FREE_REUSABLE` while keeping `O(1)` reuse.
     pub fn reset(&mut self) {
         for g in &mut self.gdn {
             g.reset();
@@ -1094,6 +1199,47 @@ impl ModelState {
         self.snap_seq_pos = 0;
         self.gdn_log_bank = 0;
         self.pending_gdn_accept = None;
+
+        if self.qsa.first().is_some_and(|q| q.max_seq >= 4096) {
+            let _ = self.trim_idle_memory();
+        }
+    }
+
+    /// Elastic / flexing idle memory trim (inspired by `magnitudedev/magnitude`, Apache-2.0).
+    ///
+    /// 1. Reclaims any active ephemeral prefill scratch pools back to decode-only capacity
+    ///    (`MAX_VERIFY_LEN = 8`).
+    /// 2. Advises macOS `MADV_FREE_REUSABLE` on strictly interior unused tail pages of every
+    ///    `StorageModeShared` QSA KV (`k_codes`, `v_codes`, `k_scales`, `v_scales`) and sparse
+    ///    indexer (`idx_pooled_k`) buffer strictly beyond the live populated prefix (or full
+    ///    interior pages when idle at `offset == 0` after [`Self::reset`]).
+    /// 3. Relieves macOS malloc zones (`release_free_host_memory`) when `>= 16 MiB` of KV/indexer
+    ///    pages were advised.
+    ///
+    /// Live populated KV data is never touched, and all Metal KV buffers remain allocated for
+    /// `O(1)` instant reuse with zero reallocation. Returns approximate total bytes reclaimed/advised.
+    ///
+    /// # Synchronization
+    /// Call only when no GPU command buffer referencing `self` is in flight.
+    pub fn trim_idle_memory(&mut self) -> usize {
+        let mut reclaimed = 0usize;
+        if self.scratch.is_prefill_allocated() {
+            let device = self.scratch.tokens_u32.raw().device();
+            if let Ok(freed) = self.scratch.reclaim_prefill_scratch(&device) {
+                reclaimed = reclaimed.saturating_add(freed);
+            }
+        }
+
+        let mut advised = 0usize;
+        for q in &self.qsa {
+            advised = advised.saturating_add(q.trim_unused_tail());
+        }
+
+        if advised >= 16 * 1024 * 1024 {
+            let _ = crate::sysmon::release_free_host_memory();
+        }
+
+        reclaimed.saturating_add(advised)
     }
 
     /// Ensure `self.scratch` has prefill buffer capacity for at least `chunk_len` tokens
@@ -1785,5 +1931,157 @@ mod tests {
             // Sanity check: finite residual actually changed output vs -inf reference
             assert_ne!(out_fin, out_ref);
         }
+    }
+
+    #[test]
+    fn trim_idle_memory_preserves_live_prefix_and_advises_unused_tail() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let vocab = 248_320usize;
+        let max_seq = 8192usize;
+
+        let mut state = ModelState::new_with_options(&ctx.device, 40, max_seq, vocab, false)
+            .expect("ModelState::new_with_options(8k)");
+        assert!(state.scratch.is_prefill_allocated());
+
+        // Populate a live prefix (e.g. 200 tokens, 50 pooled 4-token blocks) across both KV heads
+        // with deterministic non-zero sentinel bytes, plus populate unused tail bytes so pages are faulted.
+        let live_tokens = 200usize;
+        let live_blks = live_tokens / 4;
+        let gpu_cap = state.qsa[0].gpu_cap;
+        assert_eq!(gpu_cap, max_seq);
+
+        for (li, q) in state.qsa.iter_mut().enumerate() {
+            q.offset = live_tokens;
+            q.n_pooled = live_blks;
+
+            let kc = q.k_codes.as_mut_slice::<u8>(2 * gpu_cap * 128);
+            let vc = q.v_codes.as_mut_slice::<u8>(2 * gpu_cap * 128);
+            let ks = q.k_scales.as_mut_slice::<u16>(2 * gpu_cap * 4);
+            let vs = q.v_scales.as_mut_slice::<u16>(2 * gpu_cap * 4);
+            for h in 0..2usize {
+                let code_base = h * gpu_cap * 128;
+                for i in 0..(live_tokens * 128) {
+                    kc[code_base + i] = ((li * 31 + h * 17 + i) & 0xFF) as u8;
+                    vc[code_base + i] = ((li * 29 + h * 13 + i + 7) & 0xFF) as u8;
+                }
+                // Touch a tail byte so tail pages are resident prior to trim.
+                kc[code_base + (gpu_cap - 1) * 128] = 0xEE;
+                vc[code_base + (gpu_cap - 1) * 128] = 0xDD;
+
+                let scale_base = h * gpu_cap * 4;
+                for i in 0..(live_tokens * 4) {
+                    ks[scale_base + i] = ((li * 101 + h * 53 + i) & 0xFFFF) as u16;
+                    vs[scale_base + i] = ((li * 97 + h * 47 + i + 3) & 0xFFFF) as u16;
+                }
+                ks[scale_base + (gpu_cap - 1) * 4] = 0xBEEF;
+                vs[scale_base + (gpu_cap - 1) * 4] = 0xCAFE;
+            }
+
+            let idx_k = q.idx_pooled_k.as_mut_slice::<u16>((max_seq / 4) * 128);
+            for i in 0..(live_blks * 128) {
+                idx_k[i] = ((li * 71 + i + 11) & 0xFFFF) as u16;
+            }
+            idx_k[(max_seq / 4 - 1) * 128] = 0xABCD;
+        }
+
+        let kc_ptr_before = state.qsa[0].k_codes.contents_ptr();
+        let idx_ptr_before = state.qsa[0].idx_pooled_k.contents_ptr();
+
+        // 1. Trim while live prefix is active: reclaims prefill scratch + advises unused tail pages.
+        let trimmed_live = state.trim_idle_memory();
+        assert!(
+            !state.scratch.is_prefill_allocated(),
+            "trim_idle_memory must reclaim active prefill scratch"
+        );
+        assert!(
+            trimmed_live >= 71_000_000,
+            "expected >= 71 MB reclaimed/advised (prefill scratch + unused KV tail), got {trimmed_live}"
+        );
+        // Zero Metal KV buffer reallocation (O(1) instant reuse).
+        assert_eq!(state.qsa[0].k_codes.contents_ptr(), kc_ptr_before);
+        assert_eq!(state.qsa[0].idx_pooled_k.contents_ptr(), idx_ptr_before);
+
+        // Verify 100% bit-exact preservation of EVERY live populated prefix byte across both heads
+        // and all 10 QSA layers!
+        for (li, q) in state.qsa.iter().enumerate() {
+            let kc = q.k_codes.as_slice::<u8>(2 * gpu_cap * 128);
+            let vc = q.v_codes.as_slice::<u8>(2 * gpu_cap * 128);
+            let ks = q.k_scales.as_slice::<u16>(2 * gpu_cap * 4);
+            let vs = q.v_scales.as_slice::<u16>(2 * gpu_cap * 4);
+            for h in 0..2usize {
+                let code_base = h * gpu_cap * 128;
+                for i in 0..(live_tokens * 128) {
+                    assert_eq!(
+                        kc[code_base + i],
+                        ((li * 31 + h * 17 + i) & 0xFF) as u8,
+                        "k_codes live prefix corrupted at layer={li} head={h} idx={i}"
+                    );
+                    assert_eq!(
+                        vc[code_base + i],
+                        ((li * 29 + h * 13 + i + 7) & 0xFF) as u8,
+                        "v_codes live prefix corrupted at layer={li} head={h} idx={i}"
+                    );
+                }
+                let scale_base = h * gpu_cap * 4;
+                for i in 0..(live_tokens * 4) {
+                    assert_eq!(
+                        ks[scale_base + i],
+                        ((li * 101 + h * 53 + i) & 0xFFFF) as u16,
+                        "k_scales live prefix corrupted at layer={li} head={h} idx={i}"
+                    );
+                    assert_eq!(
+                        vs[scale_base + i],
+                        ((li * 97 + h * 47 + i + 3) & 0xFFFF) as u16,
+                        "v_scales live prefix corrupted at layer={li} head={h} idx={i}"
+                    );
+                }
+            }
+            let idx_k = q.idx_pooled_k.as_slice::<u16>((max_seq / 4) * 128);
+            for i in 0..(live_blks * 128) {
+                assert_eq!(
+                    idx_k[i],
+                    ((li * 71 + i + 11) & 0xFFFF) as u16,
+                    "idx_pooled_k live prefix corrupted at layer={li} idx={i}"
+                );
+            }
+        }
+
+        // 2. Call trim_idle_memory again with scratch already decode-only to verify QSA tail advising alone.
+        let advised_tail_only = state.trim_idle_memory();
+        #[cfg(target_os = "macos")]
+        {
+            // Across 10 layers @ max_seq=8192 with 200 live tokens (~7992 unused tokens):
+            // ~40 MB of k/v_codes + ~2.5 MB of k/v_scales + ~4.8 MB of idx_pooled_k -> > 40 MB advised.
+            assert!(
+                advised_tail_only >= 40 * 1024 * 1024,
+                "expected >= 40 MiB unused QSA KV/indexer tail advised on macOS, got {advised_tail_only}"
+            );
+        }
+
+        // 3. Reset clears offsets and trims full interior KV/indexer pages while preserving buffers for O(1) reuse.
+        state.reset();
+        assert_eq!(state.qsa[0].offset, 0);
+        assert_eq!(state.qsa[0].n_pooled, 0);
+        assert_eq!(state.qsa[0].k_codes.contents_ptr(), kc_ptr_before);
+        let advised_idle = state.trim_idle_memory();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                advised_idle > advised_tail_only,
+                "full idle trim ({advised_idle}) should advise more pages than partial tail trim ({advised_tail_only})"
+            );
+        }
+
+        // Writing back into trimmed buffers works immediately with zero reallocation.
+        state.qsa[0].k_codes.as_mut_slice::<u8>(64).fill(0x5A);
+        assert!(
+            state.qsa[0]
+                .k_codes
+                .as_slice::<u8>(64)
+                .iter()
+                .all(|&b| b == 0x5A)
+        );
     }
 }

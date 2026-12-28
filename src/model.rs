@@ -733,7 +733,7 @@ impl PupEngine {
         self.encode_embed_tokens_1stream(&enc, &tok_buf, 0, out_buf, 0, tokens.len())?;
         enc.endEncoding();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
         Ok(())
     }
 
@@ -830,7 +830,7 @@ impl PupEngine {
         )?;
         enc.endEncoding();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
         Ok(())
     }
 
@@ -1076,7 +1076,7 @@ impl PupEngine {
         }
         enc.endEncoding();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
         Ok(())
     }
 
@@ -1089,7 +1089,7 @@ impl PupEngine {
         keep: usize,
     ) -> Result<()> {
         let cb = self.rollback_async(state, verify_len, keep)?;
-        cb.waitUntilCompleted();
+        crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
         Ok(())
     }
 
@@ -1541,7 +1541,7 @@ impl PupEngine {
 
         enc.endEncoding();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
 
         if pending_gdn.is_some() {
             state.pending_gdn_accept = None;
@@ -1623,7 +1623,7 @@ impl PupEngine {
                 eng.encode_hc_mix(&enc, st, eng.shared.hc_mixer, t_len.min(1), false, 0)?;
                 enc.endEncoding();
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_command_buffer_if(&cb, eng.expert_store.is_resident());
                 Ok(())
             },
             self,
@@ -1646,7 +1646,7 @@ impl PupEngine {
                 }
                 enc.endEncoding();
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_command_buffer_if(&cb, eng.expert_store.is_resident());
                 Ok(())
             },
             self,
@@ -1671,7 +1671,7 @@ impl PupEngine {
                 }
                 enc.endEncoding();
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_command_buffer_if(&cb, eng.expert_store.is_resident());
                 Ok(())
             },
             self,
@@ -1691,7 +1691,7 @@ impl PupEngine {
                 }
                 enc.endEncoding();
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_command_buffer_if(&cb, eng.expert_store.is_resident());
                 Ok(())
             },
             self,
@@ -1717,7 +1717,7 @@ impl PupEngine {
                 eng.encode_argmax_2stage(&enc, st, lm_b)?;
                 enc.endEncoding();
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_command_buffer_if(&cb, eng.expert_store.is_resident());
                 Ok(())
             },
             self,
@@ -3586,7 +3586,7 @@ impl PupEngine {
 
                 enc.endEncoding();
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
 
                 let raw_ids = state.scratch.moe_exp_ids.as_slice::<u32>(8);
                 let mut uniq = [0u16; 8];
@@ -4433,7 +4433,7 @@ impl PupEngine {
             let (use_pass2_bufs, encode_shared_dn_in_cb) = if use_slot_map {
                 enc.endEncoding();
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
 
                 let n_active = state.scratch.moe_smallb_n_active.as_slice::<u32>(1)[0] as usize;
                 let uniq = state.scratch.moe_smallb_slot_e.as_slice::<u16>(n_active);
@@ -4992,7 +4992,7 @@ impl PupEngine {
             let dispatch_tiles = if use_slot_map {
                 enc.endEncoding();
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
 
                 // Overlap GPU `shared_dn` GEMM behind CPU/NVMe `wait_prefill_layer` / `ensure_experts`!
                 {

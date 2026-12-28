@@ -156,9 +156,135 @@ pub fn fermion_models_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".fermion").join("models"))
 }
 
+/// Return candidate shared HuggingFace Hub cache roots (`HF_HUB_CACHE` > `$HF_HOME/hub` >
+/// `$HOME/.cache/huggingface/hub`).
+fn neutrino_hf_hub_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    if let Ok(v) = std::env::var("HF_HUB_CACHE") {
+        let t = v.trim();
+        if !t.is_empty() {
+            push_unique(PathBuf::from(t));
+        }
+    }
+    if let Ok(v) = std::env::var("HF_HOME") {
+        let t = v.trim();
+        if !t.is_empty() {
+            push_unique(PathBuf::from(t).join("hub"));
+        }
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        push_unique(PathBuf::from(h).join(".cache").join("huggingface").join("hub"));
+    }
+    roots
+}
+
+/// Collect snapshot directories for `models--<org>--<repo>/snapshots/*` across `roots`,
+/// preferring `refs/main` when present.
+fn neutrino_hf_snapshot_dirs_in_roots(roots: &[PathBuf], org: &str, repo: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for root in roots {
+        let repo_dir = root.join(format!("models--{org}--{repo}"));
+        let snapshots_dir = repo_dir.join("snapshots");
+        if !snapshots_dir.is_dir() {
+            continue;
+        }
+        if let Ok(rev) = fs::read_to_string(repo_dir.join("refs").join("main")) {
+            let rev = rev.trim();
+            if !rev.is_empty() {
+                let main_snap = snapshots_dir.join(rev);
+                if main_snap.is_dir() && !out.contains(&main_snap) {
+                    out.push(main_snap);
+                }
+            }
+        }
+        if let Ok(rd) = fs::read_dir(&snapshots_dir) {
+            let mut dirs: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            dirs.reverse();
+            for d in dirs {
+                if !out.contains(&d) {
+                    out.push(d);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_neutrino_weights_in_hf_roots(roots: &[PathBuf]) -> Option<PathBuf> {
+    let snaps = neutrino_hf_snapshot_dirs_in_roots(roots, "FermionResearch", "Neutrino-2");
+    for dir in &snaps {
+        let preferred = dir.join(MODEL_FILENAME);
+        if preferred.is_file() {
+            return Some(preferred);
+        }
+    }
+    for dir in &snaps {
+        if let Ok(rd) = fs::read_dir(dir) {
+            let mut cands: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_file() && is_neutrino_weights(p))
+                .collect();
+            cands.sort();
+            if let Some(found) = cands.into_iter().next() {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_neutrino_draft_in_hf_roots(roots: &[PathBuf]) -> Option<PathBuf> {
+    let mut snaps =
+        neutrino_hf_snapshot_dirs_in_roots(roots, "FermionResearch", "Neutrino-2-Draft");
+    snaps.extend(neutrino_hf_snapshot_dirs_in_roots(
+        roots,
+        "FermionResearch",
+        "Neutrino-2",
+    ));
+    for fname in DRAFT_FILENAMES {
+        for dir in &snaps {
+            let cand = dir.join(fname);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for dir in &snaps {
+        if let Ok(rd) = fs::read_dir(dir) {
+            let mut cands: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("weights"))
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().contains("draft"))
+                })
+                .collect();
+            cands.sort();
+            if let Some(found) = cands.into_iter().next() {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Discover the default `neutrino-2-mac.weights` path if present on disk.
 ///
-/// Checks `NEUTRINO_WEIGHTS` first, then `<fermion_models_dir>/neutrino-2-mac.weights`.
+/// Checks `NEUTRINO_WEIGHTS` first, then `<fermion_models_dir>/neutrino-2-mac.weights`,
+/// then the shared HuggingFace Hub cache (`models--FermionResearch--Neutrino-2/snapshots/*`).
 pub fn default_neutrino_weights_path() -> Option<PathBuf> {
     if let Ok(v) = std::env::var("NEUTRINO_WEIGHTS") {
         let p = PathBuf::from(v.trim());
@@ -166,18 +292,20 @@ pub fn default_neutrino_weights_path() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let dir = fermion_models_dir()?;
-    let candidate = dir.join(MODEL_FILENAME);
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
+    if let Some(dir) = fermion_models_dir() {
+        let candidate = dir.join(MODEL_FILENAME);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
+    let hf_roots = neutrino_hf_hub_roots();
+    find_neutrino_weights_in_hf_roots(&hf_roots)
 }
 
 /// Discover matching EAGLE-3 draft weights (`neutrino-2-draft-mac-v4.weights`, fallback
-/// `neutrino-2-draft-mac.weights`) via `NEUTRINO_DRAFT_WEIGHTS`, model sibling dir, or
-/// Fermion models dir.
+/// `neutrino-2-draft-mac.weights`) via `NEUTRINO_DRAFT_WEIGHTS`, model sibling dir,
+/// Fermion models dir, or the shared HuggingFace Hub cache
+/// (`models--FermionResearch--Neutrino-2-Draft/snapshots/*`).
 pub fn discover_draft_weights(model_path: &Path) -> Option<PathBuf> {
     if let Ok(v) = std::env::var("NEUTRINO_DRAFT_WEIGHTS") {
         let p = PathBuf::from(v.trim());
@@ -202,7 +330,8 @@ pub fn discover_draft_weights(model_path: &Path) -> Option<PathBuf> {
             }
         }
     }
-    None
+    let hf_roots = neutrino_hf_hub_roots();
+    find_neutrino_draft_in_hf_roots(&hf_roots)
 }
 
 /// Query macOS product major version (e.g. `15`, `26`) via `sysctl kern.osproductversion`,
@@ -441,6 +570,25 @@ pub fn resolve_assets(cfg: &NeutrinoConfig) -> Result<ResolvedNeutrinoAssets> {
     }
 
     let pkg_dir = discover_fermion_package_dir();
+    let hf_snaps = neutrino_hf_snapshot_dirs_in_roots(
+        &neutrino_hf_hub_roots(),
+        "FermionResearch",
+        "Neutrino-2",
+    );
+
+    let find_metallib_in_dir = |dir: &Path| -> Option<PathBuf> {
+        let m4 = dir.join(METALLIB_M4_FILENAME);
+        let m32 = dir.join(METALLIB_M32_FILENAME);
+        if prefer_metal32() && m32.is_file() {
+            Some(m32)
+        } else if m4.is_file() {
+            Some(m4)
+        } else if m32.is_file() {
+            Some(m32)
+        } else {
+            None
+        }
+    };
 
     // 1. libfermion_n2.dylib
     let dylib_path = cfg
@@ -458,6 +606,28 @@ pub fn resolve_assets(cfg: &NeutrinoConfig) -> Result<ResolvedNeutrinoAssets> {
                 .map(|d| d.join("native").join(DYLIB_FILENAME))
                 .filter(|p| p.is_file())
         })
+        .or_else(|| {
+            let parent = model_path.parent()?;
+            let native = parent.join("native").join(DYLIB_FILENAME);
+            if native.is_file() {
+                return Some(native);
+            }
+            let direct = parent.join(DYLIB_FILENAME);
+            direct.is_file().then_some(direct)
+        })
+        .or_else(|| {
+            for snap in &hf_snaps {
+                let native = snap.join("native").join(DYLIB_FILENAME);
+                if native.is_file() {
+                    return Some(native);
+                }
+                let direct = snap.join(DYLIB_FILENAME);
+                if direct.is_file() {
+                    return Some(direct);
+                }
+            }
+            None
+        })
         .ok_or_else(|| {
             anyhow!(
                 "Could not locate '{DYLIB_FILENAME}'. Install `fermion-research` or set NEUTRINO_DYLIB / FERMION_PACKAGE_DIR."
@@ -474,19 +644,20 @@ pub fn resolve_assets(cfg: &NeutrinoConfig) -> Result<ResolvedNeutrinoAssets> {
                 .map(|s| PathBuf::from(s.trim()))
                 .filter(|p| p.is_file())
         })
+        .or_else(|| find_metallib_in_dir(dylib_path.parent()?))
         .or_else(|| {
-            let native_dir = dylib_path.parent()?;
-            let m4 = native_dir.join(METALLIB_M4_FILENAME);
-            let m32 = native_dir.join(METALLIB_M32_FILENAME);
-            if prefer_metal32() && m32.is_file() {
-                Some(m32)
-            } else if m4.is_file() {
-                Some(m4)
-            } else if m32.is_file() {
-                Some(m32)
-            } else {
-                None
+            let parent = model_path.parent()?;
+            find_metallib_in_dir(&parent.join("native")).or_else(|| find_metallib_in_dir(parent))
+        })
+        .or_else(|| {
+            for snap in &hf_snaps {
+                if let Some(m) =
+                    find_metallib_in_dir(&snap.join("native")).or_else(|| find_metallib_in_dir(snap))
+                {
+                    return Some(m);
+                }
             }
+            None
         })
         .ok_or_else(|| {
             anyhow!(
@@ -520,6 +691,18 @@ pub fn resolve_assets(cfg: &NeutrinoConfig) -> Result<ResolvedNeutrinoAssets> {
             } else {
                 None
             }
+        })
+        .or_else(|| {
+            for snap in &hf_snaps {
+                let sub = snap.join("tokenizer");
+                if sub.join("tokenizer.json").is_file() {
+                    return Some(sub);
+                }
+                if snap.join("tokenizer.json").is_file() {
+                    return Some(snap.clone());
+                }
+            }
+            None
         })
         .ok_or_else(|| {
             anyhow!(
@@ -5265,5 +5448,36 @@ mod tests {
         assert!(guard.blocked());
         guard.reset_request();
         assert!(!guard.blocked());
+    }
+
+    #[test]
+    fn hf_cache_discovers_neutrino_target_and_draft_snapshots() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("scratch")
+            .join(format!("neutrino_hf_discovery_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let target_snap = base
+            .join("models--FermionResearch--Neutrino-2")
+            .join("snapshots")
+            .join("rev0001");
+        let draft_snap = base
+            .join("models--FermionResearch--Neutrino-2-Draft")
+            .join("snapshots")
+            .join("rev0002");
+        fs::create_dir_all(&target_snap).unwrap();
+        fs::create_dir_all(&draft_snap).unwrap();
+
+        let target_file = target_snap.join(MODEL_FILENAME);
+        let draft_file = draft_snap.join("neutrino-2-draft-mac-v4.weights");
+        fs::write(&target_file, NEUTRINO_MODEL_MAGIC).unwrap();
+        fs::write(&draft_file, NEUTRINO_DRAFT_MAGIC_V2).unwrap();
+
+        let roots = vec![base.clone()];
+        assert_eq!(find_neutrino_weights_in_hf_roots(&roots), Some(target_file));
+        assert_eq!(find_neutrino_draft_in_hf_roots(&roots), Some(draft_file));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

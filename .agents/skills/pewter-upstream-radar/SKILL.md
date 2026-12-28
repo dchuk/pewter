@@ -47,6 +47,14 @@ Parse every `https://github.com/<owner>/<repo>` URL from `README.md` under
 as `pewter` adds new inspirations. Typical tracked repositories include:
 
 - Core Metal / GGUF / MLX engines: `ggml-org/llama.cpp`, `ml-explore/mlx`,
+  `magnitudedev/magnitude` (`Apache-2.0`, Rust + Metal/CUDA/Vulkan engine with
+  `qwen4exp`, `muse_glimmer` + `dflash`, `inkling2`, full GGML `IQ1_M..IQ4_XS`
+  & `Q5_K` tables/kernels, flexing/elastic KV memory, cost-model tiering solver,
+  and `mrig ab` thermal-gated A/B harness),
+  `koshibatRL/dram-per-token` (`MIT`, Apple Silicon Metal decode optimization —
+  `GGML_METAL_WAIT_AWAKE` keeping a P-core awake for +4-6% bit-exact GPU speed,
+  stage/barrier merging, shortlist LM-head verification, and small-batch Q4_K/Q6_K
+  expert kernels),
   `KarpelesLab/oxinfer`, `justrach/nanoattention`, `cglab-public/warpgrid`,
   `Kryzern/ember-engine`, `KyaniteLabs/SandRunes`, `haseebeqx/mist`
 - Low-RAM / MoE / KV / Cache engines: `kvmem/kvmem`, `Niko1221/Strata`,
@@ -72,7 +80,7 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
 
 1. Partition the discovered GitHub repositories into **3–5 balanced domain
    batches** (~4–6 repos per subagent), e.g.:
-   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `oxinfer`, `nanoattention`, `mist`
+   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `oxinfer`, `nanoattention`, `mist`
    - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`
    - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `NakliTechie/mlx-nvme`, `oxil`
    - *Batch D (Serving, Launchers & Telemetry):* `jundot/omlx`, `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`

@@ -42,8 +42,8 @@ use gpui_kit::{
 };
 
 use crate::api::{
-    ManagedServer, StreamEvent, connect_host_port, discover_pewter_binary, fetch_metrics,
-    load_presets_catalog, stream_chat_completion,
+    DownloadOutcome, ManagedDownload, ManagedServer, StreamEvent, connect_host_port,
+    discover_pewter_binary, fetch_metrics, load_presets_catalog, stream_chat_completion,
 };
 use crate::types::{
     ChatTurn, FamilyKey, PresetItem, PresetsCatalog, TelemetrySnapshot, format_tokens,
@@ -113,6 +113,7 @@ enum ServerStatus {
 
 struct SharedRuntime {
     server: Mutex<Option<ManagedServer>>,
+    download: Mutex<Option<ManagedDownload>>,
     metrics: Mutex<Option<TelemetrySnapshot>>,
     metrics_connected: AtomicBool,
     poll_addr: Mutex<String>,
@@ -123,6 +124,7 @@ impl SharedRuntime {
     fn new(initial_addr: String) -> Self {
         Self {
             server: Mutex::new(None),
+            download: Mutex::new(None),
             metrics: Mutex::new(None),
             metrics_connected: AtomicBool::new(false),
             poll_addr: Mutex::new(initial_addr),
@@ -136,6 +138,19 @@ impl SharedRuntime {
         {
             srv.stop();
         }
+    }
+
+    fn stop_download(&self) {
+        if let Ok(mut g) = self.download.lock()
+            && let Some(mut dl) = g.take()
+        {
+            dl.cancel();
+        }
+    }
+
+    fn stop_all(&self) {
+        self.stop_download();
+        self.stop_server();
     }
 }
 
@@ -169,6 +184,8 @@ struct PewterApp {
     shared: Arc<SharedRuntime>,
     last_snapshot: Option<TelemetrySnapshot>,
     recent_server_logs: Vec<String>,
+    downloading_slug: Option<String>,
+    download_logs: Vec<String>,
 }
 
 impl PewterApp {
@@ -286,6 +303,8 @@ impl PewterApp {
             shared,
             last_snapshot: None,
             recent_server_logs: Vec::new(),
+            downloading_slug: None,
+            download_logs: Vec::new(),
         }
     }
 
@@ -381,6 +400,47 @@ impl PewterApp {
         if new_logs != self.recent_server_logs {
             self.recent_server_logs = new_logs;
             changed = true;
+        }
+
+        // 2b. Check managed background model download state & progress logs.
+        let mut dl_finished: Option<(String, DownloadOutcome)> = None;
+        let mut new_dl_logs: Option<Vec<String>> = None;
+        if let Ok(mut g) = self.shared.download.lock()
+            && let Some(ref mut dl) = *g
+        {
+            new_dl_logs = Some(dl.recent_logs(8));
+            let outcome = dl.poll();
+            if outcome != DownloadOutcome::Running {
+                let slug = dl.preset_slug.clone();
+                *g = None;
+                dl_finished = Some((slug, outcome));
+            }
+        }
+        if let Some(logs) = new_dl_logs
+            && logs != self.download_logs
+        {
+            self.download_logs = logs;
+            changed = true;
+        }
+        if let Some((slug, outcome)) = dl_finished {
+            self.downloading_slug = None;
+            changed = true;
+            match outcome {
+                DownloadOutcome::Succeeded => {
+                    if let Ok(cat) = load_presets_catalog(&self.pewter_bin) {
+                        self.catalog = cat;
+                    }
+                    self.status_notice = Some(format!(
+                        "Downloaded `{slug}` to shared HuggingFace Hub cache — ready to launch!"
+                    ));
+                }
+                DownloadOutcome::Failed(msg) => {
+                    self.status_notice = Some(format!(
+                        "Download for `{slug}` failed: {msg}"
+                    ));
+                }
+                DownloadOutcome::Running => {}
+            }
         }
 
         // 3. Pull latest `/v1/metrics` snapshot.
@@ -480,7 +540,7 @@ impl PewterApp {
         };
         if !preset.installed {
             self.status_notice = Some(format!(
-                "{} weights are not downloaded locally yet — see README Quick Start.",
+                "{} weights are not downloaded yet — click \"Download to Shared HF Cache\" to install.",
                 preset.title
             ));
             cx.notify();
@@ -516,6 +576,41 @@ impl PewterApp {
                 self.server_status = ServerStatus::Error(format!("{err:#}"));
                 self.status_notice = Some(format!("{err:#}"));
             }
+        }
+        cx.notify();
+    }
+
+    fn start_download(&mut self, preset_slug: String, cx: &mut Context<Self>) {
+        if let Some(ref active) = self.downloading_slug {
+            self.status_notice = Some(format!(
+                "Download already in progress for `{active}`. Cancel it first to start another."
+            ));
+            cx.notify();
+            return;
+        }
+
+        self.download_logs.clear();
+        match ManagedDownload::spawn(&self.pewter_bin, &preset_slug) {
+            Ok(dl) => {
+                if let Ok(mut g) = self.shared.download.lock() {
+                    *g = Some(dl);
+                }
+                self.downloading_slug = Some(preset_slug.clone());
+                self.status_notice = Some(format!(
+                    "Downloading `{preset_slug}` into shared ~/.cache/huggingface/hub/ (reusable by mlx-lm, omlx, llama.cpp)…"
+                ));
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Failed to start download: {err:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn cancel_download(&mut self, cx: &mut Context<Self>) {
+        self.shared.stop_download();
+        if let Some(slug) = self.downloading_slug.take() {
+            self.status_notice = Some(format!("Cancelled download for `{slug}`."));
         }
         cx.notify();
     }
@@ -914,7 +1009,10 @@ impl PewterApp {
             .map(|p| {
                 let selected = self.selected_preset_slug == p.slug;
                 let slug = p.slug.clone();
+                let dl_slug = p.slug.clone();
                 let def_ctx = p.default_max_seq;
+                let row_is_downloading = self.downloading_slug.as_deref() == Some(p.slug.as_str());
+                let any_downloading = self.downloading_slug.is_some();
                 let ram_tag = if p.fits_ram {
                     Tag::info().outline().xsmall().child(format!(
                         "Fits {} GB Mac",
@@ -926,10 +1024,30 @@ impl PewterApp {
                         .xsmall()
                         .child(format!("Needs {}+ GB", p.min_system_ram_gb))
                 };
-                let ready_tag = if p.installed {
-                    Tag::success().outline().xsmall().child("READY")
+                let status_cell: AnyElement = if p.installed {
+                    Tag::success()
+                        .outline()
+                        .xsmall()
+                        .child("READY")
+                        .into_any_element()
+                } else if row_is_downloading {
+                    Tag::warning()
+                        .outline()
+                        .xsmall()
+                        .child("DOWNLOADING")
+                        .into_any_element()
                 } else {
-                    Tag::secondary().outline().xsmall().child("MISSING")
+                    Button::new(SharedString::from(format!("row-dl-{}", p.slug)))
+                        .info()
+                        .xsmall()
+                        .disabled(any_downloading)
+                        .label("Download")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.select_preset(dl_slug.clone(), def_ctx, cx);
+                            this.start_download(dl_slug.clone(), cx);
+                        }))
+                        .into_any_element()
                 };
 
                 h_flex()
@@ -1021,19 +1139,39 @@ impl PewterApp {
                             )
                             .child(
                                 h_flex()
-                                    .w(px(64.0))
+                                    .w(px(96.0))
                                     .justify_end()
-                                    .child(ready_tag),
+                                    .child(status_cell),
                             ),
                     )
             })
             .collect();
 
-        let selected_flag = self
-            .selected_preset()
+        let selected_preset_opt = self.selected_preset().cloned();
+        let selected_flag = selected_preset_opt
+            .as_ref()
             .map(|p| p.flag.as_str())
             .unwrap_or("--pups-low-ram")
             .to_string();
+        let selected_slug = selected_preset_opt
+            .as_ref()
+            .map(|p| p.slug.clone())
+            .unwrap_or_else(|| self.selected_preset_slug.clone());
+        let selected_installed = selected_preset_opt
+            .as_ref()
+            .map(|p| p.installed)
+            .unwrap_or(false);
+        let selected_dl_hint = selected_preset_opt
+            .as_ref()
+            .filter(|p| !p.hf_repo.is_empty())
+            .map(|p| {
+                if p.download_size_summary.is_empty() {
+                    format!("HF: {}", p.hf_repo)
+                } else {
+                    format!("HF: {} ({})", p.hf_repo, p.download_size_summary)
+                }
+            });
+        let is_downloading = self.downloading_slug.is_some();
         let api_url = format!("http://{}/v1", connect_host_port(&self.bind_addr));
 
         let addr_pills = ADDR_PRESETS.iter().map(|&addr| {
@@ -1185,6 +1323,7 @@ impl PewterApp {
                                     .primary()
                                     .small()
                                     .icon(IconName::Play)
+                                    .disabled(!selected_installed || is_downloading)
                                     .label(if has_managed {
                                         "Restart with Selected Preset"
                                     } else {
@@ -1194,6 +1333,31 @@ impl PewterApp {
                                         this.start_server(cx);
                                     })),
                             )
+                            .when(!selected_installed && !is_downloading, |el| {
+                                let dl_slug = selected_slug.clone();
+                                el.child(
+                                    Button::new("download-hf-btn")
+                                        .info()
+                                        .small()
+                                        .icon(IconName::ArrowDown)
+                                        .label("Download to Shared HF Cache")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_download(dl_slug.clone(), cx);
+                                        })),
+                                )
+                            })
+                            .when(is_downloading, |el| {
+                                el.child(
+                                    Button::new("cancel-download-btn")
+                                        .danger()
+                                        .small()
+                                        .icon(IconName::Square)
+                                        .label("Cancel Download")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_download(cx);
+                                        })),
+                                )
+                            })
                             .when(has_managed, |el| {
                                 el.child(
                                     Button::new("stop-server-btn")
@@ -1228,12 +1392,60 @@ impl PewterApp {
                                     .tooltip("Copy OpenAI-compatible base URL"),
                             ),
                     )
+                    .when(!selected_installed, |el| {
+                        if let Some(hint) = selected_dl_hint.clone() {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!(
+                                        "{hint} · Downloaded into ~/.cache/huggingface/hub/ (shared with mlx-lm, omlx, llama.cpp)"
+                                    )),
+                            )
+                        } else {
+                            el
+                        }
+                    })
                     .when_some(self.status_notice.clone(), |el, note| {
                         el.child(
                             div()
                                 .text_xs()
                                 .text_color(rgb(ACCENT_AMBER))
                                 .child(note),
+                        )
+                    })
+                    .when(!self.download_logs.is_empty(), |el| {
+                        let dl_rows = self.download_logs.iter().map(|line| {
+                            div()
+                                .text_xs()
+                                .text_color(fg)
+                                .child(line.clone())
+                        });
+                        el.child(
+                            v_flex()
+                                .mt_1()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(if is_downloading {
+                                    rgb(ACCENT_CYAN).into()
+                                } else {
+                                    border_default
+                                })
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ACCENT_CYAN))
+                                        .child(if let Some(ref s) = self.downloading_slug {
+                                            format!("Downloading `{s}` to Shared HF Hub Cache…")
+                                        } else {
+                                            "Last Download Output".to_string()
+                                        }),
+                                )
+                                .children(dl_rows),
                         )
                     })
                     .when(!self.recent_server_logs.is_empty(), |el| {
@@ -2469,7 +2681,7 @@ fn main() {
             let close_shared = Arc::clone(&app_cleanup);
             cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
-                    close_shared.stop_server();
+                    close_shared.stop_all();
                     cx.quit();
                 }
             })
@@ -2499,6 +2711,6 @@ fn main() {
             cx.activate(true);
         });
 
-    // Final safety guarantee: never leave a spawned `pewter serve` process running on exit.
-    final_cleanup.stop_server();
+    // Final safety guarantee: never leave a spawned `pewter serve` or `pewter download` process running on exit.
+    final_cleanup.stop_all();
 }

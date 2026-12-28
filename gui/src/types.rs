@@ -18,6 +18,10 @@ pub struct PresetItem {
     pub fits_ram: bool,
     pub installed: bool,
     pub model_path: String,
+    #[serde(default)]
+    pub hf_repo: String,
+    #[serde(default)]
+    pub download_size_summary: String,
     pub default_max_seq: usize,
     pub expert_cache_mib: Option<usize>,
     pub layer_cache_mib: Option<usize>,
@@ -66,7 +70,7 @@ impl FamilyKey {
     pub fn subtitle(self) -> &'static str {
         match self {
             Self::Pups => "LoyalAI · Ternary MoE + GDN/QSA + DFlash-2",
-            Self::Glimmer => "Meta / Unsloth · Dense 52L Q4_K + DFlash-2 Tree",
+            Self::Glimmer => "Meta / Ora · Dense 52L Ora-2.5bpw / Q4_K + DFlash-2",
             Self::Neutrino => "Fermion Research · Looped 26.4B + Fermion-KV 32K",
         }
     }
@@ -74,7 +78,7 @@ impl FamilyKey {
     pub fn ram_range(self) -> &'static str {
         match self {
             Self::Pups => "2.7 – 12.0 GB Metal",
-            Self::Glimmer => "11.1 – 16.8 GB Metal",
+            Self::Glimmer => "10.3 – 16.8 GB Metal",
             Self::Neutrino => "5.4 – 5.5 GB Resident",
         }
     }
@@ -82,7 +86,7 @@ impl FamilyKey {
     pub fn blurb(self) -> &'static str {
         match self {
             Self::Pups => "Fastest all-around coding & reasoning MoE with 4 presets from Ultra-Low 2.7 GB to full 12 GB Q8.",
-            Self::Glimmer => "Strong 30B dense model with Spine-First DFlash-2 draft trees and 8 GiB NVMe layer streaming.",
+            Self::Glimmer => "Strong 30B dense model with Spine-First DFlash-2 draft trees (~10.3 GB Ora-2.5bpw resident or 8 GiB NVMe stream).",
             Self::Neutrino => "Compact 32K-context reasoning model with 0.08 s load and EAGLE-3 speculative decoding.",
         }
     }

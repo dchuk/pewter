@@ -164,6 +164,170 @@ impl Drop for ManagedServer {
     }
 }
 
+/// Live completion state of a background [`ManagedDownload`] process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    Running,
+    Succeeded,
+    Failed(String),
+}
+
+/// Managed `pewter download <preset_slug>` child process that captures live stdout/stderr
+/// progress lines (including `\r`-delimited `hf download` progress bars) and terminates
+/// cleanly on Drop.
+pub struct ManagedDownload {
+    child: Child,
+    pub preset_slug: String,
+    pub logs: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl ManagedDownload {
+    pub fn spawn(pewter_bin: &Path, preset_slug: &str) -> Result<Self> {
+        let mut cmd = Command::new(pewter_bin);
+        cmd.arg("download")
+            .arg(preset_slug)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "Failed to spawn `{} download {preset_slug}`",
+                pewter_bin.display()
+            )
+        })?;
+
+        let logs: Arc<Mutex<VecDeque<String>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)));
+
+        if let Some(stdout) = child.stdout.take() {
+            let log_ref = Arc::clone(&logs);
+            thread::spawn(move || pump_progress_lines(stdout, log_ref));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let log_ref = Arc::clone(&logs);
+            thread::spawn(move || pump_progress_lines(stderr, log_ref));
+        }
+
+        Ok(Self {
+            child,
+            preset_slug: preset_slug.to_string(),
+            logs,
+        })
+    }
+
+    pub fn poll(&mut self) -> DownloadOutcome {
+        match self.child.try_wait() {
+            Ok(None) => DownloadOutcome::Running,
+            Ok(Some(status)) if status.success() => DownloadOutcome::Succeeded,
+            Ok(Some(status)) => DownloadOutcome::Failed(format!("Download exited ({status})")),
+            Err(e) => DownloadOutcome::Failed(format!("Download check error: {e}")),
+        }
+    }
+
+    pub fn recent_logs(&self, max_n: usize) -> Vec<String> {
+        let Ok(g) = self.logs.lock() else {
+            return Vec::new();
+        };
+        g.iter()
+            .rev()
+            .take(max_n)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    }
+
+    pub fn cancel(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ManagedDownload {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Strip basic ANSI CSI escape sequences so progress bars render cleanly in plain GUI text rows.
+fn strip_ansi_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for nc in chars.by_ref() {
+                    if ('@'..='~').contains(&nc) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if !c.is_control() || c == '\t' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Pump stdout/stderr from `pewter download`, splitting on both `\n` and `\r` so
+/// carriage-return progress bars update smoothly without waiting for newlines.
+fn pump_progress_lines<R: Read>(mut reader: R, logs: Arc<Mutex<VecDeque<String>>>) {
+    let mut chunk = [0u8; 1024];
+    let mut pending = Vec::<u8>::new();
+    let mut last_was_cr = false;
+
+    let push_line = |raw: &[u8], replace_tail: bool, logs: &Arc<Mutex<VecDeque<String>>>| {
+        let cleaned = strip_ansi_escapes(&String::from_utf8_lossy(raw))
+            .trim()
+            .to_string();
+        if cleaned.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = logs.lock() {
+            if replace_tail && !g.is_empty() {
+                if let Some(back) = g.back_mut() {
+                    *back = cleaned;
+                    return;
+                }
+            }
+            if g.len() >= MAX_LOG_LINES {
+                g.pop_front();
+            }
+            g.push_back(cleaned);
+        }
+    };
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                if !pending.is_empty() {
+                    push_line(&pending, last_was_cr, &logs);
+                }
+                break;
+            }
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        if !pending.is_empty() {
+                            push_line(&pending, last_was_cr, &logs);
+                            pending.clear();
+                        }
+                        last_was_cr = b == b'\r';
+                    } else {
+                        pending.push(b);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 /// Normalize `"0.0.0.0:8080"` -> `"127.0.0.1:8080"` for local client requests.
 pub fn connect_host_port(bind_addr: &str) -> String {
     let trimmed = bind_addr
@@ -550,5 +714,14 @@ mod tests {
         let (t2, a2) = split_thinking_blocks("<think>still thinking...");
         assert_eq!(t2.as_deref(), Some("still thinking..."));
         assert_eq!(a2, "");
+    }
+
+    #[test]
+    fn strip_ansi_cleans_hf_progress_output() {
+        let raw = "\x1b[32mDownloading\x1b[0m Muse-Glimmer:  42%|████      | 4.2G/10.0G";
+        assert_eq!(
+            strip_ansi_escapes(raw),
+            "Downloading Muse-Glimmer:  42%|████      | 4.2G/10.0G"
+        );
     }
 }

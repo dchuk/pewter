@@ -44,7 +44,7 @@ pub enum PresetId {
     /// Pack-of-Pups Q4H 1 GiB SLRU (~2.7 GB Metal / 1.3 GB Phys, ~18 tok/s on M1 Pro)
     #[value(name = "pups-ultra-low", alias = "pups_ultra_low")]
     PupsUltraLow,
-    /// Muse Glimmer 1.5-30B Resident + DFlash-2 Tree (~16.8 GB Metal / 0.3 GB Phys, ~14.1-14.7 tok/s on M1 Pro)
+    /// Muse Glimmer 1.5-30B Resident + DFlash-2 Tree (~10.3 GB Ora-2.5bpw or ~16.8 GB Q4_K, ~14.2–14.7 tok/s on M1 Pro)
     #[value(name = "glimmer-fast", alias = "glimmer_fast")]
     GlimmerFast,
     /// Muse Glimmer 1.5-30B 8 GiB NVMe layer streaming + DFlash-2 (~11.1 GB Metal / 0.9 GB Phys, ~6.9 tok/s mean / 11.3 math)
@@ -71,6 +71,8 @@ pub struct PresetSpec {
     pub speed_summary: &'static str,
     pub description: &'static str,
     pub min_system_ram_gb: u32,
+    pub hf_repo: &'static str,
+    pub download_size_summary: &'static str,
     pub dflash: bool,
     pub engram: &'static str,
     pub embed: &'static str,
@@ -91,9 +93,11 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Pack-of-Pups 35B MoE",
         mode_tag: "Fast · Resident Q8 + DFlash-2",
         ram_summary: "~12.0 GB Metal / 0.3 GB Phys",
-        speed_summary: "61–67 tok/s · 390–406 pp",
+        speed_summary: "62.7–65.4 tok/s · 388–406 pp",
         description: "Lossless Q8 dense + ternary MoE resident in unified memory. Best coding accuracy & top speed on 24–32+ GB Macs.",
         min_system_ram_gb: 24,
+        hf_repo: "LoyalAI/Pack-of-Pups",
+        download_size_summary: "~16 GB HF + Q8 pack",
         dflash: true,
         engram: "ssd",
         embed: "ssd",
@@ -115,6 +119,8 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         speed_summary: "37–45 tok/s · 381 pp",
         description: "4 GiB dual-decay SLRU expert cache with 40 KB warm-start profile. Great fit for 16 GB Macs.",
         min_system_ram_gb: 16,
+        hf_repo: "LoyalAI/Pack-of-Pups",
+        download_size_summary: "~16 GB HF + Q4H pack",
         dflash: true,
         engram: "ssd",
         embed: "ssd",
@@ -133,9 +139,11 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Pack-of-Pups 35B MoE",
         mode_tag: "Low RAM · 1.5 GiB SLRU + DFlash-2",
         ram_summary: "~3.3 GB Metal / 1.9 GB Phys",
-        speed_summary: "22.7 tok/s · 372 pp",
+        speed_summary: "23.5 tok/s · 377 pp",
         description: "3.4 GB tier streaming MoE + Engram + embeddings via F_NOCACHE NVMe with Split-Pass MoE overlap. Runs comfortably alongside heavy apps on 8–16 GB Macs.",
         min_system_ram_gb: 8,
+        hf_repo: "LoyalAI/Pack-of-Pups",
+        download_size_summary: "~16 GB HF + Q4H pack",
         dflash: true,
         engram: "ssd",
         embed: "ssd",
@@ -157,6 +165,8 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         speed_summary: "21.2 tok/s · 353 pp",
         description: "Minimum-RAM 35B MoE mode with Split-Pass MoE overlap, persistent 40 KB warm-start (~92 ms sync), and hybrid prefill. Ideal for base 8 GB Macs.",
         min_system_ram_gb: 8,
+        hf_repo: "LoyalAI/Pack-of-Pups",
+        download_size_summary: "~16 GB HF + Q4H pack",
         dflash: true,
         engram: "ssd",
         embed: "ssd",
@@ -173,11 +183,13 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         flag: "--glimmer-fast",
         family: ModelFamily::MuseGlimmer,
         title: "Muse Glimmer 1.5-30B",
-        mode_tag: "Fast · Resident Q4_K + DFlash-2 Tree",
-        ram_summary: "~16.8 GB Metal / 0.3 GB Phys",
-        speed_summary: "14.2–14.7 tok/s · 57–63 pp",
-        description: "All 52 dense layers pinned zero-copy with greedy/sampled Spine-First DFlash-2 draft-tree verification (1.50x vs standalone). Best on 24–32+ GB Macs.",
-        min_system_ram_gb: 24,
+        mode_tag: "Fast · Resident Ora-2.5bpw / Q4_K + DFlash-2",
+        ram_summary: "~10.2 GB Metal (Ora-2.5bpw)",
+        speed_summary: "10.1–10.7 tok/s · 58.9 pp (Ora-2.5bpw) · 14.2–14.7 (Q4_K)",
+        description: "All 52 dense layers pinned zero-copy (~10.2 GB Ora-2.5bpw or ~16.8 GB Q4_K) with Spine-First DFlash-2 draft-tree verification. Fits 16–32+ GB Macs.",
+        min_system_ram_gb: 16,
+        hf_repo: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
+        download_size_summary: "~11.5 GB (Ora-2.5bpw + DFlash)",
         dflash: true,
         engram: "ssd",
         embed: "ssd",
@@ -197,8 +209,10 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         mode_tag: "Low RAM · 8 GiB NVMe Stream + DFlash-2",
         ram_summary: "~11.1 GB Metal / 0.9 GB Phys",
         speed_summary: "6.9 tok/s (11.3 math) · 58 pp",
-        description: "29/52 layers pinned + 519 MiB double-buffered NVMe staging with DFlash-2 (2.71x vs standalone, up to 11.3 tok/s math). Fits 16 GB Macs.",
+        description: "29/52 layers pinned + 519 MiB double-buffered NVMe staging with DFlash-2 (2.71x vs standalone, up to 11.3 tok/s math). Fits 16 GB Macs even with Q4_K.",
         min_system_ram_gb: 16,
+        hf_repo: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
+        download_size_summary: "~11.5 GB (Ora-2.5bpw + DFlash)",
         dflash: true,
         engram: "ssd",
         embed: "ssd",
@@ -220,6 +234,8 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         speed_summary: "26.8–30.0 tok/s · 184–201 pp",
         description: "Compressed looped 26.4B reasoning model with 32K context, ~0.1 s load, and Fermion-KV k4v2. Powered by Neutrino, Fermion Research.",
         min_system_ram_gb: 16,
+        hf_repo: "FermionResearch/Neutrino-2",
+        download_size_summary: "~5.5 GB (Target + Draft)",
         dflash: true,
         engram: "ssd",
         embed: "ssd",
@@ -241,6 +257,8 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         speed_summary: "~27–30 tok/s · 184–201 pp",
         description: "Lowest-RAM 32K Neutrino-2 setup with k3v2 KV compression and Fermion-KV block skipping. Powered by Neutrino, Fermion Research.",
         min_system_ram_gb: 8,
+        hf_repo: "FermionResearch/Neutrino-2",
+        download_size_summary: "~5.5 GB (Target + Draft)",
         dflash: true,
         engram: "ssd",
         embed: "ssd",
@@ -286,7 +304,7 @@ pub struct PresetArgs {
     #[arg(long = "pups-ultra-low", alias = "pups_ultra_low")]
     pub pups_ultra_low: bool,
 
-    /// Shorthand for `--preset glimmer-fast` (Muse Glimmer 1.5-30B resident, ~16.8 GB)
+    /// Shorthand for `--preset glimmer-fast` (Muse Glimmer 1.5-30B resident, ~10.3 GB Ora-2.5bpw / ~16.8 GB Q4_K)
     #[arg(long = "glimmer-fast", alias = "glimmer_fast")]
     pub glimmer_fast: bool,
 
@@ -372,6 +390,99 @@ pub fn discover_pupbin_for_preset(prefer_q4h: bool) -> Option<PathBuf> {
     None
 }
 
+/// Check the shared HF Hub cache for `oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF` snapshots
+/// (Ora-2.5bpw / Ora-3.1bpw) as an additional fallback alongside `glimmer::default_glimmer_gguf_path()`.
+fn discover_glimmer_ora_gguf_in_hf_cache() -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(v) = std::env::var("HF_HUB_CACHE") {
+        let t = v.trim();
+        if !t.is_empty() {
+            roots.push(PathBuf::from(t));
+        }
+    }
+    if let Ok(v) = std::env::var("HF_HOME") {
+        let t = v.trim();
+        if !t.is_empty() {
+            let p = PathBuf::from(t).join("hub");
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        let p = PathBuf::from(h).join(".cache").join("huggingface").join("hub");
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    for root in roots {
+        let snapshots = root
+            .join("models--oracomputing--Muse-Glimmer-1.5-30B-Ora-GGUF")
+            .join("snapshots");
+        let Ok(rd) = std::fs::read_dir(&snapshots) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        dirs.reverse();
+        for dir in dirs {
+            for preferred in [
+                "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf",
+                "Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf",
+            ] {
+                let cand = dir.join(preferred);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            if let Ok(files) = std::fs::read_dir(&dir) {
+                let mut ggufs: Vec<PathBuf> = files
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.is_file() && glimmer::is_gguf_model(p))
+                    .collect();
+                ggufs.sort();
+                if let Some(found) = ggufs.into_iter().next() {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Format an auto-detected RAM summary for a preset, reflecting the actual installed Glimmer
+/// GGUF size (e.g. `~10.3 GB Metal (Ora-2.5bpw)` vs `~16.8 GB Metal (Q4_K)`) when available.
+pub fn format_preset_ram_summary(spec: &PresetSpec, model_path: &Path, installed: bool) -> String {
+    if spec.id == PresetId::GlimmerFast
+        && installed
+        && let Ok(meta) = std::fs::metadata(model_path)
+    {
+        let file_gb = meta.len() as f64 / 1e9;
+        if file_gb >= 1.0 {
+            let fname = model_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let quant_tag = if fname.contains("2.5bpw") {
+                "Ora-2.5bpw"
+            } else if fname.contains("3.1bpw") {
+                "Ora-3.1bpw"
+            } else if fname.contains("q4_k") {
+                "Q4_K"
+            } else {
+                "GGUF"
+            };
+            let est_metal_gb = (file_gb + 1.32).max(1.0);
+            return format!("~{est_metal_gb:.1} GB Metal ({quant_tag})");
+        }
+    }
+    spec.ram_summary.to_string()
+}
+
 /// Resolve the concrete model path (or model shortcut) for a preset, plus whether weights are locally installed.
 pub fn resolve_preset_model(spec: &PresetSpec) -> (PathBuf, bool) {
     match spec.family {
@@ -388,7 +499,9 @@ pub fn resolve_preset_model(spec: &PresetSpec) -> (PathBuf, bool) {
             }
         }
         ModelFamily::MuseGlimmer => {
-            if let Some(p) = glimmer::default_glimmer_gguf_path() {
+            if let Some(p) = glimmer::default_glimmer_gguf_path()
+                .or_else(discover_glimmer_ora_gguf_in_hf_cache)
+            {
                 (p, true)
             } else {
                 (PathBuf::from("glimmer"), false)
@@ -568,7 +681,7 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
     let eff_scale = 1.0 / (0.85 / bw_scale + 0.15);
 
     match spec.id {
-        PresetId::PupsFast => format!("~{:.0} tok/s", 61.3 * eff_scale),
+        PresetId::PupsFast => format!("~{:.0} tok/s", 65.4 * eff_scale),
         PresetId::PupsBalanced | PresetId::PupsLowRam | PresetId::PupsUltraLow => {
             let mib = spec.expert_cache_mib.unwrap_or(1536);
             let total_slots = (mib * 1024 * 1024) / crate::format::EXPERT_STRIDE_BYTES;
@@ -583,7 +696,20 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
             let tps = 1000.0 / (t_dram_ms + t_nvme_ms);
             format!("~{:.0} tok/s ({:.0}% hit)", tps, hit * 100.0)
         }
-        PresetId::GlimmerFast => format!("~{:.1} tok/s", 14.2 * eff_scale),
+        PresetId::GlimmerFast => {
+            let (path, installed) = resolve_preset_model(spec);
+            let is_ora_iq = !installed
+                || path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| {
+                        let lo = s.to_ascii_lowercase();
+                        lo.contains("2.5bpw") || lo.contains("3.1bpw") || lo.contains("ora-")
+                    })
+                    .unwrap_or(false);
+            let base = if is_ora_iq { 10.5 } else { 14.2 };
+            format!("~{:.1} tok/s", base * eff_scale)
+        }
         PresetId::GlimmerLowRam => {
             // 29/52 layers pinned in unified RAM + 23/52 streamed from NVMe (calibrated to 3-domain
             // `pewter bench` mean on M1 Pro).
@@ -605,7 +731,7 @@ pub struct PresetJsonItem {
     pub family_slug: &'static str,
     pub title: &'static str,
     pub mode_tag: &'static str,
-    pub ram_summary: &'static str,
+    pub ram_summary: String,
     pub speed_summary: &'static str,
     pub this_mac_est: String,
     pub description: &'static str,
@@ -613,6 +739,8 @@ pub struct PresetJsonItem {
     pub fits_ram: bool,
     pub installed: bool,
     pub model_path: String,
+    pub hf_repo: &'static str,
+    pub download_size_summary: &'static str,
     pub default_max_seq: usize,
     pub expert_cache_mib: Option<usize>,
     pub layer_cache_mib: Option<usize>,
@@ -648,6 +776,7 @@ pub fn build_presets_catalog_json() -> PresetsCatalogJson {
                 ModelFamily::MuseGlimmer => "glimmer",
                 ModelFamily::Neutrino2 => "neutrino",
             };
+            let ram_summary = format_preset_ram_summary(spec, &path, installed);
             PresetJsonItem {
                 slug: spec.slug,
                 flag: spec.flag,
@@ -655,7 +784,7 @@ pub fn build_presets_catalog_json() -> PresetsCatalogJson {
                 family_slug,
                 title: spec.title,
                 mode_tag: spec.mode_tag,
-                ram_summary: spec.ram_summary,
+                ram_summary,
                 speed_summary: spec.speed_summary,
                 this_mac_est: estimate_preset_tps(spec, &chip, hw.gpu_cores),
                 description: spec.description,
@@ -663,6 +792,8 @@ pub fn build_presets_catalog_json() -> PresetsCatalogJson {
                 fits_ram: (sys_ram_gb.round() as u32) >= spec.min_system_ram_gb,
                 installed,
                 model_path: path.to_string_lossy().to_string(),
+                hf_repo: spec.hf_repo,
+                download_size_summary: spec.download_size_summary,
                 default_max_seq: spec.default_max_seq,
                 expert_cache_mib: spec.expert_cache_mib,
                 layer_cache_mib: spec.layer_cache_mib,
@@ -715,16 +846,18 @@ pub fn print_presets_output(as_json: bool) {
     );
     println!("------------------------------------------------------------------------------------------------------------------------");
     for spec in ALL_PRESETS {
-        let (_, installed) = resolve_preset_model(spec);
+        let (path, installed) = resolve_preset_model(spec);
         let status = if installed { "[READY]" } else { "[MISSING]" };
+        let ram = format_preset_ram_summary(spec, &path, installed);
         let est = estimate_preset_tps(spec, &chip, hw.gpu_cores);
         println!(
             "{:<18} {:<10} {:<26} {:<22} {} — {}",
-            spec.flag, status, spec.ram_summary, est, spec.title, spec.mode_tag
+            spec.flag, status, ram, est, spec.title, spec.mode_tag
         );
     }
     println!("========================================================================================================================");
     println!("Examples:");
+    println!("  pewter download glimmer-fast              # download into shared ~/.cache/huggingface/hub/");
     println!("  pewter serve --pups-low-ram --tui         # or --pups_low_ram");
     println!("  pewter chat --glimmer-low-ram");
     println!("  pewter launch claude --neutrino-fast");
@@ -842,5 +975,15 @@ mod tests {
         assert!(est_m1_pro.contains("tok/s") && est_m1_pro.contains("hit"));
         let est_m4_max = estimate_preset_tps(PresetId::PupsFast.spec(), "Apple M4 Max", 40);
         assert!(est_m4_max.contains("tok/s"));
+    }
+
+    #[test]
+    fn glimmer_fast_metadata_reflects_ora_2_5bpw_and_hf_repo() {
+        let spec = PresetId::GlimmerFast.spec();
+        assert_eq!(spec.hf_repo, "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF");
+        assert!(spec.ram_summary.contains("10.2 GB"));
+        assert_eq!(spec.min_system_ram_gb, 16);
+        let fallback = format_preset_ram_summary(spec, Path::new("glimmer"), false);
+        assert_eq!(fallback, spec.ram_summary);
     }
 }

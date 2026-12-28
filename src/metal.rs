@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytemuck::Pod;
@@ -10,8 +12,8 @@ use objc2::runtime::{ProtocolObject, ProtocolObject as Proto};
 use objc2_foundation::{NSArray, NSRange, NSString, NSURL};
 use objc2_metal::{
     MTLAllocation, MTLBarrierScope, MTLBinaryArchive, MTLBinaryArchiveDescriptor,
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
     MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType,
     MTLFunction, MTLFunctionType, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLMathMode,
     MTLPipelineOption, MTLResidencySet, MTLResidencySetDescriptor, MTLResource,
@@ -65,6 +67,101 @@ fn unretained_cb_enabled() -> bool {
     std::env::var("PEWTER_UNRETAINED_CB")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
         .unwrap_or(false)
+}
+
+/// Maximum wall-clock duration spent spinning a CPU P-core in [`wait_command_buffer`]
+/// before falling back to blocking `MTLCommandBuffer::waitUntilCompleted()`.
+///
+/// Decode steps (`< 250 ms`) stay awake to prevent sleeping-core cache snoops and
+/// inter-step wakeup gaps (inspired by `koshibatRL/dram-per-token`, MIT), while long
+/// multi-second prefill chunks yield the core instead of burning CPU power.
+const WAIT_AWAKE_SPIN_CAP: Duration = Duration::from_millis(250);
+
+fn parse_wait_awake_value(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" => Some(true),
+        "0" | "false" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Explicit `PEWTER_WAIT_AWAKE` override (`Some(true/false)` if set in env, else `None`).
+pub fn wait_awake_env_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("PEWTER_WAIT_AWAKE")
+            .ok()
+            .and_then(|v| parse_wait_awake_value(&v))
+    })
+}
+
+/// Returns whether awake-CPU Metal command buffer waiting (`PEWTER_WAIT_AWAKE`) is enabled.
+///
+/// Cached once per process via `OnceLock`:
+/// - `1` / `true` / `on` -> `true`
+/// - `0` / `false` / `off` -> `false`
+/// - Unset or unrecognized -> defaults to `true` on macOS (`false` elsewhere).
+pub fn wait_awake_enabled() -> bool {
+    wait_awake_env_override().unwrap_or(cfg!(target_os = "macos"))
+}
+
+/// Auto-gated awake-wait selector: enables awake-CPU Metal waiting when weights are resident
+/// (`+5.8%` on M1 Pro Resident Pack-of-Pups), and disables it by default when background NVMe
+/// SLRU / `SpinPool` workers already occupy the P-cores (avoiding `-9.5%` P-core contention),
+/// unless explicitly overridden via `PEWTER_WAIT_AWAKE=0|1`.
+#[inline]
+pub fn wait_awake_for_resident(is_resident: bool) -> bool {
+    wait_awake_env_override().unwrap_or(cfg!(target_os = "macos") && is_resident)
+}
+
+/// Wait for `cb` using awake-CPU polling when `wait_awake_for_resident(is_resident)` is true,
+/// else blocking `waitUntilCompleted()`.
+#[inline]
+pub fn wait_command_buffer_if(cb: &ProtocolObject<dyn MTLCommandBuffer>, is_resident: bool) {
+    wait_command_buffer_with_mode(cb, wait_awake_for_resident(is_resident));
+}
+
+#[inline]
+fn wait_command_buffer_with_mode(cb: &ProtocolObject<dyn MTLCommandBuffer>, awake: bool) {
+    if awake {
+        let initial = cb.status();
+        if !matches!(
+            initial,
+            MTLCommandBufferStatus::NotEnqueued
+                | MTLCommandBufferStatus::Completed
+                | MTLCommandBufferStatus::Error
+        ) {
+            let start = Instant::now();
+            let mut spins: u32 = 0;
+            loop {
+                let status = cb.status();
+                if matches!(
+                    status,
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                ) {
+                    break;
+                }
+                spins = spins.wrapping_add(1);
+                if (spins & 0x3FF) == 0 && start.elapsed() >= WAIT_AWAKE_SPIN_CAP {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+    }
+    cb.waitUntilCompleted();
+}
+
+/// Wait for a committed Metal command buffer to complete.
+///
+/// When [`wait_awake_enabled()`] is `true`, spins tightly with `std::hint::spin_loop()`
+/// checking `cb.status()` until `Completed` or `Error` (capped at `250 ms` so long
+/// multi-second prefills fall back to sleeping), then calls `cb.waitUntilCompleted()`
+/// to synchronize Metal's completion barriers and error state.
+/// When `false`, delegates directly to `cb.waitUntilCompleted()` with zero overhead.
+#[inline]
+pub fn wait_command_buffer(cb: &ProtocolObject<dyn MTLCommandBuffer>) {
+    wait_command_buffer_with_mode(cb, wait_awake_enabled());
 }
 
 fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
@@ -674,6 +771,13 @@ impl MetalContext {
         }
     }
 
+    /// Wait for a committed command buffer using Pewter's configured wait policy
+    /// (`PEWTER_WAIT_AWAKE`, defaulting to awake-CPU spin with a 250 ms safety cap on macOS).
+    #[inline]
+    pub fn wait_cb(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) {
+        wait_command_buffer(cb);
+    }
+
     /// Create a concurrent compute command encoder (`MTLDispatchType::Concurrent`).
     pub fn new_concurrent_encoder(
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -955,5 +1059,58 @@ mod tests {
             !dir.join("pipelines_v1.binarchive.42.tmp").exists(),
             "orphaned tmp for legacy archive should be pruned"
         );
+    }
+
+    #[test]
+    fn wait_awake_env_parser_handles_known_values() {
+        for v in ["1", "true", "TRUE", "on", " On "] {
+            assert_eq!(parse_wait_awake_value(v), Some(true), "expected true for {v:?}");
+        }
+        for v in ["0", "false", "FALSE", "off", " Off "] {
+            assert_eq!(parse_wait_awake_value(v), Some(false), "expected false for {v:?}");
+        }
+        for v in ["", " ", "yes", "2", "invalid"] {
+            assert_eq!(parse_wait_awake_value(v), None, "expected None for {v:?}");
+        }
+    }
+
+    #[test]
+    fn wait_command_buffer_completes_in_blocking_and_awake_modes() {
+        let Ok(ctx) = MetalContext::new() else {
+            // Headless / sandboxed test runner without Metal GPU access.
+            return;
+        };
+
+        // 1. Blocking mode (PEWTER_WAIT_AWAKE=0 equivalent) on empty command buffer.
+        let cb_block = ctx.new_command_buffer();
+        cb_block.commit();
+        wait_command_buffer_with_mode(&cb_block, false);
+        assert_eq!(cb_block.status(), MTLCommandBufferStatus::Completed);
+        assert!(cb_block.error().is_none());
+
+        // 2. Awake-spin mode (PEWTER_WAIT_AWAKE=1 equivalent) on empty command buffer.
+        let cb_awake = ctx.new_command_buffer();
+        cb_awake.commit();
+        wait_command_buffer_with_mode(&cb_awake, true);
+        assert_eq!(cb_awake.status(), MTLCommandBufferStatus::Completed);
+        assert!(cb_awake.error().is_none());
+
+        // 3. Awake-spin mode with real GPU blit work + public `wait_cb` / `wait_command_buffer`.
+        let buf = MtlBuffer::alloc(&ctx.device, 64 * 1024).expect("alloc 64 KiB buffer");
+        let cb_blit = ctx.new_command_buffer();
+        let blit = cb_blit.blitCommandEncoder().expect("blitCommandEncoder");
+        blit.fillBuffer_range_value(buf.raw(), NSRange::new(0, buf.len()), 0xA5);
+        blit.endEncoding();
+        cb_blit.commit();
+        wait_command_buffer_with_mode(&cb_blit, true);
+        assert_eq!(cb_blit.status(), MTLCommandBufferStatus::Completed);
+        assert!(cb_blit.error().is_none());
+        assert!(buf.as_slice::<u8>(buf.len()).iter().all(|&b| b == 0xA5));
+
+        let cb_pub = ctx.new_command_buffer();
+        cb_pub.commit();
+        ctx.wait_cb(&cb_pub);
+        assert_eq!(cb_pub.status(), MTLCommandBufferStatus::Completed);
+        assert!(cb_pub.error().is_none());
     }
 }

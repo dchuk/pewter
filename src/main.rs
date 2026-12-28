@@ -5,6 +5,8 @@ mod checkpoint;
 #[allow(dead_code)]
 mod dflash;
 #[allow(dead_code)]
+mod download;
+#[allow(dead_code)]
 mod embed_stream;
 #[allow(dead_code)]
 mod engram;
@@ -545,6 +547,11 @@ enum Command {
     },
     /// Launch the native GPUI desktop app (`pewter-gui`) with model cards, chat, and live dashboard
     Gui,
+    /// Download a model or preset into the shared HuggingFace Hub cache (`~/.cache/huggingface/hub/`)
+    Download {
+        /// Preset slug, model alias (`glimmer`, `glimmer-3.1`, `pups-low-ram`, `neutrino`), or explicit `org/repo`
+        target: String,
+    },
     /// Start an in-process pewter server and launch a coding agent harness (claude, pi, or opencode)
     Launch {
         /// Coding agent harness to launch
@@ -3621,6 +3628,9 @@ fn dispatch_command(cmd: Command) -> Result<()> {
         }
         Command::BenchHkv { encrypt_cache } => {
             hkv::run_hkv_bench(encrypt_cache)?;
+        }
+        Command::Download { target } => {
+            download::download_model_for_target(&target)?;
         }
         Command::Gui => {
             let gui_bin = std::env::current_exe()
