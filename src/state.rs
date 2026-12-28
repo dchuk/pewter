@@ -829,8 +829,13 @@ impl ScratchArena {
             ChunkScratchBuffers::alloc(device, MAX_VERIFY_LEN, self.max_seq, self.smallb_verify)?;
         self.apply_chunk_buffers(chunk);
         let after = self.resident_bytes();
-        let _ = crate::sysmon::release_free_host_memory();
-        Ok(before.saturating_sub(after))
+        let freed = before.saturating_sub(after);
+        // Only purge macOS host malloc magazines when dropping a substantial prefill allocation
+        // (>= 32 MiB) so consecutive short multi-turn prefills (T=16..64) don't thrash host pages.
+        if freed >= 32 * 1024 * 1024 {
+            let _ = crate::sysmon::release_free_host_memory();
+        }
+        Ok(freed)
     }
 
     /// Exact unique resident Metal bytes owned by this `ScratchArena` (deduplicated across aliased pools).

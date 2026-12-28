@@ -20,7 +20,7 @@ A standalone, zero-Python, zero-MLX **Rust + direct Apple Metal 4.0** *(auto-fal
 
 | Model | Architecture & Footprint | Resident M1 Pro Speed *(pp512 / 3-Domain tg128)* | Low-RAM Mode *(Active Metal / Dirty Phys)* | Speculative Decoding |
 | :--- | :--- | :---: | :---: | :--- |
-| **[LoyalAI/Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups)** | 40L Qwen4-35B-A3B ternary MoE (`9.31 GB` experts) + 4-stream HC + PLE/Engram + 30L GDN / 10L QSA | **`390–406 tok/s`** pp / **`61.3 tok/s`** mean @ 8K (**`85.6`** math; **`67.0`** @ 4K) in **`12.00 GB`** (`0.28 GB` Phys) | **`2.73–3.26 GB`** Metal (**`1.33–1.86 GB`** Phys): **`20.0 tok/s`** (`1536 MiB`, `320` pp), **`18.0 tok/s`** (`1024 MiB`, `318` pp, `97 ms` warm-start) | Hybrid Prompt-Lookup + Q4 **DFlash-2** (`L=4..8`, SSD-streamed selector) |
+| **[LoyalAI/Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups)** | 40L Qwen4-35B-A3B ternary MoE (`9.31 GB` experts) + 4-stream HC + PLE/Engram + 30L GDN / 10L QSA | **`390–406 tok/s`** pp / **`61.3–63.9 tok/s`** mean @ 8K (**`85.6–91.1`** math; **`67.0`** @ 4K) in **`12.00 GB`** (`0.28 GB` Phys) | **`2.73–3.26 GB`** Metal (**`1.10–1.85 GB`** Phys): **`20.0 tok/s`** (`1536 MiB`, **`355`** pp), **`18.7–20.4 tok/s`** (`1024 MiB`, **`349–358`** pp, `92 ms` warm-start) | Hybrid Prompt-Lookup + Q4 **DFlash-2** (`L=4..8`, SSD-streamed selector) |
 | **[Meta Muse Glimmer 1.5-30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)** | 52L dense 30B `UD-Q4_K_XL` GGUF (`39` local SWA `w=2048` NORM RoPE + `13` global NoPE, Q8 KV = `79.4 MB`) | **`57.6–63.3 tok/s`** pp / **`14.1–14.7 tok/s`** mean (**`18.5–19.6`** math, **`12.5–13.2`** code, **`1.47×`** vs std) in **`16.76 GB`** (`0.26 GB` Phys) | **`11.05 GB`** Metal (**`0.90 GB`** Phys, `29/52` pinned + `519 MiB` double-buffered NVMe staging): **`6.87 tok/s`** 3-domain mean (**`11.33`** math, **`2.71×`** vs `2.54` std) | Hybrid Prompt-Lookup + **DFlash-2** (`k<=15`, full 202k vocab, `nanoattention` Spine-First Draft Tree + `Q4_K T=2..4` & `B<=8` kernels) |
 | **[Fermion Research Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2)** | 26.4B compressed looped reasoning model (`4.84 GB`, Fermion-KV `k4v2` = `303.3 MB` @ 32K ctx) | **`184–201 tok/s`** pp / **`26.8–30.0 tok/s`** mean (**`27.9–33.3`** code, **`28.3–30.5`** math, **`24.3–26.3`** prose) in **`5.47 GB`** | **`5.47 GB`** Res / **`5.52 GB`** Phys (**`0.08–0.11 s`** cold load, `k3v2` saves `-41.6 MB` KV) | Zero-Python Rust FFI + **EAGLE-3 Tree16** + live M1 Pro calibration + strict suffix lookup |
 
@@ -50,8 +50,8 @@ All runs use `--engram ssd --embed ssd` (zero-bloat `F_NOCACHE` NVMe streaming),
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`--pups-fast`** (`Q8+DF4`, `8K` ctx) | **12.00 GB** | **0.11 → 0.28 GB** | **0.25 s** | **390.5 tok/s** *(406.5 @ 4K)* | 53.5 / **85.6** / 44.8 → **61.26 tok/s** *(66.97 @ 4K)* | Recommended default; `0.14 GB` RSS |
 | **`--pups-balanced`** (`Q4H`, `4096 MiB` SLRU) | **5.95 GB** | ~4.5 GB | **0.25 s** | **380.9 tok/s** | 30.1 / **48.9** / 30.7 → **36.57 tok/s** | `72.6%` cold / `45.2` warm |
-| **`--pups-low-ram`** (`Q4H`, `1536 MiB` SLRU) | **3.26 GB** | **1.72 → 1.86 GB** | **201.7 ms** warm | **320.1 tok/s** | 21.1 / **21.6** / 17.5 → **20.03 tok/s** | `48.9%` SLRU hit, `23.0%` pf-hit *(3.4 GB tier)* |
-| **`--pups-ultra-low`** (`Q4H`, `1024 MiB` SLRU) | **2.73 GB** | **1.18 → 1.33 GB** | **96.8 ms** warm *(427 ms total)* | **318.5 tok/s** | 17.0 / **20.5** / 16.6 → **18.00 tok/s** | `40.8%` SLRU hit, `25.9%` pf-hit *(base 8 GB Macs)* |
+| **`--pups-low-ram`** (`Q4H`, `1536 MiB` SLRU) | **3.26 GB** | **1.63 → 1.85 GB** | **189 ms** warm | **355.5 tok/s** | 21.1 / **21.6** / 17.5 → **20.03 tok/s** | `51–53%` SLRU hit, `24–25%` pf-hit *(3.4 GB tier)* |
+| **`--pups-ultra-low`** (`Q4H`, `1024 MiB` SLRU) | **2.73 GB** | **1.10 → 1.33 GB** | **92 ms** warm *(387 ms total)* | **348.5–358.0 tok/s** | 18.7 / **24.5** / 17.9 → **18.7–20.4 tok/s** | `42.0%` SLRU hit, `26–28%` pf-hit *(base 8 GB Macs)* |
 
 - **Peak Metal 4.0 / 3.1 efficiency:** `q8_gemm_prefill` (SWAR `0x64006400u` dequant) hits **3.509 TFLOPS** (81.1% of M1 Pro register-only MMA peak, beating Apple `MPSMatrixMultiplication` FP16 by +2.8% to +8.2% with `0.000e+00` diff); `q8_lm_head_t1_shortk` & `q6_lm_head_t1` hit **190.1 / 190.0 GB/s** (95% of DRAM bus).
 
@@ -157,8 +157,8 @@ Don't want to memorize flags? Run `pewter` with **no arguments** (or run `pewter
 | :--- | :---: | :---: | :--- |
 | `--pups-fast` *(`--pups_fast`)* | `~12.0 GB` Metal / `0.3 GB` Phys | `61–67 tok/s` · `390–406 pp` | Pack-of-Pups Q8+DF4 resident, `max-seq 8192`, SSD Engram/embed |
 | `--pups-balanced` *(`--pups_balanced`)* | `~6.0 GB` Metal | `37–45 tok/s` · `381 pp` | Pack-of-Pups Q4H + `4096 MiB` dual-decay SLRU + DFlash-2 |
-| `--pups-low-ram` *(`--pups_low_ram`)* | `~3.3 GB` Metal / `1.9 GB` Phys | `20.0 tok/s` · `320 pp` | Pack-of-Pups Q4H + `1536 MiB` SLRU + 40 KB warm-start |
-| `--pups-ultra-low` *(`--pups_ultra_low`)* | `~2.7 GB` Metal / `1.3 GB` Phys | `18.0 tok/s` · `318 pp` | Pack-of-Pups Q4H + `1024 MiB` SLRU + 40 KB warm-start (`97 ms` sync) |
+| `--pups-low-ram` *(`--pups_low_ram`)* | `~3.3 GB` Metal / `1.9 GB` Phys | `20.0 tok/s` · `355 pp` | Pack-of-Pups Q4H + `1536 MiB` SLRU + hybrid prefill + 40 KB warm-start |
+| `--pups-ultra-low` *(`--pups_ultra_low`)* | `~2.7 GB` Metal / `1.3 GB` Phys | `18.7–20.4 tok/s` · `355 pp` | Pack-of-Pups Q4H + `1024 MiB` SLRU + hybrid prefill (`92 ms` sync) |
 | `--glimmer-fast` *(`--glimmer_fast`)* | `~16.8 GB` Metal / `0.3 GB` Phys | `14.1–14.7 tok/s` · `58–63 pp` | Muse Glimmer 1.5-30B resident + Spine-First DFlash-2 Tree |
 | `--glimmer-low-ram` *(`--glimmer_low_ram`)* | `~11.1 GB` Metal / `0.9 GB` Phys | `6.9 tok/s` mean (`11.3` math) · `58 pp` | Muse Glimmer 1.5-30B `8192 MiB` NVMe stream + DFlash-2 |
 | `--neutrino-fast` *(`--neutrino_fast`)* | `~5.5 GB` Resident / `5.5 GB` Phys | `26.8–30.0 tok/s` · `184–201 pp` | Neutrino-2 `k4v2` + EAGLE-3 Tree16, `max-seq 32768` |

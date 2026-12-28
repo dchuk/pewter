@@ -556,7 +556,12 @@ impl PupEngine {
         let use_gdn_wy16 = std::env::var("PUPS_GDN_WY16")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
             .unwrap_or(false);
-        let use_lazy_gdn = env_flag_default_on("PUPS_LAZY_GDN");
+        // Lazy GDN commit saves a 62.9 MB DRAM round-trip per verify round in Resident mode,
+        // whereas in BoundedSlru mode every layer stalls for NVMe experts — eager `rollback_async`
+        // overlaps `gdn_replay_ssm` behind DFlash-2 drafting instead of delaying the MoE router.
+        let use_lazy_gdn = std::env::var("PUPS_LAZY_GDN")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .unwrap_or(expert_store.is_resident());
         let use_qmv_m23 = std::env::var("PUPS_QMV_M23")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(expert_cache_mib.is_some() || manifest.dense_bits < 8);

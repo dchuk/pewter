@@ -458,8 +458,18 @@ const UNMAPPED_SLOT: u32 = u32::MAX;
 /// Number of slots reserved as ping-pong `[0..256)` / `[256..512)` windows during `T >= 64` prefill.
 const PREFILL_STREAM_SLOTS: u32 = 512;
 
-/// Minimum total cache slots to trigger hybrid skip-cached prefill for persistent slots `>= 512`.
-const PREFILL_HYBRID_MIN_SLOTS: usize = 2048;
+/// Minimum total cache slots to trigger hybrid skip-cached prefill for persistent slots `>= 512`
+/// (overridable via `PUPS_PREFILL_HYBRID_MIN_SLOTS`). Set to `1024` so both `1024 MiB` (`1180`
+/// slots) and `1536 MiB` (`1771` slots) presets skip warm-started `>= 512` experts during `pp512`.
+const PREFILL_HYBRID_MIN_SLOTS: usize = 1024;
+
+fn effective_prefill_hybrid_min_slots() -> usize {
+    std::env::var("PUPS_PREFILL_HYBRID_MIN_SLOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.max(PREFILL_STREAM_SLOTS as usize + 64))
+        .unwrap_or(PREFILL_HYBRID_MIN_SLOTS)
+}
 
 #[inline]
 fn pack_key(layer: u16, expert: u16) -> u32 {
@@ -1481,20 +1491,23 @@ fn score_router_lookahead_batch(
     router_w: &[u16],
     cached_mask: &[u64; 4],
     spin_pool: &SpinPool,
+    x_f32: &mut Vec<f32>,
 ) -> ([u16; PREFETCH_MAX_EXPERTS], usize) {
     let rows = rows.clamp(1, LOOKAHEAD_MAX_T);
     debug_assert!(x_bf16.len() >= rows * ROUTER_HIDDEN_DIM);
     debug_assert!(router_w.len() >= 256 * ROUTER_HIDDEN_DIM);
 
-    let mut x_f32 = vec![0.0f32; rows * ROUTER_HIDDEN_DIM];
-    for (dst, &b) in x_f32.iter_mut().zip(x_bf16[..rows * ROUTER_HIDDEN_DIM].iter()) {
-        *dst = f32::from_bits((b as u32) << 16);
+    let need_elems = rows * ROUTER_HIDDEN_DIM;
+    x_f32.clear();
+    x_f32.reserve(need_elems);
+    for &b in &x_bf16[..need_elems] {
+        x_f32.push(f32::from_bits((b as u32) << 16));
     }
 
     // Weight-stationary pass: read `router_w` (1 MB) ONCE across all `rows` tokens on 4 spin threads.
     let mut exp_logits = [[0.0f32; LOOKAHEAD_MAX_T]; 256];
     let exp_logits_addr = exp_logits.as_mut_ptr() as usize;
-    let x_f32_slice: &[f32] = &x_f32;
+    let x_f32_slice: &[f32] = x_f32.as_slice();
     spin_pool.parallel_for(4, |chunk_idx| {
         let base_e = chunk_idx * 64;
         // Safety: chunks `0..4` own strictly disjoint `[base_e..base_e+64]` rows of `exp_logits`.
@@ -1580,12 +1593,12 @@ fn score_router_lookahead_batch(
     for (dst, &(_, _, e)) in out.iter_mut().zip(ranked.iter().take(count)) {
         *dst = e;
     }
-    advise_reusable_vec(&mut x_f32);
     (out, count)
 }
 
 struct PrefetchJobState {
     pending: Option<PrefetchRequest>,
+    recycle_x_bf16: Option<Vec<u16>>,
     busy: bool,
     shutdown: bool,
 }
@@ -1626,6 +1639,7 @@ impl PrefetchEngine {
             demand_io_active,
             job_mu: Mutex::new(PrefetchJobState {
                 pending: None,
+                recycle_x_bf16: Some(Vec::with_capacity(LOOKAHEAD_MAX_T * ROUTER_HIDDEN_DIM)),
                 busy: false,
                 shutdown: false,
             }),
@@ -1640,6 +1654,8 @@ impl PrefetchEngine {
                 // capped at 4 so router lookahead never spills onto slower E-cores.
                 let p_threads = crate::sysmon::apple_perf_core_count().clamp(2, 4);
                 let spin_pool = SpinPool::new(p_threads);
+                let mut x_f32_scratch: Vec<f32> =
+                    Vec::with_capacity(LOOKAHEAD_MAX_T * ROUTER_HIDDEN_DIM);
                 loop {
                     let req = {
                         let mut st = worker_shared.job_mu.lock().unwrap();
@@ -1660,6 +1676,10 @@ impl PrefetchEngine {
                     let gen_id = req.gen_id;
                     let next_layer = req.next_layer;
                     if worker_shared.latest_gen.load(Ordering::Acquire) != gen_id {
+                        if let PrefetchKind::RouterLookahead { mut x_bf16, .. } = req.kind {
+                            x_bf16.clear();
+                            worker_shared.job_mu.lock().unwrap().recycle_x_bf16 = Some(x_bf16);
+                        }
                         continue;
                     }
 
@@ -1674,7 +1694,8 @@ impl PrefetchEngine {
                         } => {
                             let need_bytes = 256 * ROUTER_HIDDEN_DIM * 2;
                             if router_byte_off + need_bytes > router_buf.len() {
-                                advise_reusable_vec(&mut x_bf16);
+                                x_bf16.clear();
+                                worker_shared.job_mu.lock().unwrap().recycle_x_bf16 = Some(x_bf16);
                                 continue;
                             }
                             let router_w = unsafe {
@@ -1690,8 +1711,10 @@ impl PrefetchEngine {
                                 router_w,
                                 &cached_mask,
                                 &spin_pool,
+                                &mut x_f32_scratch,
                             );
-                            advise_reusable_vec(&mut x_bf16);
+                            x_bf16.clear();
+                            worker_shared.job_mu.lock().unwrap().recycle_x_bf16 = Some(x_bf16);
                             res
                         }
                     };
@@ -1884,11 +1907,12 @@ impl PrefetchEngine {
         self.shared.job_cv.notify_one();
     }
 
-    /// Enqueue a zero-main-thread-cost all-`T` router-guided lookahead prefetch for `next_layer`.
+    /// Enqueue a zero-main-thread-cost all-`T` router-guided lookahead prefetch for `next_layer`,
+    /// reusing the recycled `x_bf16` scratch buffer to avoid per-layer heap & `madvise` churn.
     fn submit_router_lookahead_batch(
         &self,
         next_layer: u16,
-        x_bf16: Vec<u16>,
+        x_slice: &[u16],
         rows: usize,
         router_buf: MtlBuffer,
         router_byte_off: usize,
@@ -1896,6 +1920,20 @@ impl PrefetchEngine {
     ) {
         let gen_id = self.shared.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let mut st = self.shared.job_mu.lock().unwrap();
+        let mut x_bf16 = if let Some(PrefetchRequest {
+            kind: PrefetchKind::RouterLookahead { mut x_bf16, .. },
+            ..
+        }) = st.pending.take()
+        {
+            x_bf16.clear();
+            x_bf16
+        } else if let Some(mut v) = st.recycle_x_bf16.take() {
+            v.clear();
+            v
+        } else {
+            Vec::with_capacity(LOOKAHEAD_MAX_T * ROUTER_HIDDEN_DIM)
+        };
+        x_bf16.extend_from_slice(x_slice);
         st.pending = Some(PrefetchRequest {
             next_layer,
             kind: PrefetchKind::RouterLookahead {
@@ -2041,6 +2079,7 @@ pub struct BoundedExpertCache {
     last_top1: Option<u16>,
     has_router_lookahead: AtomicBool,
     io_pool: Arc<rayon::ThreadPool>,
+    demand_io_pool: rayon::ThreadPool,
     demand_io_active: Arc<AtomicU32>,
     prefetch: Option<PrefetchEngine>,
     bg_warm: Option<BackgroundWarmStart>,
@@ -2114,6 +2153,17 @@ impl BoundedExpertCache {
                 .build()
                 .map_err(|e| anyhow!("Failed to create NVMe I/O thread pool: {e}"))?,
         );
+        // Dedicated P-core-bounded pool for foreground Step 5 cold misses so critical demand
+        // `pread` runs never spill onto E-cores via the global rayon pool and never contend
+        // or deadlock with HUSH-yielding background workers on `io_pool`.
+        let demand_threads = effective_prefetch_qd()
+            .min(crate::sysmon::apple_perf_core_count().clamp(2, 8))
+            .max(2);
+        let demand_io_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(demand_threads)
+            .thread_name(|i| format!("pup-demand-io-{i}"))
+            .build()
+            .map_err(|e| anyhow!("Failed to create demand NVMe I/O thread pool: {e}"))?;
 
         let model_fingerprint =
             compute_model_fingerprint(pupbin_path, experts_base_offset, num_layers.max(1));
@@ -2218,6 +2268,7 @@ impl BoundedExpertCache {
             last_top1: None,
             has_router_lookahead: AtomicBool::new(false),
             io_pool,
+            demand_io_pool,
             demand_io_active,
             prefetch,
             bg_warm,
@@ -2265,10 +2316,9 @@ impl BoundedExpertCache {
             return;
         };
         let cached_mask = self.policy.cached_mask(next_layer);
-        let x_copy = x_mixed_bf16[..rows * ROUTER_HIDDEN_DIM].to_vec();
         pf.submit_router_lookahead_batch(
             next_layer,
-            x_copy,
+            &x_mixed_bf16[..rows * ROUTER_HIDDEN_DIM],
             rows,
             shared_buf.clone(),
             next_router_byte_off,
@@ -2616,16 +2666,19 @@ impl BoundedExpertCache {
                 };
                 pread_expert_run(fd, experts_base, layer, start_e, cnt, dst)?;
             } else {
-                runs.par_iter()
-                    .try_for_each(|&(start_e, start_slot, cnt)| -> Result<()> {
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                (base_addr + (start_slot as usize) * EXPERT_STRIDE_BYTES) as *mut u8,
-                                cnt * EXPERT_STRIDE_BYTES,
-                            )
-                        };
-                        pread_expert_run(fd, experts_base, layer, start_e, cnt, dst)
-                    })?;
+                self.demand_io_pool.install(|| {
+                    runs.par_iter()
+                        .try_for_each(|&(start_e, start_slot, cnt)| -> Result<()> {
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (base_addr + (start_slot as usize) * EXPERT_STRIDE_BYTES)
+                                        as *mut u8,
+                                    cnt * EXPERT_STRIDE_BYTES,
+                                )
+                            };
+                            pread_expert_run(fd, experts_base, layer, start_e, cnt, dst)
+                        })
+                })?;
             }
         }
 
@@ -2761,7 +2814,7 @@ impl BoundedExpertCache {
         let mut streamed_misses = 0u64;
         let mut runs: Vec<(u16, u32, usize)> = Vec::new();
 
-        if self.max_slots >= PREFILL_HYBRID_MIN_SLOTS {
+        if self.max_slots >= effective_prefill_hybrid_min_slots() {
             for (e, slot_dst) in slot_map.iter_mut().enumerate() {
                 let p_slot = self.policy.persistent_slot_of(layer, e as u16);
                 if p_slot != UNMAPPED_SLOT && p_slot >= PREFILL_STREAM_SLOTS {

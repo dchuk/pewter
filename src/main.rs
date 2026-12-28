@@ -782,17 +782,16 @@ impl RuntimeBundle {
             (None, None, None)
         };
 
-        // Pin persistent weight, KV, and scratch buffers in the Metal 4 Residency Set.
+        // Pin immutable long-lived weight buffers in the Metal 4 Residency Set.
+        // Skip mutable `BoundedSlru::slab_buf` so macOS does not eagerly wire GPU page tables
+        // for a CPU-streamed NVMe cache (measured +1.7% decode & -90 MB load Phys on 1024 MiB).
         {
             let mut res_bufs: Vec<&MtlBuffer> = vec![&engine.shared_buf];
-            match &engine.expert_store {
-                crate::expert_cache::ExpertStore::Resident { layer_bufs } => {
-                    for b in layer_bufs {
-                        res_bufs.push(b);
-                    }
-                }
-                crate::expert_cache::ExpertStore::BoundedSlru(c) => {
-                    res_bufs.push(c.slab_buf());
+            if let crate::expert_cache::ExpertStore::Resident { ref layer_bufs } =
+                engine.expert_store
+            {
+                for b in layer_bufs {
+                    res_bufs.push(b);
                 }
             }
             if let Some(ref df_b) = engine.dflash_buf {
