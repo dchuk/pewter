@@ -2,6 +2,8 @@
 name = "pewter-gui"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+publish = false
 description = "Native macOS GPUI desktop interface for pewter (model/preset cards, built-in chat, and live telemetry dashboard)"
 
 [[bin]]

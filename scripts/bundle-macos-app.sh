@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="${ROOT_DIR}/target/release/Pewter.app"
 
 cd "${ROOT_DIR}"
-cargo build --release -p pewter -p pewter-gui
+cargo build --release -p pewter-metal -p pewter-gui
 
 rm -rf "${APP_DIR}"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"

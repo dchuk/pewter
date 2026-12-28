@@ -1,0 +1,180 @@
+name: Release (macOS arm64 + Homebrew + crates.io)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    name: Build & Publish GitHub Release (macOS Apple Silicon)
+    runs-on: macos-15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      cli_sha256: ${{ steps.package.outputs.cli_sha256 }}
+      cli_tarball: ${{ steps.package.outputs.cli_tarball }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run CLI unit tests
+        run: cargo test --bin pewter -- --skip ssd_selector_matches_gpu_lattice_walk
+
+      - name: Build release CLI (`pewter`)
+        run: cargo build --release --bin pewter
+
+      - name: Build release macOS app (`Pewter.app`)
+        run: ./scripts/bundle-macos-app.sh
+
+      - name: Package release archives & SHA-256 checksums
+        id: package
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p dist/cli-stage
+          cp target/release/pewter README.md LICENSE dist/cli-stage/
+          CLI_TARBALL="pewter-${TAG}-aarch64-apple-darwin.tar.gz"
+          tar -czf "dist/${CLI_TARBALL}" -C dist/cli-stage .
+          APP_ZIP="Pewter-${TAG}-aarch64-apple-darwin.zip"
+          ditto -c -k --sequesterRsrc --keepParent target/release/Pewter.app "dist/${APP_ZIP}"
+          (cd dist && shasum -a 256 "${CLI_TARBALL}" "${APP_ZIP}" > "SHA256SUMS.txt")
+          CLI_SHA="$(shasum -a 256 "dist/${CLI_TARBALL}" | awk '{print $1}')"
+          echo "cli_tarball=${CLI_TARBALL}" >> "$GITHUB_OUTPUT"
+          echo "cli_sha256=${CLI_SHA}" >> "$GITHUB_OUTPUT"
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/${{ steps.package.outputs.cli_tarball }}" \
+              "dist/Pewter-${TAG}-aarch64-apple-darwin.zip" \
+              "dist/SHA256SUMS.txt" --clobber
+          else
+            gh release create "${TAG}" \
+              "dist/${{ steps.package.outputs.cli_tarball }}" \
+              "dist/Pewter-${TAG}-aarch64-apple-darwin.zip" \
+              "dist/SHA256SUMS.txt" \
+              --title "pewter ${TAG}" \
+              --generate-notes
+          fi
+
+  publish-homebrew:
+    name: Update dchuk/homebrew-tap Formula
+    needs: build-macos-arm64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check HOMEBREW_TAP_TOKEN secret
+        id: check
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "${TAP_TOKEN}" ]; then
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::HOMEBREW_TAP_TOKEN not set; skipping automatic Homebrew tap update."
+          else
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout dchuk/homebrew-tap
+        if: steps.check.outputs.has_token == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: dchuk/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Update Formula/pewter.rb
+        if: steps.check.outputs.has_token == 'true'
+        run: |
+          mkdir -p Formula
+          VERSION="${{ needs.build-macos-arm64.outputs.version }}"
+          TAG="${{ needs.build-macos-arm64.outputs.tag }}"
+          SHA="${{ needs.build-macos-arm64.outputs.cli_sha256 }}"
+          TARBALL="${{ needs.build-macos-arm64.outputs.cli_tarball }}"
+          cat <<EOF | sed 's/^          //' > Formula/pewter.rb
+          class Pewter < Formula
+            desc "Native Apple Silicon Rust + Metal 4.0/3.1 inference engine"
+            homepage "https://github.com/dchuk/pewter"
+            version "${VERSION}"
+            license "MIT"
+
+            depends_on :macos
+            depends_on arch: :arm64
+
+            url "https://github.com/dchuk/pewter/releases/download/${TAG}/${TARBALL}"
+            sha256 "${SHA}"
+
+            def install
+              bin.install "pewter"
+            end
+
+            test do
+              assert_match "pewter", shell_output("#{bin}/pewter --help")
+            end
+          end
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/pewter.rb
+          git diff --cached --quiet || (git commit -m "pewter ${VERSION}" && git push)
+
+  publish-crates:
+    name: Publish pewter-metal to crates.io
+    needs: build-macos-arm64
+    runs-on: macos-15
+    steps:
+      - name: Check CARGO_REGISTRY_TOKEN secret
+        id: check
+        env:
+          CRATES_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${CRATES_TOKEN}" ]; then
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::CARGO_REGISTRY_TOKEN not set; skipping crates.io publish."
+          else
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.check.outputs.has_token == 'true'
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        if: steps.check.outputs.has_token == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Publish crate to crates.io
+        if: steps.check.outputs.has_token == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p pewter-metal

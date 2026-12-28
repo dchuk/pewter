@@ -120,7 +120,18 @@ Tested end-to-end by hooking the [`pi`](https://github.com/badlogic/pi-mono) cod
 - Rust toolchain (`rustup` / `cargo` 1.85+ for CLI; 1.101+ for `pewter-gui` with GPUI 0.3.0)
 - HuggingFace CLI (`hf` / `huggingface-cli`) to download model weights
 
-### Build
+### Install (Homebrew, Cargo, or Prebuilt `Pewter.app`)
+```bash
+# Homebrew (macOS Apple Silicon — prebuilt binary)
+brew install dchuk/tap/pewter
+
+# Cargo (crates.io — installs the `pewter` CLI binary)
+cargo install pewter-metal
+
+# Or download `Pewter-v0.1.0-aarch64-apple-darwin.zip` from GitHub Releases for the native macOS app
+```
+
+### Build from Source
 ```bash
 git clone https://github.com/dchuk/pewter.git
 cd pewter
