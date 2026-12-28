@@ -153,17 +153,26 @@ impl GdnLayerState {
 
 /// TurboQuant-4 KV cache and sparse indexer state for one QSA full-attention layer.
 pub struct QsaLayerState {
-    /// Allocated KV token capacity (multiple of 4, default 8192).
+    /// Logical maximum sequence length (multiple of 4, default 4096).
     pub max_seq: usize,
-    /// `[2, max_seq, 128]` u8 packed 4-bit Hadamard-domain K codes.
+    /// Actual allocated Metal KV token capacity (`<= max_seq`; equals `max_seq` when
+    /// `kv_gpu_tokens` is `None`, or `max_seq.min(kv_gpu_tokens)` when bounded `O(1)` GPU KV is enabled).
+    pub gpu_cap: usize,
+    /// `[2, gpu_cap, 128]` u8 packed 4-bit Hadamard-domain K codes.
     pub k_codes: MtlBuffer,
-    /// `[2, max_seq, 128]` u8 packed 4-bit Hadamard-domain V codes.
+    /// `[2, gpu_cap, 128]` u8 packed 4-bit Hadamard-domain V codes.
     pub v_codes: MtlBuffer,
-    /// `[2, max_seq, 4]` f16 per-64-dim block K RMS scales.
+    /// `[2, gpu_cap, 4]` f16 per-64-dim block K RMS scales.
     pub k_scales: MtlBuffer,
-    /// `[2, max_seq, 4]` f16 per-64-dim block V RMS scales.
+    /// `[2, gpu_cap, 4]` f16 per-64-dim block V RMS scales.
     pub v_scales: MtlBuffer,
-    /// `[max_seq / 4, 128]` BF16 pooled, normalized, RoPE'd indexer keys.
+    /// `[16, MAX_VERIFY_LEN, 256]` FP32 raw value-space Zero-Drop Cold-Tail Value Moment Residual
+    /// (`128 KiB` when HKV bounded GPU KV is enabled, `16 B` dummy when disabled).
+    pub hkv_res_v: MtlBuffer,
+    /// `[16, MAX_VERIFY_LEN]` FP32 cold-tail `log2(Z)` partition sums (`512 B` when enabled,
+    /// `16 B` dummy when disabled; initialized to `-INFINITY` so merge is a no-op until populated).
+    pub hkv_res_log2z: MtlBuffer,
+    /// `[max_seq / 4, 128]` BF16 pooled, normalized, RoPE'd indexer keys covering full logical context.
     pub idx_pooled_k: MtlBuffer,
     /// `[3 + MAX_VERIFY_LEN, 128]` (or `[4, 128]` without DFlash2) BF16 trailing `< 4`
     /// incomplete raw indexer keys + verify-rollback staging. Full 4-token blocks during
@@ -198,12 +207,45 @@ impl QsaLayerState {
     pub fn new_with_options(
         device: &ProtocolObject<dyn MTLDevice>,
         max_seq: usize,
+        max_chunk: usize,
+        enable_dflash: bool,
+    ) -> Result<Self> {
+        Self::new_with_options_and_gpu_cap(device, max_seq, max_seq, max_chunk, enable_dflash)
+    }
+
+    pub fn new_with_options_and_gpu_cap(
+        device: &ProtocolObject<dyn MTLDevice>,
+        max_seq: usize,
+        gpu_cap: usize,
+        max_chunk: usize,
+        enable_dflash: bool,
+    ) -> Result<Self> {
+        Self::new_with_hkv_options(
+            device,
+            max_seq,
+            gpu_cap,
+            max_chunk,
+            enable_dflash,
+            gpu_cap < max_seq,
+        )
+    }
+
+    fn new_with_hkv_options(
+        device: &ProtocolObject<dyn MTLDevice>,
+        max_seq: usize,
+        gpu_cap: usize,
         _max_chunk: usize,
         enable_dflash: bool,
+        enable_hkv_residual: bool,
     ) -> Result<Self> {
         if max_seq < 64 || !max_seq.is_multiple_of(4) {
             bail!("QsaLayerState max_seq must be >= 64 and divisible by 4, got {max_seq}");
         }
+        if gpu_cap < 64 || !gpu_cap.is_multiple_of(4) {
+            bail!("QsaLayerState gpu_cap must be >= 64 and divisible by 4, got {gpu_cap}");
+        }
+        let gpu_cap = gpu_cap.min(max_seq);
+
         // Without DFlash2 verify rollback (`capture_snapshots == false`), `idx_raw_tail` holds
         // at most 4 rows (completing one 4-token block when `old_tail in 1..=3`); with DFlash2
         // verify rollback it holds at most `3 + MAX_VERIFY_LEN` (11) rows. Prefill chunks pool
@@ -213,12 +255,28 @@ impl QsaLayerState {
         } else {
             4
         };
+        let (hkv_res_v, hkv_res_log2z) = if enable_hkv_residual {
+            let res_v = MtlBuffer::alloc(device, 16 * MAX_VERIFY_LEN * 256 * 4)?;
+            let res_log2z = MtlBuffer::alloc(device, 16 * MAX_VERIFY_LEN * 4)?;
+            res_log2z
+                .as_mut_slice::<f32>(16 * MAX_VERIFY_LEN)
+                .fill(f32::NEG_INFINITY);
+            (res_v, res_log2z)
+        } else {
+            let res_v = MtlBuffer::alloc(device, 16)?;
+            let res_log2z = MtlBuffer::alloc(device, 16)?;
+            res_log2z.as_mut_slice::<f32>(4).fill(f32::NEG_INFINITY);
+            (res_v, res_log2z)
+        };
         Ok(Self {
             max_seq,
-            k_codes: MtlBuffer::alloc(device, 2 * max_seq * 128)?,
-            v_codes: MtlBuffer::alloc(device, 2 * max_seq * 128)?,
-            k_scales: MtlBuffer::alloc(device, 2 * max_seq * 4 * 2)?,
-            v_scales: MtlBuffer::alloc(device, 2 * max_seq * 4 * 2)?,
+            gpu_cap,
+            k_codes: MtlBuffer::alloc(device, 2 * gpu_cap * 128)?,
+            v_codes: MtlBuffer::alloc(device, 2 * gpu_cap * 128)?,
+            k_scales: MtlBuffer::alloc(device, 2 * gpu_cap * 4 * 2)?,
+            v_scales: MtlBuffer::alloc(device, 2 * gpu_cap * 4 * 2)?,
+            hkv_res_v,
+            hkv_res_log2z,
             idx_pooled_k: MtlBuffer::alloc(device, (max_seq / 4) * 128 * 2)?,
             idx_raw_tail: MtlBuffer::alloc(device, tail_rows * 128 * 2)?,
             offset: 0,
@@ -244,15 +302,28 @@ impl QsaLayerState {
         self.snap_tail_len = 0;
         self.snap_raw_tail_backup.clear();
         zero_buf(&self.idx_raw_tail);
+        zero_buf(&self.hkv_res_v);
+        let n_log2z = self.hkv_res_log2z.len() / std::mem::size_of::<f32>();
+        if n_log2z > 0 {
+            self.hkv_res_log2z
+                .as_mut_slice::<f32>(n_log2z)
+                .fill(f32::NEG_INFINITY);
+        }
     }
 
-    pub fn resident_bytes(&self) -> usize {
+    /// Exact resident bytes for the GPU KV cache payload (`k/v_codes`, `k/v_scales`, and HKV
+    /// residual buffers), excluding the full-context sparse indexer key table (`idx_pooled_k`).
+    pub fn kv_payload_bytes(&self) -> usize {
         self.k_codes.len()
             + self.v_codes.len()
             + self.k_scales.len()
             + self.v_scales.len()
-            + self.idx_pooled_k.len()
-            + self.idx_raw_tail.len()
+            + self.hkv_res_v.len()
+            + self.hkv_res_log2z.len()
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        self.kv_payload_bytes() + self.idx_pooled_k.len() + self.idx_raw_tail.len()
     }
 }
 
@@ -945,6 +1016,19 @@ impl ModelState {
         vocab_size: usize,
         enable_dflash: bool,
     ) -> Result<Self> {
+        Self::new_with_hkv(device, num_layers, max_seq, None, vocab_size, enable_dflash)
+    }
+
+    /// Allocate `ModelState` with optional bounded `O(1)` GPU QSA KV capacity (`kv_gpu_tokens`)
+    /// and HorizonKV Zero-Drop Cold-Tail Value Moment Residual buffers.
+    pub fn new_with_hkv(
+        device: &ProtocolObject<dyn MTLDevice>,
+        num_layers: usize,
+        max_seq: usize,
+        kv_gpu_tokens: Option<usize>,
+        vocab_size: usize,
+        enable_dflash: bool,
+    ) -> Result<Self> {
         let mut num_gdn = 0usize;
         let mut num_qsa = 0usize;
         for l in 0..num_layers {
@@ -960,13 +1044,18 @@ impl ModelState {
             gdn.push(GdnLayerState::new_with_options(device, enable_dflash)?);
         }
 
+        let enable_hkv = kv_gpu_tokens.is_some();
+        let gpu_cap = kv_gpu_tokens.unwrap_or(max_seq);
+
         let mut qsa = Vec::with_capacity(num_qsa);
         for _ in 0..num_qsa {
-            qsa.push(QsaLayerState::new_with_options(
+            qsa.push(QsaLayerState::new_with_hkv_options(
                 device,
                 max_seq,
+                gpu_cap,
                 DEFAULT_MAX_CHUNK,
                 enable_dflash,
+                enable_hkv,
             )?);
         }
 
@@ -1026,10 +1115,16 @@ impl ModelState {
         self.scratch.reclaim_prefill_scratch(device)
     }
 
+    /// Exact total GPU shared-memory bytes across all QSA layers (TQ4 KV caches, HKV residuals,
+    /// and sparse indexer buffers).
+    pub fn qsa_kv_bytes(&self) -> usize {
+        self.qsa.iter().map(|q| q.resident_bytes()).sum()
+    }
+
     /// Exact total GPU shared-memory bytes owned by this `ModelState`.
     pub fn resident_bytes(&self) -> usize {
         let gdn_b: usize = self.gdn.iter().map(|g| g.resident_bytes()).sum();
-        let qsa_b: usize = self.qsa.iter().map(|q| q.resident_bytes()).sum();
+        let qsa_b = self.qsa_kv_bytes();
         gdn_b + qsa_b + self.ple.resident_bytes() + self.scratch.resident_bytes()
     }
 }
@@ -1313,5 +1408,382 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn bounded_qsa_gpu_kv_caps_metal_bytes_at_128k() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let vocab = 248_320usize;
+        let max_seq = 131_072usize;
+        let gpu_cap = 4096usize;
+
+        let (bounded_qsa_bytes, bounded_kv_payload_bytes) = {
+            let mut bounded =
+                ModelState::new_with_hkv(&ctx.device, 40, max_seq, Some(gpu_cap), vocab, true)
+                    .expect("ModelState::new_with_hkv(bounded 4k @ 128k)");
+            assert_eq!(bounded.qsa.len(), 10);
+            assert_eq!(bounded.qsa[0].gpu_cap, gpu_cap);
+            assert_eq!(bounded.qsa[0].max_seq, max_seq);
+            assert_eq!(bounded.qsa[0].k_codes.len(), 2 * gpu_cap * 128);
+            assert_eq!(bounded.qsa[0].v_codes.len(), 2 * gpu_cap * 128);
+            assert_eq!(bounded.qsa[0].k_scales.len(), 2 * gpu_cap * 4 * 2);
+            assert_eq!(bounded.qsa[0].v_scales.len(), 2 * gpu_cap * 4 * 2);
+            assert_eq!(bounded.qsa[0].idx_pooled_k.len(), (max_seq / 4) * 128 * 2);
+            assert_eq!(
+                bounded.qsa[0].hkv_res_v.len(),
+                16 * MAX_VERIFY_LEN * 256 * 4
+            );
+            assert_eq!(bounded.qsa[0].hkv_res_log2z.len(), 16 * MAX_VERIFY_LEN * 4);
+            assert!(
+                bounded.qsa[0]
+                    .hkv_res_log2z
+                    .as_slice::<f32>(16 * MAX_VERIFY_LEN)
+                    .iter()
+                    .all(|&v| v == f32::NEG_INFINITY)
+            );
+
+            // Mutate residual buffers and verify reset() restores zeroed res_v & -inf res_log2z.
+            bounded.qsa[0].hkv_res_v.as_mut_slice::<f32>(4).copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+            bounded.qsa[0].hkv_res_log2z.as_mut_slice::<f32>(4).copy_from_slice(&[0.5, 1.5, -2.0, 3.0]);
+            bounded.reset();
+            assert_eq!(bounded.qsa[0].hkv_res_v.as_slice::<f32>(4), &[0.0; 4]);
+            assert!(
+                bounded.qsa[0]
+                    .hkv_res_log2z
+                    .as_slice::<f32>(16 * MAX_VERIFY_LEN)
+                    .iter()
+                    .all(|&v| v == f32::NEG_INFINITY)
+            );
+
+            let kv_payload: usize = bounded.qsa.iter().map(|q| q.kv_payload_bytes()).sum();
+            (bounded.qsa_kv_bytes(), kv_payload)
+        };
+
+        let (unbounded_qsa_bytes, unbounded_kv_payload_bytes) = {
+            let unbounded = ModelState::new_with_hkv(&ctx.device, 40, max_seq, None, vocab, true)
+                .expect("ModelState::new_with_hkv(unbounded @ 128k)");
+            assert_eq!(unbounded.qsa[0].gpu_cap, max_seq);
+            assert_eq!(unbounded.qsa[0].max_seq, max_seq);
+            assert_eq!(unbounded.qsa[0].hkv_res_v.len(), 16);
+            assert_eq!(unbounded.qsa[0].hkv_res_log2z.len(), 16);
+            let kv_payload: usize = unbounded.qsa.iter().map(|q| q.kv_payload_bytes()).sum();
+            (unbounded.qsa_kv_bytes(), kv_payload)
+        };
+
+        // Bounded TQ4 KV + HKV residual payload is O(gpu_cap) (~23.6 MB @ 4k vs ~713 MB @ 128k).
+        assert!(
+            bounded_kv_payload_bytes < 40_000_000,
+            "expected bounded KV+HKV payload < 40 MB, got {bounded_kv_payload_bytes}"
+        );
+        assert!(
+            unbounded_kv_payload_bytes > 350_000_000,
+            "expected unbounded KV payload > 350 MB, got {unbounded_kv_payload_bytes}"
+        );
+        // Total QSA resident bytes (including 80 MiB full-context 128K idx_pooled_k across 10 layers)
+        // saves > 680 MB vs unbounded (~107.5 MB vs ~796.9 MB).
+        assert!(
+            bounded_qsa_bytes < 120_000_000,
+            "expected bounded total qsa_kv_bytes < 120 MB, got {bounded_qsa_bytes}"
+        );
+        assert!(
+            unbounded_qsa_bytes > 700_000_000,
+            "expected unbounded total qsa_kv_bytes > 700 MB, got {unbounded_qsa_bytes}"
+        );
+        assert!(
+            unbounded_qsa_bytes - bounded_qsa_bytes > 680_000_000,
+            "expected > 680 MB savings at 128K (bounded={bounded_qsa_bytes}, unbounded={unbounded_qsa_bytes})"
+        );
+    }
+
+    #[test]
+    fn qsa_hkv_residual_merge_kernel_matches_exact_softmax() {
+        use bytemuck::{Pod, Zeroable};
+        use half::bf16;
+        use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder};
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Pod, Zeroable)]
+        struct TestQsaTq4AttnParams {
+            l_q: u32,
+            k_cap: u32,
+            k_sel: i32,
+            past_len: i32,
+            splits: u32,
+            has_sparse: u32,
+            has_gate: u32,
+            scale: f32,
+        }
+
+        fn tq4_sign_cpu(g: u32) -> f32 {
+            let mut h = g.wrapping_mul(0x9E37_79B9).wrapping_add(0x7F4A_7C15);
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x85EB_CA6B);
+            h ^= h >> 13;
+            if (h & 1) != 0 { 1.0 } else { -1.0 }
+        }
+
+        fn fwht_64_scaled_cpu(buf: &mut [f32; 64]) {
+            let mut stride = 1usize;
+            while stride < 64 {
+                let mut i = 0usize;
+                while i < 64 {
+                    for j in 0..stride {
+                        let u = buf[i + j];
+                        let v = buf[i + j + stride];
+                        buf[i + j] = u + v;
+                        buf[i + j + stride] = u - v;
+                    }
+                    i += stride * 2;
+                }
+                stride <<= 1;
+            }
+            for x in buf.iter_mut() {
+                *x *= 0.125;
+            }
+        }
+
+        fn sigmoid_f32(x: f32) -> f32 {
+            let y = 1.0f32 / (1.0f32 + x.abs().exp());
+            if x < 0.0 { y } else { 1.0 - y }
+        }
+
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        let src = include_str!("../shaders/gdn_qsa.metal");
+        ctx.compile_library(&[("gdn_qsa.metal", src)], None)
+            .expect("compile gdn_qsa.metal");
+
+        let pso_p2 = ctx
+            .pipeline("qsa_tq4_attn_decode_p2")
+            .expect("qsa_tq4_attn_decode_p2");
+        let pso_p2_hkv = ctx
+            .pipeline("qsa_tq4_attn_decode_p2_hkv")
+            .expect("qsa_tq4_attn_decode_p2_hkv");
+
+        const H: usize = 16;
+        const D: usize = 256;
+
+        for (t_len, splits, has_gate) in [(2usize, 4usize, 1u32), (1usize, 1usize, 0u32)] {
+            let n_slots = H * t_len * splits;
+            let mut part_o = vec![0.0f32; n_slots * D];
+            let mut part_m = vec![f32::NEG_INFINITY; n_slots];
+            let mut part_l = vec![0.0f32; n_slots];
+            let mut gate_u16 = vec![0u16; t_len * H * D];
+            let mut res_v = vec![0.0f32; H * t_len * D];
+            let res_log2z_inf = vec![f32::NEG_INFINITY; H * t_len];
+            let mut res_log2z_fin = vec![0.0f32; H * t_len];
+
+            // Deterministic pseudo-random helper in [-1, 1]
+            let mut rng = 0x1234_5678_9ABC_DEF0u64 ^ ((t_len as u64) << 8) ^ (splits as u64);
+            let mut next_f32 = || -> f32 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                ((rng >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+            };
+
+            for q_h in 0..H {
+                for q_idx in 0..t_len {
+                    let head_tok = q_h * t_len + q_idx;
+                    // Test head 15 with g_l == 0.0 (pure residual fallback path) when splits > 1
+                    let empty_exact = splits > 1 && q_h == 15 && q_idx == t_len - 1;
+                    let mut g_max = f32::NEG_INFINITY;
+                    for sp in 0..splits {
+                        let slot = head_tok * splits + sp;
+                        if empty_exact {
+                            part_m[slot] = f32::NEG_INFINITY;
+                            part_l[slot] = 0.0;
+                            continue;
+                        }
+                        let mv = -2.0 + 4.0 * (next_f32() * 0.5 + 0.5);
+                        let lv = 0.5 + 3.0 * (next_f32() * 0.5 + 0.5);
+                        part_m[slot] = mv;
+                        part_l[slot] = lv;
+                        if mv > g_max {
+                            g_max = mv;
+                        }
+                        for d in 0..D {
+                            // Keep post-FWHT raw values bounded around [-0.2, 0.2] for tight BF16 error
+                            part_o[slot * D + d] = next_f32() * 0.08 * lv;
+                        }
+                    }
+                    for d in 0..D {
+                        res_v[head_tok * D + d] = next_f32() * 0.20;
+                        let g_idx = (q_idx * H + q_h) * D + d;
+                        gate_u16[g_idx] = bf16::from_f32(next_f32() * 2.0).to_bits();
+                    }
+                    // Cover res_log2z < g_max, ~= g_max, > g_max, and empty_exact cases
+                    res_log2z_fin[head_tok] = if empty_exact {
+                        1.25
+                    } else {
+                        match q_h % 3 {
+                            0 => g_max - 2.5,
+                            1 => g_max + 0.25,
+                            _ => g_max + 3.0,
+                        }
+                    };
+                }
+            }
+
+            let part_o_buf = MtlBuffer::from_slice(&ctx.device, &part_o).unwrap();
+            let part_m_buf = MtlBuffer::from_slice(&ctx.device, &part_m).unwrap();
+            let part_l_buf = MtlBuffer::from_slice(&ctx.device, &part_l).unwrap();
+            let res_v_buf = MtlBuffer::from_slice(&ctx.device, &res_v).unwrap();
+            let res_log2z_inf_buf = MtlBuffer::from_slice(&ctx.device, &res_log2z_inf).unwrap();
+            let res_log2z_fin_buf = MtlBuffer::from_slice(&ctx.device, &res_log2z_fin).unwrap();
+            let gate_buf = MtlBuffer::from_slice(&ctx.device, &gate_u16).unwrap();
+
+            let out_elems = H * t_len * D;
+            let out_ref_buf = MtlBuffer::alloc(&ctx.device, out_elems * 2).unwrap();
+            let out_hkv_inf_buf = MtlBuffer::alloc(&ctx.device, out_elems * 2).unwrap();
+            let out_hkv_fin_buf = MtlBuffer::alloc(&ctx.device, out_elems * 2).unwrap();
+
+            let params = TestQsaTq4AttnParams {
+                l_q: t_len as u32,
+                k_cap: 64,
+                k_sel: 16,
+                past_len: 0,
+                splits: splits as u32,
+                has_sparse: 0,
+                has_gate,
+                scale: 0.0625,
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_p2,
+                &[
+                    (part_o_buf.raw(), 0),
+                    (part_m_buf.raw(), 0),
+                    (part_l_buf.raw(), 0),
+                    (gate_buf.raw(), 0),
+                    (out_ref_buf.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&params))],
+                (1, H, t_len),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_p2_hkv,
+                &[
+                    (part_o_buf.raw(), 0),
+                    (part_m_buf.raw(), 0),
+                    (part_l_buf.raw(), 0),
+                    (res_v_buf.raw(), 0),
+                    (res_log2z_inf_buf.raw(), 0),
+                    (gate_buf.raw(), 0),
+                    (out_hkv_inf_buf.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&params))],
+                (1, H, t_len),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_p2_hkv,
+                &[
+                    (part_o_buf.raw(), 0),
+                    (part_m_buf.raw(), 0),
+                    (part_l_buf.raw(), 0),
+                    (res_v_buf.raw(), 0),
+                    (res_log2z_fin_buf.raw(), 0),
+                    (gate_buf.raw(), 0),
+                    (out_hkv_fin_buf.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&params))],
+                (1, H, t_len),
+                (32, 4, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+
+            // 1. With res_log2z == -INFINITY, output must be 0.0 bit-exact with qsa_tq4_attn_decode_p2.
+            let out_ref = out_ref_buf.as_slice::<u16>(out_elems);
+            let out_inf = out_hkv_inf_buf.as_slice::<u16>(out_elems);
+            assert_eq!(
+                out_inf, out_ref,
+                "res_log2z=-inf must be bit-exact with qsa_tq4_attn_decode_p2 (T={t_len}, splits={splits}, has_gate={has_gate})"
+            );
+
+            // 2. With finite (res_v, res_log2z), output must match analytical CPU online log-sum-exp merge.
+            let out_fin = out_hkv_fin_buf.as_slice::<u16>(out_elems);
+            let mut max_err = 0.0f32;
+            for q_h in 0..H {
+                for q_idx in 0..t_len {
+                    let head_tok = q_h * t_len + q_idx;
+                    let base = head_tok * splits;
+                    let mut g_max = f32::NEG_INFINITY;
+                    for sp in 0..splits {
+                        g_max = g_max.max(part_m[base + sp]);
+                    }
+                    let mut g_l = 0.0f32;
+                    let mut acc = [0.0f32; D];
+                    for sp in 0..splits {
+                        let lv = part_l[base + sp];
+                        if lv <= 0.0 {
+                            continue;
+                        }
+                        let w = (part_m[base + sp] - g_max).exp2();
+                        g_l += w * lv;
+                        for d in 0..D {
+                            acc[d] += w * part_o[(base + sp) * D + d];
+                        }
+                    }
+                    let inv_l = if g_l > 0.0 { 1.0 / g_l } else { 0.0 };
+                    for x in &mut acc {
+                        *x *= inv_l;
+                    }
+                    let mut raw_v = [0.0f32; D];
+                    for blk in 0..4 {
+                        let mut seg = [0.0f32; 64];
+                        seg.copy_from_slice(&acc[blk * 64..(blk + 1) * 64]);
+                        fwht_64_scaled_cpu(&mut seg);
+                        for j in 0..64 {
+                            let d = blk * 64 + j;
+                            raw_v[d] = seg[j] * tq4_sign_cpu(d as u32);
+                        }
+                    }
+
+                    let r_log2z = res_log2z_fin[head_tok];
+                    for d in 0..D {
+                        let rv = res_v[head_tok * D + d];
+                        let mut merged = if g_l > 0.0 {
+                            let new_m = g_max.max(r_log2z);
+                            let w_exact = (g_max - new_m).exp2() * g_l;
+                            let w_res = (r_log2z - new_m).exp2();
+                            (raw_v[d] * w_exact + rv * w_res) / (w_exact + w_res)
+                        } else {
+                            rv
+                        };
+                        let out_idx = if has_gate != 0 {
+                            let idx = (q_idx * H + q_h) * D + d;
+                            let g = bf16::from_bits(gate_u16[idx]).to_f32();
+                            merged *= sigmoid_f32(g);
+                            idx
+                        } else {
+                            head_tok * D + d
+                        };
+                        let gpu_val = bf16::from_bits(out_fin[out_idx]).to_f32();
+                        let err = (gpu_val - merged).abs();
+                        if err > max_err {
+                            max_err = err;
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_err < 1e-3,
+                "HKV residual merge max BF16 error {max_err} >= 1e-3 (T={t_len}, splits={splits}, has_gate={has_gate})"
+            );
+            // Sanity check: finite residual actually changed output vs -inf reference
+            assert_ne!(out_fin, out_ref);
+        }
     }
 }

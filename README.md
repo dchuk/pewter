@@ -242,7 +242,8 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local claude --mod
 | `pewter launch <claude\|pi\|opencode> [MODEL]` | Start an in-process `pewter` server on an ephemeral port and launch a coding agent harness (`--args` prints env/command without running) |
 | `pewter monitor [URL]` | Attach the realtime Ratatui dashboard TUI to a running `pewter serve` instance |
 | `pewter tune` | Auto-tune prefill chunking & DFlash2 profile for this Apple Silicon chip (`~/.cache/pewter/tune_<chip>.json`) |
-| `pewter bench [MODEL]` | Benchmark prompt processing (`--pp-len`) and 3-domain decode (`--tg-len`) + RAM (supports `--tui`) |
+| `pewter bench [MODEL]` | Benchmark prompt processing (`--pp-len`) and 3-domain decode (`--tg-len`) + RAM (supports `--tui`, `--kv-gpu-tokens`, `--encrypt-cache`) |
+| `pewter bench-hkv` | Benchmark HorizonKV (`HKV`): bounded `O(1)` GPU KV scaling (`4K`–`1M`), Zero-Drop Moment Residuals, `WHT-4`/`WHT-3` cold codecs, and optional `--encrypt-cache` AES-256-GCM NVMe L4 |
 | `pewter profile [MODEL]` | Cold-DRAM GPU component breakdown across `T=1..512` + DFlash2 diagnostics |
 | `pewter parity` | Compare prefill top-5 logits & greedy tokens against a reference JSON dump |
 
@@ -252,6 +253,8 @@ Key flags:
 - `--expert-cache-mib <MiB>` — Bounded per-layer dual-decay W-TinyLFU MoE expert cache for Pack-of-Pups (`768..4096 MiB`) with `HUSH` demand-priority NVMe yielding, `50 µs` hybrid `SpinPool` router lookahead, embedded `640 B` cold-start prior, and `40 KB` persistent warm-start profile (`~/.cache/pewter/expert_freq_*.bin`, disable with `PEWTER_EXPERT_PROFILE=0`)
 - `--layer-cache-mib <MiB>` — Bounded double-buffered NVMe layer streaming for Muse Glimmer (`8192 MiB`)
 - `--max-seq <N>` — Pre-allocated KV cache capacity in tokens (`4096` default; `32768` recommended for Neutrino-2; supports `32k` / `128k` suffixes)
+- `--kv-gpu-tokens <N>` — HorizonKV bounded `O(1)` active GPU KV token window for Pack-of-Pups QSA (e.g. `--max-seq 128k --kv-gpu-tokens 4096` keeps `128K` Metal RAM at `2.81 GB` on `--pups-ultra-low` at `21.0 tok/s` / `353 pp512`)
+- `--encrypt-cache` *(or `PEWTER_ENCRYPT_CACHE=1`)* — Per-session **AES-256-GCM AEAD** encryption + volatile crypto-shredding on exit for NVMe-parked `.pupcp` session checkpoints (`PUPCP003`) and HorizonKV L4 cold KV blocks
 - `--tui` *(alias `--dashboard`)* — Realtime Ratatui performance, GPU, and Unified Memory dashboard
 - `--stuck-detector <enforce|observe|off>` / `--think-leash` / `--result-cache` / `--prefix-cache-slots <N>` — Server-side & CLI agent guardrails (`--think-leash` / `PEWTER_THINK_LEASH=1` cleanly closes runaway `<think>` self-doubt spirals and resumes the final answer)
 
@@ -312,7 +315,8 @@ Key flags:
 | **[incoai/splash](https://github.com/incoai/splash)** | Apache-2.0 | `GeneratedTurnsCache` BPE-safe multi-turn reply token cache, 1 GiB Darwin `pread` chunk cap, `pewter tune` per-chip auto-tuning, and JSON-Schema constrained decoding |
 | **[youssofal/MTPLX](https://github.com/youssofal/MTPLX)** | Apache-2.0 | macOS Mach `TASK_DEFAULT_APPLICATION` + `USER_INTERACTIVE` QoS elevation, Claude Code side-request isolation, hybrid Session Bank checkpointing, dual OpenAI + Anthropic `/v1/messages`, and exact Leviathan-Chen rejection sampling |
 | **[fermionresearch/collider](https://github.com/fermionresearch/collider)** | Apache-2.0 | Server-side agent stuck-loop detection, truncated tool-call `finish_reason == "length"` guard, per-request `reasoning_effort`, HTTP `400 context_length_exceeded`, and `--max-seq 32k\|128k` suffixes |
-| **[ashhart/HKV](https://github.com/ashhart/HKV)** & **[zach0028/oxil](https://github.com/zach0028/oxil)** | MIT / Apache-2.0 | Apple7 FP16 MMA `1024×` FTZ prescale, bitwise `-ffast-math`-safe QSA NaN/Inf guard, quarter-SG `M=2..3` QMV, `O(1)` incremental SAM prompt-lookup drafter, streamed `.pupcp` SSD hydration, and unified-memory KV design |
+| **[ashhart/HKV](https://github.com/ashhart/HKV)** *(HorizonKV v0.7.0)* | MIT | Bounded `O(1)` active GPU KV (`--kv-gpu-tokens`, `21.2 MiB` @ `128K–1M` on Pack-of-Pups QSA), Zero-Drop Cold-Tail Value Moment Residuals (`qsa_tq4_attn_decode_p2_hkv`, `79×` lower L2 / `0.0%` Theorem 1 & 2b violations), mean-centered `WHT-4` (`3.71×`) & `WHT-3` (`4.83×`) cold-KV codecs, 4 KiB-aligned `F_NOCACHE` NVMe L4 with 1-step-ahead async prefetch (`69.0 µs/blk` encrypted), and per-session AES-256-GCM AEAD encryption + crypto-shredding (`--encrypt-cache`, `PUPCP003`) |
+| **[zach0028/oxil](https://github.com/zach0028/oxil)** | Apache-2.0 | Apple7 FP16 MMA `1024×` FTZ prescale, bitwise `-ffast-math`-safe QSA NaN/Inf guard, quarter-SG `M=2..3` QMV, `O(1)` incremental SAM prompt-lookup drafter, and streamed `.pupcp` SSD hydration |
 | **[macmon](https://github.com/vladkens/macmon)**, **[llm-visuals](https://github.com/DingoOz/llm-visuals)**, **[llamamon](https://llamamon.com)** | MIT / MIT / Apache-2.0 | Zero-`sudo` Apple Silicon GPU/CPU/ANE power telemetry (`IOKit` + `libIOReport.dylib`), live `proc_pid_rusage` NVMe MB/s, single-key `IOAccelerator` reads, `Weights / KV` breakdown, and Ratatui dashboard layout |
 | **[pratikgx/local-ai-field-notes](https://github.com/pratikgx/local-ai-field-notes)** | Community Notes | Apple Silicon GPU vs. ANE analysis and `F_NOCACHE` NVMe streaming hygiene for cold tables |
 | **[pi-mono](https://github.com/badlogic/pi-mono)** | MIT | End-to-end agentic coding evaluation harness |
@@ -320,7 +324,7 @@ Key flags:
 ### Core Algorithms & Rust Crates
 
 - **Research Foundations:** **QuIP#** (Tseng et al.) & **SpinQuant** (Liu et al.) for Hadamard-rotated 4-bit quantization; **TurboQuant (TQ4)** for Hadamard-rotated 4-bit KV compression; **Leviathan et al. / Chen et al.** for lossless speculative rejection sampling; **DFlash / DFlash-2** (z-lab / RadixArk) for block-diffusion speculative decoding; **EAGLE-3** (Li et al.) for tree speculative decoding; **W-TinyLFU** (Einziger et al.) for frequency-admitted expert caching; **Gated DeltaNet** (Yang et al.) for linear-time recurrent layers.
-- **Rust Ecosystem:** [`objc2-metal`](https://crates.io/crates/objc2-metal), [`gpui`](https://gpui.rs) (Apache-2.0), [`ratatui`](https://crates.io/crates/ratatui), [`crossterm`](https://crates.io/crates/crossterm), [`rayon`](https://crates.io/crates/rayon), [`memmap2`](https://crates.io/crates/memmap2), [`safetensors`](https://crates.io/crates/safetensors), [`tokenizers`](https://crates.io/crates/tokenizers), [`minijinja`](https://crates.io/crates/minijinja), [`axum`](https://crates.io/crates/axum), [`tokio`](https://crates.io/crates/tokio), [`half`](https://crates.io/crates/half), and [`bytemuck`](https://crates.io/crates/bytemuck).
+- **Rust Ecosystem:** [`objc2-metal`](https://crates.io/crates/objc2-metal), [`gpui`](https://gpui.rs) (Apache-2.0), [`ratatui`](https://crates.io/crates/ratatui), [`crossterm`](https://crates.io/crates/crossterm), [`rayon`](https://crates.io/crates/rayon), [`memmap2`](https://crates.io/crates/memmap2), [`safetensors`](https://crates.io/crates/safetensors), [`tokenizers`](https://crates.io/crates/tokenizers), [`minijinja`](https://crates.io/crates/minijinja), [`axum`](https://crates.io/crates/axum), [`tokio`](https://crates.io/crates/tokio), [`half`](https://crates.io/crates/half), [`bytemuck`](https://crates.io/crates/bytemuck), and [`aes-gcm`](https://crates.io/crates/aes-gcm).
 
 ---
 

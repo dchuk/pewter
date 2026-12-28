@@ -10,10 +10,13 @@
 
 use crate::dflash::{DFLASH_LAYERS, DFLASH_RING_CAP, DFlashRingState, DFlashShortlist};
 use crate::state::ModelState;
+use aes_gcm::aead::{Aead, OsRng, Payload, rand_core::RngCore};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use rayon::prelude::*;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{Ordering, compiler_fence};
 
 /// Default number of cached hybrid prefix checkpoints in CPU RAM (0 disables checkpointing).
 pub const DEFAULT_PREFIX_CACHE_SLOTS: usize = 4;
@@ -25,6 +28,65 @@ pub const DEFAULT_SESSION_DISK_MIB: usize = 2048;
 const DISK_MAGIC_V1: &[u8; 8] = b"PUPCP001";
 /// Compact `.pupcp` v2 magic (BF16-compressed GDN `ssm_state`, ~45% smaller RAM & NVMe slots).
 const DISK_MAGIC: &[u8; 8] = b"PUPCP002";
+/// Encrypted `.pupcp` v3 magic: `[PUPCP003 (8B) | nonce (12B) | AES-256-GCM(PUPCP002, aad=PUPCP003)]`.
+pub const PUPCP_MAGIC_ENC: &[u8; 8] = b"PUPCP003";
+
+/// Read `PEWTER_ENCRYPT_CACHE` environment flag (default `false`).
+pub fn encrypt_cache_from_env() -> bool {
+    match std::env::var("PEWTER_ENCRYPT_CACHE") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Cryptographically zeroize a sensitive byte slice using volatile writes + compiler fence.
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusively borrowed mutable reference.
+        unsafe {
+            std::ptr::write_volatile(b, 0u8);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn generate_session_aead_key() -> ([u8; 32], [u8; 4]) {
+    let key = Aes256Gcm::generate_key(OsRng);
+    let mut raw_key = [0u8; 32];
+    raw_key.copy_from_slice(key.as_slice());
+    let mut salt = [0u8; 4];
+    OsRng.fill_bytes(&mut salt);
+    (raw_key, salt)
+}
+
+fn decrypt_pupcp003_bytes(
+    nonce_bytes: &[u8; 12],
+    ciphertext: &[u8],
+    aead_key: &[u8; 32],
+) -> std::io::Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(aead_key).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid AES-256-GCM key")
+    })?;
+    let nonce = Nonce::from_slice(nonce_bytes);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: PUPCP_MAGIC_ENC.as_slice(),
+            },
+        )
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "PUPCP003 AEAD authentication failed (tampered or wrong session key)",
+            )
+        })
+}
 
 /// Convert IEEE-754 `f32` to `bfloat16` bit pattern (`u16`) using round-to-nearest-even (RNE).
 #[inline]
@@ -521,63 +583,95 @@ fn fnv1a_tokens(tokens: &[u32]) -> u64 {
     h
 }
 
-fn save_checkpoint_file(path: &Path, cp: &PrefixCheckpoint) -> std::io::Result<usize> {
-    let tmp = path.with_extension("pupcp.tmp");
-    let mut f = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&tmp)?);
-    f.write_all(DISK_MAGIC)?;
-    write_u32(&mut f, cp.tokens.len() as u32)?;
+fn serialize_checkpoint_v2(w: &mut impl Write, cp: &PrefixCheckpoint) -> std::io::Result<()> {
+    w.write_all(DISK_MAGIC)?;
+    write_u32(w, cp.tokens.len() as u32)?;
     for &t in &cp.tokens {
-        write_u32(&mut f, t)?;
+        write_u32(w, t)?;
     }
     // ModelStateSnap
-    write_u64(&mut f, cp.model.seq_pos as u64)?;
-    write_u32(&mut f, cp.model.gdn.len() as u32)?;
+    write_u64(w, cp.model.seq_pos as u64)?;
+    write_u32(w, cp.model.gdn.len() as u32)?;
     for g in &cp.model.gdn {
-        write_bytes(&mut f, &g.conv_state)?;
-        write_u16_le_bytes(&mut f, &g.ssm_state_bf16)?;
+        write_bytes(w, &g.conv_state)?;
+        write_u16_le_bytes(w, &g.ssm_state_bf16)?;
     }
-    write_u32(&mut f, cp.model.qsa.len() as u32)?;
+    write_u32(w, cp.model.qsa.len() as u32)?;
     for q in &cp.model.qsa {
-        write_u64(&mut f, q.offset as u64)?;
-        write_u64(&mut f, q.n_pooled as u64)?;
-        write_u64(&mut f, q.tail_len as u64)?;
-        write_bytes(&mut f, &q.k_codes_h0)?;
-        write_bytes(&mut f, &q.k_codes_h1)?;
-        write_bytes(&mut f, &q.v_codes_h0)?;
-        write_bytes(&mut f, &q.v_codes_h1)?;
-        write_bytes(&mut f, &q.k_scales_h0)?;
-        write_bytes(&mut f, &q.k_scales_h1)?;
-        write_bytes(&mut f, &q.v_scales_h0)?;
-        write_bytes(&mut f, &q.v_scales_h1)?;
-        write_bytes(&mut f, &q.idx_pooled_k)?;
-        write_bytes(&mut f, &q.idx_raw_tail)?;
+        write_u64(w, q.offset as u64)?;
+        write_u64(w, q.n_pooled as u64)?;
+        write_u64(w, q.tail_len as u64)?;
+        write_bytes(w, &q.k_codes_h0)?;
+        write_bytes(w, &q.k_codes_h1)?;
+        write_bytes(w, &q.v_codes_h0)?;
+        write_bytes(w, &q.v_codes_h1)?;
+        write_bytes(w, &q.k_scales_h0)?;
+        write_bytes(w, &q.k_scales_h1)?;
+        write_bytes(w, &q.v_scales_h0)?;
+        write_bytes(w, &q.v_scales_h1)?;
+        write_bytes(w, &q.idx_pooled_k)?;
+        write_bytes(w, &q.idx_raw_tail)?;
     }
-    write_u64(&mut f, cp.model.ple.ngram_ctx[0] as u64)?;
-    write_u64(&mut f, cp.model.ple.ngram_ctx[1] as u64)?;
-    write_bytes(&mut f, &cp.model.ple.conv_state)?;
+    write_u64(w, cp.model.ple.ngram_ctx[0] as u64)?;
+    write_u64(w, cp.model.ple.ngram_ctx[1] as u64)?;
+    write_bytes(w, &cp.model.ple.conv_state)?;
 
     // Optional DFlashSnap
     if let Some(ref df) = cp.dflash {
-        write_u32(&mut f, 1)?;
-        write_u64(&mut f, df.ctx_len as u64)?;
-        write_u64(&mut f, df.write_head as u64)?;
-        write_u64(&mut f, df.seq_pos as u64)?;
-        write_u32(&mut f, u32::from(df.full_ring))?;
-        write_u32(&mut f, df.ring_k.len() as u32)?;
+        write_u32(w, 1)?;
+        write_u64(w, df.ctx_len as u64)?;
+        write_u64(w, df.write_head as u64)?;
+        write_u64(w, df.seq_pos as u64)?;
+        write_u32(w, u32::from(df.full_ring))?;
+        write_u32(w, df.ring_k.len() as u32)?;
         for l in 0..df.ring_k.len() {
-            write_bytes(&mut f, &df.ring_k[l])?;
-            write_bytes(&mut f, &df.ring_v[l])?;
+            write_bytes(w, &df.ring_k[l])?;
+            write_bytes(w, &df.ring_v[l])?;
         }
-        write_u32(&mut f, df.shortlist_tiles.len() as u32)?;
+        write_u32(w, df.shortlist_tiles.len() as u32)?;
         for &t in &df.shortlist_tiles {
-            write_u32(&mut f, t)?;
+            write_u32(w, t)?;
         }
-        write_u32(&mut f, df.shortlist_bits.len() as u32)?;
+        write_u32(w, df.shortlist_bits.len() as u32)?;
         for &b in &df.shortlist_bits {
-            write_u64(&mut f, b)?;
+            write_u64(w, b)?;
         }
     } else {
-        write_u32(&mut f, 0)?;
+        write_u32(w, 0)?;
+    }
+    Ok(())
+}
+
+fn save_checkpoint_file(
+    path: &Path,
+    cp: &PrefixCheckpoint,
+    aead: Option<(&[u8; 32], &[u8; 12])>,
+) -> std::io::Result<usize> {
+    let tmp = path.with_extension("pupcp.tmp");
+    let mut f = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&tmp)?);
+    if let Some((key, nonce_bytes)) = aead {
+        let mut plaintext = Vec::with_capacity(cp.byte_size + 4096);
+        serialize_checkpoint_v2(&mut plaintext, cp)?;
+        let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid AES-256-GCM key")
+        })?;
+        let nonce = Nonce::from_slice(nonce_bytes);
+        let enc_res = cipher.encrypt(
+            nonce,
+            Payload {
+                msg: &plaintext,
+                aad: PUPCP_MAGIC_ENC.as_slice(),
+            },
+        );
+        zeroize_bytes(&mut plaintext);
+        let ciphertext = enc_res.map_err(|_| {
+            std::io::Error::other("AES-256-GCM encryption failed for PUPCP003")
+        })?;
+        f.write_all(PUPCP_MAGIC_ENC)?;
+        f.write_all(nonce_bytes)?;
+        f.write_all(&ciphertext)?;
+    } else {
+        serialize_checkpoint_v2(&mut f, cp)?;
     }
     f.flush()?;
     drop(f);
@@ -585,11 +679,44 @@ fn save_checkpoint_file(path: &Path, cp: &PrefixCheckpoint) -> std::io::Result<u
     Ok(fs::metadata(path).map(|m| m.len() as usize).unwrap_or(cp.byte_size))
 }
 
-fn read_checkpoint_header(path: &Path) -> std::io::Result<(Vec<u32>, usize)> {
+fn read_checkpoint_header(
+    path: &Path,
+    aead_key: Option<&[u8; 32]>,
+) -> std::io::Result<(Vec<u32>, usize)> {
     let meta = fs::metadata(path)?;
     let mut f = fs::File::open(path)?;
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)?;
+    if &magic == PUPCP_MAGIC_ENC {
+        let Some(key) = aead_key else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "encrypted PUPCP003 checkpoint requires session AEAD key",
+            ));
+        };
+        let mut nonce = [0u8; 12];
+        f.read_exact(&mut nonce)?;
+        let mut ciphertext = Vec::new();
+        f.read_to_end(&mut ciphertext)?;
+        let mut plaintext = decrypt_pupcp003_bytes(&nonce, &ciphertext, key)?;
+        let mut cur = Cursor::new(plaintext.as_slice());
+        let mut inner_magic = [0u8; 8];
+        cur.read_exact(&mut inner_magic)?;
+        if &inner_magic != DISK_MAGIC && &inner_magic != DISK_MAGIC_V1 {
+            zeroize_bytes(&mut plaintext);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid inner pupcp magic inside PUPCP003",
+            ));
+        }
+        let n = read_u32(&mut cur)? as usize;
+        let mut tokens = Vec::with_capacity(n);
+        for _ in 0..n {
+            tokens.push(read_u32(&mut cur)?);
+        }
+        zeroize_bytes(&mut plaintext);
+        return Ok((tokens, meta.len() as usize));
+    }
     if &magic != DISK_MAGIC && &magic != DISK_MAGIC_V1 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -615,7 +742,22 @@ pub fn restore_disk_streamed(
     df_ring: Option<&mut DFlashRingState>,
     df_shortlist: Option<&mut DFlashShortlist>,
 ) -> std::io::Result<Vec<u32>> {
-    let res = restore_disk_streamed_inner(path, state, df_ring, df_shortlist);
+    restore_disk_streamed_with_key(path, state, df_ring, df_shortlist, None)
+}
+
+/// Stream a `.pupcp` (`PUPCP003` AES-256-GCM encrypted, `PUPCP002` BF16, or legacy `PUPCP001` FP32)
+/// checkpoint file into target `ModelState` (+ optional DFlash2 ring/shortlist) Metal buffers.
+///
+/// Encrypted `PUPCP003` payloads are authenticated (AAD = `PUPCP003`) and decrypted before
+/// restoring; any tamper or wrong key returns `InvalidData` and resets `state` cleanly.
+pub fn restore_disk_streamed_with_key(
+    path: &Path,
+    state: &mut ModelState,
+    df_ring: Option<&mut DFlashRingState>,
+    df_shortlist: Option<&mut DFlashShortlist>,
+    aead_key: Option<&[u8; 32]>,
+) -> std::io::Result<Vec<u32>> {
+    let res = restore_disk_streamed_inner(path, state, df_ring, df_shortlist, aead_key);
     if res.is_err() {
         state.reset();
     }
@@ -627,10 +769,40 @@ fn restore_disk_streamed_inner(
     state: &mut ModelState,
     df_ring: Option<&mut DFlashRingState>,
     df_shortlist: Option<&mut DFlashShortlist>,
+    aead_key: Option<&[u8; 32]>,
 ) -> std::io::Result<Vec<u32>> {
     let mut f = std::io::BufReader::with_capacity(1 << 20, fs::File::open(path)?);
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)?;
+    if &magic == PUPCP_MAGIC_ENC {
+        let Some(key) = aead_key else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "encrypted PUPCP003 checkpoint requires session AEAD key",
+            ));
+        };
+        let mut nonce = [0u8; 12];
+        f.read_exact(&mut nonce)?;
+        let mut ciphertext = Vec::new();
+        f.read_to_end(&mut ciphertext)?;
+        let mut plaintext = decrypt_pupcp003_bytes(&nonce, &ciphertext, key)?;
+        let mut cur = Cursor::new(plaintext.as_slice());
+        let mut inner_magic = [0u8; 8];
+        cur.read_exact(&mut inner_magic)?;
+        let res = restore_from_reader_after_magic(&mut cur, inner_magic, state, df_ring, df_shortlist);
+        zeroize_bytes(&mut plaintext);
+        return res;
+    }
+    restore_from_reader_after_magic(&mut f, magic, state, df_ring, df_shortlist)
+}
+
+fn restore_from_reader_after_magic(
+    f: &mut impl Read,
+    magic: [u8; 8],
+    state: &mut ModelState,
+    df_ring: Option<&mut DFlashRingState>,
+    df_shortlist: Option<&mut DFlashShortlist>,
+) -> std::io::Result<Vec<u32>> {
     let ssm_is_bf16 = if &magic == DISK_MAGIC {
         true
     } else if &magic == DISK_MAGIC_V1 {
@@ -642,14 +814,14 @@ fn restore_disk_streamed_inner(
         ));
     };
 
-    let n_tok = read_u32(&mut f)? as usize;
+    let n_tok = read_u32(f)? as usize;
     let mut tokens = Vec::with_capacity(n_tok);
     for _ in 0..n_tok {
-        tokens.push(read_u32(&mut f)?);
+        tokens.push(read_u32(f)?);
     }
 
-    let seq_pos = read_u64(&mut f)? as usize;
-    let n_gdn = read_u32(&mut f)? as usize;
+    let seq_pos = read_u64(f)? as usize;
+    let n_gdn = read_u32(f)? as usize;
     if n_gdn != state.gdn.len() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -664,18 +836,18 @@ fn restore_disk_streamed_inner(
     let mut chunk = vec![0u8; 64 * 1024];
     for dst in &mut state.gdn {
         let conv_dst = dst.conv_state.as_mut_slice::<u8>(dst.conv_state.len());
-        read_bytes_into(&mut f, conv_dst)?;
+        read_bytes_into(f, conv_dst)?;
         if ssm_is_bf16 {
             let n_elems = dst.ssm_state.len() / std::mem::size_of::<f32>();
             let ssm_dst = dst.ssm_state.as_mut_slice::<f32>(n_elems);
-            stream_bf16_into_f32(&mut f, ssm_dst, &mut chunk)?;
+            stream_bf16_into_f32(f, ssm_dst, &mut chunk)?;
         } else {
             let ssm_dst = dst.ssm_state.as_mut_slice::<u8>(dst.ssm_state.len());
-            stream_f32_into_f32(&mut f, ssm_dst, &mut chunk)?;
+            stream_f32_into_f32(f, ssm_dst, &mut chunk)?;
         }
     }
 
-    let n_qsa = read_u32(&mut f)? as usize;
+    let n_qsa = read_u32(f)? as usize;
     if n_qsa != state.qsa.len() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -687,9 +859,9 @@ fn restore_disk_streamed_inner(
     }
 
     for dst in &mut state.qsa {
-        let offset = read_u64(&mut f)? as usize;
-        let n_pooled = read_u64(&mut f)? as usize;
-        let tail_len = read_u64(&mut f)? as usize;
+        let offset = read_u64(f)? as usize;
+        let n_pooled = read_u64(f)? as usize;
+        let tail_len = read_u64(f)? as usize;
         if offset > dst.max_seq {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -708,8 +880,8 @@ fn restore_disk_streamed_inner(
             ));
         }
         let (kc_h0, kc_h1) = kc.split_at_mut(code_stride);
-        read_bytes_into(&mut f, kc_h0)?;
-        read_bytes_into(&mut f, kc_h1)?;
+        read_bytes_into(f, kc_h0)?;
+        read_bytes_into(f, kc_h1)?;
 
         let vc = dst.v_codes.as_mut_slice::<u8>(dst.v_codes.len());
         if vc.len() < code_stride * 2 {
@@ -719,8 +891,8 @@ fn restore_disk_streamed_inner(
             ));
         }
         let (vc_h0, vc_h1) = vc.split_at_mut(code_stride);
-        read_bytes_into(&mut f, vc_h0)?;
-        read_bytes_into(&mut f, vc_h1)?;
+        read_bytes_into(f, vc_h0)?;
+        read_bytes_into(f, vc_h1)?;
 
         let ks = dst.k_scales.as_mut_slice::<u8>(dst.k_scales.len());
         if ks.len() < scale_stride * 2 {
@@ -730,8 +902,8 @@ fn restore_disk_streamed_inner(
             ));
         }
         let (ks_h0, ks_h1) = ks.split_at_mut(scale_stride);
-        read_bytes_into(&mut f, ks_h0)?;
-        read_bytes_into(&mut f, ks_h1)?;
+        read_bytes_into(f, ks_h0)?;
+        read_bytes_into(f, ks_h1)?;
 
         let vs = dst.v_scales.as_mut_slice::<u8>(dst.v_scales.len());
         if vs.len() < scale_stride * 2 {
@@ -741,14 +913,14 @@ fn restore_disk_streamed_inner(
             ));
         }
         let (vs_h0, vs_h1) = vs.split_at_mut(scale_stride);
-        read_bytes_into(&mut f, vs_h0)?;
-        read_bytes_into(&mut f, vs_h1)?;
+        read_bytes_into(f, vs_h0)?;
+        read_bytes_into(f, vs_h1)?;
 
         let pooled_dst = dst.idx_pooled_k.as_mut_slice::<u8>(dst.idx_pooled_k.len());
-        read_bytes_into(&mut f, pooled_dst)?;
+        read_bytes_into(f, pooled_dst)?;
 
         let tail_dst = dst.idx_raw_tail.as_mut_slice::<u8>(dst.idx_raw_tail.len());
-        read_bytes_into(&mut f, tail_dst)?;
+        read_bytes_into(f, tail_dst)?;
 
         dst.offset = offset;
         dst.n_pooled = n_pooled;
@@ -759,25 +931,25 @@ fn restore_disk_streamed_inner(
         dst.snap_raw_tail_backup.clear();
     }
 
-    let ng0 = read_u64(&mut f)? as i64;
-    let ng1 = read_u64(&mut f)? as i64;
+    let ng0 = read_u64(f)? as i64;
+    let ng1 = read_u64(f)? as i64;
     let ple_dst = state
         .ple
         .conv_state
         .as_mut_slice::<u8>(state.ple.conv_state.len());
-    read_bytes_into(&mut f, ple_dst)?;
+    read_bytes_into(f, ple_dst)?;
     state.ple.ngram_ctx = [ng0, ng1];
     state.ple.snap_ngram_hist.clear();
 
-    let has_df = read_u32(&mut f)? != 0;
+    let has_df = read_u32(f)? != 0;
     if has_df
         && let (Some(ring), Some(sl)) = (df_ring, df_shortlist)
     {
-        let ctx_len = read_u64(&mut f)? as usize;
-        let write_head = read_u64(&mut f)? as usize;
-        let df_seq_pos = read_u64(&mut f)? as usize;
-        let full_ring = read_u32(&mut f)? != 0;
-        let nl = read_u32(&mut f)? as usize;
+        let ctx_len = read_u64(f)? as usize;
+        let write_head = read_u64(f)? as usize;
+        let df_seq_pos = read_u64(f)? as usize;
+        let full_ring = read_u32(f)? != 0;
+        let nl = read_u32(f)? as usize;
         if nl != DFLASH_LAYERS {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -789,22 +961,22 @@ fn restore_disk_streamed_inner(
             let k_dst = ring.ring_k[l].as_mut_slice::<u8>(ring.ring_k[l].len());
             let v_dst = ring.ring_v[l].as_mut_slice::<u8>(ring.ring_v[l].len());
             if full_ring {
-                read_bytes_into(&mut f, k_dst)?;
-                read_bytes_into(&mut f, v_dst)?;
+                read_bytes_into(f, k_dst)?;
+                read_bytes_into(f, v_dst)?;
             } else {
-                read_split_ring_into(&mut f, k_dst, head_stride)?;
-                read_split_ring_into(&mut f, v_dst, head_stride)?;
+                read_split_ring_into(f, k_dst, head_stride)?;
+                read_split_ring_into(f, v_dst, head_stride)?;
             }
         }
-        let nt = read_u32(&mut f)? as usize;
+        let nt = read_u32(f)? as usize;
         let mut shortlist_tiles = Vec::with_capacity(nt);
         for _ in 0..nt {
-            shortlist_tiles.push(read_u32(&mut f)?);
+            shortlist_tiles.push(read_u32(f)?);
         }
-        let nb = read_u32(&mut f)? as usize;
+        let nb = read_u32(f)? as usize;
         let mut shortlist_bits = Vec::with_capacity(nb);
         for _ in 0..nb {
-            shortlist_bits.push(read_u64(&mut f)?);
+            shortlist_bits.push(read_u64(f)?);
         }
         ring.ctx_len = ctx_len;
         ring.write_head = write_head;
@@ -825,7 +997,8 @@ struct DiskEntry {
 }
 
 /// Bounded LRU bank of hybrid prefix checkpoints (`ModelState` + optional `DFlash2` ring)
-/// with optional NVMe SSD conversation parking (`--session-cache-dir`, Strata-style disk tier).
+/// with optional NVMe SSD conversation parking (`--session-cache-dir`, Strata-style disk tier)
+/// and optional per-session AES-256-GCM AEAD encryption + crypto-shredding (`PUPCP003`).
 pub struct PrefixCheckpointBank {
     max_slots: usize,
     tick: u64,
@@ -836,19 +1009,60 @@ pub struct PrefixCheckpointBank {
     disk_dir: Option<PathBuf>,
     max_disk_bytes: usize,
     disk_entries: Vec<DiskEntry>,
+    aead_key: Option<[u8; 32]>,
+    aead_nonce_salt: [u8; 4],
+    aead_nonce_counter: u64,
+}
+
+impl Drop for PrefixCheckpointBank {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.aead_key {
+            zeroize_bytes(key);
+        }
+        self.aead_key = None;
+    }
 }
 
 impl PrefixCheckpointBank {
     pub fn new(max_slots: usize) -> Self {
-        Self::with_disk_parking(max_slots, None, 0)
+        Self::with_encryption(max_slots, None, 0, false)
     }
 
     /// Construct a Session Bank with optional NVMe SSD conversation parking.
+    /// Honors `PEWTER_ENCRYPT_CACHE=1` to automatically enable per-session AES-256-GCM AEAD
+    /// encryption (`PUPCP003`) with volatile crypto-shredding on drop.
     /// Scans existing `*.pupcp` headers in `< 1 ms` so conversations survive server restarts!
     pub fn with_disk_parking(
         max_slots: usize,
         disk_dir: Option<PathBuf>,
         max_disk_mib: usize,
+    ) -> Self {
+        Self::with_encryption(max_slots, disk_dir, max_disk_mib, encrypt_cache_from_env())
+    }
+
+    /// Construct a Session Bank with explicit control over per-session AES-256-GCM AEAD
+    /// encryption (`PUPCP003`) for NVMe-parked checkpoints.
+    pub fn with_encryption(
+        max_slots: usize,
+        disk_dir: Option<PathBuf>,
+        max_disk_mib: usize,
+        encrypt: bool,
+    ) -> Self {
+        let (aead_key, aead_nonce_salt) = if encrypt {
+            let (k, s) = generate_session_aead_key();
+            (Some(k), s)
+        } else {
+            (None, [0u8; 4])
+        };
+        Self::with_encryption_key(max_slots, disk_dir, max_disk_mib, aead_key, aead_nonce_salt)
+    }
+
+    fn with_encryption_key(
+        max_slots: usize,
+        disk_dir: Option<PathBuf>,
+        max_disk_mib: usize,
+        aead_key: Option<[u8; 32]>,
+        aead_nonce_salt: [u8; 4],
     ) -> Self {
         let mut disk_entries = Vec::new();
         let active_dir = if max_slots > 0 && max_disk_mib > 0 {
@@ -859,7 +1073,8 @@ impl PrefixCheckpointBank {
                     for ent in rd.flatten() {
                         let p = ent.path();
                         if p.extension().and_then(|e| e.to_str()) == Some("pupcp")
-                            && let Ok((tokens, file_bytes)) = read_checkpoint_header(&p)
+                            && let Ok((tokens, file_bytes)) =
+                                read_checkpoint_header(&p, aead_key.as_ref())
                         {
                             tick += 1;
                             disk_entries.push(DiskEntry {
@@ -889,7 +1104,14 @@ impl PrefixCheckpointBank {
             disk_dir: active_dir,
             max_disk_bytes: max_disk_mib * 1024 * 1024,
             disk_entries,
+            aead_key,
+            aead_nonce_salt,
+            aead_nonce_counter: 1,
         }
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.aead_key.is_some()
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -982,7 +1204,19 @@ impl PrefixCheckpointBank {
         }
         let fname = format!("{:016x}_{}.pupcp", fnv1a_tokens(&cp.tokens), cp.tokens.len());
         let path = dir.join(fname);
-        if let Ok(file_bytes) = save_checkpoint_file(&path, cp) {
+        let nonce_opt = self.aead_key.as_ref().map(|_| {
+            let ctr = self.aead_nonce_counter;
+            self.aead_nonce_counter = self.aead_nonce_counter.wrapping_add(1);
+            let mut nonce = [0u8; 12];
+            nonce[..4].copy_from_slice(&self.aead_nonce_salt);
+            nonce[4..].copy_from_slice(&ctr.to_le_bytes());
+            nonce
+        });
+        let aead_ref = match (self.aead_key.as_ref(), nonce_opt.as_ref()) {
+            (Some(k), Some(n)) => Some((k, n)),
+            _ => None,
+        };
+        if let Ok(file_bytes) = save_checkpoint_file(&path, cp, aead_ref) {
             self.tick += 1;
             self.disk_entries.push(DiskEntry {
                 tokens: cp.tokens.clone(),
@@ -1044,8 +1278,14 @@ impl PrefixCheckpointBank {
                 self.tick += 1;
                 let tick = self.tick;
                 // Stream directly from NVMe into target Metal buffers without double-allocating
-                // the entire ~43 MB checkpoint payload on CPU heap!
-                if let Ok(toks) = restore_disk_streamed(&path, state, df_ring, df_shortlist) {
+                // the entire ~43 MB checkpoint payload on CPU heap (or AEAD-decrypt PUPCP003).
+                if let Ok(toks) = restore_disk_streamed_with_key(
+                    &path,
+                    state,
+                    df_ring,
+                    df_shortlist,
+                    self.aead_key.as_ref(),
+                ) {
                     self.disk_entries[di].last_used_tick = tick;
                     self.total_restores += 1;
                     self.disk_restores += 1;
@@ -1613,5 +1853,144 @@ mod tests {
         assert!(!rescue_checkpoint_allowed(2048, 512, 2048, 512));
         assert!(!rescue_checkpoint_allowed(3000, 512, 2048, 512));
         assert!(!rescue_checkpoint_allowed(0, 0, 0, 0));
+    }
+
+    #[test]
+    fn encrypted_pupcp003_roundtrip_and_tamper_rejection() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state.seq_pos = 14;
+        state.ple.ngram_ctx = [0x1122_3344, 0x5566_7788];
+        state.ple.conv_state.as_mut_slice::<u16>(8)[1] = 0x3E40;
+        state.gdn[0].conv_state.as_mut_slice::<u16>(8)[6] = 0x4180;
+        {
+            let ssm = state.gdn[0].ssm_state.as_mut_slice::<f32>(32);
+            ssm[1] = 5.5;
+            ssm[12] = -3.75;
+            ssm[29] = 0.875;
+        }
+        let secret_marker = b"SECRET_KV_MARKER";
+        state.qsa[0].offset = 14;
+        state.qsa[0].n_pooled = 3;
+        state.qsa[0].tail_len = 2;
+        let code_stride = state.qsa[0].max_seq * 128;
+        state.qsa[0].k_codes.as_mut_slice::<u8>(code_stride * 2)[64..64 + secret_marker.len()]
+            .copy_from_slice(secret_marker);
+        state.qsa[0].v_codes.as_mut_slice::<u8>(code_stride * 2)[code_stride + 32] = 0xD7;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_pupcp003_enc");
+        let _ = fs::remove_dir_all(&dir);
+
+        let toks = vec![701u32, 702, 703, 704, 705, 706];
+        let mut bank = PrefixCheckpointBank::with_encryption(1, Some(dir.clone()), 64, true);
+        assert!(bank.is_encrypted());
+        bank.capture_and_store(&toks, true, &state, None, None);
+        assert_eq!(bank.disk_len(), 1);
+
+        let path = bank.disk_entries[0].path.clone();
+        let raw_disk = fs::read(&path).unwrap();
+        // Verify PUPCP003 header and confirm plaintext magic & secret marker never appear on disk.
+        assert_eq!(&raw_disk[..8], PUPCP_MAGIC_ENC);
+        assert!(
+            !raw_disk.windows(DISK_MAGIC.len()).any(|w| w == DISK_MAGIC),
+            "plaintext PUPCP002 magic leaked into encrypted PUPCP003 file"
+        );
+        assert!(
+            !raw_disk
+                .windows(secret_marker.len())
+                .any(|w| w == secret_marker),
+            "plaintext KV bytes leaked into encrypted PUPCP003 file"
+        );
+
+        // Evict RAM slot so restore_longest_prefix must load and decrypt from NVMe.
+        bank.slots.clear();
+        state.reset();
+        assert_eq!(state.seq_pos, 0);
+
+        let query = vec![701, 702, 703, 704, 705, 706, 999];
+        let (restored_toks, from_disk) = bank
+            .restore_longest_prefix(&query, &mut state, None, None)
+            .expect("valid session key must decrypt and restore PUPCP003");
+        assert!(from_disk);
+        assert_eq!(restored_toks, toks);
+        assert_eq!(state.seq_pos, 14);
+        assert_eq!(state.ple.ngram_ctx, [0x1122_3344, 0x5566_7788]);
+        assert_eq!(state.ple.conv_state.as_slice::<u16>(8)[1], 0x3E40);
+        assert_eq!(state.gdn[0].conv_state.as_slice::<u16>(8)[6], 0x4180);
+        let ssm = state.gdn[0].ssm_state.as_slice::<f32>(32);
+        assert_eq!(ssm[1], 5.5);
+        assert_eq!(ssm[12], -3.75);
+        assert_eq!(ssm[29], 0.875);
+        assert_eq!(
+            &state.qsa[0].k_codes.as_slice::<u8>(code_stride * 2)[64..64 + secret_marker.len()],
+            secret_marker
+        );
+        assert_eq!(
+            state.qsa[0].v_codes.as_slice::<u8>(code_stride * 2)[code_stride + 32],
+            0xD7
+        );
+
+        let valid_key = bank.aead_key.unwrap();
+
+        // Wrong key must fail cleanly and reset state.
+        let mut wrong_key = valid_key;
+        wrong_key[0] ^= 0x01;
+        assert!(
+            restore_disk_streamed_with_key(&path, &mut state, None, None, Some(&wrong_key))
+                .is_err()
+        );
+        assert_eq!(state.seq_pos, 0);
+        assert_eq!(state.gdn[0].ssm_state.as_slice::<f32>(32)[1], 0.0);
+
+        // Missing key (plain restore_disk_streamed) must also reject PUPCP003 cleanly.
+        assert!(restore_disk_streamed(&path, &mut state, None, None).is_err());
+        assert_eq!(state.seq_pos, 0);
+
+        // 1-bit tamper in ciphertext body must be rejected cleanly.
+        let mut tampered_ct = raw_disk.clone();
+        let mid = 20 + (tampered_ct.len() - 20) / 2;
+        tampered_ct[mid] ^= 0x01;
+        let tampered_ct_path = dir.join("tampered_ct.pupcp");
+        fs::write(&tampered_ct_path, &tampered_ct).unwrap();
+        assert!(
+            restore_disk_streamed_with_key(
+                &tampered_ct_path,
+                &mut state,
+                None,
+                None,
+                Some(&valid_key)
+            )
+            .is_err()
+        );
+        assert_eq!(state.seq_pos, 0);
+
+        // 1-bit tamper in auth tag (final byte) must be rejected cleanly.
+        let mut tampered_tag = raw_disk.clone();
+        let last = tampered_tag.len() - 1;
+        tampered_tag[last] ^= 0x80;
+        let tampered_tag_path = dir.join("tampered_tag.pupcp");
+        fs::write(&tampered_tag_path, &tampered_tag).unwrap();
+        assert!(
+            restore_disk_streamed_with_key(
+                &tampered_tag_path,
+                &mut state,
+                None,
+                None,
+                Some(&valid_key)
+            )
+            .is_err()
+        );
+        assert_eq!(state.seq_pos, 0);
+
+        // Fresh bank with a new ephemeral session key (simulating restart after crypto-shred)
+        // must skip old PUPCP003 files rather than failing to initialize.
+        drop(bank);
+        let bank2 = PrefixCheckpointBank::with_encryption(1, Some(dir.clone()), 64, true);
+        assert_eq!(bank2.disk_len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1888,6 +1888,102 @@ kernel void qsa_tq4_attn_decode_p2(
     }
 }
 
+// Pass 2 + Zero-Drop Cold-Tail Value Moment Residual online log-sum-exp merge (HorizonKV / HKV).
+// Reduces Split-KV partial accumulators across ANY `p.splits >= 1`, applies inverse H_64 + signs
+// into raw value space, merges `(res_v, res_log2z)` BEFORE `sigmoid(gate)` when `res_log2z` is
+// finite, and writes BF16 output. When `res_log2z == -INFINITY`, output is bit-exact with
+// `qsa_tq4_attn_decode_p2`.
+//
+// Buffer bindings:
+//   buffer(0): part_o        [16, T, splits, 256] FP32
+//   buffer(1): part_m        [16, T, splits]      FP32
+//   buffer(2): part_l        [16, T, splits]      FP32
+//   buffer(3): res_v         [16, T, 256]         FP32 (raw value space)
+//   buffer(4): res_log2z_buf [16, T]              FP32 (-INFINITY when disabled/empty)
+//   buffer(5): gate          [T, 4096]            BF16 (unused if has_gate == 0)
+//   buffer(6): out           [T, 4096] if has_gate else [16, T, 256] BF16
+//   buffer(7): QsaTq4AttnParams
+// Grid: threadgroups = (1, 16, T), threadsPerThreadgroup = (32, 4, 1)
+kernel void qsa_tq4_attn_decode_p2_hkv(
+    const device float*  part_o        [[buffer(0)]], // [16, T, splits, 256]
+    const device float*  part_m        [[buffer(1)]], // [16, T, splits]
+    const device float*  part_l        [[buffer(2)]], // [16, T, splits]
+    const device float*  res_v         [[buffer(3)]], // [16, T, 256] raw value space
+    const device float*  res_log2z_buf [[buffer(4)]], // [16, T] (-INFINITY when disabled)
+    const device bfloat* gate          [[buffer(5)]], // [T, 4096]
+    device bfloat*       out           [[buffer(6)]], // [T, 4096] if has_gate else [16, T, 256]
+    constant QsaTq4AttnParams& p       [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  b    [[simdgroup_index_in_threadgroup]], // 0..3
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint D = 256u;
+    const uint q_h   = tgid.y;
+    const uint q_idx = tgid.z;
+    if (q_h >= 16u || q_idx >= p.l_q) {
+        return;
+    }
+    const ulong head_tok = ulong(q_h) * ulong(p.l_q) + ulong(q_idx);
+    const ulong base = head_tok * ulong(p.splits);
+    const uint g0 = b * 64u + lane * 2u;
+
+    float g_max = -INFINITY;
+    for (uint sp = 0u; sp < p.splits; ++sp) {
+        const float mv = part_m[base + ulong(sp)];
+        if (mv > g_max) g_max = mv;
+    }
+    float g_l = 0.0f;
+    float ga = 0.0f;
+    float gb = 0.0f;
+    for (uint sp = 0u; sp < p.splits; ++sp) {
+        const float lv = part_l[base + ulong(sp)];
+        if (lv <= 0.0f) continue;
+        const float w = metal::fast::exp2(part_m[base + ulong(sp)] - g_max);
+        g_l += w * lv;
+        const ulong off = (base + ulong(sp)) * ulong(D) + ulong(g0);
+        ga = metal::fma(w, part_o[off], ga);
+        gb = metal::fma(w, part_o[off + 1u], gb);
+    }
+    const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+    ga *= inv_l;
+    gb *= inv_l;
+    fwht_64_scaled(ga, gb, lane);
+    float oa = ga * tq4_sign(g0);
+    float ob = gb * tq4_sign(g0 + 1u);
+
+    // Online log-sum-exp merge with cold-tail Value Moment Residual in raw value space
+    // BEFORE sigmoid(gate). Uses bitwise IEEE-754 finiteness test (-ffast-math safe).
+    const float res_log2z = res_log2z_buf[head_tok];
+    const uint res_bits = as_type<uint>(res_log2z);
+    if ((res_bits & 0x7F800000u) != 0x7F800000u) {
+        const ulong res_base = head_tok * ulong(D);
+        if (g_l > 0.0f) {
+            const float new_m   = metal::max(g_max, res_log2z);
+            const float w_exact = metal::fast::exp2(g_max - new_m) * g_l;
+            const float w_res   = metal::fast::exp2(res_log2z - new_m);
+            const float inv_tot = 1.0f / (w_exact + w_res);
+            oa = (oa * w_exact + res_v[res_base + ulong(g0)]      * w_res) * inv_tot;
+            ob = (ob * w_exact + res_v[res_base + ulong(g0 + 1u)] * w_res) * inv_tot;
+        } else {
+            oa = res_v[res_base + ulong(g0)];
+            ob = res_v[res_base + ulong(g0 + 1u)];
+        }
+    }
+
+    if (p.has_gate != 0u) {
+        const ulong out_base = (ulong(q_idx) * 16ul + ulong(q_h)) * ulong(D);
+        oa *= pups_sigmoid_f32(float(gate[out_base + ulong(g0)]));
+        ob *= pups_sigmoid_f32(float(gate[out_base + ulong(g0 + 1u)]));
+        device bfloat* op = out + out_base;
+        op[g0]      = bfloat(oa);
+        op[g0 + 1u] = bfloat(ob);
+    } else {
+        device bfloat* op = out + head_tok * ulong(D);
+        op[g0]      = bfloat(oa);
+        op[g0 + 1u] = bfloat(ob);
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 7. qsa_tq4_attn_prefill: Zero-Unpack Hadamard-Domain simdgroup_half8x8 MMA
 //    TQ4 GQA-8 Attention (10.58 KB TG SRAM, BK=16, dense causal OR sparse!)

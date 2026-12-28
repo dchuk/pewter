@@ -19,6 +19,8 @@ mod glimmer;
 #[allow(dead_code)]
 mod grammar;
 #[allow(dead_code)]
+mod hkv;
+#[allow(dead_code)]
 mod metal;
 #[allow(dead_code)]
 mod model;
@@ -279,6 +281,12 @@ enum Command {
         /// Maximum speculative proposals per verify step for Muse Glimmer DFlash-2 (1..=15)
         #[arg(long)]
         dflash_k: Option<usize>,
+        /// Encrypt NVMe-parked session checkpoints & cold KV blocks with a per-session AES-256-GCM key (crypto-shredded on exit; also via `PEWTER_ENCRYPT_CACHE=1`)
+        #[arg(long)]
+        encrypt_cache: bool,
+        /// Optional HorizonKV bounded O(1) active GPU KV token budget for Pack-of-Pups QSA (e.g. `4096` for 128K+ contexts; also via `PEWTER_KV_GPU_TOKENS`)
+        #[arg(long, value_parser = parse_max_seq)]
+        kv_gpu_tokens: Option<usize>,
     },
     /// Interactive streaming chat CLI
     Chat {
@@ -332,6 +340,12 @@ enum Command {
         /// Maximum speculative proposals per verify step for Muse Glimmer DFlash-2 (1..=15)
         #[arg(long)]
         dflash_k: Option<usize>,
+        /// Encrypt NVMe-parked session checkpoints & cold KV blocks with a per-session AES-256-GCM key (crypto-shredded on exit; also via `PEWTER_ENCRYPT_CACHE=1`)
+        #[arg(long)]
+        encrypt_cache: bool,
+        /// Optional HorizonKV bounded O(1) active GPU KV token budget for Pack-of-Pups QSA (e.g. `4096` for 128K+ contexts; also via `PEWTER_KV_GPU_TOKENS`)
+        #[arg(long, value_parser = parse_max_seq)]
+        kv_gpu_tokens: Option<usize>,
     },
     /// Benchmark prefill (pp512) and 3-domain decode (tg128) + RAM footprint
     Bench {
@@ -382,6 +396,12 @@ enum Command {
         /// Maximum speculative proposals per verify step for Muse Glimmer DFlash-2 (1..=15)
         #[arg(long)]
         dflash_k: Option<usize>,
+        /// Encrypt NVMe-parked session checkpoints & cold KV blocks with a per-session AES-256-GCM key (crypto-shredded on exit; also via `PEWTER_ENCRYPT_CACHE=1`)
+        #[arg(long)]
+        encrypt_cache: bool,
+        /// Optional HorizonKV bounded O(1) active GPU KV token budget for Pack-of-Pups QSA (e.g. `4096` for 128K+ contexts; also via `PEWTER_KV_GPU_TOKENS`)
+        #[arg(long, value_parser = parse_max_seq)]
+        kv_gpu_tokens: Option<usize>,
     },
     /// Profile cold-DRAM per-component GPU breakdown (T=1, T=8, T=512) + DFlash2 diagnostics
     Profile {
@@ -479,6 +499,12 @@ enum Command {
         /// Maximum speculative proposals per verify step for Muse Glimmer DFlash-2 (1..=15)
         #[arg(long)]
         dflash_k: Option<usize>,
+        /// Encrypt NVMe-parked session checkpoints & cold KV blocks with a per-session AES-256-GCM key (crypto-shredded on exit; also via `PEWTER_ENCRYPT_CACHE=1`)
+        #[arg(long)]
+        encrypt_cache: bool,
+        /// Optional HorizonKV bounded O(1) active GPU KV token budget for Pack-of-Pups QSA (e.g. `4096` for 128K+ contexts; also via `PEWTER_KV_GPU_TOKENS`)
+        #[arg(long, value_parser = parse_max_seq)]
+        kv_gpu_tokens: Option<usize>,
     },
     /// Attach the realtime dashboard TUI to a running `pups serve` instance via /v1/metrics
     Monitor {
@@ -507,6 +533,12 @@ enum Command {
         /// Output machine-readable JSON report
         #[arg(long)]
         json: bool,
+    },
+    /// Benchmark HorizonKV (HKV): bounded O(1) GPU KV, Zero-Drop Moment Residuals, WHT-4/3 cold codecs, and AES-256-GCM NVMe L4
+    BenchHkv {
+        /// Enable per-session AES-256-GCM AEAD encryption + crypto-shredding during the NVMe L4 benchmark
+        #[arg(long)]
+        encrypt_cache: bool,
     },
     /// Launch the native GPUI desktop app (`pewter-gui`) with model cards, chat, and live dashboard
     Gui,
@@ -749,10 +781,14 @@ impl RuntimeBundle {
             max_seq,
             enable_dflash,
         )?;
-        let mut state = ModelState::new_with_options(
+        let kv_gpu_tokens = std::env::var("PEWTER_KV_GPU_TOKENS")
+            .ok()
+            .and_then(|v| parse_max_seq(v.trim()).ok());
+        let mut state = ModelState::new_with_hkv(
             &engine.ctx.device,
             engine.manifest.num_layers,
             max_seq,
+            kv_gpu_tokens,
             engine.manifest.vocab_size,
             enable_dflash,
         )?;
@@ -2506,6 +2542,8 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             dflash_gguf: None,
             layer_cache_mib: None,
             dflash_k: None,
+            encrypt_cache: false,
+            kv_gpu_tokens: None,
         },
         picker::PickerAction::ServeTui | picker::PickerAction::ServeHeadless => Command::Serve {
             pupbin: model,
@@ -2538,6 +2576,8 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             dflash_gguf: None,
             layer_cache_mib: None,
             dflash_k: None,
+            encrypt_cache: false,
+            kv_gpu_tokens: None,
         },
         picker::PickerAction::LaunchClaude
         | picker::PickerAction::LaunchPi
@@ -2586,6 +2626,8 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             dflash_gguf: None,
             layer_cache_mib: None,
             dflash_k: None,
+            encrypt_cache: false,
+            kv_gpu_tokens: None,
         },
     }
 }
@@ -2728,7 +2770,21 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             dflash_gguf,
             layer_cache_mib,
             dflash_k,
+            encrypt_cache,
+            kv_gpu_tokens,
         } => {
+            if encrypt_cache {
+                // SAFETY: set before spawning worker threads.
+                unsafe {
+                    std::env::set_var("PEWTER_ENCRYPT_CACHE", "1");
+                }
+            }
+            if let Some(toks) = kv_gpu_tokens {
+                // SAFETY: set before spawning worker threads for RuntimeBundle::load_with_quiet.
+                unsafe {
+                    std::env::set_var("PEWTER_KV_GPU_TOKENS", toks.to_string());
+                }
+            }
             let Some(rcfg) = resolve_command_config(
                 pupbin,
                 &presets,
@@ -2863,7 +2919,21 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             dflash_gguf,
             layer_cache_mib,
             dflash_k,
+            encrypt_cache,
+            kv_gpu_tokens,
         } => {
+            if encrypt_cache {
+                // SAFETY: set before spawning worker threads.
+                unsafe {
+                    std::env::set_var("PEWTER_ENCRYPT_CACHE", "1");
+                }
+            }
+            if let Some(toks) = kv_gpu_tokens {
+                // SAFETY: set before spawning worker threads for RuntimeBundle::load_with_quiet.
+                unsafe {
+                    std::env::set_var("PEWTER_KV_GPU_TOKENS", toks.to_string());
+                }
+            }
             let Some(rcfg) = resolve_command_config(
                 pupbin,
                 &presets,
@@ -3020,7 +3090,21 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             dflash_gguf,
             layer_cache_mib,
             dflash_k,
+            encrypt_cache,
+            kv_gpu_tokens,
         } => {
+            if encrypt_cache {
+                // SAFETY: set before spawning worker threads.
+                unsafe {
+                    std::env::set_var("PEWTER_ENCRYPT_CACHE", "1");
+                }
+            }
+            if let Some(toks) = kv_gpu_tokens {
+                // SAFETY: set before spawning worker threads for RuntimeBundle::load_with_quiet.
+                unsafe {
+                    std::env::set_var("PEWTER_KV_GPU_TOKENS", toks.to_string());
+                }
+            }
             let Some(rcfg) = resolve_command_config(
                 pupbin,
                 &presets,
@@ -3215,7 +3299,21 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             dflash_gguf,
             layer_cache_mib,
             dflash_k,
+            encrypt_cache,
+            kv_gpu_tokens,
         } => {
+            if encrypt_cache {
+                // SAFETY: set before spawning worker threads.
+                unsafe {
+                    std::env::set_var("PEWTER_ENCRYPT_CACHE", "1");
+                }
+            }
+            if let Some(toks) = kv_gpu_tokens {
+                // SAFETY: set before spawning worker threads for RuntimeBundle::load_with_quiet.
+                unsafe {
+                    std::env::set_var("PEWTER_KV_GPU_TOKENS", toks.to_string());
+                }
+            }
             let locked_act = if tui {
                 picker::PickerAction::ServeTui
             } else {
@@ -3318,10 +3416,12 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                     } else {
                         None
                     };
-                    bundle.checkpoint_bank = PrefixCheckpointBank::with_disk_parking(
+                    let use_enc = encrypt_cache || checkpoint::encrypt_cache_from_env();
+                    bundle.checkpoint_bank = PrefixCheckpointBank::with_encryption(
                         prefix_cache_slots,
                         disk_dir,
                         session_disk_mib,
+                        use_enc,
                     );
                     let store = TelemetryStore::new(
                         bundle.build_config_info(&addr, stuck_cfg.mode.as_str()),
@@ -3478,6 +3578,9 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             if !report.all_passed {
                 std::process::exit(1);
             }
+        }
+        Command::BenchHkv { encrypt_cache } => {
+            hkv::run_hkv_bench(encrypt_cache)?;
         }
         Command::Gui => {
             let gui_bin = std::env::current_exe()

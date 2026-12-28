@@ -3027,7 +3027,7 @@ impl PupEngine {
             let prep_p = QsaPrepPackParams {
                 t: t_len as u32,
                 pos0: pos0 as u32,
-                k_cap: qsa.max_seq as u32,
+                k_cap: qsa.gpu_cap as u32,
                 q_row_stride: 9216,
                 k_row_stride: 9216,
                 v_row_stride: 9216,
@@ -3359,7 +3359,7 @@ impl PupEngine {
             };
             let attn_p = QsaTq4AttnParams {
                 l_q: t_len as u32,
-                k_cap: qsa.max_seq as u32,
+                k_cap: qsa.gpu_cap as u32,
                 k_sel: QSA_K_SEL as i32,
                 past_len: pos0 as i32,
                 splits,
@@ -3416,7 +3416,7 @@ impl PupEngine {
         } else {
             let attn_p = QsaTq4AttnParams {
                 l_q: t_len as u32,
-                k_cap: qsa.max_seq as u32,
+                k_cap: qsa.gpu_cap as u32,
                 k_sel: QSA_K_SEL as i32,
                 past_len: pos0 as i32,
                 splits: 1,

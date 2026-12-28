@@ -1,0 +1,2655 @@
+//! HorizonKV v0.7.0 — Clean-room Rust tiered cold-KV engine with certified Moment-Box bounds,
+//! Zero-Drop Value Moment Residual estimation, mean-centered FWHT 4-bit / 3-bit / Int8 codecs,
+//! 4 KiB-aligned `F_NOCACHE` NVMe L4 offload, staggered 1-step-ahead prefetch, and per-session
+//! AES-256-GCM AEAD encryption with crypto-shredding on drop.
+//!
+//! Clean-room Rust implementation inspired by HorizonKV v0.7.0 (MIT attribution: `ashhart/HKV`).
+
+use aes_gcm::aead::{Aead, OsRng, Payload, rand_core::RngCore};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use anyhow::{Context, Result, anyhow, bail};
+use half::f16;
+use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+/// Default cold-KV block granularity (tokens per MomentBox & NVMe cold block).
+pub const HKV_BLOCK_TOKENS: usize = 64;
+
+/// NVMe direct-I/O sector alignment (4 KiB).
+pub const NVME_SECTOR_BYTES: usize = 4096;
+
+/// Composite key identifying a cold KV block: `(layer, kv_head, block_id)`.
+pub type ColdBlockKey = (u16, u16, u32);
+
+/// Magic header for serialized `EncodedColdBlock` payloads.
+const COLD_PAYLOAD_MAGIC: [u8; 4] = *b"HKV1";
+
+/// Maximum number of pre-fetched decoded-ready payloads buffered in the async staging cache.
+const PREFETCH_STAGING_CAP: usize = 64;
+
+// =============================================================================
+// 1. Per-Session AES-256-GCM AEAD + Crypto-Shredding
+// =============================================================================
+
+/// Read `PEWTER_ENCRYPT_CACHE` environment flag (default `false`).
+pub fn encrypt_cache_from_env() -> bool {
+    match std::env::var("PEWTER_ENCRYPT_CACHE") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Build an 8-byte little-endian AAD binding `(layer, kv_head, block_id)` to a cold KV block.
+#[inline]
+pub fn build_block_aad(layer: u16, kv_head: u16, block_id: u32) -> [u8; 8] {
+    let mut aad = [0u8; 8];
+    aad[0..2].copy_from_slice(&layer.to_le_bytes());
+    aad[2..4].copy_from_slice(&kv_head.to_le_bytes());
+    aad[4..8].copy_from_slice(&block_id.to_le_bytes());
+    aad
+}
+
+/// Cryptographically zeroize a byte buffer via volatile writes + compiler fence.
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusively borrowed mutable reference.
+        unsafe {
+            std::ptr::write_volatile(b, 0u8);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Per-session AES-256-GCM AEAD key with collision-free 96-bit nonces (`salt || atomic_counter`)
+/// and volatile crypto-shredding on `Drop`.
+pub struct SessionAeadKey {
+    raw_key: [u8; 32],
+    cipher: Aes256Gcm,
+    nonce_salt: [u8; 4],
+    nonce_counter: AtomicU64,
+}
+
+impl SessionAeadKey {
+    /// Generate a fresh 256-bit ephemeral session key and 32-bit random nonce salt from `OsRng`.
+    pub fn generate() -> Self {
+        let key = Aes256Gcm::generate_key(OsRng);
+        let mut raw_key = [0u8; 32];
+        raw_key.copy_from_slice(key.as_slice());
+        Self::from_bytes(raw_key)
+    }
+
+    /// Construct a `SessionAeadKey` from an explicit 32-byte key (with fresh random nonce salt).
+    pub fn from_bytes(raw_key: [u8; 32]) -> Self {
+        let cipher =
+            Aes256Gcm::new_from_slice(&raw_key).expect("32-byte key is always valid for AES-256");
+        let mut nonce_salt = [0u8; 4];
+        OsRng.fill_bytes(&mut nonce_salt);
+        Self {
+            raw_key,
+            cipher,
+            nonce_salt,
+            nonce_counter: AtomicU64::new(1),
+        }
+    }
+
+    /// Encrypt `plaintext` with `aad` using a unique 96-bit nonce `[salt(4B) || counter(8B)]`.
+    /// Returns `[nonce (12B) || ciphertext || gcm_tag (16B)]`.
+    pub fn encrypt_block(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+        let ctr = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
+        if ctr == u64::MAX {
+            bail!("SessionAeadKey nonce counter exhausted");
+        }
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[..4].copy_from_slice(&self.nonce_salt);
+        nonce_bytes[4..].copy_from_slice(&ctr.to_le_bytes());
+
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|_| anyhow!("AES-256-GCM block encryption failed"))?;
+
+        let mut out = Vec::with_capacity(12 + ciphertext.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    /// Authenticate `aad` + 16-byte GCM tag and decrypt `[nonce (12B) || ciphertext || tag]`.
+    pub fn decrypt_block(&self, aad: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
+        if payload.len() < 12 + 16 {
+            bail!(
+                "encrypted block payload too short ({} B < 28 B)",
+                payload.len()
+            );
+        }
+        let nonce = Nonce::from_slice(&payload[..12]);
+        let ciphertext = &payload[12..];
+        self.cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|_| anyhow!("AES-256-GCM block authentication failed (tampered or wrong AAD/key)"))
+    }
+}
+
+impl Drop for SessionAeadKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.raw_key);
+        zeroize_bytes(&mut self.nonce_salt);
+    }
+}
+
+// =============================================================================
+// 2. Mean-Centered Fast Walsh-Hadamard 4-bit / 3-bit / Int8 Cold-KV Codec
+// =============================================================================
+
+/// Cold-KV quantization format for host RAM and NVMe L4 blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ColdQuant {
+    /// Mean-centered FWHT + symmetric per-token Int8 (1 byte/elem).
+    Int8 = 0,
+    /// Mean-centered FWHT + 4-bit Gaussian Lloyd-Max (2 codes/byte).
+    Wht4 = 1,
+    /// Mean-centered FWHT + 3-bit Gaussian Lloyd-Max (8 codes -> 3 bytes).
+    Wht3 = 2,
+}
+
+impl ColdQuant {
+    fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Int8),
+            1 => Ok(Self::Wht4),
+            2 => Ok(Self::Wht3),
+            _ => bail!("unknown ColdQuant tag {v}"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8",
+            Self::Wht4 => "Wht4",
+            Self::Wht3 => "Wht3",
+        }
+    }
+}
+
+/// Exact 16-level standard normal $\mathcal{N}(0, 1)$ Lloyd-Max centroids (matching `kTq4Centroids`
+/// in `shaders/common.metal`).
+pub const LLOYD_MAX_4BIT_CENTROIDS: [f32; 16] = [
+    -2.7325896, -2.0690172, -1.6180464, -1.2562312,
+    -0.9423405, -0.6567591, -0.3880483, -0.1283950,
+     0.1283950,  0.3880483,  0.6567591,  0.9423405,
+     1.2562312,  1.6180464,  2.0690172,  2.7325896,
+];
+
+/// Exact 8-level standard normal $\mathcal{N}(0, 1)$ Lloyd-Max centroids (Max, 1960).
+pub const LLOYD_MAX_3BIT_CENTROIDS: [f32; 8] = [
+    -2.1519457, -1.3439093, -0.7560052, -0.2450942,
+     0.2450942,  0.7560052,  1.3439093,  2.1519457,
+];
+
+#[inline]
+fn quantize_wht4_scalar(w: f32) -> u8 {
+    let a = w.abs();
+    let mag = u8::from(a >= 0.2582217)
+        + u8::from(a >= 0.5224037)
+        + u8::from(a >= 0.7995498)
+        + u8::from(a >= 1.0992858)
+        + u8::from(a >= 1.4371388)
+        + u8::from(a >= 1.8435318)
+        + u8::from(a >= 2.4008034);
+    if w >= 0.0 { 8 + mag } else { 7 - mag }
+}
+
+#[inline]
+fn quantize_wht3_scalar(w: f32) -> u8 {
+    let a = w.abs();
+    let mag = u8::from(a >= 0.5005497) + u8::from(a >= 1.0499573) + u8::from(a >= 1.7479275);
+    if w >= 0.0 { 4 + mag } else { 3 - mag }
+}
+
+/// In-place exact orthonormal Sylvester FWHT on a power-of-2 slice (`H_n * H_n = I_n`).
+#[inline]
+fn fwht_pow2_inplace(buf: &mut [f32]) {
+    let n = buf.len();
+    debug_assert!(n.is_power_of_two());
+    let mut h = 1usize;
+    while h < n {
+        let step = h << 1;
+        for chunk in buf.chunks_exact_mut(step) {
+            let (lo, hi) = chunk.split_at_mut(h);
+            for (a, b) in lo.iter_mut().zip(hi.iter_mut()) {
+                let x = *a;
+                let y = *b;
+                *a = x + y;
+                *b = x - y;
+            }
+        }
+        h = step;
+    }
+    let inv_sqrt = 1.0f32 / (n as f32).sqrt();
+    for x in buf.iter_mut() {
+        *x *= inv_sqrt;
+    }
+}
+
+/// Decompose any multiple-of-8 head dimension (e.g., `64`, `96 = 64 + 32`, `128`, `192 = 128 + 64`,
+/// `256`) into largest power-of-2 chunks (`256`, `128`, `64`, `32`, `16`, `8`) and apply the exact
+/// orthonormal, involutory FWHT (`1 / sqrt(chunk_len)`) to each chunk in place.
+pub fn fwht_chunked_inplace(v: &mut [f32]) {
+    let mut off = 0usize;
+    let total = v.len();
+    while off < total {
+        let rem = total - off;
+        let pow2 = 1usize << (usize::BITS - 1 - rem.leading_zeros());
+        let chunk = pow2.min(256);
+        fwht_pow2_inplace(&mut v[off..off + chunk]);
+        off += chunk;
+    }
+}
+
+/// Outward-ceiling `f16` quantization for non-negative finite `f32`:
+/// guarantees `f16_ceil_pos(x) >= x` strictly for all finite `x >= 0`.
+#[inline]
+pub fn f16_ceil_pos(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    if x > f16::MAX.to_f32() {
+        return x;
+    }
+    let h = f16::from_f32(x);
+    let mut bits = h.to_bits();
+    if h.to_f32() < x && bits < f16::MAX.to_bits() {
+        bits += 1;
+    }
+    f16::from_bits(bits).to_f32()
+}
+
+/// Pack 3-bit codes (`0..=7`) tightly into a byte stream (8 codes -> 3 bytes).
+fn pack_wht3(codes: &[u8], out: &mut Vec<u8>) {
+    let mut chunks = codes.chunks_exact(8);
+    for c in &mut chunks {
+        let bits: u32 = (c[0] as u32 & 7)
+            | ((c[1] as u32 & 7) << 3)
+            | ((c[2] as u32 & 7) << 6)
+            | ((c[3] as u32 & 7) << 9)
+            | ((c[4] as u32 & 7) << 12)
+            | ((c[5] as u32 & 7) << 15)
+            | ((c[6] as u32 & 7) << 18)
+            | ((c[7] as u32 & 7) << 21);
+        out.push((bits & 0xFF) as u8);
+        out.push(((bits >> 8) & 0xFF) as u8);
+        out.push(((bits >> 16) & 0xFF) as u8);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut bits = 0u32;
+        for (i, &code) in rem.iter().enumerate() {
+            bits |= (code as u32 & 7) << (3 * i);
+        }
+        let n_bytes = (rem.len() * 3).div_ceil(8);
+        for b in 0..n_bytes {
+            out.push(((bits >> (8 * b)) & 0xFF) as u8);
+        }
+    }
+}
+
+/// Unpack `n_codes` tightly packed 3-bit codes (`0..=7`) from `packed`.
+fn unpack_wht3(packed: &[u8], n_codes: usize, dst: &mut [u8]) {
+    let full_groups = n_codes / 8;
+    for g in 0..full_groups {
+        let b = g * 3;
+        let bits = (packed[b] as u32)
+            | ((packed[b + 1] as u32) << 8)
+            | ((packed[b + 2] as u32) << 16);
+        let o = g * 8;
+        dst[o] = (bits & 7) as u8;
+        dst[o + 1] = ((bits >> 3) & 7) as u8;
+        dst[o + 2] = ((bits >> 6) & 7) as u8;
+        dst[o + 3] = ((bits >> 9) & 7) as u8;
+        dst[o + 4] = ((bits >> 12) & 7) as u8;
+        dst[o + 5] = ((bits >> 15) & 7) as u8;
+        dst[o + 6] = ((bits >> 18) & 7) as u8;
+        dst[o + 7] = ((bits >> 21) & 7) as u8;
+    }
+    let rem_start = full_groups * 8;
+    let rem_codes = n_codes - rem_start;
+    if rem_codes > 0 {
+        let b0 = full_groups * 3;
+        let rem_bytes = (rem_codes * 3).div_ceil(8);
+        let mut bits = 0u32;
+        for b in 0..rem_bytes {
+            bits |= (packed[b0 + b] as u32) << (8 * b);
+        }
+        for i in 0..rem_codes {
+            dst[rem_start + i] = ((bits >> (3 * i)) & 7) as u8;
+        }
+    }
+}
+
+fn coded_bytes_for(quant: ColdQuant, n_tok: usize, dim: usize) -> usize {
+    let n_elems = n_tok * dim;
+    match quant {
+        ColdQuant::Int8 => n_elems,
+        ColdQuant::Wht4 => n_elems.div_ceil(2),
+        ColdQuant::Wht3 => (n_elems * 3).div_ceil(8),
+    }
+}
+
+fn encode_tensor_block(
+    data: &[f32],
+    n_tok: usize,
+    dim: usize,
+    quant: ColdQuant,
+) -> (Vec<u16>, Vec<u16>, Vec<u8>) {
+    let mut mean_f64 = vec![0.0f64; dim];
+    for t in 0..n_tok {
+        let row = &data[t * dim..(t + 1) * dim];
+        for (m, &x) in mean_f64.iter_mut().zip(row.iter()) {
+            *m += x as f64;
+        }
+    }
+    let inv_n = if n_tok > 0 { 1.0 / (n_tok as f64) } else { 0.0 };
+    let mut mean_f16_bits = Vec::with_capacity(dim);
+    let mut mean_hat = Vec::with_capacity(dim);
+    for &m in &mean_f64 {
+        let h = f16::from_f32((m * inv_n) as f32);
+        mean_f16_bits.push(h.to_bits());
+        mean_hat.push(h.to_f32());
+    }
+
+    let mut scales_f16_bits = Vec::with_capacity(n_tok);
+    let mut codes = Vec::with_capacity(coded_bytes_for(quant, n_tok, dim));
+    let mut work = vec![0.0f32; dim];
+    let mut tmp_codes = if quant == ColdQuant::Wht3 {
+        vec![0u8; dim]
+    } else {
+        Vec::new()
+    };
+
+    for t in 0..n_tok {
+        let row = &data[t * dim..(t + 1) * dim];
+        for j in 0..dim {
+            work[j] = row[j] - mean_hat[j];
+        }
+        fwht_chunked_inplace(&mut work);
+
+        match quant {
+            ColdQuant::Int8 => {
+                let mut absmax = 0.0f32;
+                for &w in &work {
+                    absmax = absmax.max(w.abs());
+                }
+                let sc = f16_ceil_pos(absmax / 127.0);
+                let sc_h = f16::from_f32(sc);
+                let sc_eff = sc_h.to_f32();
+                scales_f16_bits.push(sc_h.to_bits());
+                let inv_sc = if sc_eff > 0.0 { 1.0 / sc_eff } else { 0.0 };
+                for &w in &work {
+                    let q = (w * inv_sc).round().clamp(-127.0, 127.0) as i8;
+                    codes.push(q as u8);
+                }
+            }
+            ColdQuant::Wht4 => {
+                let mut sq_sum = 0.0f64;
+                for &w in &work {
+                    sq_sum += (w as f64) * (w as f64);
+                }
+                let rms = (sq_sum / (dim.max(1) as f64)).sqrt() as f32;
+                let sc_h = f16::from_f32(rms);
+                let sc_eff = sc_h.to_f32();
+                scales_f16_bits.push(sc_h.to_bits());
+                let inv_sc = if sc_eff > 0.0 { 1.0 / sc_eff } else { 0.0 };
+                let mut pairs = work.chunks_exact(2);
+                for p in &mut pairs {
+                    let c0 = quantize_wht4_scalar(p[0] * inv_sc);
+                    let c1 = quantize_wht4_scalar(p[1] * inv_sc);
+                    codes.push((c0 & 0x0F) | ((c1 & 0x0F) << 4));
+                }
+                if let Some(&last) = pairs.remainder().first() {
+                    codes.push(quantize_wht4_scalar(last * inv_sc) & 0x0F);
+                }
+            }
+            ColdQuant::Wht3 => {
+                let mut sq_sum = 0.0f64;
+                for &w in &work {
+                    sq_sum += (w as f64) * (w as f64);
+                }
+                let rms = (sq_sum / (dim.max(1) as f64)).sqrt() as f32;
+                let sc_h = f16::from_f32(rms);
+                let sc_eff = sc_h.to_f32();
+                scales_f16_bits.push(sc_h.to_bits());
+                let inv_sc = if sc_eff > 0.0 { 1.0 / sc_eff } else { 0.0 };
+                for (dst, &w) in tmp_codes.iter_mut().zip(work.iter()) {
+                    *dst = quantize_wht3_scalar(w * inv_sc);
+                }
+                pack_wht3(&tmp_codes, &mut codes);
+            }
+        }
+    }
+
+    (mean_f16_bits, scales_f16_bits, codes)
+}
+
+fn decode_tensor_block(
+    mean_f16_bits: &[u16],
+    scales_f16_bits: &[u16],
+    codes: &[u8],
+    n_tok: usize,
+    dim: usize,
+    quant: ColdQuant,
+    out: &mut [f32],
+) {
+    debug_assert_eq!(mean_f16_bits.len(), dim);
+    debug_assert_eq!(scales_f16_bits.len(), n_tok);
+    debug_assert!(out.len() >= n_tok * dim);
+
+    let mut mean_hat = Vec::with_capacity(dim);
+    for &b in mean_f16_bits {
+        mean_hat.push(f16::from_bits(b).to_f32());
+    }
+
+    let row_code_bytes = coded_bytes_for(quant, 1, dim);
+    let mut unpack_buf = if quant == ColdQuant::Wht3 {
+        vec![0u8; dim]
+    } else {
+        Vec::new()
+    };
+
+    for t in 0..n_tok {
+        let sc = f16::from_bits(scales_f16_bits[t]).to_f32();
+        let row_out = &mut out[t * dim..(t + 1) * dim];
+        let row_codes = &codes[t * row_code_bytes..(t + 1) * row_code_bytes];
+
+        match quant {
+            ColdQuant::Int8 => {
+                for (dst, &c) in row_out.iter_mut().zip(row_codes.iter()) {
+                    *dst = (c as i8 as f32) * sc;
+                }
+            }
+            ColdQuant::Wht4 => {
+                let mut idx = 0usize;
+                for &byte in row_codes {
+                    if idx < dim {
+                        row_out[idx] = LLOYD_MAX_4BIT_CENTROIDS[(byte & 0x0F) as usize] * sc;
+                        idx += 1;
+                    }
+                    if idx < dim {
+                        row_out[idx] =
+                            LLOYD_MAX_4BIT_CENTROIDS[((byte >> 4) & 0x0F) as usize] * sc;
+                        idx += 1;
+                    }
+                }
+            }
+            ColdQuant::Wht3 => {
+                unpack_wht3(row_codes, dim, &mut unpack_buf);
+                for (dst, &c) in row_out.iter_mut().zip(unpack_buf.iter()) {
+                    *dst = LLOYD_MAX_3BIT_CENTROIDS[(c & 7) as usize] * sc;
+                }
+            }
+        }
+
+        fwht_chunked_inplace(row_out);
+        for (dst, &m) in row_out.iter_mut().zip(mean_hat.iter()) {
+            *dst += m;
+        }
+    }
+}
+
+/// Encoded cold-KV block containing compact mean-centered FWHT codes and the exact `MomentBox`.
+#[derive(Debug, Clone)]
+pub struct EncodedColdBlock {
+    pub quant: ColdQuant,
+    pub n_tok: u16,
+    pub dim: u16,
+    /// Per-channel K mean (`f16` raw bits, length `dim`).
+    pub k_mean: Vec<u16>,
+    /// Per-channel V mean (`f16` raw bits, length `dim`).
+    pub v_mean: Vec<u16>,
+    /// Per-token K scales (`f16` raw bits, length `n_tok`).
+    pub k_scales: Vec<u16>,
+    /// Per-token V scales (`f16` raw bits, length `n_tok`).
+    pub v_scales: Vec<u16>,
+    /// Quantized K payload (`Int8`, packed `Wht4`, or bit-packed `Wht3`).
+    pub k_codes: Vec<u8>,
+    /// Quantized V payload (`Int8`, packed `Wht4`, or bit-packed `Wht3`).
+    pub v_codes: Vec<u8>,
+    /// Certified Theorem 1 / Theorem 2b `MomentBox` summary for this block.
+    pub moment_box: MomentBox,
+}
+
+impl EncodedColdBlock {
+    /// Serialized byte size of the cold KV payload (excluding the resident `MomentBox`).
+    pub fn payload_byte_len(&self) -> usize {
+        10 + (self.k_mean.len() + self.v_mean.len() + self.k_scales.len() + self.v_scales.len())
+            * 2
+            + self.k_codes.len()
+            + self.v_codes.len()
+    }
+
+    /// Serialize cold KV payload (without `MomentBox`) into a compact byte buffer for RAM/NVMe.
+    pub fn to_payload_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.payload_byte_len());
+        out.extend_from_slice(&COLD_PAYLOAD_MAGIC);
+        out.push(self.quant as u8);
+        out.push(0u8); // reserved
+        out.extend_from_slice(&self.n_tok.to_le_bytes());
+        out.extend_from_slice(&self.dim.to_le_bytes());
+        for &b in &self.k_mean {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        for &b in &self.v_mean {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        for &b in &self.k_scales {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        for &b in &self.v_scales {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        out.extend_from_slice(&self.k_codes);
+        out.extend_from_slice(&self.v_codes);
+        out
+    }
+}
+
+/// Encode a cold KV block (`n_tok <= 64`, head dim `dim`) using `quant`, also computing and
+/// returning the exact certified `MomentBox`.
+pub fn encode_block(
+    k: &[f32],
+    v: &[f32],
+    n_tok: usize,
+    dim: usize,
+    quant: ColdQuant,
+) -> EncodedColdBlock {
+    assert!(n_tok <= u16::MAX as usize && dim <= u16::MAX as usize);
+    assert!(k.len() >= n_tok * dim && v.len() >= n_tok * dim);
+
+    let moment_box = MomentBox::from_block(k, v, n_tok, dim);
+    let (k_mean, k_scales, k_codes) = encode_tensor_block(k, n_tok, dim, quant);
+    let (v_mean, v_scales, v_codes) = encode_tensor_block(v, n_tok, dim, quant);
+
+    EncodedColdBlock {
+        quant,
+        n_tok: n_tok as u16,
+        dim: dim as u16,
+        k_mean,
+        v_mean,
+        k_scales,
+        v_scales,
+        k_codes,
+        v_codes,
+        moment_box,
+    }
+}
+
+/// Decode an `EncodedColdBlock` back to FP32 `k_out` and `v_out` (exact inverse: dequant ->
+/// inverse FWHT -> add back channel mean).
+pub fn decode_block(enc: &EncodedColdBlock, k_out: &mut [f32], v_out: &mut [f32]) {
+    let n_tok = enc.n_tok as usize;
+    let dim = enc.dim as usize;
+    decode_tensor_block(
+        &enc.k_mean,
+        &enc.k_scales,
+        &enc.k_codes,
+        n_tok,
+        dim,
+        enc.quant,
+        k_out,
+    );
+    decode_tensor_block(
+        &enc.v_mean,
+        &enc.v_scales,
+        &enc.v_codes,
+        n_tok,
+        dim,
+        enc.quant,
+        v_out,
+    );
+}
+
+/// Decode a serialized cold KV payload directly into FP32 `k_out` and `v_out`.
+/// Returns `(n_tok, dim)`.
+pub fn decode_payload_bytes(
+    payload: &[u8],
+    k_out: &mut [f32],
+    v_out: &mut [f32],
+) -> Result<(usize, usize)> {
+    if payload.len() < 10 || payload[0..4] != COLD_PAYLOAD_MAGIC {
+        bail!("invalid HKV cold block payload header");
+    }
+    let quant = ColdQuant::from_u8(payload[4])?;
+    let n_tok = u16::from_le_bytes([payload[6], payload[7]]) as usize;
+    let dim = u16::from_le_bytes([payload[8], payload[9]]) as usize;
+    let code_bytes = coded_bytes_for(quant, n_tok, dim);
+    let expected_len = 10 + (2 * dim + 2 * n_tok) * 2 + 2 * code_bytes;
+    if payload.len() != expected_len {
+        bail!(
+            "HKV cold block payload length mismatch: got {}, expected {}",
+            payload.len(),
+            expected_len
+        );
+    }
+    if k_out.len() < n_tok * dim || v_out.len() < n_tok * dim {
+        bail!("output buffer too small for decoded HKV cold block");
+    }
+
+    let mut off = 10usize;
+    let read_u16s = |src: &[u8], start: &mut usize, count: usize| -> Vec<u16> {
+        let mut dst = Vec::with_capacity(count);
+        for _ in 0..count {
+            dst.push(u16::from_le_bytes([src[*start], src[*start + 1]]));
+            *start += 2;
+        }
+        dst
+    };
+    let k_mean = read_u16s(payload, &mut off, dim);
+    let v_mean = read_u16s(payload, &mut off, dim);
+    let k_scales = read_u16s(payload, &mut off, n_tok);
+    let v_scales = read_u16s(payload, &mut off, n_tok);
+    let k_codes = &payload[off..off + code_bytes];
+    off += code_bytes;
+    let v_codes = &payload[off..off + code_bytes];
+
+    decode_tensor_block(&k_mean, &k_scales, k_codes, n_tok, dim, quant, k_out);
+    decode_tensor_block(&v_mean, &v_scales, v_codes, n_tok, dim, quant, v_out);
+    Ok((n_tok, dim))
+}
+
+// =============================================================================
+// 3. Certified Moment-Box & Zero-Drop Value Moment Estimator (Theorem 1 & 2b)
+// =============================================================================
+
+/// Compact certified bounding box + spherical moment summary of a cold KV block (`n_tok <= 64`).
+///
+/// Guarantees:
+/// - `k_min[j] * k_scale <= k_{i,j} <= k_max[j] * k_scale` for all tokens `i` and channels `j`.
+/// - `||k_i - k_mu_hat||_2 <= r_k` for all tokens `i`.
+/// - `||v_i - v_bar_hat||_2 <= rho_v` for all tokens `i`.
+#[derive(Debug, Clone)]
+pub struct MomentBox {
+    pub dim: usize,
+    pub n_tok: u16,
+    pub k_min: Vec<i8>,
+    pub k_max: Vec<i8>,
+    pub k_mu: Vec<i8>,
+    pub v_bar: Vec<i8>,
+    /// Outward-ceiling `f16`-quantized key scale so `|k_{i,j}| <= 127 * k_scale` strictly.
+    pub k_scale: f32,
+    /// Outward-ceiling `f16`-quantized value mean scale so `|v_bar_j| <= 127 * v_scale` strictly.
+    pub v_scale: f32,
+    /// Outward-ceiling `f16`-quantized Euclidean key radius: `max_i ||k_i - k_mu_hat||_2 <= r_k`.
+    pub r_k: f32,
+    /// Outward-ceiling `f16`-quantized Euclidean value radius: `max_i ||v_i - v_bar_hat||_2 <= rho_v`.
+    pub rho_v: f32,
+}
+
+/// Certified Theorem 1 bounds on a single block's dot products and log-partition function `log Z_b(q)`.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockCertBounds {
+    pub u_box: f32,
+    pub u_ball: f32,
+    pub u_dot: f32,
+    pub l_jensen: f32,
+    pub log_z_min: f32,
+    pub log_z_max: f32,
+    pub log_z_est: f32,
+}
+
+/// Collapsed virtual residual representing ALL pruned cold blocks, ready to plug directly into
+/// Metal / CPU `exp2` online softmax, paired with a certified Theorem 2b L2 output error bound.
+#[derive(Debug, Clone)]
+pub struct ColdTailResidual {
+    pub v_res: Vec<f32>,
+    /// Base-2 log partition of the collapsed cold tail (`ln(Z_res) * LOG2_E`).
+    pub log2_z_res: f32,
+    /// Certified upper bound on `||o_exact - o_zero_drop||_2` (Theorem 2 / 2b).
+    pub l2_cert_bound: f32,
+    /// Number of pruned cold blocks collapsed into this residual.
+    pub pruned_blocks: usize,
+}
+
+impl MomentBox {
+    /// Approximate resident host memory footprint of this `MomentBox` in bytes.
+    pub fn heap_bytes(&self) -> usize {
+        self.dim * 4 + std::mem::size_of::<Self>()
+    }
+
+    /// Build a strictly certified `MomentBox` from a contiguous block of `n_tok` keys and values
+    /// (`[n_tok, dim]`).
+    pub fn from_block(k: &[f32], v: &[f32], n_tok: usize, dim: usize) -> Self {
+        assert!(n_tok > 0 && n_tok <= u16::MAX as usize);
+        assert!(k.len() >= n_tok * dim && v.len() >= n_tok * dim);
+
+        let mut k_min_ex = vec![f32::INFINITY; dim];
+        let mut k_max_ex = vec![f32::NEG_INFINITY; dim];
+        let mut k_sum = vec![0.0f64; dim];
+        let mut v_sum = vec![0.0f64; dim];
+
+        for t in 0..n_tok {
+            let k_row = &k[t * dim..(t + 1) * dim];
+            let v_row = &v[t * dim..(t + 1) * dim];
+            for j in 0..dim {
+                let kj = k_row[j];
+                if kj < k_min_ex[j] {
+                    k_min_ex[j] = kj;
+                }
+                if kj > k_max_ex[j] {
+                    k_max_ex[j] = kj;
+                }
+                k_sum[j] += kj as f64;
+                v_sum[j] += v_row[j] as f64;
+            }
+        }
+
+        let inv_n = 1.0 / (n_tok as f64);
+        let mut k_mu_ex = vec![0.0f32; dim];
+        let mut v_bar_ex = vec![0.0f32; dim];
+        let mut k_absmax = 0.0f32;
+        let mut v_absmax = 0.0f32;
+        for j in 0..dim {
+            k_mu_ex[j] = (k_sum[j] * inv_n) as f32;
+            v_bar_ex[j] = (v_sum[j] * inv_n) as f32;
+            k_absmax = k_absmax.max(k_min_ex[j].abs()).max(k_max_ex[j].abs());
+            v_absmax = v_absmax.max(v_bar_ex[j].abs());
+        }
+
+        let mut k_scale = f16_ceil_pos(k_absmax / 127.0);
+        if k_absmax > 0.0 && 127.0 * k_scale < k_absmax {
+            k_scale = f16_ceil_pos(k_scale * (1.0 + 1e-3));
+        }
+        let mut v_scale = f16_ceil_pos(v_absmax / 127.0);
+        if v_absmax > 0.0 && 127.0 * v_scale < v_absmax {
+            v_scale = f16_ceil_pos(v_scale * (1.0 + 1e-3));
+        }
+
+        let mut k_min = vec![0i8; dim];
+        let mut k_max = vec![0i8; dim];
+        let mut k_mu = vec![0i8; dim];
+        let mut v_bar = vec![0i8; dim];
+
+        if k_scale > 0.0 {
+            let inv_ks = 1.0 / k_scale;
+            for j in 0..dim {
+                let mut q_lo = (k_min_ex[j] * inv_ks).floor().clamp(-127.0, 127.0) as i8;
+                while (q_lo as f32) * k_scale > k_min_ex[j] && q_lo > -127 {
+                    q_lo -= 1;
+                }
+                let mut q_hi = (k_max_ex[j] * inv_ks).ceil().clamp(-127.0, 127.0) as i8;
+                while (q_hi as f32) * k_scale < k_max_ex[j] && q_hi < 127 {
+                    q_hi += 1;
+                }
+                let q_mu = (k_mu_ex[j] * inv_ks).round().clamp(-127.0, 127.0) as i8;
+                k_min[j] = q_lo;
+                k_max[j] = q_hi;
+                k_mu[j] = q_mu;
+            }
+        }
+        if v_scale > 0.0 {
+            let inv_vs = 1.0 / v_scale;
+            for j in 0..dim {
+                v_bar[j] = (v_bar_ex[j] * inv_vs).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+
+        // Exact outward-ceiling Euclidean radii around the quantized centers k_mu_hat & v_bar_hat.
+        let mut max_rk_sq = 0.0f64;
+        let mut max_rv_sq = 0.0f64;
+        for t in 0..n_tok {
+            let k_row = &k[t * dim..(t + 1) * dim];
+            let v_row = &v[t * dim..(t + 1) * dim];
+            let mut dk_sq = 0.0f64;
+            let mut dv_sq = 0.0f64;
+            for j in 0..dim {
+                let dk = (k_row[j] as f64) - ((k_mu[j] as f64) * (k_scale as f64));
+                let dv = (v_row[j] as f64) - ((v_bar[j] as f64) * (v_scale as f64));
+                dk_sq += dk * dk;
+                dv_sq += dv * dv;
+            }
+            if dk_sq > max_rk_sq {
+                max_rk_sq = dk_sq;
+            }
+            if dv_sq > max_rv_sq {
+                max_rv_sq = dv_sq;
+            }
+        }
+        // Tiny upward safety factor (1 + 2^-20) covers f64->f32 sqrt rounding before f16_ceil_pos.
+        let r_k = f16_ceil_pos((max_rk_sq.sqrt() * (1.0 + 1e-6)) as f32);
+        let rho_v = f16_ceil_pos((max_rv_sq.sqrt() * (1.0 + 1e-6)) as f32);
+
+        Self {
+            dim,
+            n_tok: n_tok as u16,
+            k_min,
+            k_max,
+            k_mu,
+            v_bar,
+            k_scale,
+            v_scale,
+            r_k,
+            rho_v,
+        }
+    }
+
+    /// Theorem 1 certified lower/upper bounds on `log Z_b(q) = ln(sum_{i in b} exp(attn_scale * q · k_i))`.
+    pub fn certified_bounds(&self, q: &[f32], attn_scale: f32) -> BlockCertBounds {
+        debug_assert_eq!(q.len(), self.dim);
+        let d = self.dim;
+        let c_d = ((d + 4) as f64) * (2.0f64).powi(-22);
+        let ks = self.k_scale as f64;
+
+        let mut u_box_raw = 0.0f64;
+        let mut box_abs_sum = 0.0f64;
+        let mut q_dot_mu = 0.0f64;
+        let mut mu_abs_sum = 0.0f64;
+        let mut q_norm_sq = 0.0f64;
+
+        for j in 0..d {
+            let qj = q[j] as f64;
+            let qa = qj.abs();
+            q_norm_sq += qj * qj;
+
+            let k_lo = (self.k_min[j] as f64) * ks;
+            let k_hi = (self.k_max[j] as f64) * ks;
+            let k_m = (self.k_mu[j] as f64) * ks;
+
+            u_box_raw += if qj >= 0.0 { qj * k_hi } else { qj * k_lo };
+            box_abs_sum += qa * k_lo.abs().max(k_hi.abs());
+            q_dot_mu += qj * k_m;
+            mu_abs_sum += qa * k_m.abs();
+        }
+
+        let q_norm = q_norm_sq.sqrt();
+        let u_box = u_box_raw + c_d * box_abs_sum;
+        let ball_rad = q_norm * (self.r_k as f64);
+        let u_ball = q_dot_mu + ball_rad + c_d * (mu_abs_sum + ball_rad);
+        let u_dot = u_box.min(u_ball);
+
+        // Jensen lower bound accounting for i8 quantization error ||k_mu_hat - k_mu_exact||_2 <= 0.5*sqrt(d)*k_scale
+        // plus Higham inner-product rounding margin.
+        let quant_margin = 0.5 * (d as f64).sqrt() * ks * q_norm;
+        let l_jensen = q_dot_mu - quant_margin - c_d * mu_abs_sum;
+
+        let ln_n = (self.n_tok as f64).ln();
+        let tau = attn_scale as f64;
+        // Outward f64->f32 safety margin (1e-5 relative + 1e-6 absolute) guarantees strict f32 soundness.
+        let log_z_min_raw = ln_n + tau * l_jensen;
+        let log_z_max_raw = ln_n + tau * u_dot;
+        let slack = 1e-6 + 1e-6 * log_z_min_raw.abs().max(log_z_max_raw.abs());
+        let log_z_min = (log_z_min_raw - slack) as f32;
+        let log_z_max = (log_z_max_raw + slack) as f32;
+        let log_z_est = ((ln_n + tau * q_dot_mu) as f32).clamp(log_z_min, log_z_max);
+
+        BlockCertBounds {
+            u_box: u_box as f32,
+            u_ball: u_ball as f32,
+            u_dot: u_dot as f32,
+            l_jensen: l_jensen as f32,
+            log_z_min,
+            log_z_max,
+            log_z_est,
+        }
+    }
+}
+
+/// Collapse ALL unselected (`!selected_mask[b]`) cold blocks into a single Zero-Drop virtual
+/// residual `(v_res, log2_z_res)` plus an exact Theorem 2 / 2b certified L2 output error bound.
+pub fn compute_zero_drop_residual(
+    boxes: &[MomentBox],
+    selected_mask: &[bool],
+    q: &[f32],
+    attn_scale: f32,
+) -> ColdTailResidual {
+    assert_eq!(boxes.len(), selected_mask.len());
+    let dim = q.len();
+    let pruned_blocks = selected_mask.iter().filter(|&&sel| !sel).count();
+    if pruned_blocks == 0 || boxes.is_empty() {
+        return ColdTailResidual {
+            v_res: vec![0.0f32; dim],
+            log2_z_res: f32::NEG_INFINITY,
+            l2_cert_bound: 0.0,
+            pruned_blocks: 0,
+        };
+    }
+
+    let bounds: Vec<BlockCertBounds> = boxes
+        .iter()
+        .map(|b| b.certified_bounds(q, attn_scale))
+        .collect();
+
+    // 1. Collapse pruned blocks in log-space for v_res and log2_z_res.
+    let mut max_est_p = f64::NEG_INFINITY;
+    for (b, &sel) in selected_mask.iter().enumerate() {
+        if !sel {
+            max_est_p = max_est_p.max(bounds[b].log_z_est as f64);
+        }
+    }
+    let mut sum_exp_p = 0.0f64;
+    for (b, &sel) in selected_mask.iter().enumerate() {
+        if !sel {
+            sum_exp_p += ((bounds[b].log_z_est as f64) - max_est_p).exp();
+        }
+    }
+    let ln_z_res = max_est_p + sum_exp_p.ln();
+    let log2_z_res = (ln_z_res * std::f64::consts::LOG2_E) as f32;
+
+    let mut v_res_f64 = vec![0.0f64; dim];
+    for (b, &sel) in selected_mask.iter().enumerate() {
+        if !sel {
+            let w = ((bounds[b].log_z_est as f64) - ln_z_res).exp();
+            let vs = boxes[b].v_scale as f64;
+            for j in 0..dim {
+                v_res_f64[j] += w * (boxes[b].v_bar[j] as f64) * vs;
+            }
+        }
+    }
+    let v_res: Vec<f32> = v_res_f64.iter().map(|&x| x as f32).collect();
+
+    // 2. Certified Theorem 2 / 2b L2 output error bound:
+    //    o* - o_hat = (1 / (Z_S + Z_P)) * [ sum_{b in P} (A_b - Z_b * v_bar_b)
+    //                                     + sum_{b in P} (Z_b - Z_hat_b) * (v_bar_b - o_hat) ]
+    // Shift all log-partition values by max(log_z_max) across all blocks so exponentials never overflow.
+    let mut shift = f64::NEG_INFINITY;
+    for bnd in &bounds {
+        shift = shift.max(bnd.log_z_max as f64);
+    }
+
+    let mut z_s_min = 0.0f64;
+    let mut z_p_min = 0.0f64;
+    let mut z_p_max = 0.0f64;
+    let mut max_rho_p = 0.0f64;
+
+    // Also build a reference center v_ref (estimated global output) for O(B*d) diameter bounding.
+    let mut max_est_all = f64::NEG_INFINITY;
+    for bnd in &bounds {
+        max_est_all = max_est_all.max(bnd.log_z_est as f64);
+    }
+    let mut sum_est_all = 0.0f64;
+    for bnd in &bounds {
+        sum_est_all += ((bnd.log_z_est as f64) - max_est_all).exp();
+    }
+    let mut v_ref = vec![0.0f64; dim];
+    for (b, bnd) in bounds.iter().enumerate() {
+        let w = ((bnd.log_z_est as f64) - max_est_all).exp() / sum_est_all;
+        let vs = boxes[b].v_scale as f64;
+        for j in 0..dim {
+            v_ref[j] += w * (boxes[b].v_bar[j] as f64) * vs;
+        }
+    }
+
+    let mut r_all = 0.0f64;
+    let mut dist_to_ref = vec![0.0f64; boxes.len()];
+    for (b, bx) in boxes.iter().enumerate() {
+        let vs = bx.v_scale as f64;
+        let mut d_sq = 0.0f64;
+        for j in 0..dim {
+            let diff = (bx.v_bar[j] as f64) * vs - v_ref[j];
+            d_sq += diff * diff;
+        }
+        let dist = d_sq.sqrt();
+        dist_to_ref[b] = dist;
+        // o_hat is a convex combination of {v_i : i in S} U {v_bar_hat_b : b in P}.
+        let rad = if selected_mask[b] {
+            dist + (bx.rho_v as f64)
+        } else {
+            dist
+        };
+        if rad > r_all {
+            r_all = rad;
+        }
+
+        let z_lo = ((bounds[b].log_z_min as f64) - shift).exp();
+        let z_hi = ((bounds[b].log_z_max as f64) - shift).exp();
+        if selected_mask[b] {
+            z_s_min += z_lo;
+        } else {
+            z_p_min += z_lo;
+            z_p_max += z_hi;
+            max_rho_p = max_rho_p.max(bx.rho_v as f64);
+        }
+    }
+
+    let denom_base = z_s_min + z_p_min;
+    let mut term_val_sum = 0.0f64;
+    let mut term_mass_sum = 0.0f64;
+
+    for (b, &sel) in selected_mask.iter().enumerate() {
+        if sel {
+            continue;
+        }
+        let z_lo = ((bounds[b].log_z_min as f64) - shift).exp();
+        let z_est = ((bounds[b].log_z_est as f64) - shift).exp();
+        let z_hi = ((bounds[b].log_z_max as f64) - shift).exp();
+
+        let denom_hi = (denom_base + (z_hi - z_lo)).max(1e-300);
+        let denom_lo = denom_base.max(1e-300);
+
+        // Max value-dispersion ratio for block b: Z_b / (Z_S + Z_P) <= z_hi / (z_s_min + z_p_min + (z_hi - z_lo))
+        term_val_sum += (z_hi / denom_hi) * (boxes[b].rho_v as f64);
+
+        // Max mass-estimation error ratio |Z_b - Z_hat_b| / (Z_S + Z_P):
+        let ratio_pos = (z_hi - z_est).max(0.0) / denom_hi;
+        let ratio_neg = (z_est - z_lo).max(0.0) / denom_lo;
+        let m_b = dist_to_ref[b] + r_all;
+        term_mass_sum += ratio_pos.max(ratio_neg) * m_b;
+    }
+
+    // Tighter global value-dispersion envelope: (Z_P_max / (Z_S_min + Z_P_max)) * max_{b in P} rho_{v,b}.
+    let term_val_env = if (z_s_min + z_p_max) > 0.0 {
+        (z_p_max / (z_s_min + z_p_max)) * max_rho_p
+    } else {
+        max_rho_p
+    };
+    let term_val = term_val_sum.min(term_val_env);
+
+    // Diameter cap: both o* and o_hat lie in the ball around v_ref of radius max_c (dist_c + rho_c).
+    let mut r_star = r_all;
+    for (b, bx) in boxes.iter().enumerate() {
+        r_star = r_star.max(dist_to_ref[b] + (bx.rho_v as f64));
+    }
+    let raw_bound = (term_val + term_mass_sum).min(r_all + r_star);
+    let l2_cert_bound = (raw_bound * (1.0 + 1e-5) + 1e-6) as f32;
+
+    ColdTailResidual {
+        v_res,
+        log2_z_res,
+        l2_cert_bound,
+        pruned_blocks,
+    }
+}
+
+/// Exact 4-line online log-sum-exp merge of a `ColdTailResidual` into an unnormalized
+/// FlashAttention / Metal `exp2` online softmax accumulator `(o, m_log2, l)` (final output `o / l`).
+#[inline]
+pub fn merge_residual_online_f32(
+    o: &mut [f32],
+    m_log2: &mut f32,
+    l: &mut f32,
+    res: &ColdTailResidual,
+) {
+    if res.pruned_blocks == 0 || !res.log2_z_res.is_finite() {
+        return;
+    }
+    debug_assert_eq!(o.len(), res.v_res.len());
+    let m_new = m_log2.max(res.log2_z_res);
+    let alpha = if m_log2.is_finite() {
+        (*m_log2 - m_new).exp2()
+    } else {
+        0.0
+    };
+    let beta = (res.log2_z_res - m_new).exp2();
+    let l_new = *l * alpha + beta;
+    for (oi, &vi) in o.iter_mut().zip(res.v_res.iter()) {
+        *oi = *oi * alpha + beta * vi;
+    }
+    *m_log2 = m_new;
+    *l = l_new;
+}
+
+// =============================================================================
+// 4. Adaptive Tiered Host-RAM / 4 KiB-Aligned F_NOCACHE NVMe L4 Cold Store
+// =============================================================================
+
+#[inline]
+fn align_up_4k(n: usize) -> usize {
+    (n.max(1) + (NVME_SECTOR_BYTES - 1)) & !(NVME_SECTOR_BYTES - 1)
+}
+
+/// 4 KiB-aligned heap buffer for direct / `F_NOCACHE` NVMe `pread`/`pwrite`.
+struct Aligned4kBuf {
+    ptr: *mut u8,
+    len: usize,
+    layout: Layout,
+}
+
+impl Aligned4kBuf {
+    fn new(len: usize) -> Result<Self> {
+        let aligned_len = align_up_4k(len);
+        let layout = Layout::from_size_align(aligned_len, NVME_SECTOR_BYTES)
+            .context("invalid 4 KiB aligned buffer layout")?;
+        // SAFETY: `aligned_len >= 4096 > 0` and alignment is a power of two.
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            bail!("failed to allocate {aligned_len}-byte 4 KiB-aligned buffer");
+        }
+        Ok(Self {
+            ptr,
+            len: aligned_len,
+            layout,
+        })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `ptr` is valid for `len` initialized bytes for the lifetime of `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr` is uniquely owned and valid for `len` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for Aligned4kBuf {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` was allocated with `self.layout` in `Aligned4kBuf::new`.
+        unsafe {
+            dealloc(self.ptr, self.layout);
+        }
+    }
+}
+
+/// 4 KiB sector-aligned `F_NOCACHE` NVMe backing file that unlinks itself on `Drop`.
+struct NvmeBackingFile {
+    path: PathBuf,
+    file: File,
+    next_offset: AtomicU64,
+}
+
+static NVME_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+impl NvmeBackingFile {
+    fn create(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create HorizonKV NVMe dir {}", dir.display()))?;
+        let seq = NVME_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = dir.join(format!("hkv_l4_{pid}_{seq}.bin"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("failed to create HorizonKV NVMe file {}", path.display()))?;
+
+        #[cfg(target_os = "macos")]
+        {
+            // Bypass macOS unified buffer cache so cold KV traffic never pressures GPU/host RAM.
+            // SAFETY: `file.as_raw_fd()` is an open file descriptor owned by `file`.
+            let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+            if rc == -1 {
+                let err = std::io::Error::last_os_error();
+                let _ = fs::remove_file(&path);
+                return Err(err).context("fcntl(F_NOCACHE, 1) failed on HorizonKV NVMe backing file");
+            }
+        }
+
+        Ok(Self {
+            path,
+            file,
+            next_offset: AtomicU64::new(0),
+        })
+    }
+
+    /// Write `data` padded to a 4 KiB sector boundary at the next aligned offset via `pwrite`.
+    /// Returns `(file_offset, aligned_len)`.
+    fn write_aligned(&self, data: &[u8]) -> Result<(u64, usize)> {
+        let aligned_len = align_up_4k(data.len());
+        let mut buf = Aligned4kBuf::new(aligned_len)?;
+        buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+
+        let file_offset = self
+            .next_offset
+            .fetch_add(aligned_len as u64, Ordering::Relaxed);
+        let fd = self.file.as_raw_fd();
+        let slice = buf.as_slice();
+        let mut written = 0usize;
+        while written < aligned_len {
+            // SAFETY: `fd` is open and `slice[written..]` is valid for `aligned_len - written` bytes.
+            let n = unsafe {
+                libc::pwrite(
+                    fd,
+                    slice.as_ptr().add(written).cast(),
+                    aligned_len - written,
+                    (file_offset + written as u64) as libc::off_t,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).context("HorizonKV NVMe pwrite failed");
+            }
+            if n == 0 {
+                bail!("HorizonKV NVMe pwrite returned 0 bytes");
+            }
+            written += n as usize;
+        }
+        Ok((file_offset, aligned_len))
+    }
+
+    /// Read `aligned_len` bytes from `file_offset` via thread-safe `pread` into a 4 KiB-aligned
+    /// buffer and return the leading `payload_len` bytes.
+    fn read_aligned(
+        &self,
+        file_offset: u64,
+        payload_len: usize,
+        aligned_len: usize,
+    ) -> Result<Vec<u8>> {
+        debug_assert!(payload_len <= aligned_len);
+        let mut buf = Aligned4kBuf::new(aligned_len)?;
+        let fd = self.file.as_raw_fd();
+        let slice = buf.as_mut_slice();
+        let mut read_so_far = 0usize;
+        while read_so_far < aligned_len {
+            // SAFETY: `fd` is open and `slice[read_so_far..]` is valid for `aligned_len - read_so_far`.
+            let n = unsafe {
+                libc::pread(
+                    fd,
+                    slice.as_mut_ptr().add(read_so_far).cast(),
+                    aligned_len - read_so_far,
+                    (file_offset + read_so_far as u64) as libc::off_t,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).context("HorizonKV NVMe pread failed");
+            }
+            if n == 0 {
+                bail!("unexpected EOF during HorizonKV NVMe pread at offset {file_offset}");
+            }
+            read_so_far += n as usize;
+        }
+        Ok(buf.as_slice()[..payload_len].to_vec())
+    }
+}
+
+impl Drop for NvmeBackingFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Configuration for `HorizonKvStore`.
+#[derive(Debug, Clone)]
+pub struct HorizonKvConfig {
+    pub head_dim: usize,
+    pub quant: ColdQuant,
+    /// Host RAM tier budget in bytes (`0` = pure NVMe L4 offload mode).
+    pub ram_budget_bytes: usize,
+    /// Directory for 4 KiB-aligned `F_NOCACHE` NVMe L4 backing files (defaults to `~/.cache/pewter/hkv_l4/`).
+    pub nvme_dir: Option<PathBuf>,
+    /// Enable per-session AES-256-GCM AEAD encryption + crypto-shredding for NVMe cold blocks.
+    pub encrypt: bool,
+    /// Active bounded GPU KV cache size in bytes (reported in `HkvStats`).
+    pub gpu_kv_bytes: usize,
+}
+
+impl HorizonKvConfig {
+    /// Default NVMe L4 offload directory (`~/.cache/pewter/hkv_l4/`).
+    pub fn default_nvme_dir() -> PathBuf {
+        if let Some(home) = std::env::var_os("HOME") {
+            PathBuf::from(home)
+                .join(".cache")
+                .join("pewter")
+                .join("hkv_l4")
+        } else {
+            PathBuf::from("hkv_l4")
+        }
+    }
+}
+
+/// Telemetry counters for `HorizonKvStore`.
+#[derive(Debug, Clone, Copy)]
+pub struct HkvStats {
+    pub gpu_kv_bytes: usize,
+    pub ram_tier_bytes: usize,
+    pub nvme_bytes: usize,
+    pub moment_box_bytes: usize,
+    pub total_cold_blocks: usize,
+    pub prefetch_hits: u64,
+    pub encrypted: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NvmeSlotMeta {
+    file_offset: u64,
+    payload_len: usize,
+    aligned_len: usize,
+    encrypted: bool,
+}
+
+enum BlockLocation {
+    Ram { payload: Vec<u8>, lru_tick: u64 },
+    Nvme(NvmeSlotMeta),
+}
+
+struct ColdBlockSlot {
+    moment_box: MomentBox,
+    location: BlockLocation,
+}
+
+enum PrefetchMsg {
+    Prefetch(Vec<ColdBlockKey>),
+    Shutdown,
+}
+
+struct PrefetchShared {
+    nvme: Arc<NvmeBackingFile>,
+    aead: Option<Arc<SessionAeadKey>>,
+    nvme_index: RwLock<HashMap<ColdBlockKey, NvmeSlotMeta>>,
+    staging: Mutex<HashMap<ColdBlockKey, Vec<u8>>>,
+}
+
+/// Adaptive Tiered Host-RAM / 4 KiB-Aligned `F_NOCACHE` NVMe L4 Cold Store with
+/// resident `MomentBox` index, optional per-session AES-256-GCM AEAD + crypto-shredding,
+/// and staggered 1-step-ahead async NVMe prefetching.
+pub struct HorizonKvStore {
+    config: HorizonKvConfig,
+    slots: HashMap<ColdBlockKey, ColdBlockSlot>,
+    lru_tick: u64,
+    ram_tier_bytes: usize,
+    nvme_bytes: usize,
+    moment_box_bytes: usize,
+    prefetch_hits: u64,
+    shared: Arc<PrefetchShared>,
+    prefetch_tx: Option<Sender<PrefetchMsg>>,
+    prefetch_worker: Option<JoinHandle<()>>,
+}
+
+impl HorizonKvStore {
+    /// Create a new `HorizonKvStore` with an ephemeral `F_NOCACHE` NVMe backing file and
+    /// background 1-step-ahead prefetch worker.
+    pub fn new(config: HorizonKvConfig) -> Result<Self> {
+        let nvme_dir = config
+            .nvme_dir
+            .clone()
+            .unwrap_or_else(HorizonKvConfig::default_nvme_dir);
+        let nvme = Arc::new(NvmeBackingFile::create(&nvme_dir)?);
+        let aead = if config.encrypt {
+            Some(Arc::new(SessionAeadKey::generate()))
+        } else {
+            None
+        };
+
+        let shared = Arc::new(PrefetchShared {
+            nvme,
+            aead,
+            nvme_index: RwLock::new(HashMap::new()),
+            staging: Mutex::new(HashMap::new()),
+        });
+
+        let (tx, rx) = mpsc::channel::<PrefetchMsg>();
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("hkv-prefetch".to_string())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        PrefetchMsg::Shutdown => break,
+                        PrefetchMsg::Prefetch(keys) => {
+                            for key in keys {
+                                // Skip if already staged.
+                                {
+                                    let st = worker_shared.staging.lock().unwrap();
+                                    if st.contains_key(&key) {
+                                        continue;
+                                    }
+                                }
+                                let meta = {
+                                    let idx = worker_shared.nvme_index.read().unwrap();
+                                    idx.get(&key).copied()
+                                };
+                                let Some(meta) = meta else {
+                                    continue;
+                                };
+                                let Ok(raw) = worker_shared.nvme.read_aligned(
+                                    meta.file_offset,
+                                    meta.payload_len,
+                                    meta.aligned_len,
+                                ) else {
+                                    continue;
+                                };
+                                let plaintext = if meta.encrypted {
+                                    let Some(ref aead_key) = worker_shared.aead else {
+                                        continue;
+                                    };
+                                    let aad = build_block_aad(key.0, key.1, key.2);
+                                    let Ok(dec) = aead_key.decrypt_block(&aad, &raw) else {
+                                        continue;
+                                    };
+                                    dec
+                                } else {
+                                    raw
+                                };
+                                let mut st = worker_shared.staging.lock().unwrap();
+                                if st.len() >= PREFETCH_STAGING_CAP {
+                                    if let Some(evict_k) = st.keys().next().copied() {
+                                        st.remove(&evict_k);
+                                    }
+                                }
+                                st.insert(key, plaintext);
+                            }
+                        }
+                    }
+                }
+            })
+            .context("failed to spawn HorizonKV prefetch worker thread")?;
+
+        Ok(Self {
+            config,
+            slots: HashMap::new(),
+            lru_tick: 0,
+            ram_tier_bytes: 0,
+            nvme_bytes: 0,
+            moment_box_bytes: 0,
+            prefetch_hits: 0,
+            shared,
+            prefetch_tx: Some(tx),
+            prefetch_worker: Some(worker),
+        })
+    }
+
+    /// Encode and spill a cold KV block (`n_tok <= 64`) into the Host-RAM LRU tier or directly
+    /// onto the 4 KiB-aligned `F_NOCACHE` NVMe L4 tier (optionally AES-256-GCM encrypted).
+    pub fn spill_block(
+        &mut self,
+        layer: u16,
+        kv_head: u16,
+        block_id: u32,
+        k_f32: &[f32],
+        v_f32: &[f32],
+        n_tok: usize,
+    ) -> Result<()> {
+        let key: ColdBlockKey = (layer, kv_head, block_id);
+        let enc = encode_block(k_f32, v_f32, n_tok, self.config.head_dim, self.config.quant);
+        let payload = enc.to_payload_bytes();
+        let mb_bytes = enc.moment_box.heap_bytes();
+
+        // Remove any prior version of this key cleanly from accounting & staging.
+        if let Some(prev) = self.slots.remove(&key) {
+            self.moment_box_bytes = self.moment_box_bytes.saturating_sub(prev.moment_box.heap_bytes());
+            match prev.location {
+                BlockLocation::Ram { payload: p, .. } => {
+                    self.ram_tier_bytes = self.ram_tier_bytes.saturating_sub(p.len());
+                }
+                BlockLocation::Nvme(m) => {
+                    self.nvme_bytes = self.nvme_bytes.saturating_sub(m.aligned_len);
+                    self.shared.nvme_index.write().unwrap().remove(&key);
+                }
+            }
+            self.shared.staging.lock().unwrap().remove(&key);
+        }
+
+        let location = if self.config.ram_budget_bytes > 0
+            && payload.len() <= self.config.ram_budget_bytes
+        {
+            while self.ram_tier_bytes + payload.len() > self.config.ram_budget_bytes {
+                if !self.evict_oldest_ram_block_to_nvme()? {
+                    break;
+                }
+            }
+            self.lru_tick += 1;
+            self.ram_tier_bytes += payload.len();
+            BlockLocation::Ram {
+                payload,
+                lru_tick: self.lru_tick,
+            }
+        } else {
+            let meta = self.write_payload_to_nvme(key, &payload)?;
+            BlockLocation::Nvme(meta)
+        };
+
+        self.moment_box_bytes += mb_bytes;
+        self.slots.insert(
+            key,
+            ColdBlockSlot {
+                moment_box: enc.moment_box,
+                location,
+            },
+        );
+        Ok(())
+    }
+
+    fn write_payload_to_nvme(&mut self, key: ColdBlockKey, payload: &[u8]) -> Result<NvmeSlotMeta> {
+        let (wire_bytes, encrypted) = if let Some(ref aead) = self.shared.aead {
+            let aad = build_block_aad(key.0, key.1, key.2);
+            (aead.encrypt_block(&aad, payload)?, true)
+        } else {
+            (payload.to_vec(), false)
+        };
+        let (file_offset, aligned_len) = self.shared.nvme.write_aligned(&wire_bytes)?;
+        let meta = NvmeSlotMeta {
+            file_offset,
+            payload_len: wire_bytes.len(),
+            aligned_len,
+            encrypted,
+        };
+        self.nvme_bytes += aligned_len;
+        self.shared.nvme_index.write().unwrap().insert(key, meta);
+        Ok(meta)
+    }
+
+    fn evict_oldest_ram_block_to_nvme(&mut self) -> Result<bool> {
+        let victim = self
+            .slots
+            .iter()
+            .filter_map(|(&k, slot)| match slot.location {
+                BlockLocation::Ram { lru_tick, .. } => Some((k, lru_tick)),
+                BlockLocation::Nvme(_) => None,
+            })
+            .min_by_key(|&(_, tick)| tick)
+            .map(|(k, _)| k);
+
+        let Some(victim_key) = victim else {
+            return Ok(false);
+        };
+
+        let ram_payload = {
+            let slot = self.slots.get_mut(&victim_key).unwrap();
+            let mut extracted = Vec::new();
+            if let BlockLocation::Ram { ref mut payload, .. } = slot.location {
+                std::mem::swap(payload, &mut extracted);
+            }
+            extracted
+        };
+        self.ram_tier_bytes = self.ram_tier_bytes.saturating_sub(ram_payload.len());
+        let meta = self.write_payload_to_nvme(victim_key, &ram_payload)?;
+        if let Some(slot) = self.slots.get_mut(&victim_key) {
+            slot.location = BlockLocation::Nvme(meta);
+        }
+        Ok(true)
+    }
+
+    /// Queue predicted next-step cold block keys for asynchronous 1-step-ahead NVMe prefetching.
+    pub fn prefetch_blocks_async(&self, keys: Vec<ColdBlockKey>) {
+        if keys.is_empty() {
+            return;
+        }
+        if let Some(ref tx) = self.prefetch_tx {
+            let _ = tx.send(PrefetchMsg::Prefetch(keys));
+        }
+    }
+
+    /// Fetch and decode a cold KV block back into FP32 `k_out` and `v_out`.
+    /// Checks: (1) async prefetch staging cache -> (2) Host-RAM LRU tier -> (3) `F_NOCACHE` NVMe
+    /// `pread` (+ AEAD decrypt if enabled). Returns `n_tok`.
+    pub fn fetch_block(
+        &mut self,
+        layer: u16,
+        kv_head: u16,
+        block_id: u32,
+        k_out: &mut [f32],
+        v_out: &mut [f32],
+    ) -> Result<usize> {
+        let key: ColdBlockKey = (layer, kv_head, block_id);
+
+        // 1. Async prefetch staging hit?
+        if let Some(staged_payload) = self.shared.staging.lock().unwrap().remove(&key) {
+            self.prefetch_hits += 1;
+            let (n_tok, _) = decode_payload_bytes(&staged_payload, k_out, v_out)?;
+            return Ok(n_tok);
+        }
+
+        // 2. Host-RAM LRU tier or synchronous NVMe L4 read.
+        let slot = self
+            .slots
+            .get_mut(&key)
+            .ok_or_else(|| anyhow!("HorizonKV cold block {:?} not found", key))?;
+
+        match slot.location {
+            BlockLocation::Ram {
+                ref payload,
+                ref mut lru_tick,
+            } => {
+                self.lru_tick += 1;
+                *lru_tick = self.lru_tick;
+                let (n_tok, _) = decode_payload_bytes(payload, k_out, v_out)?;
+                Ok(n_tok)
+            }
+            BlockLocation::Nvme(meta) => {
+                let raw = self.shared.nvme.read_aligned(
+                    meta.file_offset,
+                    meta.payload_len,
+                    meta.aligned_len,
+                )?;
+                let plaintext = if meta.encrypted {
+                    let aead = self
+                        .shared
+                        .aead
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("missing SessionAeadKey for encrypted NVMe block"))?;
+                    let aad = build_block_aad(layer, kv_head, block_id);
+                    aead.decrypt_block(&aad, &raw)?
+                } else {
+                    raw
+                };
+                let (n_tok, _) = decode_payload_bytes(&plaintext, k_out, v_out)?;
+                Ok(n_tok)
+            }
+        }
+    }
+
+    /// Look up the resident certified `MomentBox` for a cold block.
+    pub fn moment_box(&self, layer: u16, kv_head: u16, block_id: u32) -> Option<&MomentBox> {
+        self.slots.get(&(layer, kv_head, block_id)).map(|s| &s.moment_box)
+    }
+
+    /// Return all resident `(block_id, &MomentBox)` entries for `(layer, kv_head)` sorted by `block_id`.
+    pub fn moment_boxes_for_head(&self, layer: u16, kv_head: u16) -> Vec<(u32, &MomentBox)> {
+        let mut out: Vec<(u32, &MomentBox)> = self
+            .slots
+            .iter()
+            .filter_map(|(&(l, h, b), slot)| {
+                if l == layer && h == kv_head {
+                    Some((b, &slot.moment_box))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        out.sort_unstable_by_key(|&(b, _)| b);
+        out
+    }
+
+    /// Snapshot current memory, NVMe, MomentBox, prefetch, and encryption telemetry.
+    pub fn stats(&self) -> HkvStats {
+        HkvStats {
+            gpu_kv_bytes: self.config.gpu_kv_bytes,
+            ram_tier_bytes: self.ram_tier_bytes,
+            nvme_bytes: self.nvme_bytes,
+            moment_box_bytes: self.moment_box_bytes,
+            total_cold_blocks: self.slots.len(),
+            prefetch_hits: self.prefetch_hits,
+            encrypted: self.shared.aead.is_some(),
+        }
+    }
+}
+
+impl Drop for HorizonKvStore {
+    fn drop(&mut self) {
+        if let Some(tx) = self.prefetch_tx.take() {
+            let _ = tx.send(PrefetchMsg::Shutdown);
+        }
+        if let Some(handle) = self.prefetch_worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+// =============================================================================
+// 5. Built-in M1 Pro Benchmark Entry Point (`run_hkv_bench`)
+// =============================================================================
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_f32_unit(&mut self) -> f32 {
+        // Uniform in (0, 1)
+        let u = (self.next_u64() >> 40) as f32 / ((1u64 << 24) as f32);
+        u.clamp(1e-7, 1.0 - 1e-7)
+    }
+
+    fn next_normal(&mut self) -> f32 {
+        let u1 = self.next_f32_unit();
+        let u2 = self.next_f32_unit();
+        (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+    }
+}
+
+fn cosine_sim_f32(a: &[f32], b: &[f32]) -> f64 {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = x as f64;
+        let yf = y as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    if na == 0.0 || nb == 0.0 {
+        return 0.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+fn l2_err_f32(a: &[f32], b: &[f32]) -> f64 {
+    let mut s = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = (x as f64) - (y as f64);
+        s += d * d;
+    }
+    s.sqrt()
+}
+
+struct ScratchDirGuard(PathBuf);
+
+impl Drop for ScratchDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Run the built-in HorizonKV v0.7.0 benchmark suite (~2-4 seconds on Apple Silicon):
+/// 1. Active GPU KV RAM table (`4K / 32K / 128K / 256K / 1M` virtual context)
+/// 2. Multi-head attention with `20x` key channel offsets (`D=256`, `8,192` tokens = 128 blocks,
+///    top-16 selected + 112 pruned): Exact vs Naive Drop vs Zero-Drop Residual + Theorem 1/2b check
+/// 3. Cold-KV codec comparison (`FP16` vs `Int8` vs `Wht4` vs `Wht3`)
+/// 4. `F_NOCACHE` 4 KiB NVMe L4 spill & fetch latency + AES-256-GCM AEAD throughput
+pub fn run_hkv_bench(encrypt: bool) -> Result<()> {
+    println!("================================================================================");
+    println!(" HorizonKV v0.7.0 Benchmark (Clean-Room Rust, MIT attribution: ashhart/HKV)");
+    println!(
+        " AES-256-GCM Cache Encryption: {}",
+        if encrypt { "ENABLED" } else { "OFF (pass --encrypt-cache or PEWTER_ENCRYPT_CACHE=1)" }
+    );
+    println!("================================================================================\n");
+
+    // -------------------------------------------------------------------------
+    // Section 1: Active GPU KV RAM Table (4K / 32K / 128K / 256K / 1M)
+    // -------------------------------------------------------------------------
+    println!("[1/4] Active GPU KV RAM Table (Bounded 4K GPU Window + HorizonKV L4 Cold Store)");
+    println!(
+        "{:<8} | {:>12} {:>12} | {:>12} {:>12} | {:>10} {:>10}",
+        "Context",
+        "Pups Stock",
+        "Pups HKV-4K",
+        "Glim Stock",
+        "Glim HKV-4K",
+        "MBox RAM",
+        "NVMe Wht4"
+    );
+    println!("{}", "-".repeat(90));
+
+    // Pack-of-Pups QSA: 10 QSA layers, 2 KV heads, D=256, TQ4 (~0.53125 B/elem K+V -> ~272 B/tok/head/layer)
+    // Muse Glimmer Global: 12 global layers, 4 KV heads, D=256, FP16 (2 B/elem K+V -> 1024 B/tok/head/layer)
+    let gpu_win = 4096usize;
+    let pups_b_per_tok_fp16_or_tq4 = 10.0 * 2.0 * 2.0 * (256.0 * 0.5 + 8.0); // 10L * 2H * K&V * (128B codes + 8B scales) = 5,440 B/tok
+    let glim_b_per_tok = 12.0 * 4.0 * 2.0 * (256.0 * 2.0); // 12L * 4H * K&V * 512B = 49,152 B/tok
+    // MomentBox per 64-tok block (D=256): 1,056 B per (layer, head, block).
+    // Wht4 payload per 64-tok block (D=256): ~17,674 B -> 5 * 4 KiB sectors = 20,480 B on NVMe.
+    let mbox_per_cold_tok_glim = (12.0 * 4.0 * 1056.0) / 64.0;
+    let nvme_wht4_per_cold_tok_glim = (12.0 * 4.0 * 20480.0) / 64.0;
+
+    for &ctx_toks in &[4_096usize, 32_768, 131_072, 262_144, 1_048_576] {
+        let cold_toks = ctx_toks.saturating_sub(gpu_win);
+        let pups_stock_mib = (ctx_toks as f64) * pups_b_per_tok_fp16_or_tq4 / (1024.0 * 1024.0);
+        let pups_hkv_mib = (ctx_toks.min(gpu_win) as f64) * pups_b_per_tok_fp16_or_tq4 / (1024.0 * 1024.0);
+        let glim_stock_mib = (ctx_toks as f64) * glim_b_per_tok / (1024.0 * 1024.0);
+        let glim_hkv_mib = (ctx_toks.min(gpu_win) as f64) * glim_b_per_tok / (1024.0 * 1024.0);
+        let mbox_mib = (cold_toks as f64) * mbox_per_cold_tok_glim / (1024.0 * 1024.0);
+        let nvme_gib = (cold_toks as f64) * nvme_wht4_per_cold_tok_glim / (1024.0 * 1024.0 * 1024.0);
+        let ctx_lbl = if ctx_toks >= 1_048_576 {
+            "1M".to_string()
+        } else {
+            format!("{}K", ctx_toks / 1024)
+        };
+        println!(
+            "{:<8} | {:>9.1} MiB {:>9.1} MiB | {:>9.1} MiB {:>9.1} MiB | {:>7.1} MiB {:>7.2} GiB",
+            ctx_lbl, pups_stock_mib, pups_hkv_mib, glim_stock_mib, glim_hkv_mib, mbox_mib, nvme_gib
+        );
+    }
+    println!();
+
+    // -------------------------------------------------------------------------
+    // Section 2: Realistic Multi-Head Attention (20x Key Channel Offsets)
+    // -------------------------------------------------------------------------
+    let dim = 256usize;
+    let n_blocks = 128usize;
+    let block_toks = HKV_BLOCK_TOKENS;
+    let total_toks = n_blocks * block_toks; // 8,192 tokens
+    let top_k_blocks = 16usize;
+    let n_queries = 32usize;
+    let attn_scale = 1.0f32 / (dim as f32).sqrt();
+
+    let mut rng = SplitMix64(0x484B_5630_3730_BEEF);
+
+    // 20x channel offsets on keys (simulating real LLM RoPE / sink channel DC biases).
+    let mut key_channel_bias = vec![0.0f32; dim];
+    for j in 0..dim {
+        let mag = if j % 8 == 0 { 20.0 } else { 3.0 };
+        key_channel_bias[j] = mag * rng.next_normal();
+    }
+
+    let mut all_k = vec![0.0f32; total_toks * dim];
+    let mut all_v = vec![0.0f32; total_toks * dim];
+    let mut boxes = Vec::with_capacity(n_blocks);
+
+    for b in 0..n_blocks {
+        // Subtle per-block topic drift + token variance so cold blocks carry meaningful mass.
+        let mut blk_k_drift = vec![0.0f32; dim];
+        let mut blk_v_drift = vec![0.0f32; dim];
+        for j in 0..dim {
+            blk_k_drift[j] = 0.35 * rng.next_normal();
+            blk_v_drift[j] = 0.60 * rng.next_normal();
+        }
+        let blk_start = b * block_toks;
+        for t in 0..block_toks {
+            let row_off = (blk_start + t) * dim;
+            for j in 0..dim {
+                all_k[row_off + j] =
+                    key_channel_bias[j] + blk_k_drift[j] + 0.55 * rng.next_normal();
+                all_v[row_off + j] = blk_v_drift[j] + 0.25 * rng.next_normal();
+            }
+        }
+        boxes.push(MomentBox::from_block(
+            &all_k[blk_start * dim..(blk_start + block_toks) * dim],
+            &all_v[blk_start * dim..(blk_start + block_toks) * dim],
+            block_toks,
+            dim,
+        ));
+    }
+
+    let mut thm1_checks = 0usize;
+    let mut thm1_violations = 0usize;
+    let mut thm2b_violations = 0usize;
+
+    let mut naive_cos_sum = 0.0f64;
+    let mut hkv_cos_sum = 0.0f64;
+    let mut naive_l2_sum = 0.0f64;
+    let mut hkv_l2_sum = 0.0f64;
+    let mut cert_l2_sum = 0.0f64;
+    let mut naive_kl_sum = 0.0f64;
+    let mut hkv_kl_sum = 0.0f64;
+
+    for _ in 0..n_queries {
+        // Construct a realistic query (aligned modestly with a subset of blocks + noise).
+        let mut q = vec![0.0f32; dim];
+        for j in 0..dim {
+            q[j] = 0.35 * rng.next_normal();
+        }
+
+        // Exact per-block logZ and value sums, plus MomentBox Theorem 1 verification.
+        let mut exact_block_log_z = vec![0.0f64; n_blocks];
+        let mut exact_block_v = vec![vec![0.0f64; dim]; n_blocks];
+        let mut cert_scores = Vec::with_capacity(n_blocks);
+
+        for b in 0..n_blocks {
+            let cb = boxes[b].certified_bounds(&q, attn_scale);
+            cert_scores.push((b, cb.log_z_max));
+
+            let blk_start = b * block_toks;
+            let mut logits = [0.0f64; HKV_BLOCK_TOKENS];
+            let mut m_blk = f64::NEG_INFINITY;
+            for t in 0..block_toks {
+                let row = &all_k[(blk_start + t) * dim..(blk_start + t + 1) * dim];
+                let mut dot = 0.0f64;
+                for j in 0..dim {
+                    dot += (q[j] as f64) * (row[j] as f64);
+                }
+                let s = (attn_scale as f64) * dot;
+                logits[t] = s;
+                if s > m_blk {
+                    m_blk = s;
+                }
+            }
+            let mut z_shift = 0.0f64;
+            for t in 0..block_toks {
+                let w = (logits[t] - m_blk).exp();
+                z_shift += w;
+                let vrow = &all_v[(blk_start + t) * dim..(blk_start + t + 1) * dim];
+                for j in 0..dim {
+                    exact_block_v[b][j] += w * (vrow[j] as f64);
+                }
+            }
+            let log_z_exact = m_blk + z_shift.ln();
+            exact_block_log_z[b] = log_z_exact;
+            for j in 0..dim {
+                exact_block_v[b][j] /= z_shift; // exact conditional mean value in block b
+            }
+
+            thm1_checks += 1;
+            if (log_z_exact as f32) < cb.log_z_min || (log_z_exact as f32) > cb.log_z_max {
+                thm1_violations += 1;
+            }
+        }
+
+        // Select top-16 blocks by certified upper bound `log_z_max`.
+        cert_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut selected = vec![false; n_blocks];
+        for &(b, _) in cert_scores.iter().take(top_k_blocks) {
+            selected[b] = true;
+        }
+
+        // Exact full attention output & block probability distribution.
+        let mut max_all = f64::NEG_INFINITY;
+        for &lz in &exact_block_log_z {
+            max_all = max_all.max(lz);
+        }
+        let mut z_all = 0.0f64;
+        for &lz in &exact_block_log_z {
+            z_all += (lz - max_all).exp();
+        }
+        let mut o_exact = vec![0.0f32; dim];
+        let mut p_exact_sel = 0.0f64;
+        let mut p_exact_blocks = vec![0.0f64; n_blocks];
+        for b in 0..n_blocks {
+            let p_b = (exact_block_log_z[b] - max_all).exp() / z_all;
+            p_exact_blocks[b] = p_b;
+            if selected[b] {
+                p_exact_sel += p_b;
+            }
+            for j in 0..dim {
+                o_exact[j] += (p_b * exact_block_v[b][j]) as f32;
+            }
+        }
+
+        // Online softmax over selected blocks (Naive Drop).
+        let mut o_acc = vec![0.0f32; dim];
+        let mut m_log2 = f32::NEG_INFINITY;
+        let mut l_acc = 0.0f32;
+        for b in 0..n_blocks {
+            if !selected[b] {
+                continue;
+            }
+            let blk_start = b * block_toks;
+            for t in 0..block_toks {
+                let krow = &all_k[(blk_start + t) * dim..(blk_start + t + 1) * dim];
+                let vrow = &all_v[(blk_start + t) * dim..(blk_start + t + 1) * dim];
+                let mut dot = 0.0f32;
+                for j in 0..dim {
+                    dot += q[j] * krow[j];
+                }
+                let s_log2 = attn_scale * dot * std::f32::consts::LOG2_E;
+                let m_new = m_log2.max(s_log2);
+                let alpha = if m_log2.is_finite() {
+                    (m_log2 - m_new).exp2()
+                } else {
+                    0.0
+                };
+                let beta = (s_log2 - m_new).exp2();
+                l_acc = l_acc * alpha + beta;
+                for j in 0..dim {
+                    o_acc[j] = o_acc[j] * alpha + beta * vrow[j];
+                }
+                m_log2 = m_new;
+            }
+        }
+        let o_naive: Vec<f32> = o_acc.iter().map(|&x| x / l_acc).collect();
+
+        // Zero-Drop Residual merge into the exact same online accumulator!
+        let residual = compute_zero_drop_residual(&boxes, &selected, &q, attn_scale);
+        let ln_z_sel_exact = max_all + (p_exact_sel * z_all).ln();
+        let ln_z_res = (residual.log2_z_res as f64) * std::f64::consts::LN_2;
+        merge_residual_online_f32(&mut o_acc, &mut m_log2, &mut l_acc, &residual);
+        let o_hkv: Vec<f32> = o_acc.iter().map(|&x| x / l_acc).collect();
+
+        // Block-level KL(P_exact || P_approx) on (selected blocks + collapsed tail mass):
+        // Naive Drop puts 0 mass on pruned tail (capped at eps=1e-12 for finite KL display).
+        let p_tail_exact = (1.0 - p_exact_sel).max(1e-15);
+        let naive_kl = {
+            let mut kl = 0.0f64;
+            for b in 0..n_blocks {
+                if selected[b] && p_exact_blocks[b] > 0.0 {
+                    let q_b = p_exact_blocks[b] / p_exact_sel.max(1e-15);
+                    kl += p_exact_blocks[b] * (p_exact_blocks[b] / q_b).ln();
+                }
+            }
+            kl + p_tail_exact * (p_tail_exact / 1e-12).ln()
+        };
+        let hkv_kl = {
+            let m_two = ln_z_sel_exact.max(ln_z_res);
+            let z_s_n = (ln_z_sel_exact - m_two).exp();
+            let z_r_n = (ln_z_res - m_two).exp();
+            let z_tot_n = z_s_n + z_r_n;
+            let q_sel_tot = (z_s_n / z_tot_n).max(1e-15);
+            let q_tail_tot = (z_r_n / z_tot_n).max(1e-15);
+            let mut kl = 0.0f64;
+            for b in 0..n_blocks {
+                if selected[b] && p_exact_blocks[b] > 0.0 {
+                    let q_b = q_sel_tot * (p_exact_blocks[b] / p_exact_sel.max(1e-15));
+                    kl += p_exact_blocks[b] * (p_exact_blocks[b] / q_b).ln();
+                }
+            }
+            kl + p_tail_exact * (p_tail_exact / q_tail_tot).ln()
+        };
+
+        let naive_l2 = l2_err_f32(&o_exact, &o_naive);
+        let hkv_l2 = l2_err_f32(&o_exact, &o_hkv);
+        if (hkv_l2 as f32) > residual.l2_cert_bound {
+            thm2b_violations += 1;
+        }
+
+        naive_cos_sum += cosine_sim_f32(&o_exact, &o_naive);
+        hkv_cos_sum += cosine_sim_f32(&o_exact, &o_hkv);
+        naive_l2_sum += naive_l2;
+        hkv_l2_sum += hkv_l2;
+        cert_l2_sum += residual.l2_cert_bound as f64;
+        naive_kl_sum += naive_kl;
+        hkv_kl_sum += hkv_kl;
+    }
+
+    let nq = n_queries as f64;
+    let thm1_viol_pct = 100.0 * (thm1_violations as f64) / (thm1_checks.max(1) as f64);
+    let thm2b_viol_pct = 100.0 * (thm2b_violations as f64) / nq;
+
+    println!(
+        "[2/4] Multi-Head Attention with 20x Key Channel Offsets (D={dim}, {total_toks} tok = {n_blocks} blks, top-{top_k_blocks} + {} pruned)",
+        n_blocks - top_k_blocks
+    );
+    println!(
+        "{:<22} | {:>10} | {:>10} | {:>10} | {:>14}",
+        "Method", "KL Div", "Cosine", "L2 Error", "Cert Violation"
+    );
+    println!("{}", "-".repeat(78));
+    println!(
+        "{:<22} | {:>10.5} | {:>10.6} | {:>10.5} | {:>14}",
+        "Exact (Full 8,192)", 0.0, 1.0, 0.0, "n/a"
+    );
+    println!(
+        "{:<22} | {:>10.5} | {:>10.6} | {:>10.5} | {:>14}",
+        "Naive Drop (Top-16)",
+        naive_kl_sum / nq,
+        naive_cos_sum / nq,
+        naive_l2_sum / nq,
+        "uncertified"
+    );
+    println!(
+        "{:<22} | {:>10.5} | {:>10.6} | {:>10.5} | Thm1 {:>4.1}% / 2b {:>4.1}%",
+        "Zero-Drop Residual",
+        hkv_kl_sum / nq,
+        hkv_cos_sum / nq,
+        hkv_l2_sum / nq,
+        thm1_viol_pct,
+        thm2b_viol_pct
+    );
+    println!(
+        "  -> Mean Theorem 2b Certified L2 Bound: {:.5} (actual mean L2: {:.5}, {thm1_checks} Thm1 checks)\n",
+        cert_l2_sum / nq,
+        hkv_l2_sum / nq
+    );
+
+    // -------------------------------------------------------------------------
+    // Section 3: Cold-KV Codec Comparison (FP16 vs Int8 vs Wht4 vs Wht3)
+    // -------------------------------------------------------------------------
+    println!("[3/4] Cold-KV Codec Comparison ({n_blocks} blocks x {block_toks} tok x D={dim}, K+V)");
+    println!(
+        "{:<8} | {:>10} | {:>7} | {:>8} | {:>8} | {:>11} | {:>11}",
+        "Codec", "Bytes/Blk", "vs FP16", "K Cosine", "V Cosine", "Encode MB/s", "Decode MB/s"
+    );
+    println!("{}", "-".repeat(82));
+
+    let fp16_bytes_per_blk = 2 * block_toks * dim * 2;
+    let fp32_total_mb = (2 * total_toks * dim * 4) as f64 / (1024.0 * 1024.0);
+    println!(
+        "{:<8} | {:>10} | {:>6.2}x | {:>8.5} | {:>8.5} | {:>11} | {:>11}",
+        "FP16", fp16_bytes_per_blk, 1.0, 1.0, 1.0, "baseline", "baseline"
+    );
+
+    let mut k_dec = vec![0.0f32; block_toks * dim];
+    let mut v_dec = vec![0.0f32; block_toks * dim];
+    for quant in [ColdQuant::Int8, ColdQuant::Wht4, ColdQuant::Wht3] {
+        let t0 = Instant::now();
+        let mut encoded = Vec::with_capacity(n_blocks);
+        for b in 0..n_blocks {
+            let s = b * block_toks * dim;
+            let e = s + block_toks * dim;
+            encoded.push(encode_block(&all_k[s..e], &all_v[s..e], block_toks, dim, quant));
+        }
+        let enc_s = t0.elapsed().as_secs_f64().max(1e-9);
+
+        let t1 = Instant::now();
+        let mut k_cos = 0.0f64;
+        let mut v_cos = 0.0f64;
+        for (b, enc) in encoded.iter().enumerate() {
+            decode_block(enc, &mut k_dec, &mut v_dec);
+            let s = b * block_toks * dim;
+            let e = s + block_toks * dim;
+            k_cos += cosine_sim_f32(&all_k[s..e], &k_dec);
+            v_cos += cosine_sim_f32(&all_v[s..e], &v_dec);
+        }
+        let dec_s = t1.elapsed().as_secs_f64().max(1e-9);
+
+        let blk_bytes = encoded[0].payload_byte_len();
+        let ratio = (fp16_bytes_per_blk as f64) / (blk_bytes as f64);
+        println!(
+            "{:<8} | {:>10} | {:>6.2}x | {:>8.5} | {:>8.5} | {:>11.1} | {:>11.1}",
+            quant.label(),
+            blk_bytes,
+            ratio,
+            k_cos / (n_blocks as f64),
+            v_cos / (n_blocks as f64),
+            fp32_total_mb / enc_s,
+            fp32_total_mb / dec_s
+        );
+    }
+    println!();
+
+    // -------------------------------------------------------------------------
+    // Section 4: F_NOCACHE 4 KiB NVMe L4 Spill & Fetch + AES-256-GCM AEAD
+    // -------------------------------------------------------------------------
+    let bench_dir = PathBuf::from("target/scratch").join(format!("hkv_bench_{}", std::process::id()));
+    let _guard = ScratchDirGuard(bench_dir.clone());
+
+    println!("[4/4] F_NOCACHE 4 KiB NVMe L4 Spill/Fetch & AES-256-GCM AEAD Throughput ({n_blocks} Wht4 blocks)");
+
+    // Pure AEAD microbenchmark on serialized Wht4 payloads
+    let sample_enc = encode_block(
+        &all_k[0..block_toks * dim],
+        &all_v[0..block_toks * dim],
+        block_toks,
+        dim,
+        ColdQuant::Wht4,
+    );
+    let sample_payload = sample_enc.to_payload_bytes();
+    let aead = SessionAeadKey::generate();
+    let aad = build_block_aad(0, 0, 0);
+    let aead_iters = 256usize;
+    let aead_mb = (aead_iters * sample_payload.len()) as f64 / (1024.0 * 1024.0);
+
+    let t_ae_enc = Instant::now();
+    let mut last_ct = Vec::new();
+    for _ in 0..aead_iters {
+        last_ct = aead.encrypt_block(&aad, &sample_payload)?;
+    }
+    let ae_enc_s = t_ae_enc.elapsed().as_secs_f64().max(1e-9);
+
+    let t_ae_dec = Instant::now();
+    for _ in 0..aead_iters {
+        let pt = aead.decrypt_block(&aad, &last_ct)?;
+        std::hint::black_box(pt.len());
+    }
+    let ae_dec_s = t_ae_dec.elapsed().as_secs_f64().max(1e-9);
+
+    println!(
+        "  AES-256-GCM ({} B/blk): encrypt {:.1} MB/s ({:.1} us/blk) | decrypt {:.1} MB/s ({:.1} us/blk)",
+        sample_payload.len(),
+        aead_mb / ae_enc_s,
+        ae_enc_s * 1e6 / (aead_iters as f64),
+        aead_mb / ae_dec_s,
+        ae_dec_s * 1e6 / (aead_iters as f64),
+    );
+
+    // Pure NVMe L4 store benchmark (ram_budget_bytes = 0)
+    for &enc_mode in if encrypt { &[false, true][..] } else { &[false][..] } {
+        let mode_dir = bench_dir.join(if enc_mode { "nvme_enc" } else { "nvme_plain" });
+        let mut store = HorizonKvStore::new(HorizonKvConfig {
+            head_dim: dim,
+            quant: ColdQuant::Wht4,
+            ram_budget_bytes: 0,
+            nvme_dir: Some(mode_dir),
+            encrypt: enc_mode,
+            gpu_kv_bytes: gpu_win * 2 * dim * 2,
+        })?;
+
+        let t_spill = Instant::now();
+        for b in 0..n_blocks {
+            let s = b * block_toks * dim;
+            let e = s + block_toks * dim;
+            store.spill_block(0, 0, b as u32, &all_k[s..e], &all_v[s..e], block_toks)?;
+        }
+        let spill_s = t_spill.elapsed().as_secs_f64().max(1e-9);
+
+        let t_fetch = Instant::now();
+        for b in 0..n_blocks {
+            let n = store.fetch_block(0, 0, b as u32, &mut k_dec, &mut v_dec)?;
+            std::hint::black_box(n);
+        }
+        let fetch_s = t_fetch.elapsed().as_secs_f64().max(1e-9);
+
+        // 1-step-ahead prefetch test on 16 blocks
+        let pf_keys: Vec<ColdBlockKey> = (0..16u32).map(|b| (0, 0, b)).collect();
+        store.prefetch_blocks_async(pf_keys.clone());
+        thread::sleep(std::time::Duration::from_millis(15));
+        let t_pf = Instant::now();
+        for &(_, _, b) in &pf_keys {
+            let n = store.fetch_block(0, 0, b, &mut k_dec, &mut v_dec)?;
+            std::hint::black_box(n);
+        }
+        let pf_s = t_pf.elapsed().as_secs_f64().max(1e-9);
+
+        let st = store.stats();
+        let nvme_mb = (st.nvme_bytes as f64) / (1024.0 * 1024.0);
+        println!(
+            "  NVMe L4 [{}]: spill {:.1} us/blk ({:.1} MB/s) | fetch {:.1} us/blk ({:.1} MB/s) | prefetched {:.1} us/blk (hits={}/16) | nvme={:.2} MiB, mbox={:.1} KiB",
+            if st.encrypted { "AES-256-GCM" } else { "Plaintext  " },
+            spill_s * 1e6 / (n_blocks as f64),
+            nvme_mb / spill_s,
+            fetch_s * 1e6 / (n_blocks as f64),
+            nvme_mb / fetch_s,
+            pf_s * 1e6 / 16.0,
+            st.prefetch_hits,
+            nvme_mb,
+            (st.moment_box_bytes as f64) / 1024.0,
+        );
+    }
+
+    Ok(())
+}
+
+// =============================================================================
+// 6. Unit Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_aead_roundtrip_aad_and_tamper_rejection() {
+        let key = SessionAeadKey::generate();
+        let aad = build_block_aad(3, 1, 42);
+        let msg = b"horizonkv-cold-block-secret-payload-0123456789";
+
+        let ct1 = key.encrypt_block(&aad, msg).unwrap();
+        let ct2 = key.encrypt_block(&aad, msg).unwrap();
+        // Distinct nonces must produce distinct ciphertexts for identical plaintext.
+        assert_ne!(ct1[..12], ct2[..12]);
+        assert_ne!(ct1, ct2);
+        assert!(!ct1.windows(12).any(|w| w == &msg[..12]));
+
+        // Valid decrypt succeeds.
+        assert_eq!(key.decrypt_block(&aad, &ct1).unwrap(), msg);
+        assert_eq!(key.decrypt_block(&aad, &ct2).unwrap(), msg);
+
+        // Wrong AAD fails.
+        let wrong_aad = build_block_aad(3, 1, 43);
+        assert!(key.decrypt_block(&wrong_aad, &ct1).is_err());
+
+        // 1-bit tamper in ciphertext fails.
+        let mut bad_ct = ct1.clone();
+        bad_ct[16] ^= 0x01;
+        assert!(key.decrypt_block(&aad, &bad_ct).is_err());
+
+        // 1-bit tamper in tag fails.
+        let mut bad_tag = ct1.clone();
+        let last = bad_tag.len() - 1;
+        bad_tag[last] ^= 0x80;
+        assert!(key.decrypt_block(&aad, &bad_tag).is_err());
+
+        // Wrong key fails.
+        let other = SessionAeadKey::generate();
+        assert!(other.decrypt_block(&aad, &ct1).is_err());
+    }
+
+    #[test]
+    fn fwht_chunked_is_orthonormal_and_involutory() {
+        let mut rng = SplitMix64(0x1234_5678_9ABC_DEF0);
+        for dim in [64usize, 96, 128, 192, 256] {
+            let orig: Vec<f32> = (0..dim).map(|_| rng.next_normal()).collect();
+            let norm_before: f64 = orig.iter().map(|&x| (x as f64) * (x as f64)).sum();
+
+            let mut v = orig.clone();
+            fwht_chunked_inplace(&mut v);
+            let norm_after: f64 = v.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            assert!(
+                (norm_before - norm_after).abs() / norm_before.max(1e-9) < 1e-5,
+                "FWHT norm not preserved for dim={dim}: {norm_before} vs {norm_after}"
+            );
+
+            // Second application is exact inverse.
+            fwht_chunked_inplace(&mut v);
+            for (i, (&a, &b)) in orig.iter().zip(v.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "FWHT involutory mismatch at dim={dim}, idx={i}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cold_codec_roundtrip_and_wht3_packing() {
+        // Exact 3-bit bit-packer test across all 8 code values.
+        let sample_codes: Vec<u8> = (0..96).map(|i| (i % 8) as u8).collect();
+        let mut packed = Vec::new();
+        pack_wht3(&sample_codes, &mut packed);
+        assert_eq!(packed.len(), 36); // 96 * 3 / 8 = 36 bytes
+        let mut unpacked = vec![0u8; 96];
+        unpack_wht3(&packed, 96, &mut unpacked);
+        assert_eq!(unpacked, sample_codes);
+
+        // Realistic 20x channel-offset KV block encode/decode accuracy check.
+        let mut rng = SplitMix64(0xCAFE_BABE_DEAD_BEEF);
+        let n_tok = 64usize;
+        for dim in [64usize, 96, 256] {
+            let bias: Vec<f32> = (0..dim).map(|j| if j % 4 == 0 { 20.0 } else { 2.0 } * rng.next_normal()).collect();
+            let mut k = vec![0.0f32; n_tok * dim];
+            let mut v = vec![0.0f32; n_tok * dim];
+            for t in 0..n_tok {
+                for j in 0..dim {
+                    k[t * dim + j] = bias[j] + 0.8 * rng.next_normal();
+                    v[t * dim + j] = 0.5 * rng.next_normal();
+                }
+            }
+
+            let mut k_out = vec![0.0f32; n_tok * dim];
+            let mut v_out = vec![0.0f32; n_tok * dim];
+
+            for (quant, min_k_cos, min_v_cos) in [
+                (ColdQuant::Int8, 0.999, 0.999),
+                (ColdQuant::Wht4, 0.995, 0.985),
+                (ColdQuant::Wht3, 0.990, 0.955),
+            ] {
+                let enc = encode_block(&k, &v, n_tok, dim, quant);
+                decode_block(&enc, &mut k_out, &mut v_out);
+                let kc = cosine_sim_f32(&k, &k_out);
+                let vc = cosine_sim_f32(&v, &v_out);
+                assert!(
+                    kc > min_k_cos && vc > min_v_cos,
+                    "{quant:?} dim={dim}: k_cos={kc:.5} (min {min_k_cos}), v_cos={vc:.5} (min {min_v_cos})"
+                );
+
+                // Verify serialized payload decode matches decode_block bit-exactly.
+                let payload = enc.to_payload_bytes();
+                let mut k_out2 = vec![0.0f32; n_tok * dim];
+                let mut v_out2 = vec![0.0f32; n_tok * dim];
+                let (nt, d) = decode_payload_bytes(&payload, &mut k_out2, &mut v_out2).unwrap();
+                assert_eq!((nt, d), (n_tok, dim));
+                assert_eq!(k_out, k_out2);
+                assert_eq!(v_out, v_out2);
+            }
+        }
+    }
+
+    #[test]
+    fn moment_box_theorem1_and_theorem2b_zero_violations() {
+        let mut rng = SplitMix64(0x9988_7766_5544_3322);
+        let dim = 128usize;
+        let n_blocks = 32usize;
+        let block_toks = 64usize;
+        let attn_scale = 1.0 / (dim as f32).sqrt();
+
+        let bias: Vec<f32> = (0..dim).map(|j| if j % 8 == 0 { 20.0 } else { 2.0 } * rng.next_normal()).collect();
+        let mut all_k = vec![0.0f32; n_blocks * block_toks * dim];
+        let mut all_v = vec![0.0f32; n_blocks * block_toks * dim];
+        let mut boxes = Vec::with_capacity(n_blocks);
+
+        for b in 0..n_blocks {
+            let v_drift: Vec<f32> = (0..dim).map(|_| 0.8 * rng.next_normal()).collect();
+            let s = b * block_toks;
+            for t in 0..block_toks {
+                for j in 0..dim {
+                    all_k[(s + t) * dim + j] = bias[j] + 0.6 * rng.next_normal();
+                    all_v[(s + t) * dim + j] = v_drift[j] + 0.25 * rng.next_normal();
+                }
+            }
+            boxes.push(MomentBox::from_block(
+                &all_k[s * dim..(s + block_toks) * dim],
+                &all_v[s * dim..(s + block_toks) * dim],
+                block_toks,
+                dim,
+            ));
+        }
+
+        let mut naive_err_sum = 0.0f64;
+        let mut hkv_err_sum = 0.0f64;
+
+        for _ in 0..24 {
+            let q: Vec<f32> = (0..dim).map(|_| 0.35 * rng.next_normal()).collect();
+
+            let mut exact_log_z = vec![0.0f64; n_blocks];
+            let mut exact_v = vec![vec![0.0f64; dim]; n_blocks];
+            let mut scores = Vec::with_capacity(n_blocks);
+
+            for b in 0..n_blocks {
+                let cb = boxes[b].certified_bounds(&q, attn_scale);
+                scores.push((b, cb.log_z_max));
+
+                let s = b * block_toks;
+                let mut m = f64::NEG_INFINITY;
+                let mut logits = [0.0f64; 64];
+                for t in 0..block_toks {
+                    let row = &all_k[(s + t) * dim..(s + t + 1) * dim];
+                    let dot: f64 = q.iter().zip(row.iter()).map(|(&a, &c)| (a as f64) * (c as f64)).sum();
+                    logits[t] = (attn_scale as f64) * dot;
+                    m = m.max(logits[t]);
+                }
+                let mut z = 0.0f64;
+                for t in 0..block_toks {
+                    let w = (logits[t] - m).exp();
+                    z += w;
+                    let vrow = &all_v[(s + t) * dim..(s + t + 1) * dim];
+                    for j in 0..dim {
+                        exact_v[b][j] += w * (vrow[j] as f64);
+                    }
+                }
+                let lz = m + z.ln();
+                exact_log_z[b] = lz;
+                for j in 0..dim {
+                    exact_v[b][j] /= z;
+                }
+
+                // Theorem 1 strict soundness check:
+                assert!(
+                    (lz as f32) >= cb.log_z_min && (lz as f32) <= cb.log_z_max,
+                    "Theorem 1 violation on block {b}: exact={lz} not in [{}, {}]",
+                    cb.log_z_min,
+                    cb.log_z_max
+                );
+            }
+
+            scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut selected = vec![false; n_blocks];
+            for &(b, _) in scores.iter().take(6) {
+                selected[b] = true;
+            }
+
+            // Exact full output
+            let m_all = exact_log_z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let z_all: f64 = exact_log_z.iter().map(|&lz| (lz - m_all).exp()).sum();
+            let mut o_exact = vec![0.0f32; dim];
+            for b in 0..n_blocks {
+                let p = (exact_log_z[b] - m_all).exp() / z_all;
+                for j in 0..dim {
+                    o_exact[j] += (p * exact_v[b][j]) as f32;
+                }
+            }
+
+            // Online softmax over selected blocks
+            let mut o_acc = vec![0.0f32; dim];
+            let mut m_log2 = f32::NEG_INFINITY;
+            let mut l_acc = 0.0f32;
+            for b in 0..n_blocks {
+                if !selected[b] {
+                    continue;
+                }
+                let s = b * block_toks;
+                for t in 0..block_toks {
+                    let krow = &all_k[(s + t) * dim..(s + t + 1) * dim];
+                    let vrow = &all_v[(s + t) * dim..(s + t + 1) * dim];
+                    let dot: f32 = q.iter().zip(krow.iter()).map(|(&a, &c)| a * c).sum();
+                    let sl2 = attn_scale * dot * std::f32::consts::LOG2_E;
+                    let m_new = m_log2.max(sl2);
+                    let alpha = if m_log2.is_finite() { (m_log2 - m_new).exp2() } else { 0.0 };
+                    let beta = (sl2 - m_new).exp2();
+                    l_acc = l_acc * alpha + beta;
+                    for j in 0..dim {
+                        o_acc[j] = o_acc[j] * alpha + beta * vrow[j];
+                    }
+                    m_log2 = m_new;
+                }
+            }
+            let o_naive: Vec<f32> = o_acc.iter().map(|&x| x / l_acc).collect();
+
+            let res = compute_zero_drop_residual(&boxes, &selected, &q, attn_scale);
+            merge_residual_online_f32(&mut o_acc, &mut m_log2, &mut l_acc, &res);
+            let o_hkv: Vec<f32> = o_acc.iter().map(|&x| x / l_acc).collect();
+
+            let naive_err = l2_err_f32(&o_exact, &o_naive);
+            let hkv_err = l2_err_f32(&o_exact, &o_hkv);
+            assert!(
+                (hkv_err as f32) <= res.l2_cert_bound,
+                "Theorem 2b violation: actual L2={hkv_err} > cert={}",
+                res.l2_cert_bound
+            );
+            naive_err_sum += naive_err;
+            hkv_err_sum += hkv_err;
+        }
+
+        assert!(
+            hkv_err_sum < naive_err_sum,
+            "Zero-Drop Residual mean L2 ({hkv_err_sum}) should beat Naive Drop ({naive_err_sum})"
+        );
+    }
+
+    #[test]
+    fn online_residual_merge_matches_direct_softmax() {
+        let dim = 16usize;
+        let q: Vec<f32> = (0..dim).map(|i| 0.1 * (i as f32 - 7.5)).collect();
+        let k_sel: Vec<f32> = (0..4 * dim).map(|i| ((i * 7) % 13) as f32 * 0.1 - 0.6).collect();
+        let v_sel: Vec<f32> = (0..4 * dim).map(|i| ((i * 11) % 17) as f32 * 0.08 - 0.5).collect();
+        let res = ColdTailResidual {
+            v_res: (0..dim).map(|i| (i as f32) * 0.05 - 0.3).collect(),
+            log2_z_res: 2.35,
+            l2_cert_bound: 0.1,
+            pruned_blocks: 3,
+        };
+        let scale = 1.0 / (dim as f32).sqrt();
+
+        // Online accumulator over 4 selected tokens + residual merge
+        let mut o_acc = vec![0.0f32; dim];
+        let mut m_log2 = f32::NEG_INFINITY;
+        let mut l_acc = 0.0f32;
+        let mut logits_ln = Vec::new();
+        for t in 0..4 {
+            let dot: f32 = q
+                .iter()
+                .zip(&k_sel[t * dim..(t + 1) * dim])
+                .map(|(&a, &b)| a * b)
+                .sum();
+            let s_ln = scale * dot;
+            logits_ln.push(s_ln);
+            let sl2 = s_ln * std::f32::consts::LOG2_E;
+            let m_new = m_log2.max(sl2);
+            let alpha = if m_log2.is_finite() {
+                (m_log2 - m_new).exp2()
+            } else {
+                0.0
+            };
+            let beta = (sl2 - m_new).exp2();
+            l_acc = l_acc * alpha + beta;
+            for j in 0..dim {
+                o_acc[j] = o_acc[j] * alpha + beta * v_sel[t * dim + j];
+            }
+            m_log2 = m_new;
+        }
+        merge_residual_online_f32(&mut o_acc, &mut m_log2, &mut l_acc, &res);
+        let o_online: Vec<f32> = o_acc.iter().map(|&x| x / l_acc).collect();
+
+        // Direct FP64 reference combining 4 selected tokens + 1 virtual residual token
+        let ln_z_res = (res.log2_z_res as f64) * std::f64::consts::LN_2;
+        let max_ln = logits_ln
+            .iter()
+            .map(|&x| x as f64)
+            .fold(ln_z_res, f64::max);
+        let mut z_tot = (ln_z_res - max_ln).exp();
+        let mut num = vec![0.0f64; dim];
+        for j in 0..dim {
+            num[j] += z_tot * (res.v_res[j] as f64);
+        }
+        for t in 0..4 {
+            let w = ((logits_ln[t] as f64) - max_ln).exp();
+            z_tot += w;
+            for j in 0..dim {
+                num[j] += w * (v_sel[t * dim + j] as f64);
+            }
+        }
+        for j in 0..dim {
+            let expected = (num[j] / z_tot) as f32;
+            assert!(
+                (o_online[j] - expected).abs() < 1e-6,
+                "online merge mismatch at j={j}: {} vs {expected}",
+                o_online[j]
+            );
+        }
+    }
+
+    #[test]
+    fn horizon_kv_store_tiered_ram_nvme_encrypted_and_prefetch() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/scratch/test_hkv_store_{}", std::process::id()));
+        let _guard = ScratchDirGuard(dir.clone());
+
+        let dim = 64usize;
+        let n_tok = 64usize;
+        let mut rng = SplitMix64(0x1122_3344_5566_7788);
+
+        let make_block = |rng: &mut SplitMix64| -> (Vec<f32>, Vec<f32>) {
+            let k = (0..n_tok * dim).map(|_| rng.next_normal()).collect();
+            let v = (0..n_tok * dim).map(|_| rng.next_normal()).collect();
+            (k, v)
+        };
+
+        let (k0, v0) = make_block(&mut rng);
+        let (k1, v1) = make_block(&mut rng);
+        let (k2, v2) = make_block(&mut rng);
+
+        // RAM budget enough for ~1 block (~4.5 KiB) so spilling 3 blocks evicts oldest 2 to NVMe!
+        let mut store = HorizonKvStore::new(HorizonKvConfig {
+            head_dim: dim,
+            quant: ColdQuant::Wht4,
+            ram_budget_bytes: 5 * 1024,
+            nvme_dir: Some(dir.clone()),
+            encrypt: true,
+            gpu_kv_bytes: 4096 * dim * 4,
+        })
+        .unwrap();
+
+        store.spill_block(0, 0, 0, &k0, &v0, n_tok).unwrap();
+        store.spill_block(0, 0, 1, &k1, &v1, n_tok).unwrap();
+        store.spill_block(0, 0, 2, &k2, &v2, n_tok).unwrap();
+
+        let st = store.stats();
+        assert!(st.encrypted);
+        assert_eq!(st.total_cold_blocks, 3);
+        assert!(st.ram_tier_bytes > 0);
+        assert!(st.nvme_bytes >= 2 * NVME_SECTOR_BYTES);
+        assert!(store.moment_box(0, 0, 0).is_some());
+        assert_eq!(store.moment_boxes_for_head(0, 0).len(), 3);
+
+        // Prefetch NVMe-resident block 0 asynchronously and verify staging hit.
+        store.prefetch_blocks_async(vec![(0, 0, 0)]);
+        thread::sleep(std::time::Duration::from_millis(25));
+
+        let mut k_out = vec![0.0f32; n_tok * dim];
+        let mut v_out = vec![0.0f32; n_tok * dim];
+
+        assert_eq!(store.fetch_block(0, 0, 0, &mut k_out, &mut v_out).unwrap(), n_tok);
+        assert!(cosine_sim_f32(&k0, &k_out) > 0.985);
+        assert!(cosine_sim_f32(&v0, &v_out) > 0.985);
+        assert_eq!(store.stats().prefetch_hits, 1);
+
+        // Synchronous NVMe fetch (block 1) and RAM tier fetch (block 2).
+        assert_eq!(store.fetch_block(0, 0, 1, &mut k_out, &mut v_out).unwrap(), n_tok);
+        assert!(cosine_sim_f32(&k1, &k_out) > 0.985);
+        assert_eq!(store.fetch_block(0, 0, 2, &mut k_out, &mut v_out).unwrap(), n_tok);
+        assert!(cosine_sim_f32(&k2, &k_out) > 0.985);
+
+        let nvme_path = store.shared.nvme.path.clone();
+        assert!(nvme_path.exists());
+        drop(store);
+        // Backing file must be unlinked cleanly on Drop!
+        assert!(!nvme_path.exists());
+    }
+}
