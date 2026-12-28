@@ -97,8 +97,11 @@ static inline void q4k_unpack_hdr_f32(
     const uint m_w  = hi_half
         ? (((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 & 0xC0C0C0C0u) >> 2))
         : (s1 & 0x3F3F3F3Fu);
-    sc_lo = float((sc_w >> sc_shift) & 0xFFu);
-    sc_hi = float((sc_w >> (sc_shift + 8u)) & 0xFFu);
+    // Subnormal FP16 scale fold (`paperniuk/splash` PR #201): `q4k_dot_u32_f32` unpacks
+    // low nibbles as `q * 2^-24` (`0x000F000Fu`) and high nibbles as `q * 2^-20` (`0x00F000F0u`)
+    // with zero bias/sub and zero `>> 4`/`>> 12` shifts; exact powers of two restore the scale.
+    sc_lo = 16777216.0f * float((sc_w >> sc_shift) & 0xFFu);
+    sc_hi =  1048576.0f * float((sc_w >> (sc_shift + 8u)) & 0xFFu);
     m_lo  = float((m_w  >> sc_shift) & 0xFFu);
     m_hi  = float((m_w  >> (sc_shift + 8u)) & 0xFFu);
 }
@@ -128,16 +131,17 @@ static inline void q4k_unpack_hdr_chunk_h2(
     dm_hi2 = half2(half(-dmin * float((m_w  >> (sh + 8u)) & 0xFFu)));
 }
 
-// SWAR nibble unpack + mixed-precision FP16xFP32->FP32 dot of 4 lo + 4 hi nibbles.
+// Subnormal FP16 nibble unpack + mixed-precision FP16->FP32 dot of 4 lo + 4 hi nibbles
+// (`paperniuk/splash` PR #201): zero `| 0x64006400u`, zero `- 1024.0h`, zero `>> 4`/`>> 12` shifts!
 static inline void q4k_dot_u32_f32(
     uint qv, float4 xlo, float4 xhi,
     thread float& dlo, thread float& dhi)
 {
-    const half2 bias = half2(1024.0h);
-    const half2 lo02 = as_type<half2>(( qv        & 0x000F000Fu) | 0x64006400u) - bias;
-    const half2 hi02 = as_type<half2>(((qv >>  4) & 0x000F000Fu) | 0x64006400u) - bias;
-    const half2 lo13 = as_type<half2>(((qv >>  8) & 0x000F000Fu) | 0x64006400u) - bias;
-    const half2 hi13 = as_type<half2>(((qv >> 12) & 0x000F000Fu) | 0x64006400u) - bias;
+    const uint  q_sh = qv >> 8;
+    const half2 lo02 = as_type<half2>(qv   & 0x000F000Fu);
+    const half2 hi02 = as_type<half2>(qv   & 0x00F000F0u);
+    const half2 lo13 = as_type<half2>(q_sh & 0x000F000Fu);
+    const half2 hi13 = as_type<half2>(q_sh & 0x00F000F0u);
     dlo = metal::fma(float(lo02.x), xlo.x, dlo);
     dlo = metal::fma(float(lo13.x), xlo.y, dlo);
     dlo = metal::fma(float(lo02.y), xlo.z, dlo);
@@ -1413,23 +1417,23 @@ static inline void q4k_unpack_hdr_premul(
     const uint m_w  = hi_half
         ? (((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 & 0xC0C0C0C0u) >> 2))
         : (s1 & 0x3F3F3F3Fu);
-    dsc_lo = d     * float((sc_w >> sc_shift) & 0xFFu);
-    dsc_hi = d     * float((sc_w >> (sc_shift + 8u)) & 0xFFu);
+    dsc_lo = (d * 16777216.0f) * float((sc_w >> sc_shift) & 0xFFu);
+    dsc_hi = (d *  1048576.0f) * float((sc_w >> (sc_shift + 8u)) & 0xFFu);
     ndm_lo = ndmin * float((m_w  >> sc_shift) & 0xFFu);
     ndm_hi = ndmin * float((m_w  >> (sc_shift + 8u)) & 0xFFu);
 }
 
+// Subnormal FP16 nibble unpack (`paperniuk/splash` PR #201): 0x000F000Fu = q * 2^-24 (0 bias/sub).
 static inline float4 q4k_unpack_lo4_f4(uint qv) {
-    const half2 bias = half2(1024.0h);
-    const half2 v02 = as_type<half2>(( qv       & 0x000F000Fu) | 0x64006400u) - bias;
-    const half2 v13 = as_type<half2>(((qv >> 8) & 0x000F000Fu) | 0x64006400u) - bias;
+    const half2 v02 = as_type<half2>( qv       & 0x000F000Fu);
+    const half2 v13 = as_type<half2>((qv >> 8) & 0x000F000Fu);
     return float4(float(v02.x), float(v13.x), float(v02.y), float(v13.y));
 }
 
+// 0x00F000F0u = q_hi * 2^-20 (saves `>> 4` and `>> 12`, zero bias/sub).
 static inline float4 q4k_unpack_hi4_f4(uint qv) {
-    const half2 bias = half2(1024.0h);
-    const half2 v02 = as_type<half2>(((qv >>  4) & 0x000F000Fu) | 0x64006400u) - bias;
-    const half2 v13 = as_type<half2>(((qv >> 12) & 0x000F000Fu) | 0x64006400u) - bias;
+    const half2 v02 = as_type<half2>( qv       & 0x00F000F0u);
+    const half2 v13 = as_type<half2>((qv >> 8) & 0x00F000F0u);
     return float4(float(v02.x), float(v13.x), float(v02.y), float(v13.y));
 }
 

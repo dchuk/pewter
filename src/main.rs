@@ -1947,7 +1947,16 @@ impl InferenceBackend for PupsServerBackend {
                 }
             })
         };
-        let mut grammar_st = req.response_format.as_ref().map(JsonGrammarState::new);
+        // Allow `<think>...</think>` reasoning before JSON when thinking is enabled (oMLX #7043),
+        // capping thinking budget to half of `max_tokens` (up to 4,096 tok / 16,384 chars).
+        let json_think_budget = if effective_thinking {
+            ((req.max_tokens / 2).clamp(64, 4096)) * 4
+        } else {
+            0
+        };
+        let mut grammar_st = req.response_format.as_ref().map(|spec| {
+            JsonGrammarState::new_with_thinking(spec, effective_thinking, json_think_budget)
+        });
         let use_df =
             req.use_dflash && guard.drafter.is_some() && grammar_st.is_none() && !req.logprobs;
         let sampling = SamplingParams {

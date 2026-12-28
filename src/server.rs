@@ -366,7 +366,7 @@ impl SchemaTypeHints {
                 _ => {}
             }
         }
-        for key in ["anyOf", "oneOf"] {
+        for key in ["anyOf", "oneOf", "allOf"] {
             if let Some(Value::Array(variants)) = obj.get(key) {
                 for v in variants {
                     self.record_schema(v);
@@ -386,15 +386,120 @@ impl SchemaTypeHints {
     }
 }
 
-fn lookup_param_schema(
-    tools: Option<&[Value]>,
+/// Convert an exact whole-valued `f64` inside `i64` range to `i64`, preserving fractional
+/// numbers (`0.75`, `3.14`) and out-of-range floats (inspired by `jundot/omlx` `#7093`).
+fn whole_f64_to_i64(f: f64) -> Option<i64> {
+    if !f.is_finite() || f.fract() != 0.0 {
+        return None;
+    }
+    // `i64::MAX as f64` rounds up to 2^63 (`9223372036854775808.0`), which does not fit in `i64`.
+    if f >= (i64::MIN as f64) && f < 9_223_372_036_854_775_808.0 {
+        let i = f as i64;
+        if (i as f64) == f {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn normalize_json_number(n: serde_json::Number) -> serde_json::Number {
+    if n.is_i64() || n.is_u64() {
+        return n;
+    }
+    if let Some(f) = n.as_f64()
+        && let Some(i) = whole_f64_to_i64(f)
+    {
+        return serde_json::Number::from(i);
+    }
+    n
+}
+
+fn find_object_property_schema<'a>(schema: &'a Value, key: &str) -> Option<&'a Value> {
+    let obj = schema.as_object()?;
+    if let Some(prop) = obj
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .and_then(|props| props.get(key))
+    {
+        return Some(prop);
+    }
+    if let Some(addl) = obj.get("additionalProperties").filter(|v| v.is_object()) {
+        return Some(addl);
+    }
+    for union_key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(variants)) = obj.get(union_key) {
+            for v in variants {
+                if let Some(found) = find_object_property_schema(v, key) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_array_items_schema<'a>(schema: &'a Value) -> Option<&'a Value> {
+    let obj = schema.as_object()?;
+    if let Some(items) = obj.get("items").filter(|v| v.is_object()) {
+        return Some(items);
+    }
+    for union_key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(variants)) = obj.get(union_key) {
+            for v in variants {
+                if let Some(found) = find_array_items_schema(v) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Recursively normalize whole-valued floats (e.g. `120000.0` -> `120000`) in parsed JSON tool
+/// call arguments whenever the schema allows `number` or `integer` (or no conflicting schema is
+/// specified), while preserving true fractional values like `0.75`.
+fn normalize_tool_arg_value(val: Value, schema: Option<&Value>) -> Value {
+    match val {
+        Value::Number(n) => {
+            let should_normalize = match schema {
+                Some(s) => {
+                    let mut hints = SchemaTypeHints::default();
+                    hints.record_schema(s);
+                    !hints.has_schema || hints.allows_number || hints.allows_integer
+                }
+                None => true,
+            };
+            if should_normalize {
+                Value::Number(normalize_json_number(n))
+            } else {
+                Value::Number(n)
+            }
+        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let prop_schema = schema.and_then(|s| find_object_property_schema(s, &k));
+                    (k, normalize_tool_arg_value(v, prop_schema))
+                })
+                .collect(),
+        ),
+        Value::Array(arr) => {
+            let item_schema = schema.and_then(find_array_items_schema);
+            Value::Array(
+                arr.into_iter()
+                    .map(|v| normalize_tool_arg_value(v, item_schema))
+                    .collect(),
+            )
+        }
+        other => other,
+    }
+}
+
+fn lookup_tool_parameters_schema<'a>(
+    tools: Option<&'a [Value]>,
     fn_name: &str,
-    param_name: &str,
-) -> SchemaTypeHints {
-    let mut hints = SchemaTypeHints::default();
-    let Some(tools) = tools else {
-        return hints;
-    };
+) -> Option<&'a Value> {
+    let tools = tools?;
     for tool in tools {
         let fn_obj = tool
             .get("function")
@@ -406,19 +511,32 @@ fn lookup_param_schema(
         if fn_obj.get("name").and_then(|v| v.as_str()) != Some(fn_name) {
             continue;
         }
-        if let Some(prop) = fn_obj
+        return fn_obj
             .get("parameters")
-            .and_then(|p| p.get("properties"))
-            .and_then(|props| props.get(param_name))
-        {
-            hints.record_schema(prop);
-        }
-        break;
+            .or_else(|| fn_obj.get("input_schema"));
     }
-    hints
+    None
 }
 
-fn coerce_parameter_value(raw: &str, hints: &SchemaTypeHints) -> Value {
+fn lookup_param_schema<'a>(
+    tools: Option<&'a [Value]>,
+    fn_name: &str,
+    param_name: &str,
+) -> (SchemaTypeHints, Option<&'a Value>) {
+    let mut hints = SchemaTypeHints::default();
+    let prop = lookup_tool_parameters_schema(tools, fn_name)
+        .and_then(|params| find_object_property_schema(params, param_name));
+    if let Some(p) = prop {
+        hints.record_schema(p);
+    }
+    (hints, prop)
+}
+
+fn coerce_parameter_value(
+    raw: &str,
+    hints: &SchemaTypeHints,
+    prop_schema: Option<&Value>,
+) -> Value {
     let trimmed = raw.trim();
 
     if hints.has_schema {
@@ -442,32 +560,38 @@ fn coerce_parameter_value(raw: &str, hints: &SchemaTypeHints) -> Value {
             if let Ok(u) = trimmed.parse::<u64>() {
                 return Value::Number(u.into());
             }
+            if let Ok(Value::Number(n)) = serde_json::from_str::<Value>(trimmed)
+                && let Some(f) = n.as_f64()
+                && let Some(i) = whole_f64_to_i64(f)
+            {
+                return Value::Number(i.into());
+            }
         }
         if hints.allows_number
             && let Ok(Value::Number(n)) = serde_json::from_str::<Value>(trimmed)
         {
-            return Value::Number(n);
+            return Value::Number(normalize_json_number(n));
         }
         if hints.allows_array
             && trimmed.starts_with('[')
             && trimmed.ends_with(']')
-            && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed)
+            && let Ok(val @ Value::Array(_)) = serde_json::from_str::<Value>(trimmed)
         {
-            return Value::Array(arr);
+            return normalize_tool_arg_value(val, prop_schema);
         }
         if hints.allows_object
             && trimmed.starts_with('{')
             && trimmed.ends_with('}')
-            && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
+            && let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed)
         {
-            return Value::Object(map);
+            return normalize_tool_arg_value(val, prop_schema);
         }
         if hints.allows_string {
             return Value::String(raw.to_string());
         }
         // Fallback for non-string schemas if model emitted valid JSON literal.
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            return v;
+            return normalize_tool_arg_value(v, prop_schema);
         }
         return Value::String(raw.to_string());
     }
@@ -487,13 +611,13 @@ fn coerce_parameter_value(raw: &str, hints: &SchemaTypeHints) -> Value {
         || (trimmed.starts_with('[') && trimmed.ends_with(']')))
         && let Ok(val) = serde_json::from_str::<Value>(trimmed)
     {
-        return val;
+        return normalize_tool_arg_value(val, None);
     }
     if raw == trimmed
         && !trimmed.is_empty()
         && let Ok(Value::Number(n)) = serde_json::from_str::<Value>(trimmed)
     {
-        return Value::Number(n);
+        return Value::Number(normalize_json_number(n));
     }
     Value::String(raw.to_string())
 }
@@ -581,8 +705,8 @@ fn parse_qwen4_xml_block_checked(block: &str, tools: Option<&[Value]>) -> (Vec<(
             p_cursor = val_end + PARAM_CLOSE.len();
 
             if !param_name.is_empty() {
-                let hints = lookup_param_schema(tools, fn_name, param_name);
-                let coerced = coerce_parameter_value(raw_val, &hints);
+                let (hints, prop_schema) = lookup_param_schema(tools, fn_name, param_name);
+                let coerced = coerce_parameter_value(raw_val, &hints, prop_schema);
                 args_map.insert(param_name.to_string(), coerced);
             }
         }
@@ -595,7 +719,7 @@ fn parse_qwen4_xml_block_checked(block: &str, tools: Option<&[Value]>) -> (Vec<(
     (parsed, truncated)
 }
 
-fn parse_json_tool_call_block(block: &str) -> Vec<(String, String)> {
+fn parse_json_tool_call_block(block: &str, tools: Option<&[Value]>) -> Vec<(String, String)> {
     let trimmed = block.trim();
     if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
         return Vec::new();
@@ -626,14 +750,20 @@ fn parse_json_tool_call_block(block: &str) -> Vec<(String, String)> {
         if name.is_empty() {
             continue;
         }
+        let params_schema = lookup_tool_parameters_schema(tools, name);
         let args_str = match fn_obj.get("arguments") {
-            Some(Value::Object(map)) => serde_json::to_string(map).unwrap_or_else(|_| "{}".into()),
+            Some(Value::Object(map)) => {
+                let normalized =
+                    normalize_tool_arg_value(Value::Object(map.clone()), params_schema);
+                serde_json::to_string(&normalized).unwrap_or_else(|_| "{}".into())
+            }
             Some(Value::String(s)) => {
                 let st = s.trim();
                 if st.is_empty() {
                     "{}".to_string()
-                } else if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(st) {
-                    serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())
+                } else if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(st) {
+                    let normalized = normalize_tool_arg_value(val, params_schema);
+                    serde_json::to_string(&normalized).unwrap_or_else(|_| "{}".into())
                 } else {
                     st.to_string()
                 }
@@ -653,7 +783,7 @@ fn parse_tool_call_inner_checked(
     if !xml_calls.is_empty() || xml_truncated {
         return (xml_calls, xml_truncated);
     }
-    let json_calls = parse_json_tool_call_block(inner);
+    let json_calls = parse_json_tool_call_block(inner, tools);
     let json_invalid_args = json_calls
         .iter()
         .any(|(_, args)| !is_valid_tool_call_arguments(args));
@@ -7595,5 +7725,85 @@ mod tests {
         assert_eq!(body["object"], "text_completion");
         assert_eq!(body["choices"][0]["text"], "    a + b");
         assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn tool_call_whole_number_coercion_emits_integer_not_float() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": { "type": "string" },
+                        "timeout_ms": { "type": ["number", "null"] },
+                        "retries": {
+                            "anyOf": [
+                                { "type": "number" },
+                                { "type": "null" }
+                            ]
+                        },
+                        "temperature": { "type": "number" },
+                        "nested": {
+                            "type": "object",
+                            "properties": {
+                                "limit": { "type": "number" },
+                                "scale": { "type": "number" }
+                            }
+                        }
+                    }
+                }
+            }
+        })];
+
+        // 1. XML `<parameter=timeout_ms>120000</parameter>` + union schema `["number", "null"]`
+        let xml_int = "<tool_call>\n<function=run_command>\n<parameter=cmd>\ncargo test\n</parameter>\n<parameter=timeout_ms>\n120000\n</parameter>\n<parameter=temperature>\n0.75\n</parameter>\n</function>\n</tool_call>";
+        let (_, calls) = parse_qwen4_tool_calls_with_tools(xml_int, Some(&tools));
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].arguments.contains("\"timeout_ms\":120000"));
+        assert!(!calls[0].arguments.contains("120000.0"));
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["timeout_ms"].as_i64(), Some(120000));
+        assert_eq!(args["temperature"].as_f64(), Some(0.75));
+        assert!(args["temperature"].as_i64().is_none());
+
+        // 2. XML `<parameter=timeout_ms>120000.0</parameter>` + `anyOf` whole float -> exact integer
+        let xml_float_whole = "<tool_call>\n<function=run_command>\n<parameter=timeout_ms>\n120000.0\n</parameter>\n<parameter=retries>\n3.0\n</parameter>\n<parameter=temperature>\n0.75\n</parameter>\n</function>\n</tool_call>";
+        let (_, calls) = parse_qwen4_tool_calls_with_tools(xml_float_whole, Some(&tools));
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].arguments.contains("\"timeout_ms\":120000"));
+        assert!(calls[0].arguments.contains("\"retries\":3"));
+        assert!(!calls[0].arguments.contains("120000.0"));
+        assert!(!calls[0].arguments.contains("3.0"));
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["timeout_ms"].as_i64(), Some(120000));
+        assert_eq!(args["retries"].as_i64(), Some(3));
+        assert_eq!(args["temperature"].as_f64(), Some(0.75));
+
+        // 3. JSON tool-call object arguments: recursive `120000.0 -> 120000` while preserving `0.75`
+        let json_tc = "<tool_call>{\"name\":\"run_command\",\"arguments\":{\"timeout_ms\":120000.0,\"retries\":5.0,\"temperature\":0.75,\"nested\":{\"limit\":64.0,\"scale\":3.14}}}</tool_call>";
+        let (_, jcalls) = parse_qwen4_tool_calls_with_tools(json_tc, Some(&tools));
+        assert_eq!(jcalls.len(), 1);
+        assert!(jcalls[0].arguments.contains("\"timeout_ms\":120000"));
+        assert!(jcalls[0].arguments.contains("\"limit\":64"));
+        assert!(!jcalls[0].arguments.contains("120000.0"));
+        assert!(!jcalls[0].arguments.contains("64.0"));
+        let jargs: Value = serde_json::from_str(&jcalls[0].arguments).unwrap();
+        assert_eq!(jargs["timeout_ms"].as_i64(), Some(120000));
+        assert_eq!(jargs["retries"].as_i64(), Some(5));
+        assert_eq!(jargs["temperature"].as_f64(), Some(0.75));
+        assert_eq!(jargs["nested"]["limit"].as_i64(), Some(64));
+        assert_eq!(jargs["nested"]["scale"].as_f64(), Some(3.14));
+
+        // 4. Stringified JSON arguments inside JSON tool call also normalize cleanly.
+        let json_str_tc = r#"<tool_call>{"name":"run_command","arguments":"{\"timeout_ms\": 120000.0, \"temperature\": 0.75}"}</tool_call>"#;
+        let (_, scalls) = parse_qwen4_tool_calls_with_tools(json_str_tc, Some(&tools));
+        assert_eq!(scalls.len(), 1);
+        assert!(scalls[0].arguments.contains("\"timeout_ms\":120000"));
+        assert!(!scalls[0].arguments.contains("120000.0"));
+        let sargs: Value = serde_json::from_str(&scalls[0].arguments).unwrap();
+        assert_eq!(sargs["timeout_ms"].as_i64(), Some(120000));
+        assert_eq!(sargs["temperature"].as_f64(), Some(0.75));
     }
 }

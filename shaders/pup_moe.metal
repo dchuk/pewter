@@ -571,6 +571,11 @@ kernel void pup_moe_gu_t1(
     if (k_slot >= p.top_k) {
         return;
     }
+    const uint exp_id  = exp_ids[k_slot];
+    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
+    if (p.use_slot_map != 0u && slot_id == 0xFFFFFFFFu) {
+        return;
+    }
     const uint tile = tgid.x * 4u + sg;
 
     threadgroup uint4 tg_u4[164];   // 2,624 B LUT
@@ -590,8 +595,6 @@ kernel void pup_moe_gu_t1(
     if (tile >= M32) {
         return;
     }
-    const uint exp_id  = exp_ids[k_slot];
-    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
     const device uchar* ep = experts_buf + ulong(slot_id) * kPupExpertStrideBytes;
 
     const ulong blk0 = ulong(tile) * ulong(NB512);
@@ -653,6 +656,11 @@ kernel void pup_moe_dn2d_t1(
     if (k_slot >= p.top_k) {
         return;
     }
+    const uint exp_id  = exp_ids[k_slot];
+    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
+    if (p.use_slot_map != 0u && slot_id == 0xFFFFFFFFu) {
+        return;
+    }
     const uint tile = tgid.x * 8u + sg;
 
     threadgroup uint4 tg_u4[164];  // 2,624 B LUT
@@ -671,8 +679,6 @@ kernel void pup_moe_dn2d_t1(
     if (tile >= M32) {
         return;
     }
-    const uint exp_id  = exp_ids[k_slot];
-    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
     const device uchar* ep = experts_buf + ulong(slot_id) * kPupExpertStrideBytes;
 
     const ulong blk0 = ulong(tile);
@@ -947,8 +953,12 @@ kernel void pup_moe_smallb_gu(
     if (cnt == 0u) {
         return;
     }
-    const uint exp_id = uint(slot_e[slot]);
-    const uint off    = uint(slot_off[slot]);
+    const uint exp_id  = uint(slot_e[slot]);
+    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
+    if (p.use_slot_map != 0u && slot_id == 0xFFFFFFFFu) {
+        return;
+    }
+    const uint off     = uint(slot_off[slot]);
 
     threadgroup uint4 tg_u4[164];   // 2,624 B LUT
     threadgroup uint4 tg_x_u4[256]; // 4,096 B x_in[tok0] for cnt==1 (total 6,720 B)
@@ -972,7 +982,6 @@ kernel void pup_moe_smallb_gu(
         return;
     }
 
-    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
     const device uchar* ep = experts_buf + ulong(slot_id) * kPupExpertStrideBytes;
     const ulong blk0 = ulong(tile) * ulong(NB512);
     const device uint4* lo_base = reinterpret_cast<const device uint4*>(ep + kPupGuLoOff) + blk0 * 256ul + ulong(lane);
@@ -1143,8 +1152,12 @@ kernel void pup_moe_smallb_dn(
     if (cnt == 0u) {
         return;
     }
-    const uint exp_id = uint(slot_e[slot]);
-    const uint off    = uint(slot_off[slot]);
+    const uint exp_id  = uint(slot_e[slot]);
+    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
+    if (p.use_slot_map != 0u && slot_id == 0xFFFFFFFFu) {
+        return;
+    }
+    const uint off     = uint(slot_off[slot]);
 
     threadgroup uint4 tg_u4[164];   // 2,624 B LUT
     threadgroup uint4 tg_m_u4[128]; // 2,048 B mid_in[off..off+cnt] for cnt<=2 (total 4,672 B)
@@ -1169,7 +1182,6 @@ kernel void pup_moe_smallb_dn(
         return;
     }
 
-    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
     const device uchar* ep = experts_buf + ulong(slot_id) * kPupExpertStrideBytes;
     const ulong blk0 = ulong(tile);
     const device uint4* lo_kb = reinterpret_cast<const device uint4*>(ep + kPupDnLoOff) + blk0 * 256ul + ulong(lane);

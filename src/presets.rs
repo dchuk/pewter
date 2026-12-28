@@ -133,8 +133,8 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Pack-of-Pups 35B MoE",
         mode_tag: "Low RAM · 1.5 GiB SLRU + DFlash-2",
         ram_summary: "~3.3 GB Metal / 1.9 GB Phys",
-        speed_summary: "20.0 tok/s · 355 pp",
-        description: "3.4 GB tier streaming MoE + Engram + embeddings via F_NOCACHE NVMe. Runs comfortably alongside heavy apps on 8–16 GB Macs.",
+        speed_summary: "22.7 tok/s · 372 pp",
+        description: "3.4 GB tier streaming MoE + Engram + embeddings via F_NOCACHE NVMe with Split-Pass MoE overlap. Runs comfortably alongside heavy apps on 8–16 GB Macs.",
         min_system_ram_gb: 8,
         dflash: true,
         engram: "ssd",
@@ -154,8 +154,8 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Pack-of-Pups 35B MoE",
         mode_tag: "Ultra-Low RAM · 1 GiB SLRU + DFlash-2",
         ram_summary: "~2.7 GB Metal / 1.3 GB Phys",
-        speed_summary: "18.7–20.4 tok/s · 355 pp",
-        description: "Minimum-RAM 35B MoE mode with persistent 40 KB expert warm-start profile (~92 ms sync) and hybrid prefill. Ideal for base 8 GB Macs.",
+        speed_summary: "21.2 tok/s · 353 pp",
+        description: "Minimum-RAM 35B MoE mode with Split-Pass MoE overlap, persistent 40 KB warm-start (~92 ms sync), and hybrid prefill. Ideal for base 8 GB Macs.",
         min_system_ram_gb: 8,
         dflash: true,
         engram: "ssd",
@@ -175,8 +175,8 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Muse Glimmer 1.5-30B",
         mode_tag: "Fast · Resident Q4_K + DFlash-2 Tree",
         ram_summary: "~16.8 GB Metal / 0.3 GB Phys",
-        speed_summary: "14.1–14.7 tok/s · 58–63 pp",
-        description: "All 52 dense layers pinned zero-copy with Spine-First DFlash-2 draft-tree verification (1.47x vs standalone). Best on 24–32+ GB Macs.",
+        speed_summary: "14.2–14.7 tok/s · 57–63 pp",
+        description: "All 52 dense layers pinned zero-copy with greedy/sampled Spine-First DFlash-2 draft-tree verification (1.50x vs standalone). Best on 24–32+ GB Macs.",
         min_system_ram_gb: 24,
         dflash: true,
         engram: "ssd",
@@ -576,14 +576,14 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
             let residency = (persist_slots as f64) / 10_240.0;
             let hit = predict_slru_hit_rate(residency);
             // Calibrated to reproducible 3-domain `pewter bench` on M1 Pro (200 GB/s DRAM +
-            // ~5.5 GB/s NVMe): DRAM compute scales with chip BW, while NVMe miss latency stays
-            // anchored to SSD I/O.
-            let t_dram_ms = 24.5 / eff_scale;
-            let t_nvme_ms = 51.0 * (1.0 - hit);
+            // ~5.5 GB/s NVMe + Split-Pass Resident/Miss MoE overlap): DRAM compute scales with
+            // chip BW, while NVMe miss latency stays anchored to SSD I/O.
+            let t_dram_ms = 23.0 / eff_scale;
+            let t_nvme_ms = 40.0 * (1.0 - hit);
             let tps = 1000.0 / (t_dram_ms + t_nvme_ms);
             format!("~{:.0} tok/s ({:.0}% hit)", tps, hit * 100.0)
         }
-        PresetId::GlimmerFast => format!("~{:.1} tok/s", 14.1 * eff_scale),
+        PresetId::GlimmerFast => format!("~{:.1} tok/s", 14.2 * eff_scale),
         PresetId::GlimmerLowRam => {
             // 29/52 layers pinned in unified RAM + 23/52 streamed from NVMe (calibrated to 3-domain
             // `pewter bench` mean on M1 Pro).

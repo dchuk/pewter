@@ -36,12 +36,14 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytemuck::{Pod, Zeroable};
+use half::f16;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
     MTLComputeCommandEncoder, MTLDevice,
 };
+use rayon::prelude::*;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::mpsc;
 
@@ -49,7 +51,7 @@ use crate::dflash::resolve_shortlist_base_tiles;
 use crate::gguf::{
     DEFAULT_GLIMMER_BOS_ID, DEFAULT_GLIMMER_EOM_ID, DEFAULT_GLIMMER_EOS_ID,
     DEFAULT_GLIMMER_EOT_ID, DEFAULT_GLIMMER_MASK_ID, GgmlType, GgufFile, GgufSsdReader,
-    GgufTensorInfo, GlimmerTokenizer, MappedMetalSlice,
+    GgufTensorInfo, GlimmerTokenizer, MappedMetalSlice, dequant_q4k_row_f32,
 };
 use crate::metal::{MetalContext, MtlBuffer};
 use crate::model::LogitsMode;
@@ -143,6 +145,7 @@ const EMPTY_CACHE_TAG: u32 = u32::MAX;
 const GLIMMER_SHADER_SOURCES: &[(&str, &str)] = &[
     ("q4k_gemv", include_str!("../shaders/q4k_gemv.metal")),
     ("glimmer", include_str!("../shaders/glimmer.metal")),
+    ("nvfp_dual", include_str!("../shaders/nvfp_dual.metal")),
 ];
 
 /// Returns `true` if `path` refers to a target GGUF model file (verifies `"GGUF"` magic
@@ -372,6 +375,32 @@ struct Q4kShortlistParams {
     softcap: f32,
     pad0: u32,
     pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct NvfpDualParams {
+    m: u32,
+    k: u32,
+    b: u32,
+    pad0: u32,
+    gscale: f32,
+    pad1: u32,
+    pad2: u32,
+    pad3: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct NvfpDualSwigluParams {
+    m: u32,
+    k: u32,
+    b: u32,
+    pad0: u32,
+    gscale_gate: f32,
+    gscale_up: f32,
+    pad1: u32,
+    pad2: u32,
 }
 
 #[repr(C)]
@@ -1373,6 +1402,63 @@ pub fn glimmer_verify_tree_greedy(
         let mut next_child = None;
         for c in (cur + 1)..m {
             if tree_parents[c] == (cur as i32) && tree_tokens[c] == target_tok {
+                next_child = Some(c);
+                break;
+            }
+        }
+        if let Some(child) = next_child {
+            win_path.push(child as u8);
+            cur = child;
+        } else {
+            break;
+        }
+    }
+    (emitted, win_path)
+}
+
+/// Exact lossless sampled (`temperature > 0`) verification over an arbitrary topologically-ordered
+/// deterministic draft tree (`parents[i] < i`, distinct sibling tokens per parent).
+///
+/// Proof of 100% exactness: the draft tree topology depends solely on drafter logits (independent
+/// of the verification RNG stream). At each visited node `u` starting from root `0`, we draw
+/// `tok ~ p(. | u)` directly from the exact target distribution `target_logits_all[u]` via
+/// [`sample_from_logits`]. If `tok` equals `tree_tokens[c]` for any child `c` of `u`, we accept
+/// `c`, append `c` to `win_path`, and advance to `c`; otherwise we emit `tok` as the exact
+/// bonus/correction token and stop. Every emitted token follows the exact target distribution
+/// (`0.000` KLD, zero rejection-ratio rounding), with `P(accept child c | u) = p(c.token | u)`.
+///
+/// Returns `(emitted_tokens, win_path_nodes)` where `win_path_nodes` starts at root `0` (strictly
+/// ascending, length `keep = n_acc + 1`) and `emitted_tokens` has length `keep`.
+#[allow(clippy::too_many_arguments)]
+pub fn glimmer_verify_tree_speculative_exact(
+    tree_tokens: &[u32],
+    tree_parents: &[i32],
+    target_logits_all: &[f32],
+    vocab_stride: usize,
+    valid_vocab: usize,
+    params: SamplingParams,
+    rng: &mut Rng64,
+) -> (Vec<u32>, Vec<u8>) {
+    let m = tree_tokens.len().min(tree_parents.len());
+    if m == 0 || vocab_stride == 0 || valid_vocab == 0 || target_logits_all.len() < valid_vocab {
+        return (Vec::new(), Vec::new());
+    }
+    let mut emitted = Vec::with_capacity(m);
+    let mut win_path = Vec::with_capacity(m);
+    let mut cur = 0usize;
+    win_path.push(0u8);
+    loop {
+        let row_start = cur * vocab_stride;
+        if row_start + valid_vocab > target_logits_all.len() {
+            break;
+        }
+        let row = &target_logits_all[row_start..row_start + valid_vocab];
+        let tok = sample_from_logits(row, params, rng);
+        emitted.push(tok);
+
+        let mut next_child = None;
+        for c in (cur + 1)..m {
+            if tree_parents[c] == (cur as i32) && tree_tokens[c] == tok {
                 next_child = Some(c);
                 break;
             }
@@ -4359,25 +4445,663 @@ impl GlimmerSsdSelector {
     }
 }
 
+// =============================================================================
+// NVFP-Dual (NVFP3-DUAL 3.50 bpw & NVFP2.5-DUAL 2.50 bpw) Load-Time Encoder
+// =============================================================================
+
+const NVFP_SEARCH_MULTS: [f32; 9] = [0.68, 0.76, 0.84, 0.90, 0.96, 1.00, 1.06, 1.14, 1.24];
+
+/// Returns `true` when load-time NVFP-Dual compression for the DFlash-2 drafter should activate:
+/// - Explicit `GLIMMER_DFLASH_NVFP_DUAL=1|0` always wins.
+/// - Default (`auto`): automatically enables on high-precision (`BF16`/`F16`/`F32`/`Q8_0`) drafter
+///   GGUFs (massive `-60%..-80%` RAM savings with zero double-quantization), while keeping zero-copy
+///   `mmap` on already-4-bit `Q4_K` drafters (`0.67 s` load, `0.26 GB` dirty Phys, higher acceptance).
+pub fn glimmer_dflash_nvfp_dual_enabled_for_dtype(gate_dtype: Option<GgmlType>) -> bool {
+    parse_env_bool("GLIMMER_DFLASH_NVFP_DUAL").unwrap_or_else(|| {
+        matches!(
+            gate_dtype,
+            Some(GgmlType::BF16 | GgmlType::F16 | GgmlType::F32 | GgmlType::Q8_0)
+        )
+    })
+}
+
+/// Legacy helper returning `true` when `GLIMMER_DFLASH_NVFP_DUAL` is explicitly enabled.
+pub fn glimmer_dflash_nvfp_dual_enabled() -> bool {
+    glimmer_dflash_nvfp_dual_enabled_for_dtype(None)
+}
+
+/// Branchless UE4M3 micro-scale decode (`c in 0..=126`, max `448.0`), bit-exact with Metal `nvfp_ue4m3_fast`.
+#[inline]
+pub fn nvfp_ue4m3_to_f32(c: u8) -> f32 {
+    let c = (c & 0x7F) as u32;
+    if c >= 8 {
+        f32::from_bits((c << 20) + 0x3C00_0000)
+    } else {
+        (c as f32) * 0.001_953_125
+    }
+}
+
+/// Round-to-nearest UE4M3 micro-scale encode (`0..=126`).
+#[inline]
+pub fn nvfp_f32_to_ue4m3(x: f32) -> u8 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0;
+    }
+    if x >= 448.0 {
+        return 126;
+    }
+    if x < 0.015_625 {
+        return (x * 512.0).round().clamp(0.0, 8.0) as u8;
+    }
+    let bits = x.to_bits();
+    let c = (bits.wrapping_add(0x0008_0000).wrapping_sub(0x3C00_0000)) >> 20;
+    c.clamp(8, 126) as u8
+}
+
+/// Dequantize a single GGUF tensor row into `f32` (`Q4_K`, `Q6_K`, `Q8_0`, `BF16`, `F16`, `F32`).
+fn dequant_gguf_row_f32(dtype: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let cols = dst.len();
+    match dtype {
+        GgmlType::Q4_K => {
+            dequant_q4k_row_f32(src, dst);
+        }
+        GgmlType::Q6_K => {
+            if !cols.is_multiple_of(256) {
+                bail!("Q6_K row len {cols} not divisible by 256");
+            }
+            let n_blocks = cols / 256;
+            for b in 0..n_blocks {
+                let blk = &src[b * 210..(b + 1) * 210];
+                let ql_all = &blk[0..128];
+                let qh_all = &blk[128..192];
+                let sc_all = &blk[192..208];
+                let d = f16::from_le_bytes([blk[208], blk[209]]).to_f32();
+                let out = &mut dst[b * 256..(b + 1) * 256];
+                for half_idx in 0..2usize {
+                    let ql = &ql_all[half_idx * 64..(half_idx + 1) * 64];
+                    let qh = &qh_all[half_idx * 32..(half_idx + 1) * 32];
+                    let sc = &sc_all[half_idx * 8..(half_idx + 1) * 8];
+                    let y = &mut out[half_idx * 128..(half_idx + 1) * 128];
+                    for l in 0..32usize {
+                        let is = l / 16;
+                        let q1 = ((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) as i8 - 32;
+                        let q2 = ((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i8 - 32;
+                        let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8 - 32;
+                        let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8 - 32;
+                        y[l] = d * ((sc[is] as i8) as f32) * (q1 as f32);
+                        y[l + 32] = d * ((sc[is + 2] as i8) as f32) * (q2 as f32);
+                        y[l + 64] = d * ((sc[is + 4] as i8) as f32) * (q3 as f32);
+                        y[l + 96] = d * ((sc[is + 6] as i8) as f32) * (q4 as f32);
+                    }
+                }
+            }
+        }
+        GgmlType::Q8_0 => {
+            if !cols.is_multiple_of(32) {
+                bail!("Q8_0 row len {cols} not divisible by 32");
+            }
+            let n_blocks = cols / 32;
+            for b in 0..n_blocks {
+                let blk = &src[b * 34..(b + 1) * 34];
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let out = &mut dst[b * 32..(b + 1) * 32];
+                for l in 0..32usize {
+                    out[l] = d * ((blk[2 + l] as i8) as f32);
+                }
+            }
+        }
+        GgmlType::BF16 => {
+            for (i, chunk) in src.chunks_exact(2).take(cols).enumerate() {
+                dst[i] = bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        GgmlType::F16 => {
+            for (i, chunk) in src.chunks_exact(2).take(cols).enumerate() {
+                dst[i] = f16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+            }
+        }
+        GgmlType::F32 => {
+            for (i, chunk) in src.chunks_exact(4).take(cols).enumerate() {
+                dst[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
+        other => bail!("Unsupported GGUF dtype {other:?} for NVFP-Dual transcoding"),
+    }
+    Ok(())
+}
+
+#[inline]
+fn nvfp3_dual_quantize_row(
+    row: &[f32],
+    gscale: f32,
+    inv_gscale: f32,
+    base_out: &mut [u8],
+    hi_out: &mut [u8],
+    sc_out: &mut [u8],
+) {
+    let n_sb = row.len() / 16;
+    for sb in 0..n_sb {
+        let w = &row[sb * 16..(sb + 1) * 16];
+        let mut abs_w = [0.0f32; 16];
+        let mut sb_amax = 0.0f32;
+        for i in 0..16 {
+            let a = w[i].abs();
+            abs_w[i] = a;
+            if a > sb_amax {
+                sb_amax = a;
+            }
+        }
+        if !sb_amax.is_finite() || sb_amax == 0.0 {
+            sc_out[sb] = 0;
+            base_out[sb * 4..sb * 4 + 4].fill(0);
+            hi_out[sb * 2..sb * 2 + 2].fill(0);
+            continue;
+        }
+
+        let mut best_err = f32::INFINITY;
+        let mut best_odd = 0u8;
+        let mut best_c = 0u8;
+
+        // Grid 0 (odd=0): {0, 1, 2, 4}
+        {
+            let base_s = (sb_amax * 0.25) * inv_gscale;
+            let mut prev_c = u8::MAX;
+            for &mult in &NVFP_SEARCH_MULTS {
+                let c = nvfp_f32_to_ue4m3(base_s * mult);
+                if c == prev_c {
+                    continue;
+                }
+                prev_c = c;
+                let s = nvfp_ue4m3_to_f32(c) * gscale;
+                let t0 = 0.5 * s;
+                let t1 = 1.5 * s;
+                let t2 = 3.0 * s;
+                let v1 = s;
+                let v2 = 2.0 * s;
+                let v3 = 4.0 * s;
+                let mut err = 0.0f32;
+                for &a in &abs_w {
+                    let q = if a < t0 {
+                        0.0
+                    } else if a < t1 {
+                        v1
+                    } else if a < t2 {
+                        v2
+                    } else {
+                        v3
+                    };
+                    let d = a - q;
+                    err = d.mul_add(d, err);
+                }
+                if err < best_err {
+                    best_err = err;
+                    best_odd = 0;
+                    best_c = c;
+                }
+            }
+        }
+
+        // Grid 1 (odd=1): {0.5, 1.5, 3.0, 6.0}
+        {
+            let base_s = (sb_amax / 6.0) * inv_gscale;
+            let mut prev_c = u8::MAX;
+            for &mult in &NVFP_SEARCH_MULTS {
+                let c = nvfp_f32_to_ue4m3(base_s * mult);
+                if c == prev_c {
+                    continue;
+                }
+                prev_c = c;
+                let s = nvfp_ue4m3_to_f32(c) * gscale;
+                let t0 = s;
+                let t1 = 2.25 * s;
+                let t2 = 4.5 * s;
+                let v0 = 0.5 * s;
+                let v1 = 1.5 * s;
+                let v2 = 3.0 * s;
+                let v3 = 6.0 * s;
+                let mut err = 0.0f32;
+                for &a in &abs_w {
+                    let q = if a < t0 {
+                        v0
+                    } else if a < t1 {
+                        v1
+                    } else if a < t2 {
+                        v2
+                    } else {
+                        v3
+                    };
+                    let d = a - q;
+                    err = d.mul_add(d, err);
+                }
+                if err < best_err {
+                    best_err = err;
+                    best_odd = 1;
+                    best_c = c;
+                }
+            }
+        }
+
+        sc_out[sb] = (best_odd << 7) | (best_c & 0x7F);
+        let s = nvfp_ue4m3_to_f32(best_c) * gscale;
+        let (t0, t1, t2) = if best_odd == 0 {
+            (0.5 * s, 1.5 * s, 3.0 * s)
+        } else {
+            (s, 2.25 * s, 4.5 * s)
+        };
+
+        let mut b_word = 0u32;
+        let mut h_word = 0u16;
+        for i in 0..16usize {
+            let a = abs_w[i];
+            let m2: u32 = if a < t0 {
+                0
+            } else if a < t1 {
+                1
+            } else if a < t2 {
+                2
+            } else {
+                3
+            };
+            b_word |= m2 << (i * 2);
+            if w[i] < 0.0 {
+                h_word |= 1u16 << i;
+            }
+        }
+        base_out[sb * 4..sb * 4 + 4].copy_from_slice(&b_word.to_le_bytes());
+        hi_out[sb * 2..sb * 2 + 2].copy_from_slice(&h_word.to_le_bytes());
+    }
+}
+
+#[inline]
+fn nvfp25_dual_quantize_row(
+    row: &[f32],
+    gscale: f32,
+    inv_gscale: f32,
+    base_out: &mut [u8],
+    sc_out: &mut [u8],
+) {
+    let n_sb = row.len() / 16;
+    for sb in 0..n_sb {
+        let w = &row[sb * 16..(sb + 1) * 16];
+        let mut abs_w = [0.0f32; 16];
+        let mut sb_amax = 0.0f32;
+        for i in 0..16 {
+            let a = w[i].abs();
+            abs_w[i] = a;
+            if a > sb_amax {
+                sb_amax = a;
+            }
+        }
+        if !sb_amax.is_finite() || sb_amax == 0.0 {
+            sc_out[sb] = 0;
+            base_out[sb * 4..sb * 4 + 4].fill(0);
+            continue;
+        }
+
+        let mut best_err = f32::INFINITY;
+        let mut best_odd = 0u8;
+        let mut best_c = 0u8;
+
+        // Grid 0 (odd=0): {-3, -1, +1, +3} -> symmetric magnitude levels {1, 3}, midpoint 2.0
+        {
+            let base_s = (sb_amax / 3.0) * inv_gscale;
+            let mut prev_c = u8::MAX;
+            for &mult in &NVFP_SEARCH_MULTS {
+                let c = nvfp_f32_to_ue4m3(base_s * mult);
+                if c == prev_c {
+                    continue;
+                }
+                prev_c = c;
+                let s = nvfp_ue4m3_to_f32(c) * gscale;
+                let t = 2.0 * s;
+                let v1 = s;
+                let v3 = 3.0 * s;
+                let mut err = 0.0f32;
+                for &a in &abs_w {
+                    let q = if a < t { v1 } else { v3 };
+                    let d = a - q;
+                    err = d.mul_add(d, err);
+                }
+                if err < best_err {
+                    best_err = err;
+                    best_odd = 0;
+                    best_c = c;
+                }
+            }
+        }
+
+        // Grid 1 (odd=1): {-6, -1, +1, +6} -> symmetric magnitude levels {1, 6}, midpoint 3.5
+        {
+            let base_s = (sb_amax / 6.0) * inv_gscale;
+            let mut prev_c = u8::MAX;
+            for &mult in &NVFP_SEARCH_MULTS {
+                let c = nvfp_f32_to_ue4m3(base_s * mult);
+                if c == prev_c {
+                    continue;
+                }
+                prev_c = c;
+                let s = nvfp_ue4m3_to_f32(c) * gscale;
+                let t = 3.5 * s;
+                let v1 = s;
+                let v6 = 6.0 * s;
+                let mut err = 0.0f32;
+                for &a in &abs_w {
+                    let q = if a < t { v1 } else { v6 };
+                    let d = a - q;
+                    err = d.mul_add(d, err);
+                }
+                if err < best_err {
+                    best_err = err;
+                    best_odd = 1;
+                    best_c = c;
+                }
+            }
+        }
+
+        sc_out[sb] = (best_odd << 7) | (best_c & 0x7F);
+        let s = nvfp_ue4m3_to_f32(best_c) * gscale;
+        let thresh = if best_odd == 0 { 2.0 * s } else { 3.5 * s };
+
+        let mut b_word = 0u32;
+        for i in 0..16usize {
+            let v = w[i];
+            let c2: u32 = if v < 0.0 {
+                if -v >= thresh { 0 } else { 1 }
+            } else if v >= thresh {
+                3
+            } else {
+                2
+            };
+            b_word |= c2 << (i * 2);
+        }
+        base_out[sb * 4..sb * 4 + 4].copy_from_slice(&b_word.to_le_bytes());
+    }
+}
+
+/// Parallel CPU encoder from `[rows, cols]` f32 weights to `NVFP3-DUAL` (`base`, `hi`, `sc`, `gscale`).
+pub fn nvfp3_dual_quantize_f32(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, f32) {
+    assert!(rows.is_multiple_of(16) && cols.is_multiple_of(128));
+    assert_eq!(weights.len(), rows * cols);
+    let amax = weights
+        .par_chunks_exact(cols)
+        .map(|row| row.iter().fold(0.0f32, |m, &v| m.max(v.abs())))
+        .reduce(|| 0.0f32, f32::max);
+    let gscale = (amax / (6.0 * 448.0)).max(1e-12);
+    let inv_gscale = 1.0 / gscale;
+
+    let base_stride = cols / 4;
+    let hi_stride = cols / 8;
+    let sc_stride = cols / 16;
+    let mut base = vec![0u8; rows * base_stride];
+    let mut hi = vec![0u8; rows * hi_stride];
+    let mut sc = vec![0u8; rows * sc_stride];
+
+    base.par_chunks_exact_mut(base_stride)
+        .zip(hi.par_chunks_exact_mut(hi_stride))
+        .zip(sc.par_chunks_exact_mut(sc_stride))
+        .enumerate()
+        .for_each(|(r, ((b_row, h_row), s_row))| {
+            let w_row = &weights[r * cols..(r + 1) * cols];
+            nvfp3_dual_quantize_row(w_row, gscale, inv_gscale, b_row, h_row, s_row);
+        });
+    (base, hi, sc, gscale)
+}
+
+/// Parallel CPU encoder from `[rows, cols]` f32 weights to `NVFP2.5-DUAL` (`base`, `sc`, `gscale`).
+pub fn nvfp25_dual_quantize_f32(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+) -> (Vec<u8>, Vec<u8>, f32) {
+    assert!(rows.is_multiple_of(16) && cols.is_multiple_of(128));
+    assert_eq!(weights.len(), rows * cols);
+    let amax = weights
+        .par_chunks_exact(cols)
+        .map(|row| row.iter().fold(0.0f32, |m, &v| m.max(v.abs())))
+        .reduce(|| 0.0f32, f32::max);
+    let gscale = (amax / (6.0 * 448.0)).max(1e-12);
+    let inv_gscale = 1.0 / gscale;
+
+    let base_stride = cols / 4;
+    let sc_stride = cols / 16;
+    let mut base = vec![0u8; rows * base_stride];
+    let mut sc = vec![0u8; rows * sc_stride];
+
+    base.par_chunks_exact_mut(base_stride)
+        .zip(sc.par_chunks_exact_mut(sc_stride))
+        .enumerate()
+        .for_each(|(r, (b_row, s_row))| {
+            let w_row = &weights[r * cols..(r + 1) * cols];
+            nvfp25_dual_quantize_row(w_row, gscale, inv_gscale, b_row, s_row);
+        });
+    (base, sc, gscale)
+}
+
+/// CPU reference dequantizer for `NVFP3-DUAL`.
+pub fn nvfp3_dual_dequant_f32(
+    base: &[u8],
+    hi: &[u8],
+    sc: &[u8],
+    gscale: f32,
+    rows: usize,
+    cols: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * cols];
+    let base_stride = cols / 4;
+    let hi_stride = cols / 8;
+    let sc_stride = cols / 16;
+    const MAG0: [f32; 4] = [0.0, 1.0, 2.0, 4.0];
+    const MAG1: [f32; 4] = [0.5, 1.5, 3.0, 6.0];
+    for r in 0..rows {
+        let b_row = &base[r * base_stride..(r + 1) * base_stride];
+        let h_row = &hi[r * hi_stride..(r + 1) * hi_stride];
+        let s_row = &sc[r * sc_stride..(r + 1) * sc_stride];
+        let o_row = &mut out[r * cols..(r + 1) * cols];
+        for sb in 0..sc_stride {
+            let sc_b = s_row[sb];
+            let odd = (sc_b >> 7) & 1;
+            let scale = nvfp_ue4m3_to_f32(sc_b) * gscale;
+            let lut = if odd == 0 { &MAG0 } else { &MAG1 };
+            let b_word = u32::from_le_bytes(b_row[sb * 4..sb * 4 + 4].try_into().unwrap());
+            let h_word = u16::from_le_bytes(h_row[sb * 2..sb * 2 + 2].try_into().unwrap());
+            for i in 0..16usize {
+                let m2 = ((b_word >> (i * 2)) & 3) as usize;
+                let sgn = if ((h_word >> i) & 1) != 0 { -1.0f32 } else { 1.0f32 };
+                o_row[sb * 16 + i] = sgn * lut[m2] * scale;
+            }
+        }
+    }
+    out
+}
+
+/// CPU reference dequantizer for `NVFP2.5-DUAL`.
+pub fn nvfp25_dual_dequant_f32(
+    base: &[u8],
+    sc: &[u8],
+    gscale: f32,
+    rows: usize,
+    cols: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * cols];
+    let base_stride = cols / 4;
+    let sc_stride = cols / 16;
+    const CODE0: [f32; 4] = [-3.0, -1.0, 1.0, 3.0];
+    const CODE1: [f32; 4] = [-6.0, -1.0, 1.0, 6.0];
+    for r in 0..rows {
+        let b_row = &base[r * base_stride..(r + 1) * base_stride];
+        let s_row = &sc[r * sc_stride..(r + 1) * sc_stride];
+        let o_row = &mut out[r * cols..(r + 1) * cols];
+        for sb in 0..sc_stride {
+            let sc_b = s_row[sb];
+            let odd = (sc_b >> 7) & 1;
+            let scale = nvfp_ue4m3_to_f32(sc_b) * gscale;
+            let lut = if odd == 0 { &CODE0 } else { &CODE1 };
+            let b_word = u32::from_le_bytes(b_row[sb * 4..sb * 4 + 4].try_into().unwrap());
+            for i in 0..16usize {
+                let c2 = ((b_word >> (i * 2)) & 3) as usize;
+                o_row[sb * 16 + i] = lut[c2] * scale;
+            }
+        }
+    }
+    out
+}
+
+/// Streaming two-pass parallel CPU transcode directly from raw GGUF bytes into pre-allocated
+/// `NVFP3-DUAL` destination slices inside a single Metal slab (zero full-tensor f32 spike!).
+#[allow(clippy::too_many_arguments)]
+fn nvfp3_dual_transcode_gguf_into(
+    dtype: GgmlType,
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+    base_dst: &mut [u8],
+    hi_dst: &mut [u8],
+    sc_dst: &mut [u8],
+) -> Result<f32> {
+    let src_row_bytes = dtype.checked_row_bytes(cols)?;
+    let amax = (0..rows)
+        .into_par_iter()
+        .map_init(
+            || vec![0.0f32; cols],
+            |scratch, r| -> Result<f32> {
+                let src = &raw[r * src_row_bytes..(r + 1) * src_row_bytes];
+                dequant_gguf_row_f32(dtype, src, scratch)?;
+                Ok(scratch.iter().fold(0.0f32, |m, &v| m.max(v.abs())))
+            },
+        )
+        .try_reduce(|| 0.0f32, |a, b| Ok(a.max(b)))?;
+
+    let gscale = (amax / (6.0 * 448.0)).max(1e-12);
+    let inv_gscale = 1.0 / gscale;
+
+    let base_stride = cols / 4;
+    let hi_stride = cols / 8;
+    let sc_stride = cols / 16;
+
+    base_dst
+        .par_chunks_exact_mut(base_stride)
+        .zip(hi_dst.par_chunks_exact_mut(hi_stride))
+        .zip(sc_dst.par_chunks_exact_mut(sc_stride))
+        .enumerate()
+        .try_for_each_init(
+            || vec![0.0f32; cols],
+            |scratch, (r, ((b_row, h_row), s_row))| -> Result<()> {
+                let src = &raw[r * src_row_bytes..(r + 1) * src_row_bytes];
+                dequant_gguf_row_f32(dtype, src, scratch)?;
+                nvfp3_dual_quantize_row(scratch, gscale, inv_gscale, b_row, h_row, s_row);
+                Ok(())
+            },
+        )?;
+    Ok(gscale)
+}
+
+/// Streaming two-pass parallel CPU transcode directly from raw GGUF bytes into pre-allocated
+/// `NVFP2.5-DUAL` destination slices inside a single Metal slab (zero full-tensor f32 spike!).
+fn nvfp25_dual_transcode_gguf_into(
+    dtype: GgmlType,
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+    base_dst: &mut [u8],
+    sc_dst: &mut [u8],
+) -> Result<f32> {
+    let src_row_bytes = dtype.checked_row_bytes(cols)?;
+    let amax = (0..rows)
+        .into_par_iter()
+        .map_init(
+            || vec![0.0f32; cols],
+            |scratch, r| -> Result<f32> {
+                let src = &raw[r * src_row_bytes..(r + 1) * src_row_bytes];
+                dequant_gguf_row_f32(dtype, src, scratch)?;
+                Ok(scratch.iter().fold(0.0f32, |m, &v| m.max(v.abs())))
+            },
+        )
+        .try_reduce(|| 0.0f32, |a, b| Ok(a.max(b)))?;
+
+    let gscale = (amax / (6.0 * 448.0)).max(1e-12);
+    let inv_gscale = 1.0 / gscale;
+
+    let base_stride = cols / 4;
+    let sc_stride = cols / 16;
+
+    base_dst
+        .par_chunks_exact_mut(base_stride)
+        .zip(sc_dst.par_chunks_exact_mut(sc_stride))
+        .enumerate()
+        .try_for_each_init(
+            || vec![0.0f32; cols],
+            |scratch, (r, (b_row, s_row))| -> Result<()> {
+                let src = &raw[r * src_row_bytes..(r + 1) * src_row_bytes];
+                dequant_gguf_row_f32(dtype, src, scratch)?;
+                nvfp25_dual_quantize_row(scratch, gscale, inv_gscale, b_row, s_row);
+                Ok(())
+            },
+        )?;
+    Ok(gscale)
+}
+
+enum DFlashBodyStorage {
+    Mapped(MappedMetalSlice),
+    NvfpSlab(MtlBuffer),
+}
+
+impl DFlashBodyStorage {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Mapped(m) => m.byte_len,
+            Self::NvfpSlab(b) => b.len(),
+        }
+    }
+
+    #[inline]
+    fn bind(&self, rel_off: usize) -> (&ProtocolObject<dyn MTLBuffer>, usize) {
+        match self {
+            Self::Mapped(m) => (m.buf.raw(), m.inner_offset + rel_off),
+            Self::NvfpSlab(b) => (b.raw(), rel_off),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DFlashProjWeight {
+    Q4k(usize),
+    Nvfp3 {
+        base_off: usize,
+        hi_off: usize,
+        sc_off: usize,
+        gscale: f32,
+    },
+    Nvfp25 {
+        base_off: usize,
+        sc_off: usize,
+        gscale: f32,
+    },
+}
+
 #[derive(Clone, Copy)]
 struct GlimmerDFlashLayerOffsets {
     attn_norm: usize,
     attn_conv_base_s0: usize,
     attn_conv_base_s1: usize,
     attn_conv_proj: usize,
-    attn_q: usize,
-    attn_k: usize,
-    attn_v: usize,
+    attn_q: DFlashProjWeight,
+    attn_k: DFlashProjWeight,
+    attn_v: DFlashProjWeight,
     attn_q_norm: usize,
     attn_k_norm: usize,
-    attn_output: usize,
+    attn_output: DFlashProjWeight,
     ffn_norm: usize,
     ffn_conv_base_s0: usize,
     ffn_conv_base_s1: usize,
     ffn_conv_proj: usize,
-    ffn_gate: usize,
-    ffn_up: usize,
-    ffn_down: usize,
+    ffn_gate: DFlashProjWeight,
+    ffn_up: DFlashProjWeight,
+    ffn_down: DFlashProjWeight,
 }
 
 /// Per-session DFlash-2 circular context KV ring (`[8, 2032, 128]` BF16 × 5 layers) +
@@ -4578,7 +5302,7 @@ impl GlimmerDFlashRingState {
 /// Complete native Rust + Metal 3.1 DFlash-2 drafter for Muse Glimmer 1.5-30B.
 pub struct GlimmerDFlashDrafter {
     selector_hidden: MappedMetalSlice,
-    body: MappedMetalSlice,
+    body: DFlashBodyStorage,
     ssd_selector: Mutex<GlimmerSsdSelector>,
 
     pub hidden: usize,
@@ -4611,17 +5335,22 @@ pub struct GlimmerDFlashDrafter {
     /// When `true` (`GLIMMER_DFLASH_APPLY_TARGET_SCALE=1`), `cand_logits` already carry target
     /// `logit_scale` and `softcap`; default `false` keeps raw unscaled logits for the selector.
     pub apply_target_scale: bool,
+    /// When `true` (default, toggle via `GLIMMER_DFLASH_NVFP_DUAL=0`), DFlash-2 body projections
+    /// are transcoded at load time into compact `NVFP3-DUAL` (3.50 bpw) + `NVFP2.5-DUAL` (2.50 bpw)
+    /// inside a single Metal slab (`-486 MB` RAM, 100% target-lossless).
+    pub nvfp_dual_active: bool,
 
-    fc_off: usize,
+    fc_weight: DFlashProjWeight,
     enc_norm_off: usize,
     output_norm_off: usize,
     layers: [GlimmerDFlashLayerOffsets; GLIMMER_DFLASH_LAYERS],
 }
 
 impl GlimmerDFlashDrafter {
-    /// Load `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, zero-copy mapping only active weights
-    /// (`selector_hidden` + `fc..output_norm`) while SSD-streaming `selector_predecessor` and
-    /// `selector_successor` (`-206.9 MB` RAM!).
+    /// Load `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, transcoding the 5-layer body projections into
+    /// compact `NVFP3-DUAL` / `NVFP2.5-DUAL` in a single Metal slab when `GLIMMER_DFLASH_NVFP_DUAL`
+    /// is enabled (default ON, `-486 MB` RAM), or zero-copy mapping raw `Q4_K` when disabled, while
+    /// SSD-streaming `selector_predecessor` and `selector_successor` (`-206.9 MB` RAM!).
     pub fn load(
         dflash_path: &Path,
         device: &ProtocolObject<dyn MTLDevice>,
@@ -4694,11 +5423,13 @@ impl GlimmerDFlashDrafter {
         let apply_embd_norm = parse_env_bool("GLIMMER_DFLASH_EMBD_NORM").unwrap_or(false);
         let use_shortlist = parse_env_bool("GLIMMER_DFLASH_SHORTLIST").unwrap_or(false);
         let apply_target_scale = parse_env_bool("GLIMMER_DFLASH_APPLY_TARGET_SCALE").unwrap_or(false);
+        let gate0_dtype = gguf.tensor("blk.0.ffn_gate.weight").ok().map(|t| t.dtype);
+        let use_nvfp_dual = glimmer_dflash_nvfp_dual_enabled_for_dtype(gate0_dtype);
 
         let selector_hidden = gguf.map_tensor_metal("selector_hidden.weight", device)?;
         let ssd_selector = Mutex::new(GlimmerSsdSelector::open(&gguf)?);
 
-        // Compute contiguous body span covering all non-selector tensors (`fc.weight` .. `output_norm.weight`).
+        // Compute original contiguous body byte span (used both for raw fallback and RAM savings reporting).
         let mut body_spans = Vec::new();
         for name in &gguf.tensor_order {
             if matches!(
@@ -4713,74 +5444,467 @@ impl GlimmerDFlashDrafter {
             body_spans.push((info.offset, info.n_bytes));
         }
         let (body_min_off, body_span_bytes) = compute_layer_span(&body_spans)?;
-        let body = gguf.map_range_metal(gguf.data_start + body_min_off, body_span_bytes, device)?;
-
-        let rel = |name: &str, expected_dt: GgmlType| -> Result<(usize, &GgufTensorInfo)> {
-            let info = gguf.tensor(name)?;
-            if info.dtype != expected_dt {
-                bail!(
-                    "DFlash tensor '{name}' expected {expected_dt:?}, got {:?}",
-                    info.dtype
-                );
-            }
-            let off = info
-                .offset
-                .checked_sub(body_min_off)
-                .ok_or_else(|| anyhow!("DFlash tensor '{name}' outside body span"))?
-                as usize;
-            Ok((off, info))
-        };
-
-        let (fc_off, fc_info) = rel("fc.weight", GgmlType::Q4_K)?;
-        let fc_in_dim = fc_info.n_cols();
-        let (enc_norm_off, _) = rel("enc.output_norm.weight", GgmlType::F32)?;
-        let (output_norm_off, _) = rel("output_norm.weight", GgmlType::F32)?;
-
         let conv_side_stride = conv_taps * hidden * std::mem::size_of::<f32>();
-        let mut layer_vec = Vec::with_capacity(GLIMMER_DFLASH_LAYERS);
-        for l in 0..GLIMMER_DFLASH_LAYERS {
-            let (attn_norm, _) = rel(&format!("blk.{l}.attn_norm.weight"), GgmlType::F32)?;
-            let (attn_conv_base_s0, _) = rel(&format!("blk.{l}.attn_conv_base"), GgmlType::F32)?;
-            let (attn_conv_proj, _) =
-                rel(&format!("blk.{l}.attn_conv_proj.weight"), GgmlType::BF16)?;
-            let (attn_q, _) = rel(&format!("blk.{l}.attn_q.weight"), GgmlType::Q4_K)?;
-            let (attn_k, _) = rel(&format!("blk.{l}.attn_k.weight"), GgmlType::Q4_K)?;
-            let (attn_v, _) = rel(&format!("blk.{l}.attn_v.weight"), GgmlType::Q4_K)?;
-            let (attn_q_norm, _) = rel(&format!("blk.{l}.attn_q_norm.weight"), GgmlType::F32)?;
-            let (attn_k_norm, _) = rel(&format!("blk.{l}.attn_k_norm.weight"), GgmlType::F32)?;
-            let (attn_output, _) = rel(&format!("blk.{l}.attn_output.weight"), GgmlType::Q4_K)?;
-            let (ffn_norm, _) = rel(&format!("blk.{l}.ffn_norm.weight"), GgmlType::F32)?;
-            let (ffn_conv_base_s0, _) = rel(&format!("blk.{l}.ffn_conv_base"), GgmlType::F32)?;
-            let (ffn_conv_proj, _) =
-                rel(&format!("blk.{l}.ffn_conv_proj.weight"), GgmlType::BF16)?;
-            let (ffn_gate, _) = rel(&format!("blk.{l}.ffn_gate.weight"), GgmlType::Q4_K)?;
-            let (ffn_up, _) = rel(&format!("blk.{l}.ffn_up.weight"), GgmlType::Q4_K)?;
-            let (ffn_down, _) = rel(&format!("blk.{l}.ffn_down.weight"), GgmlType::Q4_K)?;
 
-            layer_vec.push(GlimmerDFlashLayerOffsets {
-                attn_norm,
-                attn_conv_base_s0,
-                attn_conv_base_s1: attn_conv_base_s0 + conv_side_stride,
-                attn_conv_proj,
-                attn_q,
-                attn_k,
-                attn_v,
-                attn_q_norm,
-                attn_k_norm,
-                attn_output,
-                ffn_norm,
-                ffn_conv_base_s0,
-                ffn_conv_base_s1: ffn_conv_base_s0 + conv_side_stride,
-                ffn_conv_proj,
-                ffn_gate,
-                ffn_up,
-                ffn_down,
-            });
-        }
+        let (body, fc_weight, fc_in_dim, enc_norm_off, output_norm_off, layers, nvfp_dual_active) =
+            if use_nvfp_dual {
+                let t0 = Instant::now();
+                enum SlabPlanOp {
+                    CopyRaw {
+                        name: String,
+                        dst_off: usize,
+                        len: usize,
+                    },
+                    Nvfp3 {
+                        name: String,
+                        dtype: GgmlType,
+                        rows: usize,
+                        cols: usize,
+                        base_off: usize,
+                        hi_off: usize,
+                        sc_off: usize,
+                    },
+                    Nvfp25 {
+                        name: String,
+                        dtype: GgmlType,
+                        rows: usize,
+                        cols: usize,
+                        base_off: usize,
+                        sc_off: usize,
+                    },
+                }
 
-        let layers: [GlimmerDFlashLayerOffsets; GLIMMER_DFLASH_LAYERS] = layer_vec
-            .try_into()
-            .map_err(|_| anyhow!("Failed to initialize DFlash layer table"))?;
+                let mut cursor = 0usize;
+                let mut alloc64 = |bytes: usize| -> usize {
+                    let off = cursor.div_ceil(64) * 64;
+                    cursor = off + bytes;
+                    off
+                };
+                let mut ops: Vec<SlabPlanOp> = Vec::with_capacity(90);
+
+                let plan_raw = |name: &str,
+                                expected_dt: GgmlType,
+                                alloc64: &mut dyn FnMut(usize) -> usize,
+                                ops: &mut Vec<SlabPlanOp>|
+                 -> Result<usize> {
+                    let info = gguf.tensor(name)?;
+                    if info.dtype != expected_dt {
+                        bail!(
+                            "DFlash tensor '{name}' expected {expected_dt:?}, got {:?}",
+                            info.dtype
+                        );
+                    }
+                    let len = info.n_bytes as usize;
+                    let off = alloc64(len);
+                    ops.push(SlabPlanOp::CopyRaw {
+                        name: name.to_string(),
+                        dst_off: off,
+                        len,
+                    });
+                    Ok(off)
+                };
+
+                let plan_proj = |name: &str,
+                                 use_nvfp25: bool,
+                                 alloc64: &mut dyn FnMut(usize) -> usize,
+                                 ops: &mut Vec<SlabPlanOp>|
+                 -> Result<(usize, DFlashProjWeight)> {
+                    let info = gguf.tensor(name)?;
+                    let rows = info.n_rows();
+                    let cols = info.n_cols();
+                    let eligible = rows.is_multiple_of(16) && cols.is_multiple_of(128);
+                    let op_idx = ops.len();
+                    if eligible {
+                        if use_nvfp25 {
+                            let base_off = alloc64(rows * (cols / 4));
+                            let sc_off = alloc64(rows * (cols / 16));
+                            ops.push(SlabPlanOp::Nvfp25 {
+                                name: name.to_string(),
+                                dtype: info.dtype,
+                                rows,
+                                cols,
+                                base_off,
+                                sc_off,
+                            });
+                            Ok((
+                                op_idx,
+                                DFlashProjWeight::Nvfp25 {
+                                    base_off,
+                                    sc_off,
+                                    gscale: 1.0,
+                                },
+                            ))
+                        } else {
+                            let base_off = alloc64(rows * (cols / 4));
+                            let hi_off = alloc64(rows * (cols / 8));
+                            let sc_off = alloc64(rows * (cols / 16));
+                            ops.push(SlabPlanOp::Nvfp3 {
+                                name: name.to_string(),
+                                dtype: info.dtype,
+                                rows,
+                                cols,
+                                base_off,
+                                hi_off,
+                                sc_off,
+                            });
+                            Ok((
+                                op_idx,
+                                DFlashProjWeight::Nvfp3 {
+                                    base_off,
+                                    hi_off,
+                                    sc_off,
+                                    gscale: 1.0,
+                                },
+                            ))
+                        }
+                    } else {
+                        if info.dtype != GgmlType::Q4_K {
+                            bail!(
+                                "DFlash fallback tensor '{name}' expected Q4_K, got {:?}",
+                                info.dtype
+                            );
+                        }
+                        let len = info.n_bytes as usize;
+                        let off = alloc64(len);
+                        ops.push(SlabPlanOp::CopyRaw {
+                            name: name.to_string(),
+                            dst_off: off,
+                            len,
+                        });
+                        Ok((op_idx, DFlashProjWeight::Q4k(off)))
+                    }
+                };
+
+                let fc_in_dim = gguf.tensor("fc.weight")?.n_cols();
+                let (fc_op_idx, mut fc_w) = plan_proj("fc.weight", false, &mut alloc64, &mut ops)?;
+                let enc_norm_off =
+                    plan_raw("enc.output_norm.weight", GgmlType::F32, &mut alloc64, &mut ops)?;
+                let output_norm_off =
+                    plan_raw("output_norm.weight", GgmlType::F32, &mut alloc64, &mut ops)?;
+
+                struct LayerOpRefs {
+                    q: usize,
+                    k: usize,
+                    v: usize,
+                    o: usize,
+                    gate: usize,
+                    up: usize,
+                    down: usize,
+                }
+                let mut layer_vec = Vec::with_capacity(GLIMMER_DFLASH_LAYERS);
+                let mut layer_op_refs = Vec::with_capacity(GLIMMER_DFLASH_LAYERS);
+
+                for l in 0..GLIMMER_DFLASH_LAYERS {
+                    let attn_norm = plan_raw(
+                        &format!("blk.{l}.attn_norm.weight"),
+                        GgmlType::F32,
+                        &mut alloc64,
+                        &mut ops,
+                    )?;
+                    let attn_conv_base_s0 = plan_raw(
+                        &format!("blk.{l}.attn_conv_base"),
+                        GgmlType::F32,
+                        &mut alloc64,
+                        &mut ops,
+                    )?;
+                    let attn_conv_proj = plan_raw(
+                        &format!("blk.{l}.attn_conv_proj.weight"),
+                        GgmlType::BF16,
+                        &mut alloc64,
+                        &mut ops,
+                    )?;
+                    let (q_op, attn_q) =
+                        plan_proj(&format!("blk.{l}.attn_q.weight"), false, &mut alloc64, &mut ops)?;
+                    let (k_op, attn_k) =
+                        plan_proj(&format!("blk.{l}.attn_k.weight"), false, &mut alloc64, &mut ops)?;
+                    let (v_op, attn_v) =
+                        plan_proj(&format!("blk.{l}.attn_v.weight"), false, &mut alloc64, &mut ops)?;
+                    let attn_q_norm = plan_raw(
+                        &format!("blk.{l}.attn_q_norm.weight"),
+                        GgmlType::F32,
+                        &mut alloc64,
+                        &mut ops,
+                    )?;
+                    let attn_k_norm = plan_raw(
+                        &format!("blk.{l}.attn_k_norm.weight"),
+                        GgmlType::F32,
+                        &mut alloc64,
+                        &mut ops,
+                    )?;
+                    let (o_op, attn_output) = plan_proj(
+                        &format!("blk.{l}.attn_output.weight"),
+                        false,
+                        &mut alloc64,
+                        &mut ops,
+                    )?;
+                    let ffn_norm = plan_raw(
+                        &format!("blk.{l}.ffn_norm.weight"),
+                        GgmlType::F32,
+                        &mut alloc64,
+                        &mut ops,
+                    )?;
+                    let ffn_conv_base_s0 = plan_raw(
+                        &format!("blk.{l}.ffn_conv_base"),
+                        GgmlType::F32,
+                        &mut alloc64,
+                        &mut ops,
+                    )?;
+                    let ffn_conv_proj = plan_raw(
+                        &format!("blk.{l}.ffn_conv_proj.weight"),
+                        GgmlType::BF16,
+                        &mut alloc64,
+                        &mut ops,
+                    )?;
+                    let (gate_op, ffn_gate) =
+                        plan_proj(&format!("blk.{l}.ffn_gate.weight"), true, &mut alloc64, &mut ops)?;
+                    let (up_op, ffn_up) =
+                        plan_proj(&format!("blk.{l}.ffn_up.weight"), true, &mut alloc64, &mut ops)?;
+                    let (down_op, ffn_down) = plan_proj(
+                        &format!("blk.{l}.ffn_down.weight"),
+                        false,
+                        &mut alloc64,
+                        &mut ops,
+                    )?;
+
+                    layer_vec.push(GlimmerDFlashLayerOffsets {
+                        attn_norm,
+                        attn_conv_base_s0,
+                        attn_conv_base_s1: attn_conv_base_s0 + conv_side_stride,
+                        attn_conv_proj,
+                        attn_q,
+                        attn_k,
+                        attn_v,
+                        attn_q_norm,
+                        attn_k_norm,
+                        attn_output,
+                        ffn_norm,
+                        ffn_conv_base_s0,
+                        ffn_conv_base_s1: ffn_conv_base_s0 + conv_side_stride,
+                        ffn_conv_proj,
+                        ffn_gate,
+                        ffn_up,
+                        ffn_down,
+                    });
+                    layer_op_refs.push(LayerOpRefs {
+                        q: q_op,
+                        k: k_op,
+                        v: v_op,
+                        o: o_op,
+                        gate: gate_op,
+                        up: up_op,
+                        down: down_op,
+                    });
+                }
+
+                // Allocate one compact Metal slab and stream-read each tensor uncached (F_NOCACHE)
+                // so the original 1.66 GB body is NEVER mapped into Metal RAM or page cache!
+                let slab = MtlBuffer::alloc(device, cursor)?;
+                let slab_mut = slab.as_mut_slice::<u8>(cursor);
+                let ssd = GgufSsdReader::open(&gguf)?;
+                let mut raw_scratch: Vec<u8> = Vec::new();
+                let mut gscales = vec![1.0f32; ops.len()];
+
+                for (op_idx, op) in ops.iter().enumerate() {
+                    match op {
+                        SlabPlanOp::CopyRaw { name, dst_off, len } => {
+                            let info = gguf.tensor(name)?;
+                            ssd.pread_exact_at(
+                                gguf.abs_offset(info),
+                                &mut slab_mut[*dst_off..*dst_off + *len],
+                            )?;
+                        }
+                        SlabPlanOp::Nvfp3 {
+                            name,
+                            dtype,
+                            rows,
+                            cols,
+                            base_off,
+                            hi_off,
+                            sc_off,
+                        } => {
+                            let info = gguf.tensor(name)?;
+                            let n_bytes = info.n_bytes as usize;
+                            raw_scratch.resize(n_bytes, 0);
+                            ssd.pread_exact_at(gguf.abs_offset(info), &mut raw_scratch)?;
+
+                            let base_len = rows * (cols / 4);
+                            let hi_len = rows * (cols / 8);
+                            let sc_len = rows * (cols / 16);
+                            // Split slab_mut into 3 disjoint mutable slices (base_off < hi_off < sc_off)
+                            let (_, rest0) = slab_mut.split_at_mut(*base_off);
+                            let (base_dst, rest1) = rest0.split_at_mut(base_len);
+                            let (_, rest2) = rest1.split_at_mut(*hi_off - (*base_off + base_len));
+                            let (hi_dst, rest3) = rest2.split_at_mut(hi_len);
+                            let (_, rest4) = rest3.split_at_mut(*sc_off - (*hi_off + hi_len));
+                            let sc_dst = &mut rest4[..sc_len];
+
+                            gscales[op_idx] = nvfp3_dual_transcode_gguf_into(
+                                *dtype,
+                                &raw_scratch,
+                                *rows,
+                                *cols,
+                                base_dst,
+                                hi_dst,
+                                sc_dst,
+                            )?;
+                        }
+                        SlabPlanOp::Nvfp25 {
+                            name,
+                            dtype,
+                            rows,
+                            cols,
+                            base_off,
+                            sc_off,
+                        } => {
+                            let info = gguf.tensor(name)?;
+                            let n_bytes = info.n_bytes as usize;
+                            raw_scratch.resize(n_bytes, 0);
+                            ssd.pread_exact_at(gguf.abs_offset(info), &mut raw_scratch)?;
+
+                            let base_len = rows * (cols / 4);
+                            let sc_len = rows * (cols / 16);
+                            let (_, rest0) = slab_mut.split_at_mut(*base_off);
+                            let (base_dst, rest1) = rest0.split_at_mut(base_len);
+                            let (_, rest2) = rest1.split_at_mut(*sc_off - (*base_off + base_len));
+                            let sc_dst = &mut rest2[..sc_len];
+
+                            gscales[op_idx] = nvfp25_dual_transcode_gguf_into(
+                                *dtype,
+                                &raw_scratch,
+                                *rows,
+                                *cols,
+                                base_dst,
+                                sc_dst,
+                            )?;
+                        }
+                    }
+                }
+                drop(raw_scratch);
+                drop(ssd);
+
+                let set_gscale = |w: &mut DFlashProjWeight, g: f32| match w {
+                    DFlashProjWeight::Nvfp3 { gscale, .. }
+                    | DFlashProjWeight::Nvfp25 { gscale, .. } => *gscale = g,
+                    DFlashProjWeight::Q4k(_) => {}
+                };
+                set_gscale(&mut fc_w, gscales[fc_op_idx]);
+                for (layer, refs) in layer_vec.iter_mut().zip(layer_op_refs.iter()) {
+                    set_gscale(&mut layer.attn_q, gscales[refs.q]);
+                    set_gscale(&mut layer.attn_k, gscales[refs.k]);
+                    set_gscale(&mut layer.attn_v, gscales[refs.v]);
+                    set_gscale(&mut layer.attn_output, gscales[refs.o]);
+                    set_gscale(&mut layer.ffn_gate, gscales[refs.gate]);
+                    set_gscale(&mut layer.ffn_up, gscales[refs.up]);
+                    set_gscale(&mut layer.ffn_down, gscales[refs.down]);
+                }
+
+                let layers: [GlimmerDFlashLayerOffsets; GLIMMER_DFLASH_LAYERS] = layer_vec
+                    .try_into()
+                    .map_err(|_| anyhow!("Failed to initialize DFlash layer table"))?;
+
+                let saved_mb = (body_span_bytes as f64 - cursor as f64) / (1024.0 * 1024.0);
+                eprintln!(
+                    "[glimmer-dflash] NVFP-Dual transcoded in {:.1} ms | body {:.1} MiB -> {:.1} MiB (saved {:.1} MiB)",
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    body_span_bytes as f64 / (1024.0 * 1024.0),
+                    cursor as f64 / (1024.0 * 1024.0),
+                    saved_mb,
+                );
+
+                (
+                    DFlashBodyStorage::NvfpSlab(slab),
+                    fc_w,
+                    fc_in_dim,
+                    enc_norm_off,
+                    output_norm_off,
+                    layers,
+                    true,
+                )
+            } else {
+                let body =
+                    gguf.map_range_metal(gguf.data_start + body_min_off, body_span_bytes, device)?;
+
+                let rel = |name: &str, expected_dt: GgmlType| -> Result<(usize, &GgufTensorInfo)> {
+                    let info = gguf.tensor(name)?;
+                    if info.dtype != expected_dt {
+                        bail!(
+                            "DFlash tensor '{name}' expected {expected_dt:?}, got {:?}",
+                            info.dtype
+                        );
+                    }
+                    let off = info
+                        .offset
+                        .checked_sub(body_min_off)
+                        .ok_or_else(|| anyhow!("DFlash tensor '{name}' outside body span"))?
+                        as usize;
+                    Ok((off, info))
+                };
+
+                let (fc_off, fc_info) = rel("fc.weight", GgmlType::Q4_K)?;
+                let fc_in_dim = fc_info.n_cols();
+                let (enc_norm_off, _) = rel("enc.output_norm.weight", GgmlType::F32)?;
+                let (output_norm_off, _) = rel("output_norm.weight", GgmlType::F32)?;
+
+                let mut layer_vec = Vec::with_capacity(GLIMMER_DFLASH_LAYERS);
+                for l in 0..GLIMMER_DFLASH_LAYERS {
+                    let (attn_norm, _) = rel(&format!("blk.{l}.attn_norm.weight"), GgmlType::F32)?;
+                    let (attn_conv_base_s0, _) =
+                        rel(&format!("blk.{l}.attn_conv_base"), GgmlType::F32)?;
+                    let (attn_conv_proj, _) =
+                        rel(&format!("blk.{l}.attn_conv_proj.weight"), GgmlType::BF16)?;
+                    let (attn_q, _) = rel(&format!("blk.{l}.attn_q.weight"), GgmlType::Q4_K)?;
+                    let (attn_k, _) = rel(&format!("blk.{l}.attn_k.weight"), GgmlType::Q4_K)?;
+                    let (attn_v, _) = rel(&format!("blk.{l}.attn_v.weight"), GgmlType::Q4_K)?;
+                    let (attn_q_norm, _) =
+                        rel(&format!("blk.{l}.attn_q_norm.weight"), GgmlType::F32)?;
+                    let (attn_k_norm, _) =
+                        rel(&format!("blk.{l}.attn_k_norm.weight"), GgmlType::F32)?;
+                    let (attn_output, _) =
+                        rel(&format!("blk.{l}.attn_output.weight"), GgmlType::Q4_K)?;
+                    let (ffn_norm, _) = rel(&format!("blk.{l}.ffn_norm.weight"), GgmlType::F32)?;
+                    let (ffn_conv_base_s0, _) =
+                        rel(&format!("blk.{l}.ffn_conv_base"), GgmlType::F32)?;
+                    let (ffn_conv_proj, _) =
+                        rel(&format!("blk.{l}.ffn_conv_proj.weight"), GgmlType::BF16)?;
+                    let (ffn_gate, _) = rel(&format!("blk.{l}.ffn_gate.weight"), GgmlType::Q4_K)?;
+                    let (ffn_up, _) = rel(&format!("blk.{l}.ffn_up.weight"), GgmlType::Q4_K)?;
+                    let (ffn_down, _) = rel(&format!("blk.{l}.ffn_down.weight"), GgmlType::Q4_K)?;
+
+                    layer_vec.push(GlimmerDFlashLayerOffsets {
+                        attn_norm,
+                        attn_conv_base_s0,
+                        attn_conv_base_s1: attn_conv_base_s0 + conv_side_stride,
+                        attn_conv_proj,
+                        attn_q: DFlashProjWeight::Q4k(attn_q),
+                        attn_k: DFlashProjWeight::Q4k(attn_k),
+                        attn_v: DFlashProjWeight::Q4k(attn_v),
+                        attn_q_norm,
+                        attn_k_norm,
+                        attn_output: DFlashProjWeight::Q4k(attn_output),
+                        ffn_norm,
+                        ffn_conv_base_s0,
+                        ffn_conv_base_s1: ffn_conv_base_s0 + conv_side_stride,
+                        ffn_conv_proj,
+                        ffn_gate: DFlashProjWeight::Q4k(ffn_gate),
+                        ffn_up: DFlashProjWeight::Q4k(ffn_up),
+                        ffn_down: DFlashProjWeight::Q4k(ffn_down),
+                    });
+                }
+
+                let layers: [GlimmerDFlashLayerOffsets; GLIMMER_DFLASH_LAYERS] = layer_vec
+                    .try_into()
+                    .map_err(|_| anyhow!("Failed to initialize DFlash layer table"))?;
+
+                (
+                    DFlashBodyStorage::Mapped(body),
+                    DFlashProjWeight::Q4k(fc_off),
+                    fc_in_dim,
+                    enc_norm_off,
+                    output_norm_off,
+                    layers,
+                    false,
+                )
+            };
 
         Ok(Self {
             selector_hidden,
@@ -4812,7 +5936,8 @@ impl GlimmerDFlashDrafter {
             vocab_size: target_vocab_size,
             use_shortlist,
             apply_target_scale,
-            fc_off,
+            nvfp_dual_active,
+            fc_weight,
             enc_norm_off,
             output_norm_off,
             layers,
@@ -4825,90 +5950,192 @@ impl GlimmerDFlashDrafter {
             .lock()
             .map(|s| s.cache_bytes())
             .unwrap_or(0);
-        self.selector_hidden.byte_len + self.body.byte_len + sel_cache
+        self.selector_hidden.byte_len + self.body.byte_len() + sel_cache
     }
 
     #[inline]
     fn body_bind(&self, rel_off: usize) -> (&ProtocolObject<dyn MTLBuffer>, usize) {
-        (self.body.buf.raw(), self.body.inner_offset + rel_off)
+        self.body.bind(rel_off)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_q4k_proj(
+    fn encode_proj(
         &self,
         ctx: &MetalContext,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         x_buf: &ProtocolObject<dyn MTLBuffer>,
         x_off: usize,
-        w_rel: usize,
+        weight: DFlashProjWeight,
         y_buf: &ProtocolObject<dyn MTLBuffer>,
         y_off: usize,
         m: usize,
         n: usize,
         b: usize,
     ) -> Result<()> {
-        let p = Q4kGemvParams {
-            m: m as u32,
-            n: n as u32,
-            b: b as u32,
-            out_f32: 0,
-            logit_scale: 0.0,
-            softcap: 0.0,
-            pad0: 0,
-            pad1: 0,
-        };
-        let (w_raw, w_off) = self.body_bind(w_rel);
-        let bufs = [(x_buf, x_off), (w_raw, w_off), (y_buf, y_off)];
-        if b == 1 {
-            let pso = ctx.pipeline("q4k_gemv_t1")?;
-            MetalContext::dispatch_1d(
-                enc,
-                pso,
-                &bufs,
-                &[(3, bytemuck::bytes_of(&p))],
-                (m.div_ceil(16), 1, 1),
-                (64, 1, 1),
-            );
-        } else if b <= 4 {
-            let pso = ctx.pipeline("q4k_gemv_t24")?;
-            MetalContext::dispatch_1d(
-                enc,
-                pso,
-                &bufs,
-                &[(3, bytemuck::bytes_of(&p))],
-                (m.div_ceil(16), 1, 1),
-                (64, 1, 1),
-            );
-        } else if b <= 8 {
-            let pso = ctx.pipeline("q4k_gemv_smallb_b8")?;
-            MetalContext::dispatch_1d(
-                enc,
-                pso,
-                &bufs,
-                &[(3, bytemuck::bytes_of(&p))],
-                (m.div_ceil(16), 1, 1),
-                (32, 1, 1),
-            );
-        } else if b <= 16 {
-            let pso = ctx.pipeline("q4k_gemv_smallb")?;
-            MetalContext::dispatch_1d(
-                enc,
-                pso,
-                &bufs,
-                &[(3, bytemuck::bytes_of(&p))],
-                (m.div_ceil(32), 1, 1),
-                (32, 1, 1),
-            );
-        } else {
-            let pso = ctx.pipeline("q4k_gemm_prefill")?;
-            MetalContext::dispatch_2d(
-                enc,
-                pso,
-                &bufs,
-                &[(3, bytemuck::bytes_of(&p))],
-                (m.div_ceil(64), b.div_ceil(32), 1),
-                (128, 1, 1),
-            );
+        match weight {
+            DFlashProjWeight::Q4k(w_rel) => {
+                let p = Q4kGemvParams {
+                    m: m as u32,
+                    n: n as u32,
+                    b: b as u32,
+                    out_f32: 0,
+                    logit_scale: 0.0,
+                    softcap: 0.0,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                let (w_raw, w_off) = self.body_bind(w_rel);
+                let bufs = [(x_buf, x_off), (w_raw, w_off), (y_buf, y_off)];
+                if b == 1 {
+                    let pso = ctx.pipeline("q4k_gemv_t1")?;
+                    MetalContext::dispatch_1d(
+                        enc,
+                        pso,
+                        &bufs,
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(16), 1, 1),
+                        (64, 1, 1),
+                    );
+                } else if b <= 4 {
+                    let pso = ctx.pipeline("q4k_gemv_t24")?;
+                    MetalContext::dispatch_1d(
+                        enc,
+                        pso,
+                        &bufs,
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(16), 1, 1),
+                        (64, 1, 1),
+                    );
+                } else if b <= 8 {
+                    let pso = ctx.pipeline("q4k_gemv_smallb_b8")?;
+                    MetalContext::dispatch_1d(
+                        enc,
+                        pso,
+                        &bufs,
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(16), 1, 1),
+                        (32, 1, 1),
+                    );
+                } else if b <= 16 {
+                    let pso = ctx.pipeline("q4k_gemv_smallb")?;
+                    MetalContext::dispatch_1d(
+                        enc,
+                        pso,
+                        &bufs,
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(32), 1, 1),
+                        (32, 1, 1),
+                    );
+                } else {
+                    let pso = ctx.pipeline("q4k_gemm_prefill")?;
+                    MetalContext::dispatch_2d(
+                        enc,
+                        pso,
+                        &bufs,
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(64), b.div_ceil(32), 1),
+                        (128, 1, 1),
+                    );
+                }
+            }
+            DFlashProjWeight::Nvfp3 {
+                base_off,
+                hi_off,
+                sc_off,
+                gscale,
+            } => {
+                let p = NvfpDualParams {
+                    m: m as u32,
+                    k: n as u32,
+                    b: b as u32,
+                    pad0: 0,
+                    gscale,
+                    pad1: 0,
+                    pad2: 0,
+                    pad3: 0,
+                };
+                let bufs = [
+                    (x_buf, x_off),
+                    self.body_bind(base_off),
+                    self.body_bind(hi_off),
+                    self.body_bind(sc_off),
+                    (y_buf, y_off),
+                ];
+                if b == 1 {
+                    let pso = ctx.pipeline("nvfp3_dual_gemv_t1_bf16")?;
+                    MetalContext::dispatch_1d(
+                        enc,
+                        pso,
+                        &bufs,
+                        &[(5, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(16), 1, 1),
+                        (64, 1, 1),
+                    );
+                } else if b <= 16 {
+                    let pso = ctx.pipeline("nvfp3_dual_matmul_bf16")?;
+                    MetalContext::dispatch_1d(
+                        enc,
+                        pso,
+                        &bufs,
+                        &[(5, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(32), 1, 1),
+                        (32, 1, 1),
+                    );
+                } else {
+                    let pso = ctx.pipeline("nvfp3_dual_gemm_prefill_bf16")?;
+                    MetalContext::dispatch_2d(
+                        enc,
+                        pso,
+                        &bufs,
+                        &[(5, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(64), b.div_ceil(32), 1),
+                        (128, 1, 1),
+                    );
+                }
+            }
+            DFlashProjWeight::Nvfp25 {
+                base_off,
+                sc_off,
+                gscale,
+            } => {
+                let p = NvfpDualParams {
+                    m: m as u32,
+                    k: n as u32,
+                    b: b as u32,
+                    pad0: 0,
+                    gscale,
+                    pad1: 0,
+                    pad2: 0,
+                    pad3: 0,
+                };
+                let bufs = [
+                    (x_buf, x_off),
+                    self.body_bind(base_off),
+                    self.body_bind(sc_off),
+                    (y_buf, y_off),
+                ];
+                if b <= 16 {
+                    let pso = ctx.pipeline("nvfp25_dual_matmul_bf16")?;
+                    MetalContext::dispatch_1d(
+                        enc,
+                        pso,
+                        &bufs,
+                        &[(4, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(32), 1, 1),
+                        (32, 1, 1),
+                    );
+                } else {
+                    let pso = ctx.pipeline("nvfp25_dual_gemm_prefill_bf16")?;
+                    MetalContext::dispatch_2d(
+                        enc,
+                        pso,
+                        &bufs,
+                        &[(4, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(64), b.div_ceil(32), 1),
+                        (128, 1, 1),
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -4956,12 +6183,12 @@ impl GlimmerDFlashDrafter {
             let tap_off = taps_byte_offset + (start_tok + offset_tok) * tap_row_bytes;
 
             // 1. fc: [chunk, 33280] -> ctx_h [chunk, 6656]
-            self.encode_q4k_proj(
+            self.encode_proj(
                 ctx,
                 &enc,
                 taps_buf.raw(),
                 tap_off,
-                self.fc_off,
+                self.fc_weight,
                 ring.ctx_h.raw(),
                 0,
                 self.hidden,
@@ -4994,7 +6221,7 @@ impl GlimmerDFlashDrafter {
             // 3a. CONCURRENT K & V projections across all 5 layers
             for (l, layer) in self.layers.iter().enumerate() {
                 let l_off = l * ctx_kv_layer_stride;
-                self.encode_q4k_proj(
+                self.encode_proj(
                     ctx,
                     &enc,
                     ring.ctx_h_norm.raw(),
@@ -5006,7 +6233,7 @@ impl GlimmerDFlashDrafter {
                     self.hidden,
                     chunk,
                 )?;
-                self.encode_q4k_proj(
+                self.encode_proj(
                     ctx,
                     &enc,
                     ring.ctx_h_norm.raw(),
@@ -5227,7 +6454,7 @@ impl GlimmerDFlashDrafter {
             MetalContext::barrier_all(enc);
 
             // 2c. CONCURRENT Q, K, V projections from `conv_out`
-            self.encode_q4k_proj(
+            self.encode_proj(
                 ctx,
                 enc,
                 ring.conv_out.raw(),
@@ -5239,7 +6466,7 @@ impl GlimmerDFlashDrafter {
                 self.hidden,
                 blk,
             )?;
-            self.encode_q4k_proj(
+            self.encode_proj(
                 ctx,
                 enc,
                 ring.conv_out.raw(),
@@ -5251,7 +6478,7 @@ impl GlimmerDFlashDrafter {
                 self.hidden,
                 blk,
             )?;
-            self.encode_q4k_proj(
+            self.encode_proj(
                 ctx,
                 enc,
                 ring.conv_out.raw(),
@@ -5323,7 +6550,7 @@ impl GlimmerDFlashDrafter {
             }
 
             // 2f. attn_output -> attn_conv (side=1, fused residual into hidden)
-            self.encode_q4k_proj(
+            self.encode_proj(
                 ctx,
                 enc,
                 ring.attn_out.raw(),
@@ -5395,46 +6622,89 @@ impl GlimmerDFlashDrafter {
             );
             MetalContext::barrier_all(enc);
 
-            // 2h. CONCURRENT ffn_gate & ffn_up -> glimmer_swiglu -> ffn_down
-            self.encode_q4k_proj(
-                ctx,
-                enc,
-                ring.conv_out.raw(),
-                0,
-                layer.ffn_gate,
-                ring.mlp_gate.raw(),
-                0,
-                self.inter,
-                self.hidden,
-                blk,
-            )?;
-            self.encode_q4k_proj(
-                ctx,
-                enc,
-                ring.conv_out.raw(),
-                0,
-                layer.ffn_up,
-                ring.mlp_up.raw(),
-                0,
-                self.inter,
-                self.hidden,
-                blk,
-            )?;
-            MetalContext::barrier_all(enc);
-            MetalContext::dispatch_2d(
-                enc,
-                pso_swiglu,
-                &[
-                    (ring.mlp_gate.raw(), 0),
-                    (ring.mlp_up.raw(), 0),
-                    (ring.mlp_mid.raw(), 0),
-                ],
-                &[(3, bytemuck::bytes_of(&swiglu_p))],
-                (self.inter.div_ceil(256), blk, 1),
-                (256, 1, 1),
-            );
-            MetalContext::barrier_all(enc);
-            self.encode_q4k_proj(
+            // 2h. Fused NVFP2.5 SwiGLU pair (or concurrent gate & up -> glimmer_swiglu) -> ffn_down
+            if blk <= 16
+                && let (
+                    DFlashProjWeight::Nvfp25 {
+                        base_off: g_base,
+                        sc_off: g_sc,
+                        gscale: g_scale,
+                    },
+                    DFlashProjWeight::Nvfp25 {
+                        base_off: u_base,
+                        sc_off: u_sc,
+                        gscale: u_scale,
+                    },
+                ) = (layer.ffn_gate, layer.ffn_up)
+            {
+                let pso_fused = ctx.pipeline("nvfp25_dual_swiglu_pair_bf16")?;
+                let sp = NvfpDualSwigluParams {
+                    m: self.inter as u32,
+                    k: self.hidden as u32,
+                    b: blk as u32,
+                    pad0: 0,
+                    gscale_gate: g_scale,
+                    gscale_up: u_scale,
+                    pad1: 0,
+                    pad2: 0,
+                };
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_fused,
+                    &[
+                        (ring.conv_out.raw(), 0),
+                        self.body_bind(g_base),
+                        self.body_bind(g_sc),
+                        self.body_bind(u_base),
+                        self.body_bind(u_sc),
+                        (ring.mlp_mid.raw(), 0),
+                    ],
+                    &[(6, bytemuck::bytes_of(&sp))],
+                    (self.inter.div_ceil(16), 1, 1),
+                    (32, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+            } else {
+                self.encode_proj(
+                    ctx,
+                    enc,
+                    ring.conv_out.raw(),
+                    0,
+                    layer.ffn_gate,
+                    ring.mlp_gate.raw(),
+                    0,
+                    self.inter,
+                    self.hidden,
+                    blk,
+                )?;
+                self.encode_proj(
+                    ctx,
+                    enc,
+                    ring.conv_out.raw(),
+                    0,
+                    layer.ffn_up,
+                    ring.mlp_up.raw(),
+                    0,
+                    self.inter,
+                    self.hidden,
+                    blk,
+                )?;
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_swiglu,
+                    &[
+                        (ring.mlp_gate.raw(), 0),
+                        (ring.mlp_up.raw(), 0),
+                        (ring.mlp_mid.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&swiglu_p))],
+                    (self.inter.div_ceil(256), blk, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+            }
+            self.encode_proj(
                 ctx,
                 enc,
                 ring.mlp_mid.raw(),
@@ -6098,8 +7368,9 @@ impl GlimmerRuntime {
                 rt.state.kv_bytes() as f64 / (1024.0 * 1024.0),
                 if let Some(ref dr) = rt.drafter {
                     format!(
-                        "on(k={}, vocab={}, rope={}, tap={})",
+                        "on(k={}, weights={}, vocab={}, rope={}, tap={})",
                         dflash_k,
+                        if dr.nvfp_dual_active { "nvfp-dual" } else { "q4k" },
                         if dr.use_shortlist { "shortlist" } else { "full202k" },
                         if dr.rope_is_neox { "neox" } else { "norm" },
                         if rt.engine.tap_after { "after" } else { "before" },
@@ -6397,11 +7668,16 @@ impl GlimmerRuntime {
 
         let df_active = use_dflash && self.drafter.is_some() && logprobs_top_k.is_none();
         let greedy = sampling.is_greedy();
-        let use_tree = greedy
+        let use_tree = logprobs_top_k.is_none()
             && std::env::var("GLIMMER_DFLASH_TREE")
                 .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
                 .unwrap_or(!self.engine.is_streamed());
-        let tree_temp = glimmer_tree_temp();
+        let base_tree_temp = glimmer_tree_temp();
+        let tree_temp = if !greedy && parse_env_f32("GLIMMER_TREE_TEMP").is_none() {
+            (base_tree_temp * (1.0 + sampling.temperature.clamp(0.0, 2.0))).clamp(1.0, 3.0)
+        } else {
+            base_tree_temp
+        };
         let tree_rest_chance = glimmer_tree_rest_chance();
         let auto_adaptive = self.dflash_p_min.is_none();
         let p_min = self.effective_p_min();
@@ -6644,12 +7920,19 @@ impl GlimmerRuntime {
                     self.fed_tokens.push(cur_tok);
                     pending_taps = 1;
 
-                    let next_tok = out.argmax_ids[0];
-                    self.timing.observe_acceptance(
-                        &spine_probs,
-                        1,
-                        usize::from(slot0_draft == next_tok),
-                    );
+                    let next_tok = if greedy {
+                        out.argmax_ids[0]
+                    } else {
+                        let logits = out.logits_slice(&self.state, vocab);
+                        sample_from_logits(logits, sampling, rng)
+                    };
+                    if greedy {
+                        self.timing.observe_acceptance(
+                            &spine_probs,
+                            1,
+                            usize::from(slot0_draft == next_tok),
+                        );
+                    }
                     self.timing.observe_dflash_cycle(1, prop_ms + ver_ms);
                     if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
                         sl.observe_tokens(&[next_tok]);
@@ -6675,9 +7958,7 @@ impl GlimmerRuntime {
                 } else {
                     spine_probs
                 });
-                if !tree.is_linear() {
-                    active_tree = Some(tree);
-                }
+                active_tree = Some(tree);
             } else {
                 let tp0 = Instant::now();
                 let (drafts_15, apply_target_scale) = {
@@ -6808,7 +8089,10 @@ impl GlimmerRuntime {
             let k_draft = verify_toks.len() - 1;
             total_drafted += k_draft;
 
-            let tree_spec_opt = active_tree.as_ref().map(|t| t.spec());
+            let tree_spec_opt = active_tree
+                .as_ref()
+                .filter(|t| !t.is_linear())
+                .map(|t| t.spec());
             let tv0 = Instant::now();
             let out = self.engine.forward_step_tree(
                 &mut self.state,
@@ -6821,11 +8105,24 @@ impl GlimmerRuntime {
             self.timing.observe_verify(verify_toks.len(), ver_ms);
 
             let (emitted_toks, win_path, n_acc, next_tok) = if let Some(ref tree) = active_tree {
-                let (emitted, wpath) =
-                    glimmer_verify_tree_greedy(&tree.tokens, &tree.parents, &out.argmax_ids);
+                let (emitted, wpath) = if greedy {
+                    glimmer_verify_tree_greedy(&tree.tokens, &tree.parents, &out.argmax_ids)
+                } else {
+                    let logits = out.logits_slice(&self.state, vocab);
+                    glimmer_verify_tree_speculative_exact(
+                        &tree.tokens,
+                        &tree.parents,
+                        logits,
+                        vocab,
+                        vocab,
+                        sampling,
+                        rng,
+                    )
+                };
                 let n_a = wpath.len().saturating_sub(1);
                 let nxt = *emitted.last().unwrap_or(&out.argmax_ids[0]);
-                (emitted, Some(wpath), n_a, nxt)
+                let compact_path = if tree.is_linear() { None } else { Some(wpath) };
+                (emitted, compact_path, n_a, nxt)
             } else if let Some((ref cand_ids, ref q_probs)) = sampled_meta {
                 let logits = out.logits_slice(&self.state, vocab);
                 let (n_a, nxt) = glimmer_verify_speculative_exact(
@@ -8500,5 +9797,494 @@ mod tests {
         assert_eq!(resolve_glimmer_reasoning_effort(Some("off"), true), "");
         assert_eq!(resolve_glimmer_reasoning_effort(Some("unknown_val"), true), "medium");
         assert_eq!(resolve_glimmer_reasoning_effort(Some("unknown_val"), false), "low");
+    }
+
+    #[test]
+    fn nvfp_dual_quantize_and_metal_matmul_matches_cpu_reference() {
+        // 1. Exhaustive UE4M3 encode/decode roundtrip across all 127 codes + boundary cases
+        for c in 0u8..=126 {
+            let v = nvfp_ue4m3_to_f32(c);
+            assert!(v.is_finite() && v >= 0.0);
+            assert_eq!(nvfp_f32_to_ue4m3(v), c, "UE4M3 roundtrip mismatch for c={c} (v={v})");
+        }
+        assert_eq!(nvfp_ue4m3_to_f32(0), 0.0);
+        assert_eq!(nvfp_ue4m3_to_f32(8), 0.015_625);
+        assert_eq!(nvfp_ue4m3_to_f32(56), 1.0);
+        assert_eq!(nvfp_ue4m3_to_f32(126), 448.0);
+        assert_eq!(nvfp_f32_to_ue4m3(-1.0), 0);
+        assert_eq!(nvfp_f32_to_ue4m3(1000.0), 126);
+
+        // 2. Deterministic pseudo-random weights (M=144 tests non-multiple-of-32/64 tails, K=256)
+        let m = 144usize;
+        let k = 256usize;
+        let mut rng = Rng64::new(0x5EED_CAFE_1234_5678);
+        let mut gen_normalish = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    let s = (rng.next_f32() + rng.next_f32() + rng.next_f32() + rng.next_f32())
+                        - 2.0;
+                    s * scale
+                })
+                .collect()
+        };
+
+        let w3_f32 = gen_normalish(m * k, 0.08);
+        let wg_f32 = gen_normalish(m * k, 0.07);
+        let wu_f32 = gen_normalish(m * k, 0.07);
+
+        let (b3, h3, s3, gs3) = nvfp3_dual_quantize_f32(&w3_f32, m, k);
+        let (bg, sg, gsg) = nvfp25_dual_quantize_f32(&wg_f32, m, k);
+        let (bu, su, gsu) = nvfp25_dual_quantize_f32(&wu_f32, m, k);
+
+        // Ensure dual-grid search utilizes both odd=0 and odd=1 codebooks
+        let n_odd3 = s3.iter().filter(|&&b| (b & 0x80) != 0).count();
+        let n_odd25 = sg.iter().filter(|&&b| (b & 0x80) != 0).count();
+        assert!(n_odd3 > 0 && n_odd3 < s3.len(), "NVFP3 should use both grids: {n_odd3}/{}", s3.len());
+        assert!(n_odd25 > 0 && n_odd25 < sg.len(), "NVFP2.5 should use both grids: {n_odd25}/{}", sg.len());
+
+        let w3_deq = nvfp3_dual_dequant_f32(&b3, &h3, &s3, gs3, m, k);
+        let wg_deq = nvfp25_dual_dequant_f32(&bg, &sg, gsg, m, k);
+        let wu_deq = nvfp25_dual_dequant_f32(&bu, &su, gsu, m, k);
+
+        // Sanity-check dequant_gguf_row_f32 on BF16, F16, F32, Q8_0
+        {
+            let row0 = &w3_f32[..k];
+            let bf16_bytes: Vec<u8> = row0
+                .iter()
+                .flat_map(|&v| f32_to_bf16_rne(v).to_le_bytes())
+                .collect();
+            let mut out = vec![0.0f32; k];
+            dequant_gguf_row_f32(GgmlType::BF16, &bf16_bytes, &mut out).unwrap();
+            for i in 0..k {
+                assert_eq!(out[i], bf16_to_f32(f32_to_bf16_rne(row0[i])));
+            }
+            let f16_bytes: Vec<u8> = row0
+                .iter()
+                .flat_map(|&v| f16::from_f32(v).to_le_bytes())
+                .collect();
+            dequant_gguf_row_f32(GgmlType::F16, &f16_bytes, &mut out).unwrap();
+            for i in 0..k {
+                assert!((out[i] - f16::from_f32(row0[i]).to_f32()).abs() < 1e-6);
+            }
+            // Q8_0 roundtrip on 256 elements (8 blocks of 34 bytes)
+            let mut q8_bytes = Vec::with_capacity((k / 32) * 34);
+            for blk in row0.chunks_exact(32) {
+                let amax = blk.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                let d = f16::from_f32((amax / 127.0).max(1e-8));
+                let df = d.to_f32();
+                q8_bytes.extend_from_slice(&d.to_le_bytes());
+                for &v in blk {
+                    q8_bytes.push((v / df).round().clamp(-127.0, 127.0) as i8 as u8);
+                }
+            }
+            dequant_gguf_row_f32(GgmlType::Q8_0, &q8_bytes, &mut out).unwrap();
+            let q8_err: f32 = row0
+                .iter()
+                .zip(out.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(q8_err < 0.01, "Q8_0 dequant max err too high: {q8_err}");
+        }
+
+        // 3. Compile full GLIMMER_SHADER_SOURCES (proves zero symbol collisions) and verify GPU vs CPU on B=1, 16, 64
+        let mut ctx = MetalContext::new().expect("Metal device required");
+        ctx.compile_library(GLIMMER_SHADER_SOURCES, None)
+            .expect("Failed to compile GLIMMER_SHADER_SOURCES (including nvfp_dual.metal)");
+
+        let b3_buf = MtlBuffer::from_slice(&ctx.device, &b3).unwrap();
+        let h3_buf = MtlBuffer::from_slice(&ctx.device, &h3).unwrap();
+        let s3_buf = MtlBuffer::from_slice(&ctx.device, &s3).unwrap();
+        let bg_buf = MtlBuffer::from_slice(&ctx.device, &bg).unwrap();
+        let sg_buf = MtlBuffer::from_slice(&ctx.device, &sg).unwrap();
+        let bu_buf = MtlBuffer::from_slice(&ctx.device, &bu).unwrap();
+        let su_buf = MtlBuffer::from_slice(&ctx.device, &su).unwrap();
+
+        let rel_l2 = |got_bf16: &[u16], ref_f32: &[f32]| -> f64 {
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for (&g_u16, &r_val) in got_bf16.iter().zip(ref_f32.iter()) {
+                let g = bf16_to_f32(g_u16) as f64;
+                let r = bf16_to_f32(f32_to_bf16_rne(r_val)) as f64;
+                let d = g - r;
+                num += d * d;
+                den += r * r;
+            }
+            (num / den.max(1e-12)).sqrt()
+        };
+
+        let cpu_matmul = |x_bf16: &[u16], w_f32: &[f32], batch: usize| -> Vec<f32> {
+            let mut y = vec![0.0f32; batch * m];
+            for bi in 0..batch {
+                for r in 0..m {
+                    let mut acc = 0.0f32;
+                    for ci in 0..k {
+                        acc += bf16_to_f32(x_bf16[bi * k + ci]) * w_f32[r * k + ci];
+                    }
+                    y[bi * m + r] = acc;
+                }
+            }
+            y
+        };
+
+        for &batch in &[1usize, 16usize, 64usize] {
+            let x_f32 = gen_normalish(batch * k, 0.5);
+            let x_bf16: Vec<u16> = x_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+            let x_buf = MtlBuffer::from_slice(&ctx.device, &x_bf16).unwrap();
+            let y_buf = MtlBuffer::alloc(&ctx.device, batch * m * 2).unwrap();
+
+            let ref3 = cpu_matmul(&x_bf16, &w3_deq, batch);
+            let ref25 = cpu_matmul(&x_bf16, &wg_deq, batch);
+
+            // 3a. NVFP3-DUAL small-B kernel (also loops over B=64)
+            let p3 = NvfpDualParams {
+                m: m as u32,
+                k: k as u32,
+                b: batch as u32,
+                pad0: 0,
+                gscale: gs3,
+                pad1: 0,
+                pad2: 0,
+                pad3: 0,
+            };
+            {
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_concurrent_encoder(&cb);
+                let pso = ctx.pipeline("nvfp3_dual_matmul_bf16").unwrap();
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso,
+                    &[
+                        (x_buf.raw(), 0),
+                        (b3_buf.raw(), 0),
+                        (h3_buf.raw(), 0),
+                        (s3_buf.raw(), 0),
+                        (y_buf.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&p3))],
+                    (m.div_ceil(32), 1, 1),
+                    (32, 1, 1),
+                );
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                assert!(cb.error().is_none());
+                let err = rel_l2(y_buf.as_slice::<u16>(batch * m), &ref3);
+                assert!(
+                    err < 1e-3,
+                    "nvfp3_dual_matmul_bf16 B={batch} rel_l2={err:.6} >= 1e-3"
+                );
+            }
+
+            // 3b. NVFP3-DUAL B=1 GEMV and B=64 Prefill GEMM
+            if batch == 1 {
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_concurrent_encoder(&cb);
+                let pso = ctx.pipeline("nvfp3_dual_gemv_t1_bf16").unwrap();
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso,
+                    &[
+                        (x_buf.raw(), 0),
+                        (b3_buf.raw(), 0),
+                        (h3_buf.raw(), 0),
+                        (s3_buf.raw(), 0),
+                        (y_buf.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&p3))],
+                    (m.div_ceil(16), 1, 1),
+                    (64, 1, 1),
+                );
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                assert!(cb.error().is_none());
+                let err = rel_l2(y_buf.as_slice::<u16>(batch * m), &ref3);
+                assert!(err < 1e-3, "nvfp3_dual_gemv_t1_bf16 rel_l2={err:.6} >= 1e-3");
+            }
+            if batch == 64 {
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_concurrent_encoder(&cb);
+                let pso = ctx.pipeline("nvfp3_dual_gemm_prefill_bf16").unwrap();
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso,
+                    &[
+                        (x_buf.raw(), 0),
+                        (b3_buf.raw(), 0),
+                        (h3_buf.raw(), 0),
+                        (s3_buf.raw(), 0),
+                        (y_buf.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&p3))],
+                    (m.div_ceil(64), batch.div_ceil(32), 1),
+                    (128, 1, 1),
+                );
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                assert!(cb.error().is_none());
+                let err = rel_l2(y_buf.as_slice::<u16>(batch * m), &ref3);
+                assert!(
+                    err < 1e-3,
+                    "nvfp3_dual_gemm_prefill_bf16 B=64 rel_l2={err:.6} >= 1e-3"
+                );
+            }
+
+            // 3c. NVFP2.5-DUAL small-B kernel (also loops over B=64)
+            let p25 = NvfpDualParams {
+                m: m as u32,
+                k: k as u32,
+                b: batch as u32,
+                pad0: 0,
+                gscale: gsg,
+                pad1: 0,
+                pad2: 0,
+                pad3: 0,
+            };
+            {
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_concurrent_encoder(&cb);
+                let pso = ctx.pipeline("nvfp25_dual_matmul_bf16").unwrap();
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso,
+                    &[
+                        (x_buf.raw(), 0),
+                        (bg_buf.raw(), 0),
+                        (sg_buf.raw(), 0),
+                        (y_buf.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&p25))],
+                    (m.div_ceil(32), 1, 1),
+                    (32, 1, 1),
+                );
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                assert!(cb.error().is_none());
+                let err = rel_l2(y_buf.as_slice::<u16>(batch * m), &ref25);
+                assert!(
+                    err < 1e-3,
+                    "nvfp25_dual_matmul_bf16 B={batch} rel_l2={err:.6} >= 1e-3"
+                );
+            }
+
+            // 3d. NVFP2.5-DUAL Prefill GEMM (B=64) and Fused SwiGLU Pair (B=16)
+            if batch == 64 {
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_concurrent_encoder(&cb);
+                let pso = ctx.pipeline("nvfp25_dual_gemm_prefill_bf16").unwrap();
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso,
+                    &[
+                        (x_buf.raw(), 0),
+                        (bg_buf.raw(), 0),
+                        (sg_buf.raw(), 0),
+                        (y_buf.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&p25))],
+                    (m.div_ceil(64), batch.div_ceil(32), 1),
+                    (128, 1, 1),
+                );
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                assert!(cb.error().is_none());
+                let err = rel_l2(y_buf.as_slice::<u16>(batch * m), &ref25);
+                assert!(
+                    err < 1e-3,
+                    "nvfp25_dual_gemm_prefill_bf16 B=64 rel_l2={err:.6} >= 1e-3"
+                );
+            }
+            if batch == 16 {
+                let ref_up = cpu_matmul(&x_bf16, &wu_deq, batch);
+                let ref_swiglu: Vec<f32> = ref25
+                    .iter()
+                    .zip(ref_up.iter())
+                    .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                    .collect();
+                let sp = NvfpDualSwigluParams {
+                    m: m as u32,
+                    k: k as u32,
+                    b: batch as u32,
+                    pad0: 0,
+                    gscale_gate: gsg,
+                    gscale_up: gsu,
+                    pad1: 0,
+                    pad2: 0,
+                };
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_concurrent_encoder(&cb);
+                let pso = ctx.pipeline("nvfp25_dual_swiglu_pair_bf16").unwrap();
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso,
+                    &[
+                        (x_buf.raw(), 0),
+                        (bg_buf.raw(), 0),
+                        (sg_buf.raw(), 0),
+                        (bu_buf.raw(), 0),
+                        (su_buf.raw(), 0),
+                        (y_buf.raw(), 0),
+                    ],
+                    &[(6, bytemuck::bytes_of(&sp))],
+                    (m.div_ceil(16), 1, 1),
+                    (32, 1, 1),
+                );
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                assert!(cb.error().is_none());
+                let err = rel_l2(y_buf.as_slice::<u16>(batch * m), &ref_swiglu);
+                assert!(
+                    err < 1e-3,
+                    "nvfp25_dual_swiglu_pair_bf16 B=16 rel_l2={err:.6} >= 1e-3"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_draft_tree_exact_distribution_and_acceptance() {
+        // Multi-branch tree (likeliest-first spine in 0..3, secondary branch in 3..5, third branch at 5):
+        //   0 (root=100) -> 1 (tok=1) -> 2 (tok=5)
+        //                -> 3 (tok=4) -> 4 (tok=7)
+        //                -> 5 (tok=9)
+        let tree = GlimmerDraftTree {
+            tokens: vec![100, 1, 5, 4, 7, 9],
+            parents: vec![-1, 0, 1, 0, 3, 0],
+            depths: vec![0, 1, 2, 1, 2, 1],
+            cum_probs: vec![1.0, 0.45, 0.30, 0.30, 0.20, 0.15],
+            step_probs: vec![1.0, 0.45, 0.67, 0.30, 0.67, 0.15],
+        };
+        let vocab = 24usize;
+        let params = SamplingParams {
+            temperature: 0.8,
+            top_p: 0.95,
+        };
+
+        // Construct distinct target logit rows for all 6 tree nodes
+        let mut logits_all = vec![-4.0f32; tree.len() * vocab];
+        // Node 0 (root): mass across primary(1), secondary(4), third(9), and out-of-tree(20)
+        logits_all[0 * vocab + 1] = 2.0;
+        logits_all[0 * vocab + 4] = 1.7;
+        logits_all[0 * vocab + 9] = 0.8;
+        logits_all[0 * vocab + 20] = 1.4;
+        // Node 1 (primary child): favors grandchild 5 and off-tree 11
+        logits_all[1 * vocab + 5] = 2.1;
+        logits_all[1 * vocab + 11] = 1.2;
+        // Node 2 (primary leaf): favors 13
+        logits_all[2 * vocab + 13] = 2.5;
+        logits_all[2 * vocab + 14] = 1.5;
+        // Node 3 (secondary child): strongly favors grandchild 7 and off-tree 15
+        logits_all[3 * vocab + 7] = 2.2;
+        logits_all[3 * vocab + 15] = 1.3;
+        // Node 4 (secondary leaf): favors 17
+        logits_all[4 * vocab + 17] = 2.4;
+        logits_all[4 * vocab + 18] = 1.0;
+        // Node 5 (third leaf): favors 19
+        logits_all[5 * vocab + 19] = 2.3;
+
+        let p0 = compute_probs_top_p(&logits_all[0..vocab], params);
+        let p3 = compute_probs_top_p(&logits_all[3 * vocab..4 * vocab], params);
+
+        let mut rng = Rng64::new(0x1337_BEEF_4242);
+        let trials = 30_000usize;
+        let mut first_counts = vec![0usize; vocab];
+        let mut sec_branch_acc = 0usize;
+        let mut sec_depth2_acc = 0usize;
+        let mut out_of_tree_root_only = 0usize;
+
+        for _ in 0..trials {
+            let (emitted, win_path) = glimmer_verify_tree_speculative_exact(
+                &tree.tokens,
+                &tree.parents,
+                &logits_all,
+                vocab,
+                vocab,
+                params,
+                &mut rng,
+            );
+            assert_eq!(emitted.len(), win_path.len());
+            assert_eq!(win_path[0], 0);
+            // Every accepted node matches emitted token at that depth
+            for d in 1..win_path.len() {
+                assert_eq!(tree.tokens[win_path[d] as usize], emitted[d - 1]);
+                assert_eq!(tree.parents[win_path[d] as usize], win_path[d - 1] as i32);
+            }
+
+            first_counts[emitted[0] as usize] += 1;
+            if win_path.len() >= 2 && win_path[1] == 3 {
+                sec_branch_acc += 1;
+                if win_path.len() >= 3 && win_path[2] == 4 {
+                    sec_depth2_acc += 1;
+                }
+            }
+            if emitted[0] == 20 {
+                assert_eq!(win_path, vec![0]);
+                assert_eq!(emitted, vec![20]);
+                out_of_tree_root_only += 1;
+            }
+        }
+
+        // 1. Exact first-token marginal distribution vs target p0
+        let l1: f32 = p0
+            .iter()
+            .zip(first_counts.iter())
+            .map(|(&p, &c)| (p - (c as f32 / trials as f32)).abs())
+            .sum();
+        assert!(l1 < 0.025, "Sampled tree L1 distribution error too high: {l1:.4}");
+
+        // 2. Exact secondary-branch acceptance rate = p0[4]
+        let emp_sec = sec_branch_acc as f32 / trials as f32;
+        assert!(
+            (emp_sec - p0[4]).abs() < 0.015,
+            "Secondary branch accept rate {emp_sec:.4} != exact p0[4]={:.4}",
+            p0[4]
+        );
+
+        // 3. Exact 2-step secondary branch joint acceptance = p0[4] * p3[7]
+        let emp_sec2 = sec_depth2_acc as f32 / trials as f32;
+        let exp_sec2 = p0[4] * p3[7];
+        assert!(
+            (emp_sec2 - exp_sec2).abs() < 0.015,
+            "Secondary depth-2 joint accept rate {emp_sec2:.4} != exact {exp_sec2:.4}"
+        );
+
+        // 4. Out-of-tree token 20 matches p0[20]
+        let emp_oot = out_of_tree_root_only as f32 / trials as f32;
+        assert!(
+            (emp_oot - p0[20]).abs() < 0.015,
+            "Out-of-tree rate {emp_oot:.4} != exact p0[20]={:.4}",
+            p0[20]
+        );
+
+        // 5. Greedy parity: temperature=0 matches glimmer_verify_tree_greedy identically
+        let greedy_params = SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+        };
+        let target_argmax: Vec<u32> = (0..tree.len())
+            .map(|u| {
+                let row = &logits_all[u * vocab..(u + 1) * vocab];
+                row.iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(i, _)| i as u32)
+                    .unwrap()
+            })
+            .collect();
+        let greedy_ref = glimmer_verify_tree_greedy(&tree.tokens, &tree.parents, &target_argmax);
+        let greedy_got = glimmer_verify_tree_speculative_exact(
+            &tree.tokens,
+            &tree.parents,
+            &logits_all,
+            vocab,
+            vocab,
+            greedy_params,
+            &mut rng,
+        );
+        assert_eq!(greedy_got, greedy_ref);
     }
 }

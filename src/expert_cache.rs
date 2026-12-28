@@ -452,8 +452,8 @@ impl Drop for SpinPool {
 /// Hidden dimension of the MoE router projection `[256, 2048]` BF16.
 const ROUTER_HIDDEN_DIM: usize = 2048;
 
-/// Sentinel slot index for unmapped persistent experts.
-const UNMAPPED_SLOT: u32 = u32::MAX;
+/// Sentinel slot index for unmapped persistent experts (and skipped experts in Split-Pass MoE).
+pub const UNMAPPED_SLOT: u32 = u32::MAX;
 
 /// Number of slots reserved as ping-pong `[0..256)` / `[256..512)` windows during `T >= 64` prefill.
 const PREFILL_STREAM_SLOTS: u32 = 512;
@@ -2062,6 +2062,25 @@ impl BackgroundWarmStart {
 // Bounded Per-Layer W-TinyLFU + Ping-Pong Bypass + Prefetch + Async Prefill Cache
 // =============================================================================
 
+/// Result of Phase 1 ([`BoundedExpertCache::plan_split_experts`]) for Split-Pass MoE overlap.
+///
+/// GPU Pass 1 executes using `slot_map_hit` (already-resident persistent hits and `Ready`
+/// prefetched experts) while CPU/NVMe Phase 2 ([`BoundedExpertCache::load_split_misses`])
+/// loads cold and in-flight misses into strictly disjoint physical slots in `slab_buf`.
+/// GPU Pass 2 then executes on the same serial queue using `slot_map_miss`.
+pub struct ColdMissPlan {
+    pub layer: u16,
+    to_load: Vec<(u16, u32)>,
+    inflight_admitted: Vec<(u16, usize, u32)>,
+    inflight_bypassed: Vec<(u16, usize)>,
+    pub slot_map_miss: [u32; 256],
+    pub has_hits: bool,
+    pub has_misses: bool,
+    bank_idx: usize,
+    bank_base: usize,
+    last_top1: Option<u16>,
+}
+
 /// Hard-bounded fixed-RAM Metal slab pool (`--expert-cache-mib`) with per-layer partitioned
 /// exact W-TinyLFU persistent slots, 96-slot ping-pong transient bypass banks, all-`T` `QD=4`
 /// direct-to-slab router lookahead prefetching, and double-buffered async prefill streaming.
@@ -2422,13 +2441,23 @@ impl BoundedExpertCache {
             .is_some_and(|bg| !bg.done.load(Ordering::Acquire))
     }
 
-    fn ensure_experts_inner(
+    /// Phase 1 of Split-Pass Resident/Miss MoE overlap:
+    /// - Runs metadata planning (Steps 1–4c): cancels unstarted prefetch, updates transition
+    ///   predictor, resolves per-layer W-TinyLFU hits/admissions/bypasses, matches `Ready` &
+    ///   `Loading` prefetched slots, synchronously promotes `Ready` admitted hits into persistent
+    ///   slots, and reserves strictly disjoint destination slots for all cold/in-flight misses.
+    /// - Populates `slot_map_hit` with valid physical slots for experts ALREADY resident in
+    ///   `slab_buf` (`plan.hits` + `Ready` prefetch hits) and `UNMAPPED_SLOT` (`0xFFFFFFFF`) for
+    ///   every cold/in-flight miss.
+    /// - Populates `ColdMissPlan.slot_map_miss` with the exact complementary mapping so Pass 1
+    ///   GPU reads (`slot_map_hit`) and Phase 2 CPU `pread`s (`load_split_misses`) touch strictly
+    ///   disjoint byte ranges of `slab_buf`.
+    pub fn plan_split_experts(
         &mut self,
         layer: u16,
         unique_experts: &[u16],
-        slot_map: &mut [u32; 256],
-        run_transition_fallback: bool,
-    ) -> Result<()> {
+        slot_map_hit: &mut [u32; 256],
+    ) -> Result<ColdMissPlan> {
         if self.prefill_stream_active {
             self.end_prefill_stream();
         }
@@ -2449,7 +2478,9 @@ impl BoundedExpertCache {
         }
 
         // 3. Per-layer exact W-TinyLFU hit/admit/bypass planning.
-        let plan = self.policy.plan_access(layer, unique_experts, slot_map);
+        slot_map_hit.fill(UNMAPPED_SLOT);
+        let mut slot_map_miss = [UNMAPPED_SLOT; 256];
+        let plan = self.policy.plan_access(layer, unique_experts, slot_map_hit);
         self.hits.fetch_add(plan.hits, Ordering::Relaxed);
         self.misses.fetch_add(plan.misses, Ordering::Relaxed);
 
@@ -2490,6 +2521,7 @@ impl BoundedExpertCache {
                 for &(e, p_slot) in &plan.admitted_misses {
                     let key = pack_key(layer, e);
                     if let Some(s) = slots.iter().position(|&st| st == BankSlotState::Ready(key)) {
+                        // Promoted synchronously in Step 4b -> ready for Pass 1 (`slot_map_hit[e] == p_slot`).
                         slots[s] = BankSlotState::Pinned(key);
                         ready_promote_copies.push((s, p_slot));
                         self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
@@ -2498,8 +2530,12 @@ impl BoundedExpertCache {
                         .position(|&st| st == BankSlotState::Loading(key))
                     {
                         inflight_slot_mask[s] = true;
+                        slot_map_hit[e as usize] = UNMAPPED_SLOT;
+                        slot_map_miss[e as usize] = p_slot;
                         inflight_admitted.push((e, s, p_slot));
                     } else {
+                        slot_map_hit[e as usize] = UNMAPPED_SLOT;
+                        slot_map_miss[e as usize] = p_slot;
                         to_load.push((e, p_slot));
                     }
                 }
@@ -2509,14 +2545,14 @@ impl BoundedExpertCache {
                     let key = pack_key(layer, e);
                     if let Some(s) = slots.iter().position(|&st| st == BankSlotState::Ready(key)) {
                         slots[s] = BankSlotState::Pinned(key);
-                        slot_map[e as usize] = (bank_base + s) as u32;
+                        slot_map_hit[e as usize] = (bank_base + s) as u32;
                         self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
                     } else if let Some(s) = slots
                         .iter()
                         .position(|&st| st == BankSlotState::Loading(key))
                     {
                         inflight_slot_mask[s] = true;
-                        slot_map[e as usize] = (bank_base + s) as u32;
+                        slot_map_miss[e as usize] = (bank_base + s) as u32;
                         inflight_bypassed.push((e, s));
                     } else {
                         cold_bypassed.push(e);
@@ -2530,7 +2566,11 @@ impl BoundedExpertCache {
                     }
                 }
             } else {
-                to_load.extend_from_slice(&plan.admitted_misses);
+                for &(e, p_slot) in &plan.admitted_misses {
+                    slot_map_hit[e as usize] = UNMAPPED_SLOT;
+                    slot_map_miss[e as usize] = p_slot;
+                    to_load.push((e, p_slot));
+                }
                 cold_bypassed.extend_from_slice(&plan.bypassed_misses);
             }
 
@@ -2590,7 +2630,7 @@ impl BoundedExpertCache {
                                     let s = best_start + k;
                                     let phys = (bank_base + s) as u32;
                                     slots[s] = BankSlotState::Pinned(pack_key(layer, e));
-                                    slot_map[e as usize] = phys;
+                                    slot_map_miss[e as usize] = phys;
                                     to_load.push((e, phys));
                                 }
                                 cur += take;
@@ -2630,11 +2670,98 @@ impl BoundedExpertCache {
                 for &e in &overflow_bypassed {
                     let b_slot = self.policy.borrow_other_layer_slot(layer, &borrowed)?;
                     borrowed.push(b_slot);
-                    slot_map[e as usize] = b_slot;
+                    slot_map_miss[e as usize] = b_slot;
                     to_load.push((e, b_slot));
                 }
             }
         }
+
+        let has_hits = unique_experts
+            .iter()
+            .any(|&e| (e as usize) < 256 && slot_map_hit[e as usize] != UNMAPPED_SLOT);
+        let has_misses = !to_load.is_empty()
+            || !inflight_admitted.is_empty()
+            || !inflight_bypassed.is_empty();
+        let last_top1 = unique_experts.first().copied();
+
+        // CRITICAL SAFETY INVARIANT: Pass 1 GPU reads (`slot_map_hit`) and Phase 2 CPU `pread`s
+        // (`to_load`, `inflight_admitted`, `inflight_bypassed`) MUST touch strictly disjoint
+        // physical slots in `slab_buf`, and every active expert must belong to exactly one pass.
+        #[cfg(debug_assertions)]
+        {
+            let mut hit_slots: Vec<u32> = Vec::with_capacity(unique_experts.len());
+            for &e in unique_experts {
+                let eu = e as usize;
+                if eu >= 256 {
+                    continue;
+                }
+                let h = slot_map_hit[eu];
+                let m = slot_map_miss[eu];
+                assert!(
+                    (h != UNMAPPED_SLOT) ^ (m != UNMAPPED_SLOT),
+                    "Split MoE partition invariant violated: layer={layer} expert={e} hit={h:#x} miss={m:#x}"
+                );
+                if h != UNMAPPED_SLOT {
+                    hit_slots.push(h);
+                }
+            }
+            for &(e, dst_slot) in &to_load {
+                assert!(
+                    !hit_slots.contains(&dst_slot),
+                    "Split MoE data-race hazard: to_load expert={e} dst_slot={dst_slot} overlaps Pass 1 hit_slots"
+                );
+            }
+            for &(e, s, p_slot) in &inflight_admitted {
+                let t_slot = (bank_base + s) as u32;
+                assert!(
+                    !hit_slots.contains(&p_slot) && !hit_slots.contains(&t_slot),
+                    "Split MoE data-race hazard: inflight_admitted expert={e} p_slot={p_slot} t_slot={t_slot} overlaps Pass 1 hit_slots"
+                );
+            }
+            for &(e, s) in &inflight_bypassed {
+                let t_slot = (bank_base + s) as u32;
+                assert!(
+                    !hit_slots.contains(&t_slot),
+                    "Split MoE data-race hazard: inflight_bypassed expert={e} t_slot={t_slot} overlaps Pass 1 hit_slots"
+                );
+            }
+        }
+
+        if !has_misses {
+            self.last_layer = Some(layer);
+            self.last_top1 = last_top1;
+        }
+
+        Ok(ColdMissPlan {
+            layer,
+            to_load,
+            inflight_admitted,
+            inflight_bypassed,
+            slot_map_miss,
+            has_hits,
+            has_misses,
+            bank_idx,
+            bank_base,
+            last_top1,
+        })
+    }
+
+    /// Phase 2 of Split-Pass Resident/Miss MoE overlap:
+    /// Runs Steps 5 & 6 (`demand_io_pool` coalesced `pread`s under `DemandIoGuard` + awaiting
+    /// in-flight `Loading` prefetch hits + `post_copies` + `fallback_loads`) into the disjoint
+    /// destination slots planned by [`Self::plan_split_experts`], concurrently with GPU Pass 1!
+    pub fn load_split_misses(&mut self, plan: ColdMissPlan) -> Result<()> {
+        let ColdMissPlan {
+            layer,
+            mut to_load,
+            inflight_admitted,
+            inflight_bypassed,
+            bank_idx,
+            bank_base,
+            last_top1,
+            ..
+        } = plan;
+        let base_ptr = self.slab_buf.contents_ptr() as *mut u8;
 
         // 5. Sort remaining cold `to_load` by ascending expert ID, coalesce adjacent `(e, slot)`
         //    runs into multi-expert `pread`s, and run single-run directly on calling thread.
@@ -2751,9 +2878,29 @@ impl BoundedExpertCache {
             }
         }
 
-        // 7. Record current layer state and (only if router lookahead isn't active) run transition fallback.
+        // 7a. Record current layer state.
         self.last_layer = Some(layer);
-        self.last_top1 = unique_experts.first().copied();
+        self.last_top1 = last_top1;
+        Ok(())
+    }
+
+    fn ensure_experts_inner(
+        &mut self,
+        layer: u16,
+        unique_experts: &[u16],
+        slot_map: &mut [u32; 256],
+        run_transition_fallback: bool,
+    ) -> Result<()> {
+        let miss_plan = self.plan_split_experts(layer, unique_experts, slot_map)?;
+        for &e in unique_experts {
+            let eu = e as usize;
+            if eu < 256 && miss_plan.slot_map_miss[eu] != UNMAPPED_SLOT {
+                slot_map[eu] = miss_plan.slot_map_miss[eu];
+            }
+        }
+        if miss_plan.has_misses {
+            self.load_split_misses(miss_plan)?;
+        }
 
         if run_transition_fallback
             && ((layer as usize) + 1) < self.num_layers
@@ -3613,5 +3760,170 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn split_experts_plan_and_load_disjoint_slots_and_exact_bytes() {
+        let Ok(ctx) = crate::metal::MetalContext::new() else {
+            return;
+        };
+        let scratch_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let tmp = scratch_dir.join(format!("split_moe_cache_test_{}.bin", std::process::id()));
+
+        let l1_experts: [u16; 7] = [2, 3, 5, 10, 11, 20, 40];
+        let l2_experts: [u16; 4] = [7, 8, 9, 100];
+        let make_pat = |layer: u16, exp: u16| -> Vec<u8> {
+            let mut v = vec![0u8; EXPERT_STRIDE_BYTES];
+            let seed = ((layer as usize) * 31 + (exp as usize) * 13 + 7) & 0xFF;
+            for (i, b) in v.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(17).wrapping_add(seed)) & 0xFF) as u8;
+            }
+            v
+        };
+
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .unwrap();
+            for &e in &l1_experts {
+                let off = (LAYER_EXPERTS_BYTES as u64) + (e as u64) * (EXPERT_STRIDE_BYTES as u64);
+                f.seek(SeekFrom::Start(off)).unwrap();
+                f.write_all(&make_pat(1, e)).unwrap();
+            }
+            for &e in &l2_experts {
+                let off =
+                    2 * (LAYER_EXPERTS_BYTES as u64) + (e as u64) * (EXPERT_STRIDE_BYTES as u64);
+                f.seek(SeekFrom::Start(off)).unwrap();
+                f.write_all(&make_pat(2, e)).unwrap();
+            }
+            f.flush().unwrap();
+        }
+
+        {
+            let mut cache =
+                BoundedExpertCache::open_with_layers(&tmp, 0, 4, 1, &ctx.device).unwrap();
+
+            // Warm persistent hits [2, 5, 10] on layer 1.
+            let mut sm_warm = [UNMAPPED_SLOT; 256];
+            cache
+                .ensure_experts_no_auto_prefetch(1, &[2, 5, 10], &mut sm_warm)
+                .unwrap();
+
+            // Stage a Ready prefetch hit for expert 20 on layer 1.
+            cache.trigger_prefetch(1, [20, 0, 0, 0], 1);
+            if let Some(ref pf) = cache.prefetch {
+                pf.wait_idle();
+            }
+
+            // Phase 1: split plan over persistent hits [2, 5, 10], Ready prefetch [20],
+            // and cold misses [3, 11, 40].
+            let mut slot_map_hit = [0u32; 256];
+            let miss_plan = cache
+                .plan_split_experts(1, &l1_experts, &mut slot_map_hit)
+                .unwrap();
+            assert!(miss_plan.has_hits, "expected persistent + prefetch hits");
+            assert!(miss_plan.has_misses, "expected cold misses [3, 11, 40]");
+
+            let mut hit_phys_slots = Vec::new();
+            let mut miss_phys_slots = Vec::new();
+            let mut union_experts = Vec::new();
+            for &e in &l1_experts {
+                let eu = e as usize;
+                let h = slot_map_hit[eu];
+                let m = miss_plan.slot_map_miss[eu];
+                assert!(
+                    (h != UNMAPPED_SLOT) ^ (m != UNMAPPED_SLOT),
+                    "expert {e} must be in exactly one of hit/miss"
+                );
+                union_experts.push(e);
+                if h != UNMAPPED_SLOT {
+                    hit_phys_slots.push(h);
+                } else {
+                    miss_phys_slots.push(m);
+                }
+            }
+            assert_eq!(union_experts, l1_experts.to_vec());
+            // Verify persistent + ready prefetch landed in Pass 1 and cold misses in Pass 2.
+            for &e in &[2u16, 5, 10, 20] {
+                assert_ne!(slot_map_hit[e as usize], UNMAPPED_SLOT);
+                assert_eq!(miss_plan.slot_map_miss[e as usize], UNMAPPED_SLOT);
+            }
+            for &e in &[3u16, 11, 40] {
+                assert_eq!(slot_map_hit[e as usize], UNMAPPED_SLOT);
+                assert_ne!(miss_plan.slot_map_miss[e as usize], UNMAPPED_SLOT);
+            }
+            for &ms in &miss_phys_slots {
+                assert!(
+                    !hit_phys_slots.contains(&ms),
+                    "miss slot {ms} must be strictly disjoint from hit slots {hit_phys_slots:?}"
+                );
+            }
+
+            // Verify Pass 1 hit slots ALREADY contain exact bytes BEFORE `load_split_misses`.
+            let slab_ptr = cache.slab_buf().contents_ptr() as *const u8;
+            for &e in &[2u16, 5, 10, 20] {
+                let slot = slot_map_hit[e as usize] as usize;
+                let got = unsafe {
+                    std::slice::from_raw_parts(
+                        slab_ptr.add(slot * EXPERT_STRIDE_BYTES),
+                        EXPERT_STRIDE_BYTES,
+                    )
+                };
+                assert_eq!(got, make_pat(1, e).as_slice());
+            }
+
+            // Phase 2: load cold misses and verify ALL 7 experts (Pass 1 hits untouched + Pass 2 misses loaded).
+            let slot_map_miss = miss_plan.slot_map_miss;
+            cache.load_split_misses(miss_plan).unwrap();
+            for &e in &l1_experts {
+                let eu = e as usize;
+                let slot = if slot_map_hit[eu] != UNMAPPED_SLOT {
+                    slot_map_hit[eu]
+                } else {
+                    slot_map_miss[eu]
+                } as usize;
+                let got = unsafe {
+                    std::slice::from_raw_parts(
+                        slab_ptr.add(slot * EXPERT_STRIDE_BYTES),
+                        EXPERT_STRIDE_BYTES,
+                    )
+                };
+                assert_eq!(got, make_pat(1, e).as_slice());
+            }
+
+            // 100%-hit case on layer 1: all 7 experts are now resident -> !has_misses!
+            let mut sm_all_hit = [0u32; 256];
+            let all_hit_plan = cache
+                .plan_split_experts(1, &l1_experts, &mut sm_all_hit)
+                .unwrap();
+            assert!(all_hit_plan.has_hits);
+            assert!(!all_hit_plan.has_misses);
+
+            // 0%-hit all-miss case on cold layer 2: !has_hits && has_misses!
+            let mut sm_all_miss = [0u32; 256];
+            let all_miss_plan = cache
+                .plan_split_experts(2, &l2_experts, &mut sm_all_miss)
+                .unwrap();
+            assert!(!all_miss_plan.has_hits);
+            assert!(all_miss_plan.has_misses);
+            let l2_miss_map = all_miss_plan.slot_map_miss;
+            cache.load_split_misses(all_miss_plan).unwrap();
+            for &e in &l2_experts {
+                let slot = l2_miss_map[e as usize] as usize;
+                let got = unsafe {
+                    std::slice::from_raw_parts(
+                        slab_ptr.add(slot * EXPERT_STRIDE_BYTES),
+                        EXPERT_STRIDE_BYTES,
+                    )
+                };
+                assert_eq!(got, make_pat(2, e).as_slice());
+            }
+        }
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

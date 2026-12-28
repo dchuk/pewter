@@ -445,6 +445,11 @@ pub struct PupEngine {
     use_gdn_wy16: bool,
     use_lazy_gdn: bool,
     use_qmv_m23: bool,
+    use_split_moe: bool,
+    slot_map_pass2_u32: MtlBuffer,
+    /// Separate Pass-2 `gate_up` FP32 output buffer (`<= MAX_VERIFY_LEN * 8 * 1024 * 4 = 256 KiB`)
+    /// so Pass 2 `pup_moe_gu` never aliases Pass 1's `state.scratch.moe_dn_out` (`pool_a`).
+    moe_gu_pass2_f32: MtlBuffer,
     shared: SharedWeights,
     layers: Vec<LayerWeights>,
     // Keep the backing `.pupbin` mmap alive for the lifetime of `shared_buf`, `embed`, `expert_store`, `dflash_buf`.
@@ -565,6 +570,16 @@ impl PupEngine {
         let use_qmv_m23 = std::env::var("PUPS_QMV_M23")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(expert_cache_mib.is_some() || manifest.dense_bits < 8);
+        let use_split_moe = std::env::var("PUPS_SPLIT_MOE")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .unwrap_or(true);
+        let slot_map_pass2_u32 = MtlBuffer::alloc(&ctx.device, 256 * 4)?;
+        let moe_gu_pass2_bytes = if expert_store.is_resident() {
+            16
+        } else {
+            MAX_VERIFY_LEN * 8 * 1024 * 4
+        };
+        let moe_gu_pass2_f32 = MtlBuffer::alloc(&ctx.device, moe_gu_pass2_bytes)?;
 
         Ok(Self {
             ctx,
@@ -580,6 +595,9 @@ impl PupEngine {
             use_gdn_wy16,
             use_lazy_gdn,
             use_qmv_m23,
+            use_split_moe,
+            slot_map_pass2_u32,
+            moe_gu_pass2_f32,
             shared,
             layers,
             _file: file,
@@ -621,6 +639,8 @@ impl PupEngine {
             + self.expert_store.resident_bytes()
             + engram_bytes
             + dflash_bytes
+            + self.slot_map_pass2_u32.len()
+            + self.moe_gu_pass2_f32.len()
             + state.resident_bytes()
     }
 
@@ -3567,55 +3587,6 @@ impl PupEngine {
                 cb.commit();
                 cb.waitUntilCompleted();
 
-                // Overlap GPU shared expert (`pup_swiglu_split` + `shared_dn`) concurrently
-                // behind CPU/NVMe `ensure_experts_no_auto_prefetch()` on the primary serial queue!
-                {
-                    let cb_sh = self.ctx.new_command_buffer();
-                    let enc_sh = MetalContext::new_concurrent_encoder(&cb_sh);
-                    let pso_sh_act = self.ctx.pipeline("pup_swiglu_split")?;
-                    let sh_act_p = PupSwigluParams {
-                        rows: 1,
-                        inter: 512,
-                    };
-                    MetalContext::dispatch_2d(
-                        &enc_sh,
-                        pso_sh_act,
-                        &[
-                            (state.scratch.moe_sh_gu.raw(), 0),
-                            (state.scratch.moe_sh_mid.raw(), 0),
-                        ],
-                        &[(2, bytemuck::bytes_of(&sh_act_p))],
-                        (2, 1, 1),
-                        (256, 1, 1),
-                    );
-                    MetalContext::barrier_buffers(&enc_sh, &[state.scratch.moe_sh_mid.raw()]);
-                    if use_hadamard {
-                        self.encode_wht128_bf16(
-                            &enc_sh,
-                            &state.scratch.moe_sh_mid,
-                            0,
-                            &state.scratch.moe_sh_mid,
-                            0,
-                            1,
-                            512,
-                        )?;
-                        MetalContext::barrier_buffers(&enc_sh, &[state.scratch.moe_sh_mid.raw()]);
-                    }
-                    self.encode_q8_linear(
-                        &enc_sh,
-                        &state.scratch.moe_sh_mid,
-                        0,
-                        w.shared_dn,
-                        &state.scratch.moe_sh_out,
-                        0,
-                        2048,
-                        512,
-                        1,
-                    )?;
-                    enc_sh.endEncoding();
-                    cb_sh.commit();
-                }
-
                 let raw_ids = state.scratch.moe_exp_ids.as_slice::<u32>(8);
                 let mut uniq = [0u16; 8];
                 let mut n_uniq = 0usize;
@@ -3626,33 +3597,7 @@ impl PupEngine {
                         n_uniq += 1;
                     }
                 }
-                let mut slot_map = [0u32; 256];
-                if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
-                    cache.ensure_experts_no_auto_prefetch(
-                        layer_idx as u16,
-                        &uniq[..n_uniq],
-                        &mut slot_map,
-                    )?;
-                    if let Some(next_layer) = self.layers.get(layer_idx + 1) {
-                        let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(2048);
-                        cache.trigger_router_lookahead_batch(
-                            (layer_idx + 1) as u16,
-                            x_bf16,
-                            1,
-                            &self.shared_buf,
-                            next_layer.moe.router,
-                        );
-                    }
-                }
-                state
-                    .scratch
-                    .slot_map_u32
-                    .as_mut_slice::<u32>(256)
-                    .copy_from_slice(&slot_map);
-                cb = self.ctx.new_command_buffer();
-                enc = MetalContext::new_concurrent_encoder(&cb);
 
-                let experts_buf = self.layer_experts_buf(layer_idx);
                 let exec_p = PupMoeExecParams {
                     top_k: 8,
                     use_slot_map: 1,
@@ -3660,59 +3605,531 @@ impl PupEngine {
                     t: 1,
                     apply_sgate_sigmoid: 0,
                 };
-                let pso_gu = self.ctx.pipeline("pup_moe_gu_t1")?;
-                MetalContext::dispatch_2d(
-                    &enc,
-                    pso_gu,
-                    &[
-                        (state.scratch.moe_x_rot.raw(), 0),
-                        (state.scratch.moe_exp_ids.raw(), 0),
-                        (experts_buf.raw(), 0),
-                        (self.shared_buf.raw(), self.shared.lut_f16),
-                        (state.scratch.slot_map_u32.raw(), 0),
-                        (state.scratch.moe_gu_out.raw(), 0),
-                    ],
-                    &[(6, bytemuck::bytes_of(&exec_p))],
-                    (8, 8, 1),
-                    (128, 1, 1),
-                );
-                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
-
-                let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
                 let mid_p = PupWhtParams {
                     rows: 8,
                     in_dim: 512,
                 };
-                MetalContext::dispatch_1d(
-                    &enc,
-                    pso_mid,
-                    &[
-                        (state.scratch.moe_gu_out.raw(), 0),
-                        (self.shared_buf.raw(), self.shared.signs_512),
-                        (state.scratch.moe_mid_rot.raw(), 0),
-                    ],
-                    &[(3, bytemuck::bytes_of(&mid_p))],
-                    (8, 1, 1),
-                    (32, 1, 1),
-                );
-                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
+                let sh_act_p = PupSwigluParams {
+                    rows: 1,
+                    inter: 512,
+                };
 
-                let pso_dn = self.ctx.pipeline("pup_moe_dn2d_t1")?;
-                MetalContext::dispatch_2d(
-                    &enc,
-                    pso_dn,
-                    &[
-                        (state.scratch.moe_mid_rot.raw(), 0),
-                        (state.scratch.moe_exp_ids.raw(), 0),
-                        (experts_buf.raw(), 0),
-                        (self.shared_buf.raw(), self.shared.lut_f16),
-                        (state.scratch.slot_map_u32.raw(), 0),
-                        (state.scratch.moe_dn_out.raw(), 0),
-                    ],
-                    &[(6, bytemuck::bytes_of(&exec_p))],
-                    (8, 8, 1),
-                    (256, 1, 1),
-                );
+                if self.use_split_moe {
+                    let mut slot_map_hit = [0u32; 256];
+                    let miss_plan = {
+                        let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store else {
+                            unreachable!("use_slot_map is only true for BoundedSlru");
+                        };
+                        cache.plan_split_experts(
+                            layer_idx as u16,
+                            &uniq[..n_uniq],
+                            &mut slot_map_hit,
+                        )?
+                    };
+
+                    if !miss_plan.has_misses {
+                        // 100% resident/prefetched hit: single GPU pass (`shared_expert` || routed MoE),
+                        // then immediately trigger Layer-(L+1) router lookahead!
+                        state
+                            .scratch
+                            .slot_map_u32
+                            .as_mut_slice::<u32>(256)
+                            .copy_from_slice(&slot_map_hit);
+                        if let Some(next_layer) = self.layers.get(layer_idx + 1)
+                            && let ExpertStore::BoundedSlru(ref cache) = self.expert_store
+                        {
+                            let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(2048);
+                            cache.trigger_router_lookahead_batch(
+                                (layer_idx + 1) as u16,
+                                x_bf16,
+                                1,
+                                &self.shared_buf,
+                                next_layer.moe.router,
+                            );
+                        }
+
+                        cb = self.ctx.new_command_buffer();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                        let experts_buf = self.layer_experts_buf(layer_idx);
+                        let pso_sh_act = self.ctx.pipeline("pup_swiglu_split")?;
+                        MetalContext::dispatch_2d(
+                            &enc,
+                            pso_sh_act,
+                            &[
+                                (state.scratch.moe_sh_gu.raw(), 0),
+                                (state.scratch.moe_sh_mid.raw(), 0),
+                            ],
+                            &[(2, bytemuck::bytes_of(&sh_act_p))],
+                            (2, 1, 1),
+                            (256, 1, 1),
+                        );
+                        let pso_gu = self.ctx.pipeline("pup_moe_gu_t1")?;
+                        MetalContext::dispatch_2d(
+                            &enc,
+                            pso_gu,
+                            &[
+                                (state.scratch.moe_x_rot.raw(), 0),
+                                (state.scratch.moe_exp_ids.raw(), 0),
+                                (experts_buf.raw(), 0),
+                                (self.shared_buf.raw(), self.shared.lut_f16),
+                                (state.scratch.slot_map_u32.raw(), 0),
+                                (state.scratch.moe_gu_out.raw(), 0),
+                            ],
+                            &[(6, bytemuck::bytes_of(&exec_p))],
+                            (8, 8, 1),
+                            (128, 1, 1),
+                        );
+                        MetalContext::barrier_buffers(
+                            &enc,
+                            &[state.scratch.moe_sh_mid.raw(), state.scratch.moe_gu_out.raw()],
+                        );
+
+                        let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+                        MetalContext::dispatch_1d(
+                            &enc,
+                            pso_mid,
+                            &[
+                                (state.scratch.moe_gu_out.raw(), 0),
+                                (self.shared_buf.raw(), self.shared.signs_512),
+                                (state.scratch.moe_mid_rot.raw(), 0),
+                            ],
+                            &[(3, bytemuck::bytes_of(&mid_p))],
+                            (8, 1, 1),
+                            (32, 1, 1),
+                        );
+                        if use_hadamard {
+                            self.encode_wht128_bf16(
+                                &enc,
+                                &state.scratch.moe_sh_mid,
+                                0,
+                                &state.scratch.moe_sh_mid,
+                                0,
+                                1,
+                                512,
+                            )?;
+                            MetalContext::barrier_buffers(
+                                &enc,
+                                &[state.scratch.moe_sh_mid.raw(), state.scratch.moe_mid_rot.raw()],
+                            );
+                            self.encode_q8_linear(
+                                &enc,
+                                &state.scratch.moe_sh_mid,
+                                0,
+                                w.shared_dn,
+                                &state.scratch.moe_sh_out,
+                                0,
+                                2048,
+                                512,
+                                1,
+                            )?;
+                        } else {
+                            self.encode_q8_linear(
+                                &enc,
+                                &state.scratch.moe_sh_mid,
+                                0,
+                                w.shared_dn,
+                                &state.scratch.moe_sh_out,
+                                0,
+                                2048,
+                                512,
+                                1,
+                            )?;
+                            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
+                        }
+
+                        let pso_dn = self.ctx.pipeline("pup_moe_dn2d_t1")?;
+                        MetalContext::dispatch_2d(
+                            &enc,
+                            pso_dn,
+                            &[
+                                (state.scratch.moe_mid_rot.raw(), 0),
+                                (state.scratch.moe_exp_ids.raw(), 0),
+                                (experts_buf.raw(), 0),
+                                (self.shared_buf.raw(), self.shared.lut_f16),
+                                (state.scratch.slot_map_u32.raw(), 0),
+                                (state.scratch.moe_dn_out.raw(), 0),
+                            ],
+                            &[(6, bytemuck::bytes_of(&exec_p))],
+                            (8, 8, 1),
+                            (256, 1, 1),
+                        );
+                    } else {
+                        // Split-Pass Overlap: commit Pass 1 (`shared_expert` + resident/prefetched
+                        // hits if any) WITHOUT waiting, stream cold misses concurrently on CPU/NVMe
+                        // into disjoint slab slots, then run Pass 2 for cold misses on `cb`!
+                        if miss_plan.has_hits {
+                            state
+                                .scratch
+                                .slot_map_u32
+                                .as_mut_slice::<u32>(256)
+                                .copy_from_slice(&slot_map_hit);
+                            let cb_hit = self.ctx.new_command_buffer();
+                            let enc_hit = MetalContext::new_concurrent_encoder(&cb_hit);
+                            let experts_buf = self.layer_experts_buf(layer_idx);
+                            let pso_sh_act = self.ctx.pipeline("pup_swiglu_split")?;
+                            MetalContext::dispatch_2d(
+                                &enc_hit,
+                                pso_sh_act,
+                                &[
+                                    (state.scratch.moe_sh_gu.raw(), 0),
+                                    (state.scratch.moe_sh_mid.raw(), 0),
+                                ],
+                                &[(2, bytemuck::bytes_of(&sh_act_p))],
+                                (2, 1, 1),
+                                (256, 1, 1),
+                            );
+                            let pso_gu = self.ctx.pipeline("pup_moe_gu_t1")?;
+                            MetalContext::dispatch_2d(
+                                &enc_hit,
+                                pso_gu,
+                                &[
+                                    (state.scratch.moe_x_rot.raw(), 0),
+                                    (state.scratch.moe_exp_ids.raw(), 0),
+                                    (experts_buf.raw(), 0),
+                                    (self.shared_buf.raw(), self.shared.lut_f16),
+                                    (state.scratch.slot_map_u32.raw(), 0),
+                                    (state.scratch.moe_gu_out.raw(), 0),
+                                ],
+                                &[(6, bytemuck::bytes_of(&exec_p))],
+                                (8, 8, 1),
+                                (128, 1, 1),
+                            );
+                            MetalContext::barrier_buffers(
+                                &enc_hit,
+                                &[state.scratch.moe_sh_mid.raw(), state.scratch.moe_gu_out.raw()],
+                            );
+
+                            let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+                            MetalContext::dispatch_1d(
+                                &enc_hit,
+                                pso_mid,
+                                &[
+                                    (state.scratch.moe_gu_out.raw(), 0),
+                                    (self.shared_buf.raw(), self.shared.signs_512),
+                                    (state.scratch.moe_mid_rot.raw(), 0),
+                                ],
+                                &[(3, bytemuck::bytes_of(&mid_p))],
+                                (8, 1, 1),
+                                (32, 1, 1),
+                            );
+                            if use_hadamard {
+                                self.encode_wht128_bf16(
+                                    &enc_hit,
+                                    &state.scratch.moe_sh_mid,
+                                    0,
+                                    &state.scratch.moe_sh_mid,
+                                    0,
+                                    1,
+                                    512,
+                                )?;
+                                MetalContext::barrier_buffers(
+                                    &enc_hit,
+                                    &[
+                                        state.scratch.moe_sh_mid.raw(),
+                                        state.scratch.moe_mid_rot.raw(),
+                                    ],
+                                );
+                                self.encode_q8_linear(
+                                    &enc_hit,
+                                    &state.scratch.moe_sh_mid,
+                                    0,
+                                    w.shared_dn,
+                                    &state.scratch.moe_sh_out,
+                                    0,
+                                    2048,
+                                    512,
+                                    1,
+                                )?;
+                            } else {
+                                self.encode_q8_linear(
+                                    &enc_hit,
+                                    &state.scratch.moe_sh_mid,
+                                    0,
+                                    w.shared_dn,
+                                    &state.scratch.moe_sh_out,
+                                    0,
+                                    2048,
+                                    512,
+                                    1,
+                                )?;
+                                MetalContext::barrier_buffers(
+                                    &enc_hit,
+                                    &[state.scratch.moe_mid_rot.raw()],
+                                );
+                            }
+
+                            let pso_dn = self.ctx.pipeline("pup_moe_dn2d_t1")?;
+                            MetalContext::dispatch_2d(
+                                &enc_hit,
+                                pso_dn,
+                                &[
+                                    (state.scratch.moe_mid_rot.raw(), 0),
+                                    (state.scratch.moe_exp_ids.raw(), 0),
+                                    (experts_buf.raw(), 0),
+                                    (self.shared_buf.raw(), self.shared.lut_f16),
+                                    (state.scratch.slot_map_u32.raw(), 0),
+                                    (state.scratch.moe_dn_out.raw(), 0),
+                                ],
+                                &[(6, bytemuck::bytes_of(&exec_p))],
+                                (8, 8, 1),
+                                (256, 1, 1),
+                            );
+                            enc_hit.endEncoding();
+                            cb_hit.commit();
+                        } else {
+                            // 0% hits: commit `shared_expert` only behind CPU/NVMe miss loads.
+                            let cb_sh = self.ctx.new_command_buffer();
+                            let enc_sh = MetalContext::new_concurrent_encoder(&cb_sh);
+                            let pso_sh_act = self.ctx.pipeline("pup_swiglu_split")?;
+                            MetalContext::dispatch_2d(
+                                &enc_sh,
+                                pso_sh_act,
+                                &[
+                                    (state.scratch.moe_sh_gu.raw(), 0),
+                                    (state.scratch.moe_sh_mid.raw(), 0),
+                                ],
+                                &[(2, bytemuck::bytes_of(&sh_act_p))],
+                                (2, 1, 1),
+                                (256, 1, 1),
+                            );
+                            MetalContext::barrier_buffers(
+                                &enc_sh,
+                                &[state.scratch.moe_sh_mid.raw()],
+                            );
+                            if use_hadamard {
+                                self.encode_wht128_bf16(
+                                    &enc_sh,
+                                    &state.scratch.moe_sh_mid,
+                                    0,
+                                    &state.scratch.moe_sh_mid,
+                                    0,
+                                    1,
+                                    512,
+                                )?;
+                                MetalContext::barrier_buffers(
+                                    &enc_sh,
+                                    &[state.scratch.moe_sh_mid.raw()],
+                                );
+                            }
+                            self.encode_q8_linear(
+                                &enc_sh,
+                                &state.scratch.moe_sh_mid,
+                                0,
+                                w.shared_dn,
+                                &state.scratch.moe_sh_out,
+                                0,
+                                2048,
+                                512,
+                                1,
+                            )?;
+                            enc_sh.endEncoding();
+                            cb_sh.commit();
+                        }
+
+                        // Concurrently on CPU/NVMe: load cold/inflight misses + trigger L+1 lookahead.
+                        let slot_map_miss = miss_plan.slot_map_miss;
+                        {
+                            let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store else {
+                                unreachable!("use_slot_map is only true for BoundedSlru");
+                            };
+                            cache.load_split_misses(miss_plan)?;
+                            if let Some(next_layer) = self.layers.get(layer_idx + 1) {
+                                let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(2048);
+                                cache.trigger_router_lookahead_batch(
+                                    (layer_idx + 1) as u16,
+                                    x_bf16,
+                                    1,
+                                    &self.shared_buf,
+                                    next_layer.moe.router,
+                                );
+                            }
+                        }
+
+                        // Pass 2 on primary serial queue (strictly ordered after `cb_hit` / `cb_sh`):
+                        // writes `pup_moe_gu_t1` to separate `self.moe_gu_pass2_f32` so Pass 1's
+                        // `state.scratch.moe_dn_out` (`pool_a`) rows remain completely untouched!
+                        self.slot_map_pass2_u32
+                            .as_mut_slice::<u32>(256)
+                            .copy_from_slice(&slot_map_miss);
+                        cb = self.ctx.new_command_buffer();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                        let experts_buf = self.layer_experts_buf(layer_idx);
+                        let pso_gu = self.ctx.pipeline("pup_moe_gu_t1")?;
+                        MetalContext::dispatch_2d(
+                            &enc,
+                            pso_gu,
+                            &[
+                                (state.scratch.moe_x_rot.raw(), 0),
+                                (state.scratch.moe_exp_ids.raw(), 0),
+                                (experts_buf.raw(), 0),
+                                (self.shared_buf.raw(), self.shared.lut_f16),
+                                (self.slot_map_pass2_u32.raw(), 0),
+                                (self.moe_gu_pass2_f32.raw(), 0),
+                            ],
+                            &[(6, bytemuck::bytes_of(&exec_p))],
+                            (8, 8, 1),
+                            (128, 1, 1),
+                        );
+                        MetalContext::barrier_buffers(&enc, &[self.moe_gu_pass2_f32.raw()]);
+
+                        let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+                        MetalContext::dispatch_1d(
+                            &enc,
+                            pso_mid,
+                            &[
+                                (self.moe_gu_pass2_f32.raw(), 0),
+                                (self.shared_buf.raw(), self.shared.signs_512),
+                                (state.scratch.moe_mid_rot.raw(), 0),
+                            ],
+                            &[(3, bytemuck::bytes_of(&mid_p))],
+                            (8, 1, 1),
+                            (32, 1, 1),
+                        );
+                        MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
+
+                        let pso_dn = self.ctx.pipeline("pup_moe_dn2d_t1")?;
+                        MetalContext::dispatch_2d(
+                            &enc,
+                            pso_dn,
+                            &[
+                                (state.scratch.moe_mid_rot.raw(), 0),
+                                (state.scratch.moe_exp_ids.raw(), 0),
+                                (experts_buf.raw(), 0),
+                                (self.shared_buf.raw(), self.shared.lut_f16),
+                                (self.slot_map_pass2_u32.raw(), 0),
+                                (state.scratch.moe_dn_out.raw(), 0),
+                            ],
+                            &[(6, bytemuck::bytes_of(&exec_p))],
+                            (8, 8, 1),
+                            (256, 1, 1),
+                        );
+                    }
+                } else {
+                    // Single-pass fallback (`PUPS_SPLIT_MOE=0`): overlap GPU shared expert behind
+                    // CPU/NVMe `ensure_experts_no_auto_prefetch()` on the primary serial queue.
+                    {
+                        let cb_sh = self.ctx.new_command_buffer();
+                        let enc_sh = MetalContext::new_concurrent_encoder(&cb_sh);
+                        let pso_sh_act = self.ctx.pipeline("pup_swiglu_split")?;
+                        MetalContext::dispatch_2d(
+                            &enc_sh,
+                            pso_sh_act,
+                            &[
+                                (state.scratch.moe_sh_gu.raw(), 0),
+                                (state.scratch.moe_sh_mid.raw(), 0),
+                            ],
+                            &[(2, bytemuck::bytes_of(&sh_act_p))],
+                            (2, 1, 1),
+                            (256, 1, 1),
+                        );
+                        MetalContext::barrier_buffers(&enc_sh, &[state.scratch.moe_sh_mid.raw()]);
+                        if use_hadamard {
+                            self.encode_wht128_bf16(
+                                &enc_sh,
+                                &state.scratch.moe_sh_mid,
+                                0,
+                                &state.scratch.moe_sh_mid,
+                                0,
+                                1,
+                                512,
+                            )?;
+                            MetalContext::barrier_buffers(
+                                &enc_sh,
+                                &[state.scratch.moe_sh_mid.raw()],
+                            );
+                        }
+                        self.encode_q8_linear(
+                            &enc_sh,
+                            &state.scratch.moe_sh_mid,
+                            0,
+                            w.shared_dn,
+                            &state.scratch.moe_sh_out,
+                            0,
+                            2048,
+                            512,
+                            1,
+                        )?;
+                        enc_sh.endEncoding();
+                        cb_sh.commit();
+                    }
+
+                    let mut slot_map = [0u32; 256];
+                    if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
+                        cache.ensure_experts_no_auto_prefetch(
+                            layer_idx as u16,
+                            &uniq[..n_uniq],
+                            &mut slot_map,
+                        )?;
+                        if let Some(next_layer) = self.layers.get(layer_idx + 1) {
+                            let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(2048);
+                            cache.trigger_router_lookahead_batch(
+                                (layer_idx + 1) as u16,
+                                x_bf16,
+                                1,
+                                &self.shared_buf,
+                                next_layer.moe.router,
+                            );
+                        }
+                    }
+                    state
+                        .scratch
+                        .slot_map_u32
+                        .as_mut_slice::<u32>(256)
+                        .copy_from_slice(&slot_map);
+                    cb = self.ctx.new_command_buffer();
+                    enc = MetalContext::new_concurrent_encoder(&cb);
+
+                    let experts_buf = self.layer_experts_buf(layer_idx);
+                    let pso_gu = self.ctx.pipeline("pup_moe_gu_t1")?;
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_gu,
+                        &[
+                            (state.scratch.moe_x_rot.raw(), 0),
+                            (state.scratch.moe_exp_ids.raw(), 0),
+                            (experts_buf.raw(), 0),
+                            (self.shared_buf.raw(), self.shared.lut_f16),
+                            (state.scratch.slot_map_u32.raw(), 0),
+                            (state.scratch.moe_gu_out.raw(), 0),
+                        ],
+                        &[(6, bytemuck::bytes_of(&exec_p))],
+                        (8, 8, 1),
+                        (128, 1, 1),
+                    );
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
+
+                    let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        pso_mid,
+                        &[
+                            (state.scratch.moe_gu_out.raw(), 0),
+                            (self.shared_buf.raw(), self.shared.signs_512),
+                            (state.scratch.moe_mid_rot.raw(), 0),
+                        ],
+                        &[(3, bytemuck::bytes_of(&mid_p))],
+                        (8, 1, 1),
+                        (32, 1, 1),
+                    );
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
+
+                    let pso_dn = self.ctx.pipeline("pup_moe_dn2d_t1")?;
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_dn,
+                        &[
+                            (state.scratch.moe_mid_rot.raw(), 0),
+                            (state.scratch.moe_exp_ids.raw(), 0),
+                            (experts_buf.raw(), 0),
+                            (self.shared_buf.raw(), self.shared.lut_f16),
+                            (state.scratch.slot_map_u32.raw(), 0),
+                            (state.scratch.moe_dn_out.raw(), 0),
+                        ],
+                        &[(6, bytemuck::bytes_of(&exec_p))],
+                        (8, 8, 1),
+                        (256, 1, 1),
+                    );
+                }
             } else {
                 // Resident 3-Stage MoE:
                 // Wave 2: `pup_router_topk8_finish` || `pup_swiglu_split`
@@ -4000,65 +4417,301 @@ impl PupEngine {
                 (256, 1, 1),
             );
 
-            if use_slot_map {
+            let exec_p = PupMoeExecParams {
+                top_k: 8,
+                use_slot_map: use_slot_map as u32,
+                do_inject: 0,
+                t: t_len as u32,
+                apply_sgate_sigmoid: 0,
+            };
+            let mid_p = PupWhtParams {
+                rows: (t_len * 8) as u32,
+                in_dim: 512,
+            };
+
+            let (use_pass2_bufs, encode_shared_dn_in_cb) = if use_slot_map {
                 enc.endEncoding();
                 cb.commit();
                 cb.waitUntilCompleted();
 
-                // Overlap GPU `shared_dn` behind CPU/NVMe `ensure_experts_no_auto_prefetch()`!
-                {
-                    let cb_sh = self.ctx.new_command_buffer();
-                    let enc_sh = MetalContext::new_concurrent_encoder(&cb_sh);
-                    if use_hadamard {
-                        self.encode_wht128_bf16(
+                let n_active = state.scratch.moe_smallb_n_active.as_slice::<u32>(1)[0] as usize;
+                let uniq = state.scratch.moe_smallb_slot_e.as_slice::<u16>(n_active);
+
+                if self.use_split_moe {
+                    let mut slot_map_hit = [0u32; 256];
+                    let miss_plan = {
+                        let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store else {
+                            unreachable!("use_slot_map is only true for BoundedSlru");
+                        };
+                        cache.plan_split_experts(layer_idx as u16, uniq, &mut slot_map_hit)?
+                    };
+
+                    if !miss_plan.has_misses {
+                        // 100% resident/prefetched hit: single GPU pass (`shared_dn` || routed MoE),
+                        // then immediately trigger Layer-(L+1) router lookahead!
+                        state
+                            .scratch
+                            .slot_map_u32
+                            .as_mut_slice::<u32>(256)
+                            .copy_from_slice(&slot_map_hit);
+                        if let Some(next_layer) = self.layers.get(layer_idx + 1)
+                            && let ExpertStore::BoundedSlru(ref cache) = self.expert_store
+                        {
+                            let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(t_len * 2048);
+                            cache.trigger_router_lookahead_batch(
+                                (layer_idx + 1) as u16,
+                                x_bf16,
+                                t_len,
+                                &self.shared_buf,
+                                next_layer.moe.router,
+                            );
+                        }
+                        cb = self.ctx.new_command_buffer();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                        (false, true)
+                    } else {
+                        if miss_plan.has_hits {
+                            // Split-Pass Overlap: commit Pass 1 (`shared_dn` + resident/prefetched
+                            // routed hits) on the serial queue WITHOUT waiting!
+                            state
+                                .scratch
+                                .slot_map_u32
+                                .as_mut_slice::<u32>(256)
+                                .copy_from_slice(&slot_map_hit);
+                            let cb_hit = self.ctx.new_command_buffer();
+                            let enc_hit = MetalContext::new_concurrent_encoder(&cb_hit);
+                            let experts_buf = self.layer_experts_buf(layer_idx);
+                            let pso_gu = self.ctx.pipeline("pup_moe_smallb_gu")?;
+                            MetalContext::dispatch_2d(
+                                &enc_hit,
+                                pso_gu,
+                                &[
+                                    (state.scratch.moe_x_rot.raw(), 0),
+                                    (state.scratch.moe_smallb_n_active.raw(), 0),
+                                    (state.scratch.moe_smallb_slot_e.raw(), 0),
+                                    (state.scratch.moe_smallb_slot_off.raw(), 0),
+                                    (state.scratch.moe_smallb_slot_cnt.raw(), 0),
+                                    (state.scratch.moe_smallb_sorted_tok.raw(), 0),
+                                    (experts_buf.raw(), 0),
+                                    (self.shared_buf.raw(), self.shared.lut_f16),
+                                    (state.scratch.slot_map_u32.raw(), 0),
+                                    (state.scratch.moe_gu_out.raw(), 0),
+                                ],
+                                &[(10, bytemuck::bytes_of(&exec_p))],
+                                (8, t_len * 8, 1),
+                                (128, 1, 1),
+                            );
+                            if use_hadamard {
+                                self.encode_wht128_bf16(
+                                    &enc_hit,
+                                    &state.scratch.moe_sh_mid,
+                                    0,
+                                    &state.scratch.moe_sh_mid,
+                                    0,
+                                    t_len,
+                                    512,
+                                )?;
+                                MetalContext::barrier_buffers(
+                                    &enc_hit,
+                                    &[
+                                        state.scratch.moe_gu_out.raw(),
+                                        state.scratch.moe_sh_mid.raw(),
+                                    ],
+                                );
+                            } else {
+                                self.encode_q8_linear(
+                                    &enc_hit,
+                                    &state.scratch.moe_sh_mid,
+                                    0,
+                                    w.shared_dn,
+                                    &state.scratch.moe_sh_out,
+                                    0,
+                                    2048,
+                                    512,
+                                    t_len,
+                                )?;
+                                MetalContext::barrier_buffers(
+                                    &enc_hit,
+                                    &[state.scratch.moe_gu_out.raw()],
+                                );
+                            }
+
+                            let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+                            MetalContext::dispatch_1d(
+                                &enc_hit,
+                                pso_mid,
+                                &[
+                                    (state.scratch.moe_gu_out.raw(), 0),
+                                    (self.shared_buf.raw(), self.shared.signs_512),
+                                    (state.scratch.moe_mid_rot.raw(), 0),
+                                ],
+                                &[(3, bytemuck::bytes_of(&mid_p))],
+                                (t_len * 8, 1, 1),
+                                (32, 1, 1),
+                            );
+                            if use_hadamard {
+                                self.encode_q8_linear(
+                                    &enc_hit,
+                                    &state.scratch.moe_sh_mid,
+                                    0,
+                                    w.shared_dn,
+                                    &state.scratch.moe_sh_out,
+                                    0,
+                                    2048,
+                                    512,
+                                    t_len,
+                                )?;
+                            }
+                            MetalContext::barrier_buffers(
+                                &enc_hit,
+                                &[state.scratch.moe_mid_rot.raw()],
+                            );
+
+                            let pso_dn = self.ctx.pipeline("pup_moe_smallb_dn")?;
+                            MetalContext::dispatch_2d(
+                                &enc_hit,
+                                pso_dn,
+                                &[
+                                    (state.scratch.moe_mid_rot.raw(), 0),
+                                    (state.scratch.moe_smallb_n_active.raw(), 0),
+                                    (state.scratch.moe_smallb_slot_e.raw(), 0),
+                                    (state.scratch.moe_smallb_slot_off.raw(), 0),
+                                    (state.scratch.moe_smallb_slot_cnt.raw(), 0),
+                                    (experts_buf.raw(), 0),
+                                    (self.shared_buf.raw(), self.shared.lut_f16),
+                                    (state.scratch.slot_map_u32.raw(), 0),
+                                    (state.scratch.moe_dn_out.raw(), 0),
+                                ],
+                                &[(9, bytemuck::bytes_of(&exec_p))],
+                                (16, t_len * 8, 1),
+                                (128, 1, 1),
+                            );
+                            enc_hit.endEncoding();
+                            cb_hit.commit();
+                        } else {
+                            // 0% hits: commit `shared_dn` only behind CPU/NVMe miss loads.
+                            let cb_sh = self.ctx.new_command_buffer();
+                            let enc_sh = MetalContext::new_concurrent_encoder(&cb_sh);
+                            if use_hadamard {
+                                self.encode_wht128_bf16(
+                                    &enc_sh,
+                                    &state.scratch.moe_sh_mid,
+                                    0,
+                                    &state.scratch.moe_sh_mid,
+                                    0,
+                                    t_len,
+                                    512,
+                                )?;
+                                MetalContext::barrier_buffers(
+                                    &enc_sh,
+                                    &[state.scratch.moe_sh_mid.raw()],
+                                );
+                            }
+                            self.encode_q8_linear(
+                                &enc_sh,
+                                &state.scratch.moe_sh_mid,
+                                0,
+                                w.shared_dn,
+                                &state.scratch.moe_sh_out,
+                                0,
+                                2048,
+                                512,
+                                t_len,
+                            )?;
+                            enc_sh.endEncoding();
+                            cb_sh.commit();
+                        }
+
+                        // Concurrently on CPU/NVMe: load cold/inflight misses + trigger L+1 lookahead.
+                        let slot_map_miss = miss_plan.slot_map_miss;
+                        {
+                            let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store else {
+                                unreachable!("use_slot_map is only true for BoundedSlru");
+                            };
+                            cache.load_split_misses(miss_plan)?;
+                            if let Some(next_layer) = self.layers.get(layer_idx + 1) {
+                                let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(t_len * 2048);
+                                cache.trigger_router_lookahead_batch(
+                                    (layer_idx + 1) as u16,
+                                    x_bf16,
+                                    t_len,
+                                    &self.shared_buf,
+                                    next_layer.moe.router,
+                                );
+                            }
+                        }
+
+                        // Pass 2 on primary serial queue (strictly ordered after `cb_hit` / `cb_sh`).
+                        self.slot_map_pass2_u32
+                            .as_mut_slice::<u32>(256)
+                            .copy_from_slice(&slot_map_miss);
+                        cb = self.ctx.new_command_buffer();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                        (true, false)
+                    }
+                } else {
+                    // Single-pass fallback (`PUPS_SPLIT_MOE=0`): overlap GPU `shared_dn` behind
+                    // CPU/NVMe `ensure_experts_no_auto_prefetch()`.
+                    {
+                        let cb_sh = self.ctx.new_command_buffer();
+                        let enc_sh = MetalContext::new_concurrent_encoder(&cb_sh);
+                        if use_hadamard {
+                            self.encode_wht128_bf16(
+                                &enc_sh,
+                                &state.scratch.moe_sh_mid,
+                                0,
+                                &state.scratch.moe_sh_mid,
+                                0,
+                                t_len,
+                                512,
+                            )?;
+                            MetalContext::barrier_buffers(
+                                &enc_sh,
+                                &[state.scratch.moe_sh_mid.raw()],
+                            );
+                        }
+                        self.encode_q8_linear(
                             &enc_sh,
                             &state.scratch.moe_sh_mid,
                             0,
-                            &state.scratch.moe_sh_mid,
+                            w.shared_dn,
+                            &state.scratch.moe_sh_out,
                             0,
-                            t_len,
+                            2048,
                             512,
-                        )?;
-                        MetalContext::barrier_buffers(&enc_sh, &[state.scratch.moe_sh_mid.raw()]);
-                    }
-                    self.encode_q8_linear(
-                        &enc_sh,
-                        &state.scratch.moe_sh_mid,
-                        0,
-                        w.shared_dn,
-                        &state.scratch.moe_sh_out,
-                        0,
-                        2048,
-                        512,
-                        t_len,
-                    )?;
-                    enc_sh.endEncoding();
-                    cb_sh.commit();
-                }
-
-                let n_active = state.scratch.moe_smallb_n_active.as_slice::<u32>(1)[0] as usize;
-                let uniq = state.scratch.moe_smallb_slot_e.as_slice::<u16>(n_active);
-                let mut slot_map = [0u32; 256];
-                if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
-                    cache.ensure_experts_no_auto_prefetch(layer_idx as u16, uniq, &mut slot_map)?;
-                    if let Some(next_layer) = self.layers.get(layer_idx + 1) {
-                        let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(t_len * 2048);
-                        cache.trigger_router_lookahead_batch(
-                            (layer_idx + 1) as u16,
-                            x_bf16,
                             t_len,
-                            &self.shared_buf,
-                            next_layer.moe.router,
-                        );
+                        )?;
+                        enc_sh.endEncoding();
+                        cb_sh.commit();
                     }
+
+                    let mut slot_map = [0u32; 256];
+                    if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
+                        cache.ensure_experts_no_auto_prefetch(
+                            layer_idx as u16,
+                            uniq,
+                            &mut slot_map,
+                        )?;
+                        if let Some(next_layer) = self.layers.get(layer_idx + 1) {
+                            let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(t_len * 2048);
+                            cache.trigger_router_lookahead_batch(
+                                (layer_idx + 1) as u16,
+                                x_bf16,
+                                t_len,
+                                &self.shared_buf,
+                                next_layer.moe.router,
+                            );
+                        }
+                    }
+                    state
+                        .scratch
+                        .slot_map_u32
+                        .as_mut_slice::<u32>(256)
+                        .copy_from_slice(&slot_map);
+                    cb = self.ctx.new_command_buffer();
+                    enc = MetalContext::new_concurrent_encoder(&cb);
+                    (false, false)
                 }
-                state
-                    .scratch
-                    .slot_map_u32
-                    .as_mut_slice::<u32>(256)
-                    .copy_from_slice(&slot_map);
-                cb = self.ctx.new_command_buffer();
-                enc = MetalContext::new_concurrent_encoder(&cb);
             } else {
                 MetalContext::barrier_buffers(
                     &enc,
@@ -4073,15 +4726,20 @@ impl PupEngine {
                         state.scratch.moe_sh_mid.raw(),
                     ],
                 );
-            }
+                (false, true)
+            };
 
             let experts_buf = self.layer_experts_buf(layer_idx);
-            let exec_p = PupMoeExecParams {
-                top_k: 8,
-                use_slot_map: use_slot_map as u32,
-                do_inject: 0,
-                t: t_len as u32,
-                apply_sgate_sigmoid: 0,
+            let final_slot_map = if use_pass2_bufs {
+                &self.slot_map_pass2_u32
+            } else {
+                &state.scratch.slot_map_u32
+            };
+            let final_gu_out = if use_pass2_bufs {
+                debug_assert!(t_len <= MAX_VERIFY_LEN);
+                &self.moe_gu_pass2_f32
+            } else {
+                &state.scratch.moe_gu_out
             };
 
             let pso_gu = self.ctx.pipeline("pup_moe_smallb_gu")?;
@@ -4097,14 +4755,14 @@ impl PupEngine {
                     (state.scratch.moe_smallb_sorted_tok.raw(), 0),
                     (experts_buf.raw(), 0),
                     (self.shared_buf.raw(), self.shared.lut_f16),
-                    (state.scratch.slot_map_u32.raw(), 0),
-                    (state.scratch.moe_gu_out.raw(), 0),
+                    (final_slot_map.raw(), 0),
+                    (final_gu_out.raw(), 0),
                 ],
                 &[(10, bytemuck::bytes_of(&exec_p))],
                 (8, t_len * 8, 1),
                 (128, 1, 1),
             );
-            if !use_slot_map {
+            if encode_shared_dn_in_cb {
                 if use_hadamard {
                     self.encode_wht128_bf16(
                         &enc,
@@ -4117,7 +4775,7 @@ impl PupEngine {
                     )?;
                     MetalContext::barrier_buffers(
                         &enc,
-                        &[state.scratch.moe_gu_out.raw(), state.scratch.moe_sh_mid.raw()],
+                        &[final_gu_out.raw(), state.scratch.moe_sh_mid.raw()],
                     );
                 } else {
                     self.encode_q8_linear(
@@ -4131,22 +4789,18 @@ impl PupEngine {
                         512,
                         t_len,
                     )?;
-                    MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
+                    MetalContext::barrier_buffers(&enc, &[final_gu_out.raw()]);
                 }
             } else {
-                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
+                MetalContext::barrier_buffers(&enc, &[final_gu_out.raw()]);
             }
 
             let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
-            let mid_p = PupWhtParams {
-                rows: (t_len * 8) as u32,
-                in_dim: 512,
-            };
             MetalContext::dispatch_1d(
                 &enc,
                 pso_mid,
                 &[
-                    (state.scratch.moe_gu_out.raw(), 0),
+                    (final_gu_out.raw(), 0),
                     (self.shared_buf.raw(), self.shared.signs_512),
                     (state.scratch.moe_mid_rot.raw(), 0),
                 ],
@@ -4154,7 +4808,7 @@ impl PupEngine {
                 (t_len * 8, 1, 1),
                 (32, 1, 1),
             );
-            if !use_slot_map && use_hadamard {
+            if encode_shared_dn_in_cb && use_hadamard {
                 self.encode_q8_linear(
                     &enc,
                     &state.scratch.moe_sh_mid,
@@ -4181,7 +4835,7 @@ impl PupEngine {
                     (state.scratch.moe_smallb_slot_cnt.raw(), 0),
                     (experts_buf.raw(), 0),
                     (self.shared_buf.raw(), self.shared.lut_f16),
-                    (state.scratch.slot_map_u32.raw(), 0),
+                    (final_slot_map.raw(), 0),
                     (state.scratch.moe_dn_out.raw(), 0),
                 ],
                 &[(9, bytemuck::bytes_of(&exec_p))],
@@ -5465,5 +6119,534 @@ mod tests {
         assert_eq!(ring_capped.max_chunk, 128);
         let ring_small = DFlashRingState::with_max_chunk(&ctx.device, 32).unwrap();
         assert_eq!(ring_small.max_chunk, 32);
+    }
+
+    #[test]
+    fn split_moe_pass1_pass2_bit_exact_t1_and_smallb() {
+        use crate::expert_cache::UNMAPPED_SLOT;
+        use crate::format::EXPERT_STRIDE_BYTES;
+
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+
+        // 1. Build 16 synthetic packed experts with valid 9-bit LUT indices (< 328) & f16 scales.
+        let n_slots = 16usize;
+        let mut experts_host = vec![0u8; n_slots * EXPERT_STRIDE_BYTES];
+        for s in 0..n_slots {
+            let base = s * EXPERT_STRIDE_BYTES;
+            // gu_lo [0..524288) & dn_lo [606208..868352): random u8 low bits
+            // gu_hi [524288..589824) & dn_hi [868352..901120): keep 9-bit index < 328 -> hi=0
+            //   whenever lo >= 72, or simply set all lo in [0..71] so any hi bit keeps idx < 328!
+            for b in &mut experts_host[base..base + 524_288] {
+                *b = (((lcg_next(&mut seed) * 0.5 + 0.5) * 71.0) as u8).min(71);
+            }
+            for b in &mut experts_host[base + 524_288..base + 589_824] {
+                *b = ((lcg_next(&mut seed) * 0.5 + 0.5) * 255.0) as u8;
+            }
+            for chunk in experts_host[base + 589_824..base + 606_208].chunks_exact_mut(2) {
+                let bits = f16::from_f32(0.02 + 0.08 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+                chunk.copy_from_slice(&bits.to_le_bytes());
+            }
+            for b in &mut experts_host[base + 606_208..base + 868_352] {
+                *b = (((lcg_next(&mut seed) * 0.5 + 0.5) * 71.0) as u8).min(71);
+            }
+            for b in &mut experts_host[base + 868_352..base + 901_120] {
+                *b = ((lcg_next(&mut seed) * 0.5 + 0.5) * 255.0) as u8;
+            }
+            for chunk in experts_host[base + 901_120..base + EXPERT_STRIDE_BYTES].chunks_exact_mut(2) {
+                let bits = f16::from_f32(0.02 + 0.08 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+                chunk.copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+
+        // Synthetic LUT [328, 4] f16 & signs_512 [512] f32.
+        let mut lut_host = vec![0u16; 328 * 4];
+        for v in &mut lut_host {
+            *v = f16::from_f32(lcg_next(&mut seed) * 0.5).to_bits();
+        }
+        let mut signs_host = vec![1.0f32; 512];
+        for s in &mut signs_host {
+            *s = if lcg_next(&mut seed) >= 0.0 { 1.0 } else { -1.0 };
+        }
+
+        let experts_buf = MtlBuffer::from_slice(&ctx.device, &experts_host).unwrap();
+        let lut_buf = MtlBuffer::from_slice(&ctx.device, &lut_host).unwrap();
+        let signs_buf = MtlBuffer::from_slice(&ctx.device, &signs_host).unwrap();
+
+        let pso_gu_t1 = ctx.pipeline("pup_moe_gu_t1").unwrap();
+        let pso_dn_t1 = ctx.pipeline("pup_moe_dn2d_t1").unwrap();
+        let pso_gu_sb = ctx.pipeline("pup_moe_smallb_gu").unwrap();
+        let pso_dn_sb = ctx.pipeline("pup_moe_smallb_dn").unwrap();
+        let pso_mid = ctx.pipeline("pup_swiglu_wht512_signs").unwrap();
+
+        // ---------------------------------------------------------------------
+        // Part A: T == 1 (`pup_moe_gu_t1` + `pup_swiglu_wht512_signs` + `pup_moe_dn2d_t1`)
+        // ---------------------------------------------------------------------
+        {
+            let exp_ids_host: [u32; 8] = [3, 19, 44, 71, 102, 155, 200, 241];
+            let mut sm_full = [UNMAPPED_SLOT; 256];
+            let mut sm_hit = [UNMAPPED_SLOT; 256];
+            let mut sm_miss = [UNMAPPED_SLOT; 256];
+            for (i, &e) in exp_ids_host.iter().enumerate() {
+                let slot = (15 - i) as u32;
+                sm_full[e as usize] = slot;
+                if i % 2 == 0 {
+                    sm_hit[e as usize] = slot;
+                } else {
+                    sm_miss[e as usize] = slot;
+                }
+            }
+
+            let mut x_rot_host = vec![0u16; 2048];
+            for v in &mut x_rot_host {
+                *v = f16::from_f32(lcg_next(&mut seed) * 0.5).to_bits();
+            }
+
+            let x_rot_buf = MtlBuffer::from_slice(&ctx.device, &x_rot_host).unwrap();
+            let exp_ids_buf = MtlBuffer::from_slice(&ctx.device, &exp_ids_host).unwrap();
+            let sm_full_buf = MtlBuffer::from_slice(&ctx.device, &sm_full).unwrap();
+            let sm_hit_buf = MtlBuffer::from_slice(&ctx.device, &sm_hit).unwrap();
+            let sm_miss_buf = MtlBuffer::from_slice(&ctx.device, &sm_miss).unwrap();
+
+            let exec_p = PupMoeExecParams {
+                top_k: 8,
+                use_slot_map: 1,
+                do_inject: 0,
+                t: 1,
+                apply_sgate_sigmoid: 0,
+            };
+            let mid_p = PupWhtParams {
+                rows: 8,
+                in_dim: 512,
+            };
+
+            // Reference single-pass (aliasing gu_out & dn_out on pool_ref just like ScratchArena!).
+            let pool_ref = MtlBuffer::from_slice(&ctx.device, &vec![f32::NAN; 8 * 2048]).unwrap();
+            let mid_ref = MtlBuffer::alloc(&ctx.device, 8 * 512 * 2).unwrap();
+            let cb_ref = ctx.new_command_buffer();
+            let enc_ref = MetalContext::new_concurrent_encoder(&cb_ref);
+            MetalContext::dispatch_2d(
+                &enc_ref,
+                pso_gu_t1,
+                &[
+                    (x_rot_buf.raw(), 0),
+                    (exp_ids_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_full_buf.raw(), 0),
+                    (pool_ref.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc_ref, &[pool_ref.raw()]);
+            MetalContext::dispatch_1d(
+                &enc_ref,
+                pso_mid,
+                &[(pool_ref.raw(), 0), (signs_buf.raw(), 0), (mid_ref.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&mid_p))],
+                (8, 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc_ref, &[mid_ref.raw()]);
+            MetalContext::dispatch_2d(
+                &enc_ref,
+                pso_dn_t1,
+                &[
+                    (mid_ref.raw(), 0),
+                    (exp_ids_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_full_buf.raw(), 0),
+                    (pool_ref.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (256, 1, 1),
+            );
+            enc_ref.endEncoding();
+            cb_ref.commit();
+            cb_ref.waitUntilCompleted();
+
+            // Split-pass: Pass 1 on pool_split (`gu_out` aliased with `dn_out`), Pass 2 with separate `gu_pass2`!
+            let pool_split = MtlBuffer::from_slice(&ctx.device, &vec![f32::NAN; 8 * 2048]).unwrap();
+            let gu_pass2 = MtlBuffer::from_slice(&ctx.device, &vec![f32::NAN; 8 * 1024]).unwrap();
+            let mid_split = MtlBuffer::alloc(&ctx.device, 8 * 512 * 2).unwrap();
+
+            let cb1 = ctx.new_command_buffer();
+            let enc1 = MetalContext::new_concurrent_encoder(&cb1);
+            MetalContext::dispatch_2d(
+                &enc1,
+                pso_gu_t1,
+                &[
+                    (x_rot_buf.raw(), 0),
+                    (exp_ids_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_hit_buf.raw(), 0),
+                    (pool_split.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc1, &[pool_split.raw()]);
+            MetalContext::dispatch_1d(
+                &enc1,
+                pso_mid,
+                &[
+                    (pool_split.raw(), 0),
+                    (signs_buf.raw(), 0),
+                    (mid_split.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&mid_p))],
+                (8, 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc1, &[mid_split.raw()]);
+            MetalContext::dispatch_2d(
+                &enc1,
+                pso_dn_t1,
+                &[
+                    (mid_split.raw(), 0),
+                    (exp_ids_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_hit_buf.raw(), 0),
+                    (pool_split.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (256, 1, 1),
+            );
+            enc1.endEncoding();
+            cb1.commit();
+
+            let cb2 = ctx.new_command_buffer();
+            let enc2 = MetalContext::new_concurrent_encoder(&cb2);
+            MetalContext::dispatch_2d(
+                &enc2,
+                pso_gu_t1,
+                &[
+                    (x_rot_buf.raw(), 0),
+                    (exp_ids_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_miss_buf.raw(), 0),
+                    (gu_pass2.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc2, &[gu_pass2.raw()]);
+            MetalContext::dispatch_1d(
+                &enc2,
+                pso_mid,
+                &[
+                    (gu_pass2.raw(), 0),
+                    (signs_buf.raw(), 0),
+                    (mid_split.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&mid_p))],
+                (8, 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc2, &[mid_split.raw()]);
+            MetalContext::dispatch_2d(
+                &enc2,
+                pso_dn_t1,
+                &[
+                    (mid_split.raw(), 0),
+                    (exp_ids_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_miss_buf.raw(), 0),
+                    (pool_split.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (256, 1, 1),
+            );
+            enc2.endEncoding();
+            cb2.commit();
+            cb2.waitUntilCompleted();
+
+            let ref_bits = pool_ref.as_slice::<u32>(8 * 2048);
+            let split_bits = pool_split.as_slice::<u32>(8 * 2048);
+            assert!(
+                pool_split
+                    .as_slice::<f32>(8 * 2048)
+                    .iter()
+                    .all(|v| v.is_finite()),
+                "T=1 split-pass output contains NaN/Inf"
+            );
+            assert_eq!(
+                ref_bits, split_bits,
+                "T=1 split-pass MoE output must be 0.0 bit-identical to single-pass"
+            );
+        }
+
+        // ---------------------------------------------------------------------
+        // Part B: Small-B (T = 4; exercises cnt>=3, cnt==2, AND cnt==1 buckets!)
+        // ---------------------------------------------------------------------
+        {
+            let t_len = 4usize;
+            // 10 active buckets summing to 32 rows (T=4 * 8):
+            //   cnt=4 (hit), cnt=3 (miss), cnt=3 (hit), cnt=2 (miss), cnt=2 (hit),
+            //   cnt=2 (miss), cnt=1 (hit), cnt=1 (miss), cnt=1 (hit), cnt=1 (miss) -> wait sum=20;
+            // Let's make 16 buckets covering all 32 rows:
+            //   [4, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1] -> sum = 32!
+            let bucket_e: [u16; 16] = [
+                5, 17, 29, 41, 53, 65, 77, 89, 101, 113, 125, 137, 149, 161, 173, 185,
+            ];
+            let bucket_cnt: [u16; 16] = [4, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1];
+            let mut bucket_off = [0u16; 16];
+            let mut sorted_tok = [0u8; 32];
+            let mut cur_off = 0u16;
+            for i in 0..16 {
+                bucket_off[i] = cur_off;
+                for k in 0..(bucket_cnt[i] as usize) {
+                    sorted_tok[(cur_off as usize) + k] = ((i + k) % t_len) as u8;
+                }
+                cur_off += bucket_cnt[i];
+            }
+            assert_eq!(cur_off, 32);
+
+            let mut sm_full = [UNMAPPED_SLOT; 256];
+            let mut sm_hit = [UNMAPPED_SLOT; 256];
+            let mut sm_miss = [UNMAPPED_SLOT; 256];
+            for (i, &e) in bucket_e.iter().enumerate() {
+                let slot = i as u32;
+                sm_full[e as usize] = slot;
+                if i % 2 == 0 {
+                    sm_hit[e as usize] = slot;
+                } else {
+                    sm_miss[e as usize] = slot;
+                }
+            }
+
+            let mut x_rot_host = vec![0u16; t_len * 2048];
+            for v in &mut x_rot_host {
+                *v = f16::from_f32(lcg_next(&mut seed) * 0.5).to_bits();
+            }
+
+            let x_rot_buf = MtlBuffer::from_slice(&ctx.device, &x_rot_host).unwrap();
+            let n_act_buf = MtlBuffer::from_slice(&ctx.device, &[16u32]).unwrap();
+            let slot_e_buf = MtlBuffer::from_slice(&ctx.device, &bucket_e).unwrap();
+            let slot_off_buf = MtlBuffer::from_slice(&ctx.device, &bucket_off).unwrap();
+            let slot_cnt_buf = MtlBuffer::from_slice(&ctx.device, &bucket_cnt).unwrap();
+            let sorted_tok_buf = MtlBuffer::from_slice(&ctx.device, &sorted_tok).unwrap();
+            let sm_full_buf = MtlBuffer::from_slice(&ctx.device, &sm_full).unwrap();
+            let sm_hit_buf = MtlBuffer::from_slice(&ctx.device, &sm_hit).unwrap();
+            let sm_miss_buf = MtlBuffer::from_slice(&ctx.device, &sm_miss).unwrap();
+
+            let exec_p = PupMoeExecParams {
+                top_k: 8,
+                use_slot_map: 1,
+                do_inject: 0,
+                t: t_len as u32,
+                apply_sgate_sigmoid: 0,
+            };
+            let mid_p = PupWhtParams {
+                rows: (t_len * 8) as u32,
+                in_dim: 512,
+            };
+
+            // Reference single-pass.
+            let pool_ref =
+                MtlBuffer::from_slice(&ctx.device, &vec![f32::NAN; t_len * 8 * 2048]).unwrap();
+            let mid_ref = MtlBuffer::alloc(&ctx.device, t_len * 8 * 512 * 2).unwrap();
+            let cb_ref = ctx.new_command_buffer();
+            let enc_ref = MetalContext::new_concurrent_encoder(&cb_ref);
+            MetalContext::dispatch_2d(
+                &enc_ref,
+                pso_gu_sb,
+                &[
+                    (x_rot_buf.raw(), 0),
+                    (n_act_buf.raw(), 0),
+                    (slot_e_buf.raw(), 0),
+                    (slot_off_buf.raw(), 0),
+                    (slot_cnt_buf.raw(), 0),
+                    (sorted_tok_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_full_buf.raw(), 0),
+                    (pool_ref.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&exec_p))],
+                (8, t_len * 8, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc_ref, &[pool_ref.raw()]);
+            MetalContext::dispatch_1d(
+                &enc_ref,
+                pso_mid,
+                &[(pool_ref.raw(), 0), (signs_buf.raw(), 0), (mid_ref.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&mid_p))],
+                (t_len * 8, 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc_ref, &[mid_ref.raw()]);
+            MetalContext::dispatch_2d(
+                &enc_ref,
+                pso_dn_sb,
+                &[
+                    (mid_ref.raw(), 0),
+                    (n_act_buf.raw(), 0),
+                    (slot_e_buf.raw(), 0),
+                    (slot_off_buf.raw(), 0),
+                    (slot_cnt_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_full_buf.raw(), 0),
+                    (pool_ref.raw(), 0),
+                ],
+                &[(9, bytemuck::bytes_of(&exec_p))],
+                (16, t_len * 8, 1),
+                (128, 1, 1),
+            );
+            enc_ref.endEncoding();
+            cb_ref.commit();
+            cb_ref.waitUntilCompleted();
+
+            // Split-pass: Pass 1 on pool_split + Pass 2 using separate gu_pass2!
+            let pool_split =
+                MtlBuffer::from_slice(&ctx.device, &vec![f32::NAN; t_len * 8 * 2048]).unwrap();
+            let gu_pass2 =
+                MtlBuffer::from_slice(&ctx.device, &vec![f32::NAN; t_len * 8 * 1024]).unwrap();
+            let mid_split = MtlBuffer::alloc(&ctx.device, t_len * 8 * 512 * 2).unwrap();
+
+            let cb1 = ctx.new_command_buffer();
+            let enc1 = MetalContext::new_concurrent_encoder(&cb1);
+            MetalContext::dispatch_2d(
+                &enc1,
+                pso_gu_sb,
+                &[
+                    (x_rot_buf.raw(), 0),
+                    (n_act_buf.raw(), 0),
+                    (slot_e_buf.raw(), 0),
+                    (slot_off_buf.raw(), 0),
+                    (slot_cnt_buf.raw(), 0),
+                    (sorted_tok_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_hit_buf.raw(), 0),
+                    (pool_split.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&exec_p))],
+                (8, t_len * 8, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc1, &[pool_split.raw()]);
+            MetalContext::dispatch_1d(
+                &enc1,
+                pso_mid,
+                &[
+                    (pool_split.raw(), 0),
+                    (signs_buf.raw(), 0),
+                    (mid_split.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&mid_p))],
+                (t_len * 8, 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc1, &[mid_split.raw()]);
+            MetalContext::dispatch_2d(
+                &enc1,
+                pso_dn_sb,
+                &[
+                    (mid_split.raw(), 0),
+                    (n_act_buf.raw(), 0),
+                    (slot_e_buf.raw(), 0),
+                    (slot_off_buf.raw(), 0),
+                    (slot_cnt_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_hit_buf.raw(), 0),
+                    (pool_split.raw(), 0),
+                ],
+                &[(9, bytemuck::bytes_of(&exec_p))],
+                (16, t_len * 8, 1),
+                (128, 1, 1),
+            );
+            enc1.endEncoding();
+            cb1.commit();
+
+            let cb2 = ctx.new_command_buffer();
+            let enc2 = MetalContext::new_concurrent_encoder(&cb2);
+            MetalContext::dispatch_2d(
+                &enc2,
+                pso_gu_sb,
+                &[
+                    (x_rot_buf.raw(), 0),
+                    (n_act_buf.raw(), 0),
+                    (slot_e_buf.raw(), 0),
+                    (slot_off_buf.raw(), 0),
+                    (slot_cnt_buf.raw(), 0),
+                    (sorted_tok_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_miss_buf.raw(), 0),
+                    (gu_pass2.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&exec_p))],
+                (8, t_len * 8, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc2, &[gu_pass2.raw()]);
+            MetalContext::dispatch_1d(
+                &enc2,
+                pso_mid,
+                &[
+                    (gu_pass2.raw(), 0),
+                    (signs_buf.raw(), 0),
+                    (mid_split.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&mid_p))],
+                (t_len * 8, 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc2, &[mid_split.raw()]);
+            MetalContext::dispatch_2d(
+                &enc2,
+                pso_dn_sb,
+                &[
+                    (mid_split.raw(), 0),
+                    (n_act_buf.raw(), 0),
+                    (slot_e_buf.raw(), 0),
+                    (slot_off_buf.raw(), 0),
+                    (slot_cnt_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_miss_buf.raw(), 0),
+                    (pool_split.raw(), 0),
+                ],
+                &[(9, bytemuck::bytes_of(&exec_p))],
+                (16, t_len * 8, 1),
+                (128, 1, 1),
+            );
+            enc2.endEncoding();
+            cb2.commit();
+            cb2.waitUntilCompleted();
+
+            let ref_bits = pool_ref.as_slice::<u32>(t_len * 8 * 2048);
+            let split_bits = pool_split.as_slice::<u32>(t_len * 8 * 2048);
+            assert!(
+                pool_split
+                    .as_slice::<f32>(t_len * 8 * 2048)
+                    .iter()
+                    .all(|v| v.is_finite()),
+                "Small-B split-pass output contains NaN/Inf"
+            );
+            assert_eq!(
+                ref_bits, split_bits,
+                "Small-B split-pass MoE output must be 0.0 bit-identical to single-pass"
+            );
+        }
     }
 }

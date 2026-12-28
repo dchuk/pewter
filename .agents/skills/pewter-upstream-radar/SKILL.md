@@ -50,9 +50,16 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
   `KarpelesLab/oxinfer`, `justrach/nanoattention`, `cglab-public/warpgrid`,
   `Kryzern/ember-engine`, `KyaniteLabs/SandRunes`, `haseebeqx/mist`
 - Low-RAM / MoE / KV / Cache engines: `kvmem/kvmem`, `Niko1221/Strata`,
-  `RustingStudio/RustingStrata`, `LocalMaxxer/LocalMaxxer`, `ashhart/HKV`, `zach0028/oxil`
-- Speculative / Serving / CLI / Telemetry: `recursive-oss/rec`, `rayanht/alloy`,
-  `incoai/splash`, `youssofal/MTPLX`, `fermionresearch/collider`,
+  `RustingStudio/RustingStrata`, `LocalMaxxer/LocalMaxxer`, `ashhart/HKV`,
+  `zach0028/oxil`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe` /
+  `ouroborosofficial/basalt` (`MIT`, NVFP-Dual lossless DFlash-2 drafter
+  compression, Muse Glimmer memory/scratch optimization)
+- Speculative / Serving / CLI / Telemetry: `jundot/omlx` (`Apache-2.0`, Apple
+  Silicon MLX inference server — Qwen4, Muse Glimmer, SSD MoE offload, draft
+  trees, structured output/tool parsing), `recursive-oss/rec`, `rayanht/alloy`,
+  `incoai/splash`, `paperniuk/splash` (`Apache-2.0`, M1/M2 Apple7/8 Metal
+  kernel fork — subnormal FP16 `Q4_K` & `MTLResidencySet` heartbeat),
+  `youssofal/MTPLX`, `fermionresearch/collider`,
   `vladkens/macmon`, `pratikgx/local-ai-field-notes`
 
 ### 3. Fan Out Parallel Subagents to Inspect Commits, Releases & Diffs
@@ -62,9 +69,9 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
 1. Partition the discovered GitHub repositories into **3–5 balanced domain
    batches** (~4–6 repos per subagent), e.g.:
    - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `oxinfer`, `nanoattention`, `mist`
-   - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `splash`, `MTPLX`
+   - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`
    - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `oxil`
-   - *Batch D (Serving, Launchers & Telemetry):* `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`
+   - *Batch D (Serving, Launchers & Telemetry):* `jundot/omlx`, `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`
 2. Spawn one subagent per batch **in parallel** (using `invoke_subagent` with a
    network-capable agent type such as `self`, or `run_workflow` for large repo
    lists). Pass each subagent:

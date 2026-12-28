@@ -51,6 +51,16 @@ fn residency_set_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Periodic `MTLResidencySet::requestResidency()` heartbeat interval in milliseconds
+/// (`paperniuk/splash` PR #202 anti-eviction fix for Apple7/8 M1/M2 under memory pressure).
+/// Defaults to `1000 ms`; set `PEWTER_RESIDENCY_HEARTBEAT_MS=0` to disable.
+fn residency_heartbeat_ms() -> u64 {
+    std::env::var("PEWTER_RESIDENCY_HEARTBEAT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1000)
+}
+
 fn unretained_cb_enabled() -> bool {
     std::env::var("PEWTER_UNRETAINED_CB")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
@@ -310,14 +320,74 @@ impl MtlBuffer {
     }
 }
 
-struct ResidencySetGuard {
+struct ResidencySetHandle {
     inner: std::sync::Mutex<Retained<ProtocolObject<dyn MTLResidencySet>>>,
 }
 
 // `MTLResidencySet` is serialized by `self.inner` mutex on mutations and safe to keep alive
 // alongside the queue that references it across threads.
-unsafe impl Send for ResidencySetGuard {}
-unsafe impl Sync for ResidencySetGuard {}
+unsafe impl Send for ResidencySetHandle {}
+unsafe impl Sync for ResidencySetHandle {}
+
+struct ResidencySetGuard {
+    handle: std::sync::Arc<ResidencySetHandle>,
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    heartbeat: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ResidencySetGuard {
+    fn new(rs: Retained<ProtocolObject<dyn MTLResidencySet>>) -> Self {
+        let handle = std::sync::Arc::new(ResidencySetHandle {
+            inner: std::sync::Mutex::new(rs),
+        });
+        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let interval_ms = residency_heartbeat_ms();
+        let heartbeat = if interval_ms > 0 {
+            let h_bg = std::sync::Arc::clone(&handle);
+            let s_bg = std::sync::Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("pewter-residency-hb".to_string())
+                .spawn(move || {
+                    let wait_dur = std::time::Duration::from_millis(interval_ms.clamp(100, 30_000));
+                    let (mu, cv) = &*s_bg;
+                    let mut stopped = mu.lock().unwrap();
+                    while !*stopped {
+                        let (guard, _) = cv.wait_timeout(stopped, wait_dur).unwrap();
+                        stopped = guard;
+                        if *stopped {
+                            break;
+                        }
+                        // Non-blocking heartbeat: keep calling `requestResidency()` even while
+                        // GPU commands run so macOS doesn't demote resident pages on Apple7/8.
+                        if let Ok(rs) = h_bg.inner.try_lock() {
+                            rs.requestResidency();
+                        }
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+        Self {
+            handle,
+            stop,
+            heartbeat,
+        }
+    }
+}
+
+impl Drop for ResidencySetGuard {
+    fn drop(&mut self) {
+        let (mu, cv) = &*self.stop;
+        if let Ok(mut stopped) = mu.lock() {
+            *stopped = true;
+            cv.notify_all();
+        }
+        if let Some(h) = self.heartbeat.take() {
+            let _ = h.join();
+        }
+    }
+}
 
 /// Core Metal runtime context holding device, primary + auxiliary command queues,
 /// optional Metal 3.2/4.0 `MTLResidencySet`, and compiled pipelines.
@@ -359,9 +429,7 @@ impl MetalContext {
                     rs.requestResidency();
                     queue.addResidencySet(&rs);
                     aux_queue.addResidencySet(&rs);
-                    Some(ResidencySetGuard {
-                        inner: std::sync::Mutex::new(rs),
-                    })
+                    Some(ResidencySetGuard::new(rs))
                 }
                 Err(_) => None,
             }
@@ -400,12 +468,13 @@ impl MetalContext {
         if bufs.is_empty() {
             return;
         }
-        if let Ok(rs) = rs_guard.inner.lock() {
+        if let Ok(rs) = rs_guard.handle.inner.lock() {
             for buf in bufs {
                 let alloc: &ProtocolObject<dyn MTLAllocation> = Proto::from_ref(buf.raw());
                 rs.addAllocation(alloc);
             }
             rs.commit();
+            rs.requestResidency();
         }
     }
 
