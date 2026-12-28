@@ -47,6 +47,21 @@ Parse every `https://github.com/<owner>/<repo>` URL from `README.md` under
 as `pewter` adds new inspirations. Typical tracked repositories include:
 
 - Core Metal / GGUF / MLX engines: `ggml-org/llama.cpp`, `ml-explore/mlx`,
+  `ashhart/TensorFold` (`Apache-2.0`, native Zig + Metal/CUDA/HIP engine for
+  Qwen4/GDN/QSA/Engram, Inkling-2, DFlash-2 — super-fused 1-dispatch GDN decode,
+  indexed verbatim copy-only suffix drafts + exponential backoff, Claude Code
+  prefix-cache & `CLAUDE_CODE_MAX_CONTEXT_TOKENS` hygiene, OpenAI `/v1/responses`,
+  `mcp` mode, chunk-boundary memory-pressure governor, lossless exponent-plane
+  KV snapshots, and in-register entropy-coded weight decode research),
+  `Neroued/ninfer` (`Apache-2.0`, C++/CUDA engine for Qwen4-35B-A3B + DFlash-2 +
+  PLE and Inkling-2 — zero-probe `p_top1` speculative wakeup, pre-verify
+  same-round confidence narrowing + MoE unique-expert saturation cost model,
+  dynamic decode-time absorption of prefill expert windows, 4 KiB page-aligned
+  AoS NVMe table rows `row_paged_4k_v1`),
+  `a2o-labs/zipsr-mlx` (`Apache-2.0`, Apple Silicon Metal 3.1 kernels & MLX —
+  `[[max_total_threads_per_threadgroup]]` occupancy tuning, `union` threadgroup
+  scratch aliasing, M3+ Dynamic Caching `direct_l1` zero-barrier MMA, exact
+  `16 KiB` page-aligned `plan_memory()`, and static Metal shader hygiene checks),
   `magnitudedev/magnitude` (`Apache-2.0`, Rust + Metal/CUDA/Vulkan engine with
   `qwen4exp`, `muse_glimmer` + `dflash`, `inkling2`, full GGML `IQ1_M..IQ4_XS`
   & `Q5_K` tables/kernels, flexing/elastic KV memory, cost-model tiering solver,
@@ -80,7 +95,7 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
 
 1. Partition the discovered GitHub repositories into **3–5 balanced domain
    batches** (~4–6 repos per subagent), e.g.:
-   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `oxinfer`, `nanoattention`, `mist`
+   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `ashhart/TensorFold`, `Neroued/ninfer`, `a2o-labs/zipsr-mlx`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `oxinfer`, `nanoattention`, `mist`
    - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`
    - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `NakliTechie/mlx-nvme`, `oxil`
    - *Batch D (Serving, Launchers & Telemetry):* `jundot/omlx`, `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`

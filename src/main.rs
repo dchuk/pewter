@@ -23,6 +23,8 @@ mod grammar;
 #[allow(dead_code)]
 mod hkv;
 #[allow(dead_code)]
+mod memory_plan;
+#[allow(dead_code)]
 mod metal;
 #[allow(dead_code)]
 mod model;
@@ -68,7 +70,10 @@ use crate::checkpoint::{
     DEFAULT_PREFIX_CACHE_SLOTS, DEFAULT_SESSION_DISK_MIB, PrefixCheckpointBank,
     find_system_block_byte_end,
 };
-use crate::dflash::{DFlashDrafter, DFlashRingState, DFlashShortlist, verify_greedy, verify_greedy_k};
+use crate::dflash::{
+    CopyOnlyFastPath, DFlashAdaptiveController, DFlashDrafter, DFlashRingState, DFlashShortlist,
+    compute_top1_prob, verify_greedy, verify_greedy_k,
+};
 use crate::embed_stream::EmbedMode;
 use crate::engram::EngramMode;
 use crate::grammar::{JsonGrammarState, select_constrained_token};
@@ -1030,6 +1035,42 @@ impl RuntimeBundle {
         let mut pos = 0usize;
         let mut first_tok = 0u32;
         while pos < n {
+            // Chunk-boundary macOS memory-pressure guard: trim idle checkpoints and release
+            // allocator arenas under Warn/Critical pressure, and abort long prefill cleanly
+            // before macOS OOM-kills the process under Critical pressure.
+            if pos > 0 {
+                let pressure_lvl = sysmon::macos_memory_pressure_level();
+                if pressure_lvl >= 1 {
+                    if self.checkpoint_bank.is_enabled() {
+                        let (evicted, freed) = self
+                            .checkpoint_bank
+                            .trim_for_memory_pressure(pressure_lvl >= 2);
+                        if evicted > 0 {
+                            self.sync_checkpoint_telemetry();
+                            if let Some(ref store) = self.telemetry {
+                                store.log_event(
+                                    "MEM",
+                                    format!(
+                                        "Chunk-boundary pressure={} — trimmed {evicted} RAM checkpoint(s) ({:.1} MB)",
+                                        sysmon::memory_pressure_label(pressure_lvl),
+                                        freed as f64 / (1024.0 * 1024.0)
+                                    ),
+                                    "warn",
+                                );
+                            }
+                        }
+                    }
+                    let _ = sysmon::release_free_host_memory();
+                    if server::should_reject_for_memory_pressure(
+                        pressure_lvl,
+                        server::is_pressure_guard_disabled(),
+                    ) {
+                        anyhow::bail!(
+                            "memory_pressure_critical: aborting prefill at chunk boundary ({pos}/{n} tokens) due to Critical macOS memory pressure"
+                        );
+                    }
+                }
+            }
             let end = (pos + chunk_sz).min(n);
             let is_last = end == n;
             let chunk = &slice[pos..end];
@@ -1571,6 +1612,15 @@ impl RuntimeBundle {
             let mut ema_alpha: f64 = 0.72;
             let mut ema_miss: f64 = if is_bounded_slru { 0.45 } else { 0.0 };
             let mut ema_pf_hit: f64 = 0.25;
+            let mut copy_fp = CopyOnlyFastPath::new();
+            let mut adaptive_ctrl = DFlashAdaptiveController::new();
+            adaptive_ctrl.set_moe_slru_cost_mode(is_bounded_slru);
+            let enable_p_top1_wakeup = std::env::var("PEWTER_P_TOP1_WAKEUP")
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+                .unwrap_or(false);
+            let use_moe_cost_model = std::env::var("PEWTER_MOE_COST_MODEL")
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+                .unwrap_or(false);
 
             let choose_k_draft = |adaptive: bool,
                                   bounded: bool,
@@ -1635,10 +1685,30 @@ impl RuntimeBundle {
                 ema_pf_hit,
                 true,
             );
+            let try_copy_draft = |fed: &[u32], cur: u32, max_k: usize, cf: &CopyOnlyFastPath| -> Option<([u32; 7], usize)> {
+                if cf.is_in_backoff() || max_k == 0 {
+                    return None;
+                }
+                let mut ctx = Vec::with_capacity(fed.len() + 1);
+                ctx.extend_from_slice(fed);
+                ctx.push(cur);
+                if let Some(win) = cf.propose_copy_only_window(&ctx, max_k.min(7)) {
+                    let mut arr = [0u32; 7];
+                    let n = win.len().min(7);
+                    arr[..n].copy_from_slice(&win[..n]);
+                    return Some((arr, n));
+                }
+                if let Some((pl_drafts, pl_len)) = propose_prompt_lookup(fed, cur, max_k)
+                    && pl_len >= 3.min(max_k)
+                {
+                    return Some((pl_drafts, pl_len));
+                }
+                None
+            };
+
             let (mut greedy_drafts, mut pending_pl_len): ([u32; 7], Option<usize>) = if is_greedy
                 && let Some((pl_drafts, pl_len)) =
-                    propose_prompt_lookup(&self.fed_tokens, cur_tok, init_k)
-                && pl_len >= 3.min(init_k)
+                    try_copy_draft(&self.fed_tokens, cur_tok, init_k, &copy_fp)
             {
                 (pl_drafts, Some(pl_len))
             } else {
@@ -1660,17 +1730,107 @@ impl RuntimeBundle {
                 (d, None)
             };
 
+            let mut next_round_bypassed = false;
             while generated.len() < max_tokens {
                 cycles += 1;
-                let target_k = choose_k_draft(
-                    self.adaptive_draft,
-                    is_bounded_slru,
-                    ema_acc,
-                    ema_alpha,
-                    ema_miss,
-                    ema_pf_hit,
-                    pending_pl_len.is_some(),
-                );
+                copy_fp.tick_round();
+                let round_t0 = Instant::now();
+
+                // Zero-probe `p_top1` adaptive speculative bypass (ninfer): after consecutive
+                // 0-accept cycles on noisy prose in Low-RAM SLRU mode, execute a cheap `T=1` step
+                // (capturing the target tap for `df_ring`) and inspect `p_top1` from target logits
+                // to immediately wake speculation back up as soon as confidence recovers.
+                if next_round_bypassed && enable_p_top1_wakeup && self.adaptive_draft {
+                    let taps_buf = self.state.scratch.taps_buf.clone();
+                    let out = self.engine.forward_step(
+                        &mut self.state,
+                        &[cur_tok],
+                        LogitsMode::LastTokenOnly,
+                        Some((&taps_buf, 0)),
+                        false,
+                    )?;
+                    let logits = out.logits_slice(&self.state, vocab_stride);
+                    let valid_slice = &logits[..valid_vocab];
+                    let p_top1 = compute_top1_prob(valid_slice);
+                    let next_tok = if is_greedy {
+                        out.argmax_ids[0]
+                    } else {
+                        sample_from_logits(valid_slice, sampling, rng)
+                    };
+                    self.fed_tokens.push(cur_tok);
+                    if let Some(ref mut sl) = self.df_shortlist {
+                        sl.observe_tokens(&[next_tok]);
+                    }
+                    generated.push(next_tok);
+                    let keep_going = on_token(next_tok, None);
+                    let hit_eos = !keep_going || (stop_on_eos && self.tokenizer.is_eos(next_tok));
+                    cur_tok = next_tok;
+
+                    let step_ms = round_t0.elapsed().as_secs_f64() * 1000.0;
+                    adaptive_ctrl.observe_t1_p_top1(p_top1);
+                    adaptive_ctrl.update_step_timing(0, step_ms, 1.0 - ema_miss);
+                    next_round_bypassed = adaptive_ctrl.is_bypassed();
+
+                    if let Some(ref store) = self.telemetry {
+                        let dt = t0.elapsed().as_secs_f64().max(1e-6);
+                        let live_tps = generated.len().saturating_sub(1) as f64 / dt;
+                        store.record_decode_tick(
+                            live_tps,
+                            self.fed_tokens.len(),
+                            Some((0, 0, 1, ema_acc)),
+                        );
+                    }
+                    self.sync_slru_telemetry();
+
+                    let dr = self.drafter.as_ref().unwrap();
+                    let ring = self.df_ring.as_mut().unwrap();
+                    if hit_eos || generated.len() >= max_tokens {
+                        dr.append_context_hidden(&self.engine.ctx, ring, &taps_buf, 1)?;
+                        break;
+                    }
+                    if next_round_bypassed {
+                        dr.append_context_hidden(&self.engine.ctx, ring, &taps_buf, 1)?;
+                    } else if is_greedy
+                        && let Some((pl_drafts, pl_len)) =
+                            try_copy_draft(&self.fed_tokens, cur_tok, 7, &copy_fp)
+                    {
+                        dr.append_context_hidden(&self.engine.ctx, ring, &taps_buf, 1)?;
+                        greedy_drafts = pl_drafts;
+                        pending_pl_len = Some(pl_len);
+                    } else {
+                        let sl = self.df_shortlist.as_mut().unwrap();
+                        greedy_drafts = dr.append_and_propose(
+                            &self.engine.ctx,
+                            &self.engine.shared_buf,
+                            &self.engine.embed,
+                            self.lm_head_bits,
+                            self.lm_q_or_ql_off,
+                            self.lm_qh_off,
+                            self.lm_s_off,
+                            ring,
+                            sl,
+                            &taps_buf,
+                            1,
+                            cur_tok,
+                        )?;
+                        pending_pl_len = None;
+                    }
+                    continue;
+                }
+
+                let target_k = if use_moe_cost_model && self.adaptive_draft && is_bounded_slru {
+                    adaptive_ctrl.choose_k_draft(7).max(1)
+                } else {
+                    choose_k_draft(
+                        self.adaptive_draft,
+                        is_bounded_slru,
+                        ema_acc,
+                        ema_alpha,
+                        ema_miss,
+                        ema_pf_hit,
+                        pending_pl_len.is_some(),
+                    )
+                };
                 let eff_p_min = match self.dflash_p_min {
                     Some(p) if p <= 0.0 => 0.0,
                     Some(p) => adaptive_slru_p_min(p, is_bounded_slru, ema_miss),
@@ -1751,6 +1911,14 @@ impl RuntimeBundle {
                 };
                 let keep = n_acc + 1;
                 total_accepted += n_acc;
+                if pending_pl_len.is_some() {
+                    copy_fp.record_copy_outcome(k_draft, n_acc);
+                }
+                let step_ms = round_t0.elapsed().as_secs_f64() * 1000.0;
+                adaptive_ctrl.observe_spec_outcome(k_draft, n_acc);
+                adaptive_ctrl.update_step_timing(k_draft, step_ms, 1.0 - ema_miss);
+                next_round_bypassed =
+                    enable_p_top1_wakeup && is_bounded_slru && adaptive_ctrl.is_bypassed();
 
                 // Update per-token truncated-geometric acceptance probability and SLRU cycle miss rate.
                 let trials = (n_acc + 1).min(k_draft).max(1);
@@ -1842,10 +2010,16 @@ impl RuntimeBundle {
                     ema_pf_hit,
                     true,
                 );
-                if is_greedy
+                if next_round_bypassed {
+                    // Bypass next cycle to T=1 + p_top1 wakeup: keep `df_ring` synchronized without
+                    // spending GPU work on `propose_block`.
+                    let dr = self.drafter.as_ref().unwrap();
+                    let ring = self.df_ring.as_mut().unwrap();
+                    dr.append_context_hidden(&self.engine.ctx, ring, &taps_buf, keep)?;
+                    pending_pl_len = None;
+                } else if is_greedy
                     && let Some((pl_drafts, pl_len)) =
-                        propose_prompt_lookup(&self.fed_tokens, cur_tok, next_k_pl)
-                    && pl_len >= 3.min(next_k_pl)
+                        try_copy_draft(&self.fed_tokens, cur_tok, next_k_pl, &copy_fp)
                 {
                     let dr = self.drafter.as_ref().unwrap();
                     let ring = self.df_ring.as_mut().unwrap();
@@ -1976,6 +2150,17 @@ impl InferenceBackend for PupsServerBackend {
         let n = guard.checkpoint_bank.persist_all_ram_slots_to_session_dir()?;
         guard.sync_checkpoint_telemetry();
         Ok(n)
+    }
+
+    fn trim_idle_checkpoints(&self, critical: bool) -> (usize, usize) {
+        if let Ok(mut guard) = self.bundle.try_lock()
+            && guard.checkpoint_bank.is_enabled()
+        {
+            let (evicted, freed) = guard.checkpoint_bank.trim_for_memory_pressure(critical);
+            guard.sync_checkpoint_telemetry();
+            return (evicted, freed);
+        }
+        (0, 0)
     }
 
     fn generate_stream(
@@ -3722,6 +3907,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                     harness,
                     &format!("http://{display_addr}"),
                     &model_id,
+                    max_seq,
                     Some(&pi_dir),
                     &extra_args,
                 );
@@ -3823,6 +4009,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 harness,
                 &base_url,
                 &model_id,
+                max_seq,
                 pi_dir.as_deref(),
                 &extra_args,
             );
@@ -3954,6 +4141,31 @@ fn build_launch_spec(
     harness: LaunchHarness,
     base_url: &str,
     model_id: &str,
+    max_seq: usize,
+    pi_dir: Option<&Path>,
+    extra_args: &[String],
+) -> LaunchSpec {
+    let existing_claude_ctx = std::env::var("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    build_launch_spec_with_claude_ctx(
+        harness,
+        base_url,
+        model_id,
+        max_seq,
+        existing_claude_ctx.as_deref(),
+        pi_dir,
+        extra_args,
+    )
+}
+
+fn build_launch_spec_with_claude_ctx(
+    harness: LaunchHarness,
+    base_url: &str,
+    model_id: &str,
+    max_seq: usize,
+    existing_claude_max_ctx: Option<&str>,
     pi_dir: Option<&Path>,
     extra_args: &[String],
 ) -> LaunchSpec {
@@ -3969,6 +4181,12 @@ fn build_launch_spec(
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
                 "1".to_string(),
             ));
+            let ctx_val = existing_claude_max_ctx
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| max_seq.to_string());
+            env.push(("CLAUDE_CODE_MAX_CONTEXT_TOKENS".to_string(), ctx_val));
             args.push("--model".to_string());
             args.push(model_id.to_string());
         }
@@ -4017,23 +4235,56 @@ mod launch_tests {
 
     #[test]
     fn launch_spec_generates_expected_env_and_args_for_all_harnesses() {
-        let claude = build_launch_spec(
+        let claude = build_launch_spec_with_claude_ctx(
             LaunchHarness::Claude,
             "http://127.0.0.1:8080",
             "LoyalAI/Pack-of-Pups",
+            8192,
+            None,
             None,
             &["--print".to_string()],
         );
         assert_eq!(claude.program, "claude");
         assert!(claude.env.iter().any(|(k, v)| k == "ANTHROPIC_BASE_URL" && v == "http://127.0.0.1:8080"));
         assert!(claude.env.iter().any(|(k, v)| k == "ANTHROPIC_AUTH_TOKEN" && v == "pewter-local"));
+        assert!(
+            claude
+                .env
+                .iter()
+                .any(|(k, v)| k == "CLAUDE_CODE_MAX_CONTEXT_TOKENS" && v == "8192")
+        );
         assert_eq!(claude.args, vec!["--model", "LoyalAI/Pack-of-Pups", "--print"]);
 
+        // Preserves user-set CLAUDE_CODE_MAX_CONTEXT_TOKENS when already present in env.
+        let claude_override = build_launch_spec_with_claude_ctx(
+            LaunchHarness::Claude,
+            "http://127.0.0.1:8080",
+            "LoyalAI/Pack-of-Pups",
+            4096,
+            Some("65536"),
+            None,
+            &[],
+        );
+        assert!(
+            claude_override
+                .env
+                .iter()
+                .any(|(k, v)| k == "CLAUDE_CODE_MAX_CONTEXT_TOKENS" && v == "65536")
+        );
+        assert!(
+            !claude_override
+                .env
+                .iter()
+                .any(|(k, v)| k == "CLAUDE_CODE_MAX_CONTEXT_TOKENS" && v == "4096")
+        );
+
         let pi_dir = Path::new("pi-agent-dir");
-        let pi = build_launch_spec(
+        let pi = build_launch_spec_with_claude_ctx(
             LaunchHarness::Pi,
             "http://127.0.0.1:9090",
             "Muse-Glimmer-1.5-30B",
+            4096,
+            None,
             Some(pi_dir),
             &[],
         );
@@ -4042,10 +4293,12 @@ mod launch_tests {
         assert!(pi.env.iter().any(|(k, v)| k == "PI_CODING_AGENT_DIR" && v == "pi-agent-dir"));
         assert_eq!(pi.args, vec!["--provider", "pewter", "--model", "Muse-Glimmer-1.5-30B"]);
 
-        let oc = build_launch_spec(
+        let oc = build_launch_spec_with_claude_ctx(
             LaunchHarness::Opencode,
             "http://127.0.0.1:8080",
             "Fermion/Neutrino-2",
+            32768,
+            None,
             None,
             &["--version".to_string()],
         );

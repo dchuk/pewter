@@ -6485,6 +6485,40 @@ impl GlimmerDFlashDrafter {
         Ok(())
     }
 
+    /// Choose the optimal BF16 MMA matmul pipeline for `(b, m, k)`:
+    /// - Apple M3+ (`arch_gen >= 15`, Dynamic Caching + native BF16 MMA) with aligned L2-resident
+    ///   shapes (`m <= 4096`, `m % 16 == 0`, `k % 64 == 0`, `b % 8 == 0`):
+    ///   zero-K-barrier direct-L1 `glimmer_dflash_bf16_matmul_mma_direct_l1`.
+    /// - M1/M2 (`arch_gen < 15`) or general/unaligned shapes: proven TG-staged
+    ///   `glimmer_dflash_bf16_matmul_mma`.
+    #[inline]
+    fn select_dflash_bf16_matmul_pipeline<'a>(
+        ctx: &'a MetalContext,
+        b: usize,
+        m: usize,
+        k: usize,
+    ) -> Result<&'a ProtocolObject<dyn objc2_metal::MTLComputePipelineState>> {
+        let name = Self::dflash_bf16_matmul_kernel_name(ctx.metal_arch_gen(), b, m, k);
+        ctx.pipeline(name)
+    }
+
+    #[inline]
+    fn dflash_bf16_matmul_kernel_name(arch_gen: u32, b: usize, m: usize, k: usize) -> &'static str {
+        if arch_gen >= 15
+            && b > 0
+            && b.is_multiple_of(8)
+            && m > 0
+            && m <= 4096
+            && m.is_multiple_of(16)
+            && k > 0
+            && k.is_multiple_of(64)
+        {
+            "glimmer_dflash_bf16_matmul_mma_direct_l1"
+        } else {
+            "glimmer_dflash_bf16_matmul_mma"
+        }
+    }
+
     /// Encode the 5-layer DFlash-2 transformer body + final `output_norm` into `enc`,
     /// populating `ring.x_norm [16, 6656]` (rows `1..16` = the 15 proposal hidden states).
     fn encode_dflash_body(
@@ -6493,8 +6527,11 @@ impl GlimmerDFlashDrafter {
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         ring: &GlimmerDFlashRingState,
     ) -> Result<()> {
+        let blk = self.block_size;
+        let conv_proj_dim = 2 * self.conv_taps * self.conv_groups;
         let pso_rms = ctx.pipeline("glimmer_rmsnorm")?;
-        let pso_bf16 = ctx.pipeline("glimmer_dflash_bf16_matmul_mma")?;
+        let pso_bf16 =
+            Self::select_dflash_bf16_matmul_pipeline(ctx, blk, conv_proj_dim, self.hidden)?;
         let pso_conv = ctx.pipeline("glimmer_dflash_conv")?;
         let pso_rope = ctx.pipeline("glimmer_dflash_qk_rope")?;
         let pso_attn_p1 = ctx.pipeline("glimmer_dflash_ring_attn_p1")?;
@@ -6523,8 +6560,6 @@ impl GlimmerDFlashDrafter {
             MetalContext::barrier_all(enc);
         }
 
-        let blk = self.block_size;
-        let conv_proj_dim = 2 * self.conv_taps * self.conv_groups;
         let norm_p = GlimmerRmsNormParams {
             t: blk as u32,
             d: self.hidden as u32,
@@ -6949,7 +6984,12 @@ impl GlimmerDFlashDrafter {
             return Ok(());
         }
         let ctx = &target.ctx;
-        let pso_bf16 = ctx.pipeline("glimmer_dflash_bf16_matmul_mma")?;
+        let pso_bf16 = Self::select_dflash_bf16_matmul_pipeline(
+            ctx,
+            n_slots,
+            self.selector_rank,
+            self.hidden,
+        )?;
         let pso_topk16 = ctx.pipeline("glimmer_dflash_topk16_shortlist")?;
 
         // Proposal rows = x_norm[1 + slot_start .. 1 + slot_start + n_slots]
@@ -10961,6 +11001,131 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn glimmer_dflash_bf16_matmul_direct_l1_gpu_parity() {
+        // 1. Verify runtime arch_gen >= 15 gating & shape alignment policy.
+        assert_eq!(
+            GlimmerDFlashDrafter::dflash_bf16_matmul_kernel_name(13, 16, 208, 6656),
+            "glimmer_dflash_bf16_matmul_mma"
+        );
+        assert_eq!(
+            GlimmerDFlashDrafter::dflash_bf16_matmul_kernel_name(14, 16, 256, 6656),
+            "glimmer_dflash_bf16_matmul_mma"
+        );
+        assert_eq!(
+            GlimmerDFlashDrafter::dflash_bf16_matmul_kernel_name(15, 16, 208, 6656),
+            "glimmer_dflash_bf16_matmul_mma_direct_l1"
+        );
+        assert_eq!(
+            GlimmerDFlashDrafter::dflash_bf16_matmul_kernel_name(16, 8, 256, 1024),
+            "glimmer_dflash_bf16_matmul_mma_direct_l1"
+        );
+        // Non-L2-resident M > 4096 or unaligned B/M/K fall back to TG-staged MMA.
+        assert_eq!(
+            GlimmerDFlashDrafter::dflash_bf16_matmul_kernel_name(16, 16, 4112, 1024),
+            "glimmer_dflash_bf16_matmul_mma"
+        );
+        assert_eq!(
+            GlimmerDFlashDrafter::dflash_bf16_matmul_kernel_name(16, 7, 256, 6656),
+            "glimmer_dflash_bf16_matmul_mma"
+        );
+
+        // 2. Directly run BOTH pipelines on GPU (including M1 Pro!) and verify numerical parity.
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        let src = include_str!("../shaders/glimmer.metal");
+        ctx.compile_library(&[("glimmer.metal", src)], None)
+            .expect("compile glimmer.metal");
+        let pso_tg = ctx
+            .pipeline("glimmer_dflash_bf16_matmul_mma")
+            .expect("glimmer_dflash_bf16_matmul_mma");
+        let pso_l1 = ctx
+            .pipeline("glimmer_dflash_bf16_matmul_mma_direct_l1")
+            .expect("glimmer_dflash_bf16_matmul_mma_direct_l1");
+
+        let mut rng = 0xD1F1_A540_2026_1228u64;
+        let next_f32 = |s: &mut u64| -> f32 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((*s >> 33) as u32) as f32 / (u32::MAX as f32)) * 2.0 - 1.0
+        };
+
+        let to_bf16 = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            bits.wrapping_add(0x7FFF + lsb).wrapping_shr(16) as u16
+        };
+
+        for &(b, m, k) in &[(8usize, 208usize, 6656usize), (16, 256, 6656), (16, 256, 1024)] {
+            let mut x_bf16 = vec![0u16; b * k];
+            let mut w_bf16 = vec![0u16; m * k];
+            for v in &mut x_bf16 {
+                *v = to_bf16(next_f32(&mut rng) * 0.5);
+            }
+            for v in &mut w_bf16 {
+                *v = to_bf16(next_f32(&mut rng) * 0.1);
+            }
+
+            let x_buf = MtlBuffer::from_slice(&ctx.device, &x_bf16).unwrap();
+            let w_buf = MtlBuffer::from_slice(&ctx.device, &w_bf16).unwrap();
+            let y_tg = MtlBuffer::alloc(&ctx.device, b * m * 2).unwrap();
+            let y_l1 = MtlBuffer::alloc(&ctx.device, b * m * 2).unwrap();
+
+            let p = GlimmerBf16MatmulParams {
+                b: b as u32,
+                m: m as u32,
+                k: k as u32,
+                pad: 0,
+            };
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_tg,
+                &[(x_buf.raw(), 0), (w_buf.raw(), 0), (y_tg.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p))],
+                (m.div_ceil(16), b.div_ceil(16), 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_l1,
+                &[(x_buf.raw(), 0), (w_buf.raw(), 0), (y_l1.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p))],
+                (m.div_ceil(16), b.div_ceil(16), 1),
+                (128, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error: {:?}", cb.error());
+
+            let out_tg = y_tg.as_slice::<u16>(b * m);
+            let out_l1 = y_l1.as_slice::<u16>(b * m);
+            let mut max_diff = 0.0f32;
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for (&a, &c) in out_tg.iter().zip(out_l1.iter()) {
+                let fa = bf16_to_f32(a);
+                let fc = bf16_to_f32(c);
+                assert!(fc.is_finite(), "NaN/Inf in direct_l1 output for B={b}, M={m}, K={k}");
+                let d = (fa - fc).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+                num += ((fa - fc) as f64).powi(2);
+                den += (fa as f64).powi(2);
+            }
+            let rel_l2 = (num / den.max(1e-12)).sqrt();
+            assert!(
+                rel_l2 < 5e-3 && max_diff < 5e-2,
+                "direct_l1 parity failed for B={b}, M={m}, K={k}: rel_l2={rel_l2:.3e}, max_diff={max_diff:.3e}"
+            );
         }
     }
 }

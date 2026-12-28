@@ -184,6 +184,19 @@ struct GdnStepT1Params {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct GdnStepMultiParams {
+    t: u32,
+    write_state: u32,
+    prev_keep: u32,
+    z_stride: u32,
+    z_offset: u32,
+    eps: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct GdnRecurrenceParams {
     t: u32,
     write_state: u32,
@@ -1400,11 +1413,16 @@ impl PupEngine {
         // 2. 40 Transformer Layers
         // ---------------------------------------------------------------------
         let prefill_stream_mode = t_len >= 64 && !self.expert_store.is_resident();
-        if prefill_stream_mode
-            && let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store
-        {
-            cache.begin_prefill_stream();
-            cache.start_prefill_layer_async(0);
+        if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
+            if prefill_stream_mode {
+                cache.begin_prefill_stream();
+                cache.start_prefill_layer_async(0);
+            } else {
+                // ninfer dynamic bypass absorption: absorb unused prefill bypass tail slots
+                // into persistent SLRU capacity during small-T decode (`T <= 8`, +48..+80 slots
+                // at 0 extra Metal RAM), and reclaim them automatically for `T > 8` chunks.
+                cache.enter_decode_mode_for_batch(t_len);
+            }
         }
 
         let num_layers = self.layers.len();
@@ -2715,62 +2733,6 @@ impl PupEngine {
             )
         };
 
-        // 2. Causal conv1d + SiLU + in-register L2-norm on Q & K + FP32 g/beta gates
-        let (pso_cg, cg_grid, cg_tg) = if t_len >= 16 {
-            (
-                self.ctx.pipeline("gdn_conv_and_gates_prefill")?,
-                (1, t_len.div_ceil(16), 16),
-                (32, 4, 1),
-            )
-        } else {
-            (
-                self.ctx.pipeline("gdn_conv_and_gates")?,
-                (1, t_len.div_ceil(4), 64),
-                (32, 1, 1),
-            )
-        };
-        let cg_p = GdnConvGatesParams {
-            t: t_len as u32,
-            qkv_stride: 12288,
-            apply_l2norm: 1,
-            write_history: capture_snapshots as u32,
-            keep: 0,
-            pad: 0,
-        };
-        MetalContext::dispatch_3d(
-            enc,
-            pso_cg,
-            &[
-                (state.scratch.qkvz.raw(), 0),
-                (gdn.conv_state.raw(), 0),
-                (self.shared_buf.raw(), w.conv_w),
-                (state.scratch.gdn_ab.raw(), 0),
-                (self.shared_buf.raw(), w.a_log),
-                (self.shared_buf.raw(), w.dt_bias),
-                (state.scratch.gdn_q.raw(), 0),
-                (k_buf.raw(), k_off),
-                (v_buf.raw(), v_off),
-                (g_buf.raw(), g_off),
-                (b_buf.raw(), b_off),
-                (gdn.conv_state_alt.raw(), 0),
-                (gdn.conv_history.raw(), 0),
-            ],
-            &[(13, bytemuck::bytes_of(&cg_p))],
-            cg_grid,
-            cg_tg,
-        );
-        std::mem::swap(&mut gdn.conv_state, &mut gdn.conv_state_alt);
-        MetalContext::barrier_buffers(
-            &enc,
-            &[
-                state.scratch.gdn_q.raw(),
-                k_buf.raw(),
-                v_buf.raw(),
-                g_buf.raw(),
-                b_buf.raw(),
-            ],
-        );
-
         let (prev_keep, pk_off, pv_off, pg_off, pb_off) = match pending_gdn {
             Some((pb, pk)) if pk > 0 => (
                 pk as u32,
@@ -2782,9 +2744,11 @@ impl PupEngine {
             _ => (0u32, 0usize, 0usize, 0usize, 0usize),
         };
 
-        // 3. Delta-Rule Recurrence + Gated RMSNorm (raw `norm_w`, NO +1.0!)
+        // Super-fused single-dispatch T=1 path (`use_t1_fast` => `t_len == 1 && !capture_snapshots`):
+        // collapses conv1d + SiLU + Q/K L2-norm + FP32 g/beta + conv_state update + lazy prev_keep
+        // fold + Delta-Rule SSM + Gated RMSNorm*Sigmoid into ONE dispatch (0 intermediate scratch RTs).
         if use_t1_fast {
-            let pso_t1 = self.ctx.pipeline("gdn_step_t1_fused")?;
+            let pso_fused = self.ctx.pipeline("gdn_fused_step_1")?;
             let t1_p = GdnStepT1Params {
                 z_offset: 8192,
                 eps: NORM_EPS,
@@ -2793,139 +2757,237 @@ impl PupEngine {
             };
             MetalContext::dispatch_1d(
                 enc,
-                pso_t1,
+                pso_fused,
                 &[
-                    (state.scratch.gdn_q.raw(), 0),
-                    (k_buf.raw(), k_off),
-                    (v_buf.raw(), v_off),
-                    (g_buf.raw(), g_off),
-                    (b_buf.raw(), b_off),
                     (state.scratch.qkvz.raw(), 0),
+                    (gdn.conv_state.raw(), 0),
+                    (self.shared_buf.raw(), w.conv_w),
+                    (state.scratch.gdn_ab.raw(), 0),
+                    (self.shared_buf.raw(), w.a_log),
+                    (self.shared_buf.raw(), w.dt_bias),
                     (self.shared_buf.raw(), w.norm_w),
                     (gdn.ssm_state.raw(), 0),
                     (state.scratch.attn_y.raw(), 0),
+                    (gdn.conv_state_alt.raw(), 0),
                     (gdn.replay_k.raw(), pk_off),
                     (gdn.replay_v.raw(), pv_off),
                     (gdn.replay_g.raw(), pg_off),
                     (gdn.replay_beta.raw(), pb_off),
                 ],
-                &[(13, bytemuck::bytes_of(&t1_p))],
+                &[(14, bytemuck::bytes_of(&t1_p))],
                 (32, 1, 1),
                 (128, 1, 1),
             );
+            std::mem::swap(&mut gdn.conv_state, &mut gdn.conv_state_alt);
             MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
-        } else if t_len >= 16 {
-            let (pso_rec, rec_grid, rec_tg) = if t_len >= 32 && self.use_gdn_wy16 {
+        } else {
+            // 2. Causal conv1d + SiLU + in-register L2-norm on Q & K + FP32 g/beta gates
+            let (pso_cg, cg_grid, cg_tg) = if t_len >= 16 {
                 (
-                    self.ctx.pipeline("gdn_recurrence_prefill_wy16")?,
-                    (1, 8, 32),
-                    (32, 8, 1),
+                    self.ctx.pipeline("gdn_conv_and_gates_prefill")?,
+                    (1, t_len.div_ceil(16), 16),
+                    (32, 4, 1),
                 )
             } else {
                 (
-                    self.ctx.pipeline("gdn_recurrence_prefill_4lane")?,
-                    (1, 4, 32),
-                    (32, 4, 1),
+                    self.ctx.pipeline("gdn_conv_and_gates")?,
+                    (1, t_len.div_ceil(4), 64),
+                    (32, 1, 1),
                 )
             };
-            let rec_p = GdnRecurrenceParams {
+            let cg_p = GdnConvGatesParams {
                 t: t_len as u32,
-                write_state: (!capture_snapshots) as u32,
-                prev_keep: 0,
-                pad1: 0,
+                qkv_stride: 12288,
+                apply_l2norm: 1,
+                write_history: capture_snapshots as u32,
+                keep: 0,
+                pad: 0,
             };
             MetalContext::dispatch_3d(
                 enc,
-                pso_rec,
+                pso_cg,
                 &[
+                    (state.scratch.qkvz.raw(), 0),
+                    (gdn.conv_state.raw(), 0),
+                    (self.shared_buf.raw(), w.conv_w),
+                    (state.scratch.gdn_ab.raw(), 0),
+                    (self.shared_buf.raw(), w.a_log),
+                    (self.shared_buf.raw(), w.dt_bias),
                     (state.scratch.gdn_q.raw(), 0),
                     (k_buf.raw(), k_off),
                     (v_buf.raw(), v_off),
                     (g_buf.raw(), g_off),
                     (b_buf.raw(), b_off),
-                    (gdn.ssm_state.raw(), 0),
-                    (state.scratch.attn_y.raw(), 0),
-                    (gdn.ssm_state.raw(), 0),
+                    (gdn.conv_state_alt.raw(), 0),
+                    (gdn.conv_history.raw(), 0),
                 ],
-                &[(8, bytemuck::bytes_of(&rec_p))],
-                rec_grid,
-                rec_tg,
+                &[(13, bytemuck::bytes_of(&cg_p))],
+                cg_grid,
+                cg_tg,
             );
-            MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+            std::mem::swap(&mut gdn.conv_state, &mut gdn.conv_state_alt);
+            MetalContext::barrier_buffers(
+                &enc,
+                &[
+                    state.scratch.gdn_q.raw(),
+                    k_buf.raw(),
+                    v_buf.raw(),
+                    g_buf.raw(),
+                    b_buf.raw(),
+                ],
+            );
 
-            let pso_norm = self.ctx.pipeline("gdn_norm_sigmoid_128")?;
-            let norm_p = GdnNormGatedParams {
-                t: t_len as u32,
-                z_stride: 12288,
-                z_offset: 8192,
-                eps: NORM_EPS,
-            };
-            MetalContext::dispatch_1d(
-                enc,
-                pso_norm,
-                &[
-                    (state.scratch.attn_y.raw(), 0),
-                    (state.scratch.qkvz.raw(), 0),
-                    (self.shared_buf.raw(), w.norm_w),
-                    (state.scratch.attn_y.raw(), 0),
-                ],
-                &[(4, bytemuck::bytes_of(&norm_p))],
-                (t_len * 32, 1, 1),
-                (32, 1, 1),
-            );
-            MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
-        } else {
-            let pso_rec = self.ctx.pipeline("gdn_recurrence_multi")?;
-            let rec_p = GdnRecurrenceParams {
-                t: t_len as u32,
-                write_state: (!capture_snapshots) as u32,
-                prev_keep,
-                pad1: 0,
-            };
-            MetalContext::dispatch_3d(
-                enc,
-                pso_rec,
-                &[
-                    (state.scratch.gdn_q.raw(), 0),
-                    (k_buf.raw(), k_off),
-                    (v_buf.raw(), v_off),
-                    (g_buf.raw(), g_off),
-                    (b_buf.raw(), b_off),
-                    (gdn.ssm_state.raw(), 0),
-                    (state.scratch.attn_y.raw(), 0),
-                    (gdn.ssm_state.raw(), 0),
-                    (gdn.replay_k.raw(), pk_off),
-                    (gdn.replay_v.raw(), pv_off),
-                    (gdn.replay_g.raw(), pg_off),
-                    (gdn.replay_beta.raw(), pb_off),
-                ],
-                &[(12, bytemuck::bytes_of(&rec_p))],
-                (1, 8, 32),
-                (32, 4, 1),
-            );
-            MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+            // 3. Delta-Rule Recurrence + Gated RMSNorm (raw `norm_w`, NO +1.0!)
+            if t_len >= 16 {
+                let (pso_rec, rec_grid, rec_tg) = if t_len >= 32 && self.use_gdn_wy16 {
+                    (
+                        self.ctx.pipeline("gdn_recurrence_prefill_wy16")?,
+                        (1, 8, 32),
+                        (32, 8, 1),
+                    )
+                } else {
+                    (
+                        self.ctx.pipeline("gdn_recurrence_prefill_4lane")?,
+                        (1, 4, 32),
+                        (32, 4, 1),
+                    )
+                };
+                let rec_p = GdnRecurrenceParams {
+                    t: t_len as u32,
+                    write_state: (!capture_snapshots) as u32,
+                    prev_keep: 0,
+                    pad1: 0,
+                };
+                MetalContext::dispatch_3d(
+                    enc,
+                    pso_rec,
+                    &[
+                        (state.scratch.gdn_q.raw(), 0),
+                        (k_buf.raw(), k_off),
+                        (v_buf.raw(), v_off),
+                        (g_buf.raw(), g_off),
+                        (b_buf.raw(), b_off),
+                        (gdn.ssm_state.raw(), 0),
+                        (state.scratch.attn_y.raw(), 0),
+                        (gdn.ssm_state.raw(), 0),
+                    ],
+                    &[(8, bytemuck::bytes_of(&rec_p))],
+                    rec_grid,
+                    rec_tg,
+                );
+                MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
 
-            let pso_norm = self.ctx.pipeline("gdn_norm_sigmoid_128")?;
-            let norm_p = GdnNormGatedParams {
-                t: t_len as u32,
-                z_stride: 12288,
-                z_offset: 8192,
-                eps: NORM_EPS,
-            };
-            MetalContext::dispatch_1d(
-                enc,
-                pso_norm,
-                &[
-                    (state.scratch.attn_y.raw(), 0),
-                    (state.scratch.qkvz.raw(), 0),
-                    (self.shared_buf.raw(), w.norm_w),
-                    (state.scratch.attn_y.raw(), 0),
-                ],
-                &[(4, bytemuck::bytes_of(&norm_p))],
-                (t_len * 32, 1, 1),
-                (32, 1, 1),
-            );
-            MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+                let pso_norm = self.ctx.pipeline("gdn_norm_sigmoid_128")?;
+                let norm_p = GdnNormGatedParams {
+                    t: t_len as u32,
+                    z_stride: 12288,
+                    z_offset: 8192,
+                    eps: NORM_EPS,
+                };
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_norm,
+                    &[
+                        (state.scratch.attn_y.raw(), 0),
+                        (state.scratch.qkvz.raw(), 0),
+                        (self.shared_buf.raw(), w.norm_w),
+                        (state.scratch.attn_y.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&norm_p))],
+                    (t_len * 32, 1, 1),
+                    (32, 1, 1),
+                );
+                MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+            } else if t_len <= 8 {
+                // Fused T=1..8 recurrence + lazy commit + Gated RMSNorm (1 dispatch instead of 2).
+                let pso_multi = self.ctx.pipeline("gdn_step_multi_fused")?;
+                let multi_p = GdnStepMultiParams {
+                    t: t_len as u32,
+                    write_state: (!capture_snapshots) as u32,
+                    prev_keep,
+                    z_stride: 12288,
+                    z_offset: 8192,
+                    eps: NORM_EPS,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_multi,
+                    &[
+                        (state.scratch.gdn_q.raw(), 0),
+                        (k_buf.raw(), k_off),
+                        (v_buf.raw(), v_off),
+                        (g_buf.raw(), g_off),
+                        (b_buf.raw(), b_off),
+                        (state.scratch.qkvz.raw(), 0),
+                        (self.shared_buf.raw(), w.norm_w),
+                        (gdn.ssm_state.raw(), 0),
+                        (state.scratch.attn_y.raw(), 0),
+                        (gdn.ssm_state.raw(), 0),
+                        (gdn.replay_k.raw(), pk_off),
+                        (gdn.replay_v.raw(), pv_off),
+                        (gdn.replay_g.raw(), pg_off),
+                        (gdn.replay_beta.raw(), pb_off),
+                    ],
+                    &[(14, bytemuck::bytes_of(&multi_p))],
+                    (32, 1, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+            } else {
+                let pso_rec = self.ctx.pipeline("gdn_recurrence_multi")?;
+                let rec_p = GdnRecurrenceParams {
+                    t: t_len as u32,
+                    write_state: (!capture_snapshots) as u32,
+                    prev_keep,
+                    pad1: 0,
+                };
+                MetalContext::dispatch_3d(
+                    enc,
+                    pso_rec,
+                    &[
+                        (state.scratch.gdn_q.raw(), 0),
+                        (k_buf.raw(), k_off),
+                        (v_buf.raw(), v_off),
+                        (g_buf.raw(), g_off),
+                        (b_buf.raw(), b_off),
+                        (gdn.ssm_state.raw(), 0),
+                        (state.scratch.attn_y.raw(), 0),
+                        (gdn.ssm_state.raw(), 0),
+                        (gdn.replay_k.raw(), pk_off),
+                        (gdn.replay_v.raw(), pv_off),
+                        (gdn.replay_g.raw(), pg_off),
+                        (gdn.replay_beta.raw(), pb_off),
+                    ],
+                    &[(12, bytemuck::bytes_of(&rec_p))],
+                    (1, 8, 32),
+                    (32, 4, 1),
+                );
+                MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+
+                let pso_norm = self.ctx.pipeline("gdn_norm_sigmoid_128")?;
+                let norm_p = GdnNormGatedParams {
+                    t: t_len as u32,
+                    z_stride: 12288,
+                    z_offset: 8192,
+                    eps: NORM_EPS,
+                };
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_norm,
+                    &[
+                        (state.scratch.attn_y.raw(), 0),
+                        (state.scratch.qkvz.raw(), 0),
+                        (self.shared_buf.raw(), w.norm_w),
+                        (state.scratch.attn_y.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&norm_p))],
+                    (t_len * 32, 1, 1),
+                    (32, 1, 1),
+                );
+                MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+            }
         }
 
         // 4. `out_proj [2048, 4096]` -> `sub_out`
@@ -5909,6 +5971,334 @@ mod tests {
             max_y < 1e-2 && max_s < 1e-5,
             "gdn_step_t1_fused parity failed: max_y={max_y:.3e}, max_s={max_s:.3e}"
         );
+    }
+
+    #[test]
+    fn gdn_fused_step_1_and_multi_fused_parity() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_cg = ctx.pipeline("gdn_conv_and_gates").unwrap();
+        let pso_t1 = ctx.pipeline("gdn_step_t1_fused").unwrap();
+        let pso_fused1 = ctx.pipeline("gdn_fused_step_1").unwrap();
+        let pso_multi = ctx.pipeline("gdn_recurrence_multi").unwrap();
+        let pso_norm = ctx.pipeline("gdn_norm_sigmoid_128").unwrap();
+        let pso_multi_fused = ctx.pipeline("gdn_step_multi_fused").unwrap();
+
+        let mut seed = 0x5A3C_91E7_42B8_1009u64;
+        let prev_keep = 4usize;
+
+        let pk = make_norm_qk(&mut seed, prev_keep, 1.0);
+        let mut pv = vec![0u16; prev_keep * 32 * 128];
+        for x in &mut pv {
+            *x = f32_to_bf16_rne(lcg_next(&mut seed) * 0.5);
+        }
+        let mut pg = vec![0.0f32; prev_keep * 32];
+        let mut pb = vec![0.0f32; prev_keep * 32];
+        for i in 0..pg.len() {
+            pg[i] = 0.7 + 0.25 * (lcg_next(&mut seed) * 0.5 + 0.5);
+            pb[i] = 0.1 + 0.8 * (lcg_next(&mut seed) * 0.5 + 0.5);
+        }
+
+        let mut qkvz = vec![0u16; 12288];
+        for x in &mut qkvz {
+            *x = f32_to_bf16_rne(lcg_next(&mut seed) * 1.2);
+        }
+        let mut conv_state_init = vec![0u16; 3 * 8192];
+        for x in &mut conv_state_init {
+            *x = f32_to_bf16_rne(lcg_next(&mut seed) * 0.6);
+        }
+        let mut conv_w = vec![0u16; 8192 * 4];
+        for x in &mut conv_w {
+            *x = f32_to_bf16_rne(lcg_next(&mut seed) * 0.4);
+        }
+        let mut ab_in = vec![0u16; 64];
+        for x in &mut ab_in {
+            *x = f32_to_bf16_rne(lcg_next(&mut seed) * 0.8);
+        }
+        let mut a_log = vec![0.0f32; 32];
+        let mut dt_bias = vec![0.0f32; 32];
+        for i in 0..32 {
+            a_log[i] = -1.5 + 0.8 * lcg_next(&mut seed);
+            dt_bias[i] = 0.3 * lcg_next(&mut seed);
+        }
+        let mut norm_w = vec![0u16; 128];
+        for x in &mut norm_w {
+            *x = f32_to_bf16_rne(0.8 + 0.4 * lcg_next(&mut seed));
+        }
+        let mut s_init = vec![0.0f32; 32 * 128 * 128];
+        for x in &mut s_init {
+            *x = lcg_next(&mut seed) * 0.2;
+        }
+
+        let pk_buf = MtlBuffer::from_slice(&ctx.device, &pk).unwrap();
+        let pv_buf = MtlBuffer::from_slice(&ctx.device, &pv).unwrap();
+        let pg_buf = MtlBuffer::from_slice(&ctx.device, &pg).unwrap();
+        let pb_buf = MtlBuffer::from_slice(&ctx.device, &pb).unwrap();
+        let qkvz_buf = MtlBuffer::from_slice(&ctx.device, &qkvz).unwrap();
+        let cs_in_buf = MtlBuffer::from_slice(&ctx.device, &conv_state_init).unwrap();
+        let cw_buf = MtlBuffer::from_slice(&ctx.device, &conv_w).unwrap();
+        let ab_buf = MtlBuffer::from_slice(&ctx.device, &ab_in).unwrap();
+        let alog_buf = MtlBuffer::from_slice(&ctx.device, &a_log).unwrap();
+        let dtb_buf = MtlBuffer::from_slice(&ctx.device, &dt_bias).unwrap();
+        let nw_buf = MtlBuffer::from_slice(&ctx.device, &norm_w).unwrap();
+
+        // 1. Compare gdn_fused_step_1 vs gdn_conv_and_gates + gdn_step_t1_fused (prev_keep = 0 and 4).
+        for &pk_cnt in &[0u32, prev_keep as u32] {
+            let q_tmp = MtlBuffer::alloc(&ctx.device, 16 * 128 * 2).unwrap();
+            let k_tmp = MtlBuffer::alloc(&ctx.device, 16 * 128 * 2).unwrap();
+            let v_tmp = MtlBuffer::alloc(&ctx.device, 32 * 128 * 2).unwrap();
+            let g_tmp = MtlBuffer::alloc(&ctx.device, 32 * 4).unwrap();
+            let b_tmp = MtlBuffer::alloc(&ctx.device, 32 * 4).unwrap();
+            let hist_tmp = MtlBuffer::alloc(&ctx.device, 4 * 8192 * 2).unwrap();
+
+            let cs_ref = MtlBuffer::alloc(&ctx.device, 3 * 8192 * 2).unwrap();
+            let cs_fus = MtlBuffer::alloc(&ctx.device, 3 * 8192 * 2).unwrap();
+            let s_ref = MtlBuffer::from_slice(&ctx.device, &s_init).unwrap();
+            let s_fus = MtlBuffer::from_slice(&ctx.device, &s_init).unwrap();
+            let y_ref = MtlBuffer::alloc(&ctx.device, 4096 * 2).unwrap();
+            let y_fus = MtlBuffer::alloc(&ctx.device, 4096 * 2).unwrap();
+
+            let cg_p = GdnConvGatesParams {
+                t: 1,
+                qkv_stride: 12288,
+                apply_l2norm: 1,
+                write_history: 0,
+                keep: 0,
+                pad: 0,
+            };
+            let t1_p = GdnStepT1Params {
+                z_offset: 8192,
+                eps: NORM_EPS,
+                prev_keep: pk_cnt,
+                pad: 0,
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_cg,
+                &[
+                    (qkvz_buf.raw(), 0),
+                    (cs_in_buf.raw(), 0),
+                    (cw_buf.raw(), 0),
+                    (ab_buf.raw(), 0),
+                    (alog_buf.raw(), 0),
+                    (dtb_buf.raw(), 0),
+                    (q_tmp.raw(), 0),
+                    (k_tmp.raw(), 0),
+                    (v_tmp.raw(), 0),
+                    (g_tmp.raw(), 0),
+                    (b_tmp.raw(), 0),
+                    (cs_ref.raw(), 0),
+                    (hist_tmp.raw(), 0),
+                ],
+                &[(13, bytemuck::bytes_of(&cg_p))],
+                (1, 1, 64),
+                (32, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_t1,
+                &[
+                    (q_tmp.raw(), 0),
+                    (k_tmp.raw(), 0),
+                    (v_tmp.raw(), 0),
+                    (g_tmp.raw(), 0),
+                    (b_tmp.raw(), 0),
+                    (qkvz_buf.raw(), 0),
+                    (nw_buf.raw(), 0),
+                    (s_ref.raw(), 0),
+                    (y_ref.raw(), 0),
+                    (pk_buf.raw(), 0),
+                    (pv_buf.raw(), 0),
+                    (pg_buf.raw(), 0),
+                    (pb_buf.raw(), 0),
+                ],
+                &[(13, bytemuck::bytes_of(&t1_p))],
+                (32, 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_fused1,
+                &[
+                    (qkvz_buf.raw(), 0),
+                    (cs_in_buf.raw(), 0),
+                    (cw_buf.raw(), 0),
+                    (ab_buf.raw(), 0),
+                    (alog_buf.raw(), 0),
+                    (dtb_buf.raw(), 0),
+                    (nw_buf.raw(), 0),
+                    (s_fus.raw(), 0),
+                    (y_fus.raw(), 0),
+                    (cs_fus.raw(), 0),
+                    (pk_buf.raw(), 0),
+                    (pv_buf.raw(), 0),
+                    (pg_buf.raw(), 0),
+                    (pb_buf.raw(), 0),
+                ],
+                &[(14, bytemuck::bytes_of(&t1_p))],
+                (32, 1, 1),
+                (128, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error: {:?}", cb.error());
+
+            assert_eq!(
+                cs_ref.as_slice::<u16>(3 * 8192),
+                cs_fus.as_slice::<u16>(3 * 8192),
+                "gdn_fused_step_1 conv_state_out not bit-exact (prev_keep={pk_cnt})"
+            );
+            assert_eq!(
+                y_ref.as_slice::<u16>(4096),
+                y_fus.as_slice::<u16>(4096),
+                "gdn_fused_step_1 y_norm not bit-exact (prev_keep={pk_cnt})"
+            );
+            assert_eq!(
+                s_ref.as_slice::<u32>(32 * 128 * 128),
+                s_fus.as_slice::<u32>(32 * 128 * 128),
+                "gdn_fused_step_1 ssm_state not bit-exact (prev_keep={pk_cnt})"
+            );
+        }
+
+        // 2. Compare gdn_step_multi_fused vs gdn_recurrence_multi + gdn_norm_sigmoid_128
+        //    across T in {1, 2, 4, 8}, write_state in {0, 1}, prev_keep in {0, 4}.
+        for &t_len in &[1usize, 2, 4, 8] {
+            let cq = make_norm_qk(&mut seed, t_len, 0.088_388_35);
+            let ck = make_norm_qk(&mut seed, t_len, 1.0);
+            let mut cv = vec![0u16; t_len * 32 * 128];
+            for x in &mut cv {
+                *x = f32_to_bf16_rne(lcg_next(&mut seed) * 0.5);
+            }
+            let mut cg = vec![0.0f32; t_len * 32];
+            let mut cb_vec = vec![0.0f32; t_len * 32];
+            for i in 0..cg.len() {
+                cg[i] = 0.7 + 0.25 * (lcg_next(&mut seed) * 0.5 + 0.5);
+                cb_vec[i] = 0.1 + 0.8 * (lcg_next(&mut seed) * 0.5 + 0.5);
+            }
+            let mut z_multi = vec![0u16; t_len * 12288];
+            for x in &mut z_multi {
+                *x = f32_to_bf16_rne(lcg_next(&mut seed) * 1.5);
+            }
+
+            let cq_buf = MtlBuffer::from_slice(&ctx.device, &cq).unwrap();
+            let ck_buf = MtlBuffer::from_slice(&ctx.device, &ck).unwrap();
+            let cv_buf = MtlBuffer::from_slice(&ctx.device, &cv).unwrap();
+            let cg_buf = MtlBuffer::from_slice(&ctx.device, &cg).unwrap();
+            let cb_buf = MtlBuffer::from_slice(&ctx.device, &cb_vec).unwrap();
+            let zm_buf = MtlBuffer::from_slice(&ctx.device, &z_multi).unwrap();
+
+            for &write_state in &[0u32, 1u32] {
+                for &pk_cnt in &[0u32, prev_keep as u32] {
+                    let s_ref = MtlBuffer::from_slice(&ctx.device, &s_init).unwrap();
+                    let s_fus = MtlBuffer::from_slice(&ctx.device, &s_init).unwrap();
+                    let y_ref = MtlBuffer::alloc(&ctx.device, t_len * 4096 * 2).unwrap();
+                    let y_fus = MtlBuffer::alloc(&ctx.device, t_len * 4096 * 2).unwrap();
+
+                    let rec_p = GdnRecurrenceParams {
+                        t: t_len as u32,
+                        write_state,
+                        prev_keep: pk_cnt,
+                        pad1: 0,
+                    };
+                    let norm_p = GdnNormGatedParams {
+                        t: t_len as u32,
+                        z_stride: 12288,
+                        z_offset: 8192,
+                        eps: NORM_EPS,
+                    };
+                    let multi_p = GdnStepMultiParams {
+                        t: t_len as u32,
+                        write_state,
+                        prev_keep: pk_cnt,
+                        z_stride: 12288,
+                        z_offset: 8192,
+                        eps: NORM_EPS,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+
+                    let cb = ctx.new_command_buffer();
+                    let enc = MetalContext::new_serial_encoder(&cb);
+                    MetalContext::dispatch_3d(
+                        &enc,
+                        pso_multi,
+                        &[
+                            (cq_buf.raw(), 0),
+                            (ck_buf.raw(), 0),
+                            (cv_buf.raw(), 0),
+                            (cg_buf.raw(), 0),
+                            (cb_buf.raw(), 0),
+                            (s_ref.raw(), 0),
+                            (y_ref.raw(), 0),
+                            (s_ref.raw(), 0),
+                            (pk_buf.raw(), 0),
+                            (pv_buf.raw(), 0),
+                            (pg_buf.raw(), 0),
+                            (pb_buf.raw(), 0),
+                        ],
+                        &[(12, bytemuck::bytes_of(&rec_p))],
+                        (1, 8, 32),
+                        (32, 4, 1),
+                    );
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        pso_norm,
+                        &[
+                            (y_ref.raw(), 0),
+                            (zm_buf.raw(), 0),
+                            (nw_buf.raw(), 0),
+                            (y_ref.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&norm_p))],
+                        (t_len * 32, 1, 1),
+                        (32, 1, 1),
+                    );
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        pso_multi_fused,
+                        &[
+                            (cq_buf.raw(), 0),
+                            (ck_buf.raw(), 0),
+                            (cv_buf.raw(), 0),
+                            (cg_buf.raw(), 0),
+                            (cb_buf.raw(), 0),
+                            (zm_buf.raw(), 0),
+                            (nw_buf.raw(), 0),
+                            (s_fus.raw(), 0),
+                            (y_fus.raw(), 0),
+                            (s_fus.raw(), 0),
+                            (pk_buf.raw(), 0),
+                            (pv_buf.raw(), 0),
+                            (pg_buf.raw(), 0),
+                            (pb_buf.raw(), 0),
+                        ],
+                        &[(14, bytemuck::bytes_of(&multi_p))],
+                        (32, 1, 1),
+                        (256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    assert!(cb.error().is_none(), "Metal error: {:?}", cb.error());
+
+                    assert_eq!(
+                        y_ref.as_slice::<u16>(t_len * 4096),
+                        y_fus.as_slice::<u16>(t_len * 4096),
+                        "gdn_step_multi_fused y_norm not bit-exact (T={t_len}, ws={write_state}, pk={pk_cnt})"
+                    );
+                    assert_eq!(
+                        s_ref.as_slice::<u32>(32 * 128 * 128),
+                        s_fus.as_slice::<u32>(32 * 128 * 128),
+                        "gdn_step_multi_fused ssm_state not bit-exact (T={t_len}, ws={write_state}, pk={pk_cnt})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

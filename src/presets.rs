@@ -745,6 +745,8 @@ pub struct PresetJsonItem {
     pub expert_cache_mib: Option<usize>,
     pub layer_cache_mib: Option<usize>,
     pub dflash: bool,
+    pub kv_bytes_per_4k: u64,
+    pub planned_metal_gb: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -766,6 +768,7 @@ pub fn build_presets_catalog_json() -> PresetsCatalogJson {
         hw.chip_model.clone()
     };
     let sys_ram_gb = hw.sys_ram_total_gb.max(8.0);
+    let sys_ram_bytes = (sys_ram_gb * (1024.0 * 1024.0 * 1024.0)).round() as u64;
     let bw = estimate_apple_chip_bw_gbs(&chip, hw.gpu_cores);
     let presets = ALL_PRESETS
         .iter()
@@ -777,6 +780,15 @@ pub fn build_presets_catalog_json() -> PresetsCatalogJson {
                 ModelFamily::Neutrino2 => "neutrino",
             };
             let ram_summary = format_preset_ram_summary(spec, &path, installed);
+            let kv_bytes_per_4k = crate::memory_plan::kv_bytes_per_4k(spec);
+            let mem_plan = crate::memory_plan::plan_preset_memory_for_ram(
+                spec,
+                &path,
+                installed,
+                spec.default_max_seq,
+                None,
+                sys_ram_bytes,
+            );
             PresetJsonItem {
                 slug: spec.slug,
                 flag: spec.flag,
@@ -798,6 +810,8 @@ pub fn build_presets_catalog_json() -> PresetsCatalogJson {
                 expert_cache_mib: spec.expert_cache_mib,
                 layer_cache_mib: spec.layer_cache_mib,
                 dflash: spec.dflash,
+                kv_bytes_per_4k,
+                planned_metal_gb: (mem_plan.total_metal_gb() * 100.0).round() / 100.0,
             }
         })
         .collect();
@@ -985,5 +999,28 @@ mod tests {
         assert_eq!(spec.min_system_ram_gb, 16);
         let fallback = format_preset_ram_summary(spec, Path::new("glimmer"), false);
         assert_eq!(fallback, spec.ram_summary);
+    }
+
+    #[test]
+    fn presets_catalog_json_exposes_16k_aligned_kv_and_planned_metal_gb() {
+        let cat = build_presets_catalog_json();
+        assert_eq!(cat.presets.len(), ALL_PRESETS.len());
+        for item in &cat.presets {
+            assert!(
+                item.kv_bytes_per_4k > 0
+                    && item.kv_bytes_per_4k % crate::memory_plan::APPLE_PAGE_BYTES == 0,
+                "kv_bytes_per_4k for {} must be positive and 16 KiB aligned",
+                item.slug
+            );
+            assert!(
+                item.planned_metal_gb >= 2.0 && item.planned_metal_gb <= 25.0,
+                "planned_metal_gb={} out of sane range for {}",
+                item.planned_metal_gb,
+                item.slug
+            );
+        }
+        let nf = cat.presets.iter().find(|p| p.slug == "neutrino-fast").unwrap();
+        let nc = cat.presets.iter().find(|p| p.slug == "neutrino-compact").unwrap();
+        assert!(nf.kv_bytes_per_4k > nc.kv_bytes_per_4k);
     }
 }

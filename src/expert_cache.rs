@@ -101,6 +101,26 @@ const DEFAULT_NUM_LAYERS: usize = 40;
 const TRANSIENT_BANK_SLOTS: usize = 48;
 const TRANSIENT_TOTAL_SLOTS: usize = 2 * TRANSIENT_BANK_SLOTS;
 
+/// Default transient bypass slots retained per parity bank during `T = 1` decode (`8` per bank =
+/// `16` total), absorbing up to `+80` persistent SLRU slots while preserving `T = 1` prefetch.
+const DECODE_T1_TRANSIENT_RESERVE: usize = 8;
+/// Default transient bypass slots retained per parity bank during `T = 2..=4` decode (`16` per
+/// bank = `32` total, matching `DEFAULT_PREFETCH_MAX`), absorbing up to `+64` persistent SLRU slots.
+const DECODE_T4_TRANSIENT_RESERVE: usize = 16;
+/// Default transient bypass slots retained per parity bank during `T = 5..=8` decode (`24` per
+/// bank = `48` total), absorbing up to `+48` persistent SLRU slots.
+const DECODE_T8_TRANSIENT_RESERVE: usize = 24;
+
+/// Sentinel entry in `PartitionPolicy::slot_owner` indicating a physical slot is currently owned
+/// by the transient bypass bank rather than a persistent layer partition.
+const UNOWNED_SLOT_OWNER: (u16, u16) = (u16::MAX, u16::MAX);
+
+fn absorb_bypass_env_enabled() -> bool {
+    std::env::var("PEWTER_ABSORB_BYPASS")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true)
+}
+
 /// Maximum uncached experts queued per speculative Layer-`L+1` lookahead prefetch.
 const PREFETCH_MAX_EXPERTS: usize = 32;
 
@@ -1206,11 +1226,17 @@ struct PartitionAccessPlan {
     bypassed_misses: Vec<u16>,
 }
 
-/// Exact per-layer partitioned dual-decay W-TinyLFU metadata covering `[0..persist_cap)` of `slab_buf`.
+/// Exact per-layer partitioned dual-decay W-TinyLFU metadata covering `[0..base_persist_cap)`
+/// plus any dynamically absorbed tail bypass slots in `[base_persist_cap..max_slots)`.
 struct PartitionPolicy {
     num_layers: usize,
+    max_slots: usize,
+    base_persist_cap: usize,
     persist_cap: usize,
     layer_slots: Vec<Vec<PersistSlot>>,
+    /// `O(1)` physical slot -> `(owner_layer, local_idx)` table (`max_slots * 4 B`), or
+    /// `UNOWNED_SLOT_OWNER` when the slot belongs to the transient bypass pool.
+    slot_owner: Vec<(u16, u16)>,
     /// `O(1)` `(layer, expert) -> persistent_slot` lookup (`40 * 256 * 4 B = 40 KB`).
     layer_exp_to_slot: Vec<[u32; 256]>,
     /// `O(1)` per-layer 256-bit residency mask (`40 * 32 B = 1.28 KB`) for router lookahead.
@@ -1241,6 +1267,7 @@ impl PartitionPolicy {
         // `invalidate_slots_below(512)` during prefill streaming touches only ~13 slots/layer
         // instead of wiping Layers 0..4 completely cold!
         let mut layer_slots = Vec::with_capacity(num_layers);
+        let mut slot_owner = vec![UNOWNED_SLOT_OWNER; max_slots];
         let mut total_assigned = 0usize;
         for l in 0..num_layers {
             let cap_l = base_per_layer + usize::from(l < rem);
@@ -1253,6 +1280,7 @@ impl PartitionPolicy {
                     expert: u16::MAX,
                     last_epoch: 0,
                 });
+                slot_owner[slot] = (l as u16, i as u16);
             }
             layer_slots.push(entries);
             total_assigned += cap_l;
@@ -1262,8 +1290,11 @@ impl PartitionPolicy {
         let decay_cadence = effective_tinylfu_decay(num_layers);
         Self {
             num_layers,
+            max_slots,
+            base_persist_cap: persist_cap,
             persist_cap,
             layer_slots,
+            slot_owner,
             layer_exp_to_slot: vec![[UNMAPPED_SLOT; 256]; num_layers],
             layer_cached_mask: vec![[0u64; 4]; num_layers],
             fast_ema: vec![0.0f32; num_layers * 256],
@@ -1273,6 +1304,86 @@ impl PartitionPolicy {
             freq_ops: 0,
             epoch: 0,
         }
+    }
+
+    #[inline]
+    fn absorbed_count(&self) -> usize {
+        self.persist_cap.saturating_sub(self.base_persist_cap)
+    }
+
+    /// Dynamically absorb tail bypass slots (`phys_slot in base_persist_cap..max_slots`) into
+    /// persistent per-layer partitions, balancing evenly across layers with the fewest slots.
+    /// Returns the number of newly absorbed slots.
+    fn absorb_slots(&mut self, phys_slots: &[u32]) -> usize {
+        let mut added = 0usize;
+        for &phys_slot in phys_slots {
+            let ps = phys_slot as usize;
+            if ps < self.base_persist_cap || ps >= self.max_slots {
+                continue;
+            }
+            if self.slot_owner[ps] != UNOWNED_SLOT_OWNER {
+                continue;
+            }
+            let mut best_l = 0usize;
+            let mut best_len = self.layer_slots[0].len();
+            for (l, slots_l) in self.layer_slots.iter().enumerate().skip(1) {
+                let len = slots_l.len();
+                if len < best_len {
+                    best_len = len;
+                    best_l = l;
+                }
+            }
+            let local_idx = self.layer_slots[best_l].len();
+            self.layer_slots[best_l].push(PersistSlot {
+                slot: phys_slot,
+                expert: u16::MAX,
+                last_epoch: 0,
+            });
+            self.slot_owner[ps] = (best_l as u16, local_idx as u16);
+            self.persist_cap += 1;
+            added += 1;
+        }
+        added
+    }
+
+    /// Cleanly evict and reclaim ONLY the specified tail bypass slots (`>= base_persist_cap`)
+    /// back out of persistent SLRU, preserving all base persistent slots, EMA counters, and
+    /// exact `slot_owner` mappings. Returns the number of reclaimed slots.
+    fn reclaim_slots(&mut self, phys_slots: &[u32]) -> usize {
+        let mut reclaimed = 0usize;
+        for &phys_slot in phys_slots {
+            let ps = phys_slot as usize;
+            if ps < self.base_persist_cap || ps >= self.max_slots {
+                continue;
+            }
+            let (owner_l, local_idx) = self.slot_owner[ps];
+            if (owner_l, local_idx) == UNOWNED_SLOT_OWNER {
+                continue;
+            }
+            let l = owner_l as usize;
+            let idx = local_idx as usize;
+            if l >= self.num_layers || idx >= self.layer_slots[l].len() {
+                self.slot_owner[ps] = UNOWNED_SLOT_OWNER;
+                continue;
+            }
+            let removed = self.layer_slots[l].swap_remove(idx);
+            debug_assert_eq!(removed.slot, phys_slot);
+            if removed.expert != u16::MAX {
+                let e = removed.expert as usize;
+                if e < 256 {
+                    self.layer_exp_to_slot[l][e] = UNMAPPED_SLOT;
+                    self.layer_cached_mask[l][e >> 6] &= !(1u64 << (e & 63));
+                }
+            }
+            self.slot_owner[ps] = UNOWNED_SLOT_OWNER;
+            if idx < self.layer_slots[l].len() {
+                let moved_ps = self.layer_slots[l][idx].slot as usize;
+                self.slot_owner[moved_ps] = (owner_l, idx as u16);
+            }
+            self.persist_cap = self.persist_cap.saturating_sub(1);
+            reclaimed += 1;
+        }
+        reclaimed
     }
 
     #[inline]
@@ -1452,14 +1563,15 @@ impl PartitionPolicy {
         for &(layer, expert, p_slot) in loaded {
             let l = layer as usize;
             let eu = expert as usize;
-            if l >= self.num_layers || eu >= 256 || (p_slot as usize) >= self.persist_cap {
+            let ps = p_slot as usize;
+            if l >= self.num_layers || eu >= 256 || ps >= self.max_slots {
                 continue;
             }
-            let local_idx = (p_slot as usize) / self.num_layers;
-            if local_idx >= self.layer_slots[l].len() {
+            let (owner_l, local_idx) = self.slot_owner[ps];
+            if owner_l as usize != l || (local_idx as usize) >= self.layer_slots[l].len() {
                 continue;
             }
-            let ent = &mut self.layer_slots[l][local_idx];
+            let ent = &mut self.layer_slots[l][local_idx as usize];
             if ent.slot != p_slot || ent.expert != u16::MAX {
                 continue;
             }
@@ -1546,8 +1658,9 @@ impl PartitionPolicy {
             if existing != UNMAPPED_SLOT {
                 hits += 1;
                 self.epoch += 1;
-                let local_idx = (existing as usize) / self.num_layers;
-                self.layer_slots[l][local_idx].last_epoch = self.epoch;
+                let (owner_l, local_idx) = self.slot_owner[existing as usize];
+                debug_assert_eq!(owner_l as usize, l);
+                self.layer_slots[l][local_idx as usize].last_epoch = self.epoch;
                 slot_map[eu] = existing;
                 continue;
             }
@@ -1737,10 +1850,7 @@ impl PartitionPolicy {
     fn invalidate_slots_below(&mut self, threshold: u32) {
         for l in 0..self.num_layers {
             for ent in &mut self.layer_slots[l] {
-                if ent.slot >= threshold {
-                    break;
-                }
-                if ent.expert != u16::MAX {
+                if ent.slot < threshold && ent.expert != u16::MAX {
                     let e = ent.expert as usize;
                     if e < 256 {
                         self.layer_exp_to_slot[l][e] = UNMAPPED_SLOT;
@@ -1764,6 +1874,7 @@ enum BankSlotState {
     Loading(u32), // packed (layer, expert), owned exclusively by one PrefetchEngine worker
     Ready(u32),   // packed (layer, expert), valid immutable bytes in `slab_buf`
     Pinned(u32),  // packed (layer, expert), claimed by main thread / GPU for current layer
+    Absorbed,     // dynamically absorbed into persistent SLRU; off-limits to transient bank/prefetch
 }
 
 struct TransientBank {
@@ -2339,8 +2450,12 @@ impl PrefetchEngine {
         }
         for bank in &self.shared.banks {
             let mut slots = bank.slots.lock().unwrap();
-            *slots = [BankSlotState::Empty; TRANSIENT_BANK_SLOTS];
-            bank.coact_mask.store(0, Ordering::Relaxed);
+            for (s, st) in slots.iter_mut().enumerate() {
+                if *st != BankSlotState::Absorbed {
+                    *st = BankSlotState::Empty;
+                    bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
+                }
+            }
             bank.cv.notify_all();
         }
     }
@@ -2591,6 +2706,7 @@ pub struct BoundedExpertCache {
     demand_io_active: Arc<AtomicU32>,
     prefetch: Option<PrefetchEngine>,
     bg_warm: Option<BackgroundWarmStart>,
+    absorb_bypass_enabled: bool,
     prefill_stream_active: bool,
     inflight_prefill: Option<InflightPrefill>,
     model_fingerprint: u64,
@@ -2790,6 +2906,7 @@ impl BoundedExpertCache {
             demand_io_active,
             prefetch,
             bg_warm,
+            absorb_bypass_enabled: absorb_bypass_env_enabled(),
             prefill_stream_active: false,
             inflight_prefill: None,
             model_fingerprint,
@@ -2810,6 +2927,200 @@ impl BoundedExpertCache {
 
     pub fn capacity_bytes(&self) -> usize {
         self.max_slots * EXPERT_STRIDE_BYTES
+    }
+
+    /// Returns `true` if dynamic decode-time absorption of prefill bypass slots is enabled
+    /// (controlled by `PEWTER_ABSORB_BYPASS`, default `1`).
+    #[inline]
+    pub fn absorb_bypass_enabled(&self) -> bool {
+        self.absorb_bypass_enabled
+    }
+
+    /// Enable or disable dynamic decode-time bypass absorption at runtime (useful for A/B tests).
+    /// Disabling immediately reclaims any currently absorbed tail slots back to the bypass pool.
+    pub fn set_absorb_bypass_enabled(&mut self, enabled: bool) {
+        self.absorb_bypass_enabled = enabled;
+        if !enabled {
+            self.enter_prefill_mode();
+        }
+    }
+
+    /// Base persistent SLRU slot count (`max_slots - 96`, excluding absorbed bypass slots).
+    #[inline]
+    pub fn base_persistent_capacity(&self) -> usize {
+        self.policy.base_persist_cap
+    }
+
+    /// Current active persistent SLRU slot count (`base_persistent_capacity() + absorbed_bypass_slots()`).
+    #[inline]
+    pub fn persistent_capacity(&self) -> usize {
+        self.policy.persist_cap
+    }
+
+    /// Number of bypass bank slots currently absorbed into persistent SLRU (`0..=96`).
+    #[inline]
+    pub fn absorbed_bypass_slots(&self) -> usize {
+        self.policy.absorbed_count()
+    }
+
+    /// Returns `true` when at least one prefill bypass slot is currently absorbed into persistent SLRU.
+    #[inline]
+    pub fn is_decode_bypass_absorbed(&self) -> bool {
+        self.policy.absorbed_count() > 0
+    }
+
+    /// Dynamically absorb available non-pinned, non-loading prefill bypass slots into persistent
+    /// SLRU capacity (`0` extra Metal RAM, up to `+96` slots = `~83.25 MiB`).
+    ///
+    /// Gated by `PEWTER_ABSORB_BYPASS` (default `1`, `0` disables). Returns the total number of
+    /// bypass slots currently absorbed into persistent SLRU.
+    pub fn enter_decode_mode(&mut self) -> usize {
+        self.enter_decode_mode_with_reserve(0)
+    }
+
+    /// Dynamically adjust decode-time bypass absorption while retaining `reserve_per_bank`
+    /// (`0..=48`) active transient/prefetch slots at the head of each parity bank and absorbing
+    /// the tail `[reserve_per_bank..48)` into persistent SLRU (`0` extra Metal RAM).
+    ///
+    /// - Never touches `Loading` (in-flight prefetch) or `Pinned` (active GPU) slots.
+    /// - Reclaims only absorbed slots `< reserve_per_bank` if shrinking absorption, keeping all
+    ///   higher absorbed slots warm and resident in persistent SLRU.
+    /// - Returns the total number of bypass slots currently absorbed.
+    pub fn enter_decode_mode_with_reserve(&mut self, reserve_per_bank: usize) -> usize {
+        if !self.absorb_bypass_enabled {
+            return 0;
+        }
+        if self.prefill_stream_active {
+            self.end_prefill_stream();
+        }
+        let reserve = reserve_per_bank.min(TRANSIENT_BANK_SLOTS);
+        let Some(ref pf) = self.prefetch else {
+            return 0;
+        };
+
+        // 1. If moving to a larger transient reserve, cleanly reclaim ONLY absorbed slots in
+        //    `0..reserve` back to the bypass bank while leaving `reserve..48` warm in SLRU!
+        if reserve > 0 && self.policy.absorbed_count() > 0 {
+            let mut to_reclaim_meta: Vec<(usize, usize, u32)> = Vec::new();
+            for bank_idx in 0..2 {
+                let bank = &pf.shared.banks[bank_idx];
+                let slots = bank.slots.lock().unwrap();
+                for (s, &st) in slots.iter().enumerate().take(reserve) {
+                    if st == BankSlotState::Absorbed {
+                        to_reclaim_meta.push((bank_idx, s, (self.bank_bases[bank_idx] + s) as u32));
+                    }
+                }
+            }
+            if !to_reclaim_meta.is_empty() {
+                let phys_reclaim: Vec<u32> = to_reclaim_meta.iter().map(|&(_, _, p)| p).collect();
+                self.policy.reclaim_slots(&phys_reclaim);
+                for (bank_idx, bank) in pf.shared.banks.iter().enumerate() {
+                    let mut slots = bank.slots.lock().unwrap();
+                    let mut released = false;
+                    for &(b_idx, s, _) in &to_reclaim_meta {
+                        if b_idx == bank_idx && slots[s] == BankSlotState::Absorbed {
+                            slots[s] = BankSlotState::Empty;
+                            bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
+                            released = true;
+                        }
+                    }
+                    if released {
+                        bank.cv.notify_all();
+                    }
+                }
+            }
+        }
+
+        // 2. Absorb free (`Empty` or unclaimed `Ready`) tail slots in `reserve..48` into SLRU.
+        //    Transition `BankSlotState` -> `Absorbed` BEFORE registering in `PartitionPolicy` so
+        //    background prefetch workers can never race on a newly absorbed slot.
+        let mut newly_absorbed: Vec<u32> = Vec::new();
+        for bank_idx in 0..2 {
+            let bank = &pf.shared.banks[bank_idx];
+            let mut slots = bank.slots.lock().unwrap();
+            for (s, st) in slots.iter_mut().enumerate().skip(reserve) {
+                match *st {
+                    BankSlotState::Empty | BankSlotState::Ready(_) => {
+                        *st = BankSlotState::Absorbed;
+                        bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
+                        newly_absorbed.push((self.bank_bases[bank_idx] + s) as u32);
+                    }
+                    BankSlotState::Loading(_)
+                    | BankSlotState::Pinned(_)
+                    | BankSlotState::Absorbed => {}
+                }
+            }
+        }
+        if !newly_absorbed.is_empty() {
+            self.policy.absorb_slots(&newly_absorbed);
+        }
+
+        self.policy.absorbed_count()
+    }
+
+    /// Batch-size-aware wrapper over [`Self::enter_decode_mode_with_reserve`] /
+    /// [`Self::enter_prefill_mode`]:
+    /// - `batch_tokens == 1`: retains 8 transient slots/bank, absorbs up to `+80` SLRU slots.
+    /// - `2..=4`: retains 16 transient slots/bank, absorbs up to `+64` SLRU slots.
+    /// - `5..=8`: retains 24 transient slots/bank, absorbs up to `+48` SLRU slots.
+    /// - `0` or `> 8` (large-`T` prefill): reclaims all absorbed tail slots back to bypass pool.
+    pub fn enter_decode_mode_for_batch(&mut self, batch_tokens: usize) -> usize {
+        if batch_tokens == 0 || batch_tokens > 8 {
+            self.enter_prefill_mode();
+            0
+        } else if batch_tokens == 1 {
+            self.enter_decode_mode_with_reserve(DECODE_T1_TRANSIENT_RESERVE)
+        } else if batch_tokens <= 4 {
+            self.enter_decode_mode_with_reserve(DECODE_T4_TRANSIENT_RESERVE)
+        } else {
+            self.enter_decode_mode_with_reserve(DECODE_T8_TRANSIENT_RESERVE)
+        }
+    }
+
+    /// Cleanly evict and reclaim all dynamically absorbed tail slots back into the ping-pong
+    /// bypass pool when large-`T` prefill arrives (`T > 8`).
+    ///
+    /// Never touches `Loading` or `Pinned` bank slots, leaves all base persistent slots
+    /// `[0..base_persist_cap)` and warm-start EMA profiles 100% intact, and returns the number
+    /// of slots reclaimed back to the bypass pool.
+    pub fn enter_prefill_mode(&mut self) -> usize {
+        let Some(ref pf) = self.prefetch else {
+            return 0;
+        };
+        let mut to_reclaim_meta: Vec<(usize, usize, u32)> = Vec::new();
+        for bank_idx in 0..2 {
+            let bank = &pf.shared.banks[bank_idx];
+            let slots = bank.slots.lock().unwrap();
+            for (s, &st) in slots.iter().enumerate() {
+                if st == BankSlotState::Absorbed {
+                    to_reclaim_meta.push((bank_idx, s, (self.bank_bases[bank_idx] + s) as u32));
+                }
+            }
+        }
+        if to_reclaim_meta.is_empty() {
+            return 0;
+        }
+        // 1. Disown & evict ONLY those tail slots from `PartitionPolicy` first so no lookup can
+        //    resolve them while they transition back to `Empty` in the bypass bank.
+        let phys_reclaim: Vec<u32> = to_reclaim_meta.iter().map(|&(_, _, p)| p).collect();
+        let reclaimed = self.policy.reclaim_slots(&phys_reclaim);
+
+        // 2. Return those exact slots to `BankSlotState::Empty` (leaving `Loading`/`Pinned` untouched).
+        for (bank_idx, bank) in pf.shared.banks.iter().enumerate() {
+            let mut slots = bank.slots.lock().unwrap();
+            let mut released = false;
+            for &(b_idx, s, _) in &to_reclaim_meta {
+                if b_idx == bank_idx && slots[s] == BankSlotState::Absorbed {
+                    slots[s] = BankSlotState::Empty;
+                    bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
+                    released = true;
+                }
+            }
+            if released {
+                bank.cv.notify_all();
+            }
+        }
+        reclaimed
     }
 
     /// Submit a zero-stall all-`T` router-guided lookahead prefetch for `next_layer`:
@@ -3054,6 +3365,11 @@ impl BoundedExpertCache {
     ) -> Result<ColdMissPlan> {
         if self.prefill_stream_active {
             self.end_prefill_stream();
+        }
+        // Large-T prefill (`T > 8` -> `> 64` unique experts) automatically reclaims absorbed tail
+        // bypass slots back into the ping-pong bypass pool before planning.
+        if unique_experts.len() > 64 && self.absorbed_bypass_slots() > 0 {
+            self.enter_prefill_mode();
         }
         // Join & commit any background `< 512` warm-start before touching persistent slots.
         self.finish_bg_warm_start();
@@ -3576,6 +3892,8 @@ impl BoundedExpertCache {
         if let Some(prev) = self.inflight_prefill.take() {
             let _ = prev.handle.join();
         }
+        // Reclaim any decode-absorbed tail slots back into the bypass pool before prefill.
+        self.enter_prefill_mode();
         if let Some(ref pf) = self.prefetch {
             pf.cancel_and_drain();
         }
@@ -3812,6 +4130,7 @@ impl Drop for BoundedExpertCache {
         advise_reusable_vec(&mut self.policy.fast_ema);
         advise_reusable_vec(&mut self.policy.slow_ema);
         advise_reusable_vec(&mut self.policy.raw_hits);
+        advise_reusable_vec(&mut self.policy.slot_owner);
         advise_reusable_vec(&mut self.predictor.co_next);
         advise_reusable_vec(&mut self.coact.rows);
         if self.fd >= 0 {
@@ -4766,5 +5085,302 @@ mod tests {
                 (66, true),
             ]
         );
+    }
+
+    #[test]
+    fn partition_policy_absorb_and_reclaim_preserves_base_slots_and_ema() {
+        let num_layers = 40usize;
+        let max_slots = (1024 * 1024 * 1024) / EXPERT_STRIDE_BYTES; // 1,180 slots
+        let mut policy = PartitionPolicy::new(num_layers, max_slots);
+        let base_cap = policy.base_persist_cap;
+        assert_eq!(base_cap, max_slots - TRANSIENT_TOTAL_SLOTS);
+        assert_eq!(policy.absorbed_count(), 0);
+
+        // Seed base slots via warm-start profile
+        let mut slow = vec![0.0f32; num_layers * 256];
+        for l in 0..num_layers {
+            for e in 0..20usize {
+                slow[l * 256 + e] = 50.0 - (e as f32);
+            }
+        }
+        let seeded = policy.seed_from_profile(&slow);
+        assert_eq!(seeded.len(), num_layers * 20);
+        let slow_snapshot = policy.slow_ema.clone();
+
+        // Absorb all 96 tail bypass slots [base_cap..max_slots)
+        let tail_slots: Vec<u32> = (base_cap..max_slots).map(|s| s as u32).collect();
+        assert_eq!(tail_slots.len(), TRANSIENT_TOTAL_SLOTS);
+        let added = policy.absorb_slots(&tail_slots);
+        assert_eq!(added, TRANSIENT_TOTAL_SLOTS);
+        assert_eq!(policy.persist_cap, max_slots);
+        assert_eq!(policy.absorbed_count(), TRANSIENT_TOTAL_SLOTS);
+
+        // Idempotent re-absorb must add 0
+        assert_eq!(policy.absorb_slots(&tail_slots), 0);
+
+        // Fill newly absorbed tail slots across layers and verify hits resolve cleanly
+        let mut slot_map = [UNMAPPED_SLOT; 256];
+        let mut absorbed_experts_loaded = 0usize;
+        for l in 0..num_layers {
+            let new_exps: Vec<u16> = (100..115u16).collect();
+            let plan = policy.plan_access(l as u16, &new_exps, &mut slot_map);
+            for &(_, s) in &plan.admitted_misses {
+                if (s as usize) >= base_cap {
+                    absorbed_experts_loaded += 1;
+                }
+            }
+            // Immediate second access must hit all newly admitted experts including absorbed slots!
+            let plan2 = policy.plan_access(l as u16, &new_exps, &mut slot_map);
+            assert!(plan2.hits >= plan.admitted_misses.len() as u64);
+        }
+        assert!(
+            absorbed_experts_loaded > 0,
+            "Expected misses to populate absorbed tail slots"
+        );
+
+        // Verify exact slot_owner & layer_exp_to_slot invariants before reclaim
+        for l in 0..num_layers {
+            for (idx, ent) in policy.layer_slots[l].iter().enumerate() {
+                assert_eq!(policy.slot_owner[ent.slot as usize], (l as u16, idx as u16));
+                if ent.expert != u16::MAX {
+                    assert_eq!(policy.layer_exp_to_slot[l][ent.expert as usize], ent.slot);
+                }
+            }
+        }
+
+        // Reclaim all 96 tail slots back to bypass pool
+        let reclaimed = policy.reclaim_slots(&tail_slots);
+        assert_eq!(reclaimed, TRANSIENT_TOTAL_SLOTS);
+        assert_eq!(policy.persist_cap, base_cap);
+        assert_eq!(policy.absorbed_count(), 0);
+
+        // Every tail slot must now be UNOWNED and unmapped; all base seeded experts remain intact!
+        for &ps in &tail_slots {
+            assert_eq!(policy.slot_owner[ps as usize], UNOWNED_SLOT_OWNER);
+        }
+        for l in 0..num_layers {
+            for e in 0..20u16 {
+                assert!(
+                    policy.is_cached(l as u16, e),
+                    "Base expert ({l}, {e}) must survive tail reclaim untouched"
+                );
+                assert!(
+                    (policy.persistent_slot_of(l as u16, e) as usize) < base_cap,
+                    "Base expert ({l}, {e}) must remain in base slot range"
+                );
+            }
+            let mut expected_mask = [0u64; 4];
+            for (idx, ent) in policy.layer_slots[l].iter().enumerate() {
+                assert!((ent.slot as usize) < base_cap);
+                assert_eq!(policy.slot_owner[ent.slot as usize], (l as u16, idx as u16));
+                if ent.expert != u16::MAX {
+                    let eu = ent.expert as usize;
+                    assert_eq!(policy.layer_exp_to_slot[l][eu], ent.slot);
+                    expected_mask[eu >> 6] |= 1u64 << (eu & 63);
+                }
+            }
+            assert_eq!(policy.layer_cached_mask[l], expected_mask);
+        }
+        // Warm-start slow_ema must never have been wiped by reclaim
+        for i in 0..slow_snapshot.len() {
+            assert!(policy.slow_ema[i] >= slow_snapshot[i] * 0.9);
+        }
+    }
+
+    #[test]
+    fn decode_bypass_absorption_roundtrip_decode_prefill_decode_zero_corruption() {
+        let Ok(ctx) = crate::metal::MetalContext::new() else {
+            return;
+        };
+        let scratch_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let tmp = scratch_dir.join(format!("bypass_absorb_rt_{}.bin", std::process::id()));
+
+        let num_layers = 4usize;
+        let make_pat = |layer: u16, exp: u16| -> Vec<u8> {
+            let mut v = vec![0u8; EXPERT_STRIDE_BYTES];
+            let seed = ((layer as usize) * 41 + (exp as usize) * 19 + 3) & 0xFF;
+            for (i, b) in v.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(13).wrapping_add(seed)) & 0xFF) as u8;
+            }
+            v
+        };
+
+        // Write experts 0..140 for layer 0 (enough to overflow base 104 slots/layer into absorbed slots!)
+        // and 0..16 for layers 1..3.
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .unwrap();
+            for e in 0..140u16 {
+                let off = (e as u64) * (EXPERT_STRIDE_BYTES as u64);
+                f.seek(SeekFrom::Start(off)).unwrap();
+                f.write_all(&make_pat(0, e)).unwrap();
+            }
+            for l in 1..num_layers as u16 {
+                for e in 0..16u16 {
+                    let off = (l as u64) * (LAYER_EXPERTS_BYTES as u64)
+                        + (e as u64) * (EXPERT_STRIDE_BYTES as u64);
+                    f.seek(SeekFrom::Start(off)).unwrap();
+                    f.write_all(&make_pat(l, e)).unwrap();
+                }
+            }
+            f.flush().unwrap();
+        }
+
+        {
+            let mut cache =
+                BoundedExpertCache::open_with_layers(&tmp, 0, num_layers, 1, &ctx.device).unwrap();
+            cache.set_absorb_bypass_enabled(true);
+            let slab_bytes_initial = cache.capacity_bytes();
+            let base_cap = cache.base_persistent_capacity();
+            assert_eq!(base_cap, cache.max_slots - TRANSIENT_TOTAL_SLOTS);
+            assert_eq!(cache.persistent_capacity(), base_cap);
+            assert_eq!(cache.absorbed_bypass_slots(), 0);
+
+            // 1. Mark one slot Pinned (bank 0 slot 0) and one slot Loading (bank 1 slot 5):
+            //    enter_decode_mode() MUST NOT touch pinned or in-flight slots!
+            {
+                let pf = cache.prefetch.as_ref().unwrap();
+                pf.shared.banks[0].slots.lock().unwrap()[0] =
+                    BankSlotState::Pinned(pack_key(0, 1));
+                pf.shared.banks[1].slots.lock().unwrap()[5] =
+                    BankSlotState::Loading(pack_key(1, 2));
+            }
+            let absorbed_partial = cache.enter_decode_mode();
+            assert_eq!(absorbed_partial, TRANSIENT_TOTAL_SLOTS - 2);
+            assert_eq!(cache.persistent_capacity(), base_cap + TRANSIENT_TOTAL_SLOTS - 2);
+            assert_eq!(cache.capacity_bytes(), slab_bytes_initial); // 0 extra Metal RAM!
+            {
+                let pf = cache.prefetch.as_ref().unwrap();
+                assert_eq!(
+                    pf.shared.banks[0].slots.lock().unwrap()[0],
+                    BankSlotState::Pinned(pack_key(0, 1))
+                );
+                assert_eq!(
+                    pf.shared.banks[1].slots.lock().unwrap()[5],
+                    BankSlotState::Loading(pack_key(1, 2))
+                );
+                // Release those 2 simulated slots and finish full absorption -> +96 slots!
+                pf.shared.banks[0].slots.lock().unwrap()[0] = BankSlotState::Empty;
+                pf.shared.banks[1].slots.lock().unwrap()[5] = BankSlotState::Empty;
+            }
+
+            let absorbed_full = cache.enter_decode_mode();
+            assert_eq!(absorbed_full, TRANSIENT_TOTAL_SLOTS);
+            assert_eq!(cache.persistent_capacity(), cache.max_slots);
+            assert!(cache.is_decode_bypass_absorbed());
+
+            // 2. Populate layer 0 across base + absorbed slots (104 base + 24 absorbed = 128 slots!)
+            //    in small decode-sized batches of 8 experts.
+            let mut sm = [UNMAPPED_SLOT; 256];
+            let mut base_verified: Vec<(u16, u32)> = Vec::new();
+            let mut tail_verified: Vec<(u16, u32)> = Vec::new();
+            for chunk_start in (0..128u16).step_by(8) {
+                let batch: Vec<u16> = (chunk_start..chunk_start + 8).collect();
+                cache
+                    .ensure_experts_no_auto_prefetch(0, &batch, &mut sm)
+                    .unwrap();
+                for &e in &batch {
+                    let s = sm[e as usize];
+                    assert_ne!(s, UNMAPPED_SLOT);
+                    if (s as usize) < base_cap {
+                        base_verified.push((e, s));
+                    } else {
+                        tail_verified.push((e, s));
+                    }
+                }
+            }
+            assert!(
+                !base_verified.is_empty() && !tail_verified.is_empty(),
+                "Expected experts in both base ({}) and absorbed tail ({}) slots",
+                base_verified.len(),
+                tail_verified.len()
+            );
+
+            // Verify exact bytes in slab_buf for both base and absorbed tail experts
+            let slab_ptr = cache.slab_buf().contents_ptr() as *const u8;
+            for &(e, s) in base_verified.iter().chain(tail_verified.iter()) {
+                let got = unsafe {
+                    std::slice::from_raw_parts(
+                        slab_ptr.add((s as usize) * EXPERT_STRIDE_BYTES),
+                        EXPERT_STRIDE_BYTES,
+                    )
+                };
+                assert_eq!(got, make_pat(0, e).as_slice(), "Mismatch on expert {e} slot {s}");
+            }
+
+            // 3. Transition decode -> prefill: cleanly reclaims all 96 tail slots while keeping
+            //    all base persistent experts and their exact bytes 100% intact!
+            let reclaimed = cache.enter_prefill_mode();
+            assert_eq!(reclaimed, TRANSIENT_TOTAL_SLOTS);
+            assert_eq!(cache.absorbed_bypass_slots(), 0);
+            assert!(!cache.is_decode_bypass_absorbed());
+            assert_eq!(cache.persistent_capacity(), base_cap);
+
+            // Transient banks must all be Empty and ready for prefill/prefetch
+            {
+                let pf = cache.prefetch.as_ref().unwrap();
+                for bank in &pf.shared.banks {
+                    let slots = bank.slots.lock().unwrap();
+                    assert!(slots.iter().all(|&st| st == BankSlotState::Empty));
+                }
+            }
+            // Tail experts evicted; base experts STILL resident with exact bytes!
+            for &(e, _) in &tail_verified {
+                assert!(!cache.policy.is_cached(0, e));
+            }
+            for &(e, s) in &base_verified {
+                assert_eq!(cache.policy.persistent_slot_of(0, e), s);
+                let got = unsafe {
+                    std::slice::from_raw_parts(
+                        slab_ptr.add((s as usize) * EXPERT_STRIDE_BYTES),
+                        EXPERT_STRIDE_BYTES,
+                    )
+                };
+                assert_eq!(
+                    got,
+                    make_pat(0, e).as_slice(),
+                    "Base expert {e} slot {s} corrupted across prefill reclaim"
+                );
+            }
+
+            // 4. Prefill -> decode round-trip with batch-size-aware reserves (T=1 -> T=4 -> T=8 -> T=16)
+            assert_eq!(
+                cache.enter_decode_mode_for_batch(1),
+                TRANSIENT_TOTAL_SLOTS - 2 * DECODE_T1_TRANSIENT_RESERVE
+            );
+            assert_eq!(
+                cache.enter_decode_mode_for_batch(4),
+                TRANSIENT_TOTAL_SLOTS - 2 * DECODE_T4_TRANSIENT_RESERVE
+            );
+            assert_eq!(
+                cache.enter_decode_mode_for_batch(8),
+                TRANSIENT_TOTAL_SLOTS - 2 * DECODE_T8_TRANSIENT_RESERVE
+            );
+            // Large-T prefill (T = 16 > 8) reclaims everything back to 0!
+            assert_eq!(cache.enter_decode_mode_for_batch(16), 0);
+            assert_eq!(cache.persistent_capacity(), base_cap);
+
+            // 5. Re-absorb for decode, then verify begin_prefill_stream() auto-reclaims cleanly
+            assert_eq!(cache.enter_decode_mode(), TRANSIENT_TOTAL_SLOTS);
+            cache.begin_prefill_stream();
+            assert_eq!(cache.absorbed_bypass_slots(), 0);
+            assert_eq!(cache.persistent_capacity(), base_cap);
+            cache.end_prefill_stream();
+
+            // 6. Disabling toggle (PEWTER_ABSORB_BYPASS=0 equivalent) makes absorption a no-op
+            assert_eq!(cache.enter_decode_mode(), TRANSIENT_TOTAL_SLOTS);
+            cache.set_absorb_bypass_enabled(false);
+            assert_eq!(cache.absorbed_bypass_slots(), 0);
+            assert_eq!(cache.enter_decode_mode(), 0);
+            assert_eq!(cache.enter_decode_mode_for_batch(1), 0);
+            assert_eq!(cache.capacity_bytes(), slab_bytes_initial);
+        }
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

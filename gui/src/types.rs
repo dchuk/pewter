@@ -26,6 +26,41 @@ pub struct PresetItem {
     pub expert_cache_mib: Option<usize>,
     pub layer_cache_mib: Option<usize>,
     pub dflash: bool,
+    #[serde(default)]
+    pub kv_bytes_per_4k: u64,
+    #[serde(default)]
+    pub planned_metal_gb: f64,
+}
+
+impl PresetItem {
+    /// Context-adjusted Metal RAM estimate (in GB) for `max_seq` (`4K / 8K / 16K / 32K`),
+    /// shifting linearly from `default_max_seq` using `16 KiB`-aligned `kv_bytes_per_4k`.
+    /// Returns `None` when static planner metadata is unavailable so callers fall back
+    /// cleanly to `ram_summary`.
+    pub fn planned_metal_gb_for_seq(&self, max_seq: usize) -> Option<f64> {
+        if self.planned_metal_gb <= 0.0 || self.kv_bytes_per_4k == 0 {
+            return None;
+        }
+        let base_seq = self.default_max_seq.max(1) as f64;
+        let target_seq = max_seq.max(1) as f64;
+        let delta_4k_blocks = (target_seq - base_seq) / 4096.0;
+        let delta_gb = (delta_4k_blocks * self.kv_bytes_per_4k as f64) / 1e9;
+        Some((self.planned_metal_gb + delta_gb).max(0.1))
+    }
+
+    /// Context-adjusted Metal RAM display string for preset cards, with clean fallback to `ram_summary`.
+    pub fn format_memory_for_seq(&self, max_seq: usize) -> String {
+        if let Some(gb) = self.planned_metal_gb_for_seq(max_seq) {
+            let ctx_k = max_seq / 1024;
+            if ctx_k > 0 {
+                format!("~{gb:.2} GB Metal @ {ctx_k}K")
+            } else {
+                format!("~{gb:.2} GB Metal")
+            }
+        } else {
+            self.ram_summary.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -379,5 +414,30 @@ mod tests {
         let (think, vis) = turn.split_thinking();
         assert_eq!(think.as_deref(), Some("step 1"));
         assert_eq!(vis, "Hello **world**!");
+    }
+
+    #[test]
+    fn preset_item_dynamic_memory_scales_monotonically_with_context_and_falls_back() {
+        let mut item = PresetItem {
+            slug: "glimmer-fast".to_string(),
+            ram_summary: "~10.2 GB Metal (Ora-2.5bpw)".to_string(),
+            default_max_seq: 4096,
+            kv_bytes_per_4k: 83_263_488, // 79.4 MiB (16 KiB aligned)
+            planned_metal_gb: 9.65,
+            ..Default::default()
+        };
+        let gb_4k = item.planned_metal_gb_for_seq(4096).unwrap();
+        let gb_8k = item.planned_metal_gb_for_seq(8192).unwrap();
+        let gb_16k = item.planned_metal_gb_for_seq(16384).unwrap();
+        let gb_32k = item.planned_metal_gb_for_seq(32768).unwrap();
+        assert!(gb_4k < gb_8k && gb_8k < gb_16k && gb_16k < gb_32k);
+        assert!(((gb_32k - gb_4k) - (7.0 * 83_263_488.0 / 1e9)).abs() < 1e-6);
+        assert_eq!(item.format_memory_for_seq(4096), "~9.65 GB Metal @ 4K");
+        assert!(item.format_memory_for_seq(32768).ends_with("GB Metal @ 32K"));
+
+        // Fallback to `ram_summary` when planner fields are absent (e.g. legacy JSON).
+        item.planned_metal_gb = 0.0;
+        assert_eq!(item.planned_metal_gb_for_seq(8192), None);
+        assert_eq!(item.format_memory_for_seq(8192), "~10.2 GB Metal (Ora-2.5bpw)");
     }
 }

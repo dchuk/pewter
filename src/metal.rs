@@ -25,6 +25,50 @@ const METAL_LANG_VERSION_3_1: &str = "3.1";
 const METAL_LANG_VERSION_3_2: &str = "3.2";
 const METAL_LANG_VERSION_4_0: &str = "4.0";
 
+/// Parse Apple Silicon GPU architecture generation from a Metal device display name
+/// (`"Apple M1..."` -> 13, `"Apple M2..."` -> 14, `"Apple M3..."` -> 15, `"Apple M4..."` -> 16,
+/// `"Apple M5..."` -> 17, etc.).
+pub fn parse_apple_silicon_arch_gen(device_name: &str) -> Option<u32> {
+    let bytes = device_name.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'M' && bytes[i + 1].is_ascii_digit() {
+            let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            if !prev_ok {
+                continue;
+            }
+            let mut j = i + 1;
+            let mut gen_num: u32 = 0;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                gen_num = gen_num.saturating_mul(10).saturating_add((bytes[j] - b'0') as u32);
+                j += 1;
+            }
+            let next_ok = j == bytes.len() || bytes[j].is_ascii_whitespace();
+            if next_ok && gen_num >= 1 {
+                return Some(12u32.saturating_add(gen_num));
+            }
+        }
+    }
+    None
+}
+
+/// Detect Apple Silicon GPU architecture generation (`M1=13`, `M2=14`, `M3=15`, `M4=16`, `M5=17`)
+/// via device name with `MTLGPUFamily` fallback (`Apple9` -> 15, `Apple8` -> 14, `Apple7` -> 13).
+pub fn metal_arch_gen_for_device(device: &ProtocolObject<dyn MTLDevice>) -> u32 {
+    let name = device.name().to_string();
+    if let Some(arch_gen) = parse_apple_silicon_arch_gen(&name) {
+        return arch_gen;
+    }
+    if device.supportsFamily(MTLGPUFamily::Apple9) {
+        15
+    } else if device.supportsFamily(MTLGPUFamily::Apple8) {
+        14
+    } else if device.supportsFamily(MTLGPUFamily::Apple7) {
+        13
+    } else {
+        0
+    }
+}
+
 fn select_metal_language_version(
     device: &ProtocolObject<dyn MTLDevice>,
 ) -> (MTLLanguageVersion, &'static str) {
@@ -496,6 +540,7 @@ pub struct MetalContext {
     pub lang_version: MTLLanguageVersion,
     pub lang_version_str: &'static str,
     pub metal4_supported: bool,
+    pub arch_gen: u32,
     pub unretained_cb: bool,
     pub pipelines: HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
 }
@@ -512,6 +557,7 @@ impl MetalContext {
             .context("Failed to create auxiliary Metal command queue")?;
 
         let metal4_supported = device.supportsFamily(MTLGPUFamily::Metal4);
+        let arch_gen = metal_arch_gen_for_device(&device);
         let (lang_version, lang_version_str) = select_metal_language_version(&device);
         let unretained_cb = unretained_cb_enabled();
 
@@ -542,9 +588,16 @@ impl MetalContext {
             lang_version,
             lang_version_str,
             metal4_supported,
+            arch_gen,
             unretained_cb,
             pipelines: HashMap::new(),
         })
+    }
+
+    /// Apple Silicon GPU architecture generation (`M1=13`, `M2=14`, `M3=15`, `M4=16`, `M5=17`).
+    #[inline]
+    pub fn metal_arch_gen(&self) -> u32 {
+        self.arch_gen
     }
 
     /// Short display tag for active Metal target (e.g. `4.0+res` or `3.1`).
@@ -1112,5 +1165,28 @@ mod tests {
         ctx.wait_cb(&cb_pub);
         assert_eq!(cb_pub.status(), MTLCommandBufferStatus::Completed);
         assert!(cb_pub.error().is_none());
+    }
+
+    #[test]
+    fn metal_arch_gen_parses_apple_silicon_generations() {
+        assert_eq!(parse_apple_silicon_arch_gen("Apple M1"), Some(13));
+        assert_eq!(parse_apple_silicon_arch_gen("Apple M1 Pro"), Some(13));
+        assert_eq!(parse_apple_silicon_arch_gen("Apple M2 Max"), Some(14));
+        assert_eq!(parse_apple_silicon_arch_gen("Apple M3 Ultra"), Some(15));
+        assert_eq!(parse_apple_silicon_arch_gen("Apple M4 Pro"), Some(16));
+        assert_eq!(parse_apple_silicon_arch_gen("Apple M5 Max"), Some(17));
+        assert_eq!(parse_apple_silicon_arch_gen("AMD Radeon Pro"), None);
+        assert_eq!(parse_apple_silicon_arch_gen("Apple A17 Pro"), None);
+
+        if let Ok(ctx) = MetalContext::new() {
+            let arch_gen = ctx.metal_arch_gen();
+            assert_eq!(arch_gen, metal_arch_gen_for_device(&ctx.device));
+            if ctx.device_name().contains("Apple M") {
+                assert!(
+                    arch_gen >= 13,
+                    "expected arch_gen >= 13 on Apple Silicon, got {arch_gen}"
+                );
+            }
+        }
     }
 }

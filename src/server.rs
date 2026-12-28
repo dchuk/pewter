@@ -215,6 +215,13 @@ pub trait InferenceBackend: Send + Sync + 'static {
     fn persist_sessions(&self) -> Result<usize> {
         Ok(0)
     }
+
+    /// Optional hook invoked under Critical OS memory pressure to trim idle RAM checkpoints
+    /// before rejecting new requests with `503 Service Unavailable`.
+    /// Returns `(evicted_slots, freed_bytes)`.
+    fn trim_idle_checkpoints(&self, _critical: bool) -> (usize, usize) {
+        (0, 0)
+    }
 }
 
 /// Consolidated runtime configuration for [`serve_openai_with_server_config`] and
@@ -2744,6 +2751,134 @@ fn next_tool_call_id() -> String {
     format!("call_pups_{seq}")
 }
 
+fn next_response_id() -> String {
+    let seq = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("resp_pewter_{}_{seq}", unix_timestamp())
+}
+
+fn next_response_msg_id() -> String {
+    let seq = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("msg_pewter_{}_{seq}", unix_timestamp())
+}
+
+/// Default `Retry-After` interval (seconds) returned on `503 Service Unavailable` under
+/// Critical macOS memory pressure (inspired by `ashhart/TensorFold`).
+pub const PRESSURE_RETRY_AFTER_SECS: u64 = 5;
+
+/// Parse an override string (`PEWTER_DISABLE_PRESSURE_GUARD=1|true|yes|on`) disabling
+/// the Critical memory-pressure `503` admission guard.
+pub fn is_pressure_guard_disabled_str(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Returns `true` when `PEWTER_DISABLE_PRESSURE_GUARD` is enabled in the process environment.
+pub fn is_pressure_guard_disabled() -> bool {
+    let val = std::env::var("PEWTER_DISABLE_PRESSURE_GUARD").ok();
+    is_pressure_guard_disabled_str(val.as_deref())
+}
+
+/// Pure admission decision for macOS GCD memory-pressure level (`0=Normal`, `1=Warn`, `2=Critical`).
+pub fn should_reject_for_memory_pressure(pressure_level: u32, guard_disabled: bool) -> bool {
+    !guard_disabled && pressure_level >= 2
+}
+
+/// Returns `true` when `err` originated from an in-flight chunk-boundary memory-pressure abort.
+pub fn is_memory_pressure_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("memory_pressure_critical")
+        || msg.contains("critical macos memory pressure")
+}
+
+/// Build an HTTP `503 Service Unavailable` response with `Retry-After: 5` and a clean JSON
+/// error body when macOS reports `Critical` memory pressure.
+pub fn memory_pressure_503_response(
+    anthropic_format: bool,
+    evicted_checkpoints: usize,
+    freed_bytes: usize,
+) -> Response {
+    let detail = if evicted_checkpoints > 0 {
+        format!(
+            "Server is temporarily overloaded due to Critical macOS memory pressure (trimmed {evicted_checkpoints} idle checkpoint(s), freed {:.1} MiB). Retry after {PRESSURE_RETRY_AFTER_SECS}s.",
+            freed_bytes as f64 / (1024.0 * 1024.0)
+        )
+    } else {
+        format!(
+            "Server is temporarily overloaded due to Critical macOS memory pressure to avoid OOM termination. Retry after {PRESSURE_RETRY_AFTER_SECS}s."
+        )
+    };
+    let body = if anthropic_format {
+        json!({
+            "type": "error",
+            "error": {
+                "type": "overloaded_error",
+                "code": "memory_pressure_critical",
+                "message": detail,
+            }
+        })
+    } else {
+        json!({
+            "error": {
+                "message": detail,
+                "type": "server_error",
+                "code": "memory_pressure_critical",
+            }
+        })
+    };
+    let mut resp = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+    resp.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("5"),
+    );
+    resp
+}
+
+fn check_memory_pressure_admission_with_level(
+    state: &ServerState,
+    pressure_level: u32,
+    guard_disabled: bool,
+    anthropic_format: bool,
+) -> Option<Response> {
+    if !should_reject_for_memory_pressure(pressure_level, guard_disabled) {
+        return None;
+    }
+    let (evicted, freed) = state.backend.trim_idle_checkpoints(true);
+    let _ = crate::sysmon::release_free_host_memory();
+    if let Some(ref store) = state.telemetry {
+        store.log_event(
+            "MEM",
+            format!(
+                "Critical macOS memory pressure — 503 Retry-After: {PRESSURE_RETRY_AFTER_SECS} (trimmed {evicted} checkpoint(s), {:.1} MiB)",
+                freed as f64 / (1024.0 * 1024.0)
+            ),
+            "warn",
+        );
+    }
+    if !state.quiet_stderr {
+        eprintln!(
+            "[pewter] Critical macOS memory pressure — returning 503 Retry-After: {PRESSURE_RETRY_AFTER_SECS} (trimmed {evicted} idle checkpoint(s))"
+        );
+    }
+    Some(memory_pressure_503_response(
+        anthropic_format,
+        evicted,
+        freed,
+    ))
+}
+
+fn check_memory_pressure_admission(
+    state: &ServerState,
+    anthropic_format: bool,
+) -> Option<Response> {
+    let level = crate::sysmon::macos_memory_pressure_level();
+    let disabled = is_pressure_guard_disabled();
+    check_memory_pressure_admission_with_level(state, level, disabled, anthropic_format)
+}
+
 /// Returns `true` when `err` indicates the prompt or sequence exceeded the engine's
 /// active context window (`max_seq`), allowing HTTP handlers to return structured
 /// `400 Bad Request` (`code: "context_length_exceeded"`) so agent harnesses auto-compact.
@@ -2875,6 +3010,7 @@ pub fn build_router_with_options(
         .route("/v1/result-cache/stats", get(handle_result_cache_stats))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/completions", post(handle_completions))
+        .route("/v1/responses", post(handle_responses))
         .route("/v1/messages", post(handle_anthropic_messages))
         .route("/api/version", get(handle_ollama_version))
         .route("/api/tags", get(handle_ollama_tags))
@@ -3122,6 +3258,9 @@ async fn handle_chat_completions(
     State(state): State<ServerState>,
     Json(req): Json<ChatCompletionsRequest>,
 ) -> Response {
+    if let Some(resp) = check_memory_pressure_admission(&state, false) {
+        return resp;
+    }
     if req.messages.is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -3328,6 +3467,9 @@ async fn handle_chat_completions(
     if is_stream {
         let first_peek = peek_first_chunk(&mut rx).await;
         if let FirstChunkPeek::Err(err) = first_peek {
+            if is_memory_pressure_error(&err) {
+                return memory_pressure_503_response(false, 0, 0);
+            }
             if is_context_overflow_error(&err) {
                 return error_response_with_code(
                     StatusCode::BAD_REQUEST,
@@ -3441,6 +3583,9 @@ async fn handle_chat_completions(
                     }
                 }
                 Err(err) => {
+                    if is_memory_pressure_error(&err) {
+                        return memory_pressure_503_response(false, 0, 0);
+                    }
                     if is_context_overflow_error(&err) {
                         return error_response_with_code(
                             StatusCode::BAD_REQUEST,
@@ -3612,6 +3757,9 @@ async fn handle_completions(
     State(state): State<ServerState>,
     Json(req): Json<CompletionsRequest>,
 ) -> Response {
+    if let Some(resp) = check_memory_pressure_admission(&state, false) {
+        return resp;
+    }
     let prompt_str = match &req.prompt {
         Value::String(s) => s.clone(),
         Value::Array(arr) => arr
@@ -3694,6 +3842,9 @@ async fn handle_completions(
     if is_stream {
         let first_peek = peek_first_chunk(&mut rx).await;
         if let FirstChunkPeek::Err(err) = first_peek {
+            if is_memory_pressure_error(&err) {
+                return memory_pressure_503_response(false, 0, 0);
+            }
             if is_context_overflow_error(&err) {
                 return error_response_with_code(
                     StatusCode::BAD_REQUEST,
@@ -3846,6 +3997,792 @@ async fn handle_completions(
                 "elapsed_ms": elapsed_s * 1000.0,
             }
         });
+        (StatusCode::OK, Json(body)).into_response()
+    }
+}
+
+// =============================================================================
+// OpenAI Responses API (`POST /v1/responses`, inspired by `ashhart/TensorFold`)
+// =============================================================================
+
+#[derive(Debug, Deserialize)]
+struct ResponsesRequest {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    input: Option<Value>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    max_output_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    reasoning: Option<ResponsesReasoningCfg>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    think_leash: Option<bool>,
+    #[serde(default)]
+    use_dflash: Option<bool>,
+    #[serde(default)]
+    stop: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesReasoningCfg {
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+fn extract_responses_content_text(content: &Value) -> String {
+    match content {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(s) = p.as_str() {
+                    out.push_str(s);
+                    continue;
+                }
+                let kind = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(kind, "" | "text" | "input_text" | "output_text")
+                    && let Some(t) = p.get("text").and_then(|v| v.as_str())
+                {
+                    out.push_str(t);
+                }
+            }
+            out
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Normalize OpenAI `/v1/responses` `instructions` + `input` (plain string OR array of
+/// `{role, content}` / `{type: "message", role, content}` / `function_call` / `function_call_output`
+/// items) into canonical OpenAI `(raw_messages, simple_messages)`.
+pub fn normalize_responses_input(
+    instructions: Option<&str>,
+    input: Option<&Value>,
+) -> std::result::Result<(Vec<Value>, Vec<(String, String)>), &'static str> {
+    let mut raw: Vec<Value> = Vec::new();
+    let mut simple: Vec<(String, String)> = Vec::new();
+
+    if let Some(inst) = instructions
+        && !inst.trim().is_empty()
+    {
+        raw.push(json!({ "role": "system", "content": inst }));
+        simple.push(("system".to_string(), inst.to_string()));
+    }
+
+    let Some(inp) = input else {
+        return Err("input is required");
+    };
+
+    match inp {
+        Value::Null => return Err("input is required"),
+        Value::String(s) => {
+            if s.is_empty() {
+                return Err("input must not be empty");
+            }
+            raw.push(json!({ "role": "user", "content": s }));
+            simple.push(("user".to_string(), s.clone()));
+        }
+        Value::Object(_) => {
+            normalize_single_response_item(inp, &mut raw, &mut simple);
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_single_response_item(item, &mut raw, &mut simple);
+            }
+        }
+        _ => return Err("input must be a string or an array of message items"),
+    }
+
+    if raw.is_empty() {
+        return Err("input must contain at least one message");
+    }
+    Ok((raw, simple))
+}
+
+fn normalize_single_response_item(
+    item: &Value,
+    raw: &mut Vec<Value>,
+    simple: &mut Vec<(String, String)>,
+) {
+    if let Some(s) = item.as_str() {
+        if !s.is_empty() {
+            raw.push(json!({ "role": "user", "content": s }));
+            simple.push(("user".to_string(), s.to_string()));
+        }
+        return;
+    }
+    let Some(obj) = item.as_object() else {
+        return;
+    };
+    let item_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match item_type {
+        "function_call" => {
+            let call_id = obj
+                .get("call_id")
+                .or_else(|| obj.get("id"))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(next_tool_call_id);
+            let name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let arguments = match obj.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => v.to_string(),
+                None => "{}".to_string(),
+            };
+            raw.push(json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments,
+                    }
+                }]
+            }));
+            simple.push(("assistant".to_string(), String::new()));
+        }
+        "function_call_output" => {
+            let call_id = obj
+                .get("call_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let out_text = obj
+                .get("output")
+                .map(extract_responses_content_text)
+                .unwrap_or_default();
+            raw.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": out_text,
+            }));
+            simple.push(("tool".to_string(), out_text));
+        }
+        _ => {
+            let raw_role = obj.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            let role = if raw_role.eq_ignore_ascii_case("developer") {
+                "system"
+            } else {
+                raw_role
+            };
+            let text = obj
+                .get("content")
+                .map(extract_responses_content_text)
+                .unwrap_or_default();
+            raw.push(json!({ "role": role, "content": text }));
+            simple.push((role.to_string(), text));
+        }
+    }
+}
+
+/// Normalize OpenAI `/v1/responses` `tools` (accepting both flat Responses function tools
+/// `{type: "function", name, description, parameters}` and Chat Completions nested tools
+/// `{type: "function", function: {name, description, parameters}}`).
+pub fn normalize_responses_tools(tools: Option<&[Value]>) -> Option<Vec<Value>> {
+    let ts = tools?;
+    if ts.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(ts.len());
+    for t in ts {
+        let Some(obj) = t.as_object() else {
+            continue;
+        };
+        if obj.get("function").is_some_and(|v| v.is_object()) {
+            out.push(t.clone());
+            continue;
+        }
+        let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let desc = obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let params = obj
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        out.push(json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": desc,
+                "parameters": params,
+            }
+        }));
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Build a compliant OpenAI `/v1/responses` JSON payload.
+#[allow(clippy::too_many_arguments)]
+pub fn build_responses_json(
+    resp_id: &str,
+    msg_id: &str,
+    created_at: u64,
+    model: &str,
+    visible_text: &str,
+    tool_calls: &[ParsedToolCall],
+    prompt_tokens: usize,
+    completion_tokens: usize,
+) -> Value {
+    let mut output = Vec::new();
+    if !visible_text.is_empty() || tool_calls.is_empty() {
+        output.push(json!({
+            "id": msg_id,
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{
+                "type": "output_text",
+                "text": visible_text,
+                "annotations": [],
+            }],
+        }));
+    }
+    for tc in tool_calls {
+        let call_id = if tc.id.is_empty() {
+            next_tool_call_id()
+        } else {
+            tc.id.clone()
+        };
+        output.push(json!({
+            "id": format!("fc_{call_id}"),
+            "type": "function_call",
+            "status": "completed",
+            "call_id": call_id,
+            "name": tc.name,
+            "arguments": tc.arguments,
+        }));
+    }
+    json!({
+        "id": resp_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": "completed",
+        "model": model,
+        "output": output,
+        "output_text": visible_text,
+        "usage": {
+            "input_tokens": prompt_tokens,
+            "output_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        }
+    })
+}
+
+fn responses_sse_event(ev_type: &str, payload: Value) -> Event {
+    Event::default().event(ev_type).data(payload.to_string())
+}
+
+struct ResponsesSseState {
+    rx: mpsc::UnboundedReceiver<Result<GenChunk>>,
+    resp_id: String,
+    msg_id: String,
+    created_at: u64,
+    model: String,
+    tools_active: bool,
+    effective_tools: Option<Vec<Value>>,
+    enable_thinking: bool,
+    seq: u64,
+    in_think: bool,
+    saw_first_non_ws: bool,
+    suppress_after_tool: bool,
+    pending: String,
+    emitted_text: String,
+    raw_full: String,
+    finish_reason: Option<String>,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    queue: VecDeque<Event>,
+    finished: bool,
+    done: bool,
+}
+
+impl ResponsesSseState {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        rx: mpsc::UnboundedReceiver<Result<GenChunk>>,
+        resp_id: String,
+        msg_id: String,
+        created_at: u64,
+        model: String,
+        tools_active: bool,
+        effective_tools: Option<Vec<Value>>,
+        enable_thinking: bool,
+    ) -> Self {
+        let mut st = Self {
+            rx,
+            resp_id,
+            msg_id,
+            created_at,
+            model,
+            tools_active,
+            effective_tools,
+            enable_thinking,
+            seq: 0,
+            in_think: enable_thinking,
+            saw_first_non_ws: false,
+            suppress_after_tool: false,
+            pending: String::new(),
+            emitted_text: String::new(),
+            raw_full: String::new(),
+            finish_reason: None,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            queue: VecDeque::new(),
+            finished: false,
+            done: false,
+        };
+        let created_payload = json!({
+            "type": "response.created",
+            "sequence_number": st.next_seq(),
+            "response": {
+                "id": st.resp_id,
+                "object": "response",
+                "created_at": st.created_at,
+                "status": "in_progress",
+                "model": st.model,
+                "output": [],
+                "output_text": "",
+            }
+        });
+        st.queue
+            .push_back(responses_sse_event("response.created", created_payload));
+        st
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        let s = self.seq;
+        self.seq += 1;
+        s
+    }
+
+    fn emit_delta(&mut self, piece: &str) {
+        if piece.is_empty() {
+            return;
+        }
+        self.emitted_text.push_str(piece);
+        let payload = json!({
+            "type": "response.output_text.delta",
+            "sequence_number": self.next_seq(),
+            "item_id": self.msg_id,
+            "output_index": 0,
+            "content_index": 0,
+            "delta": piece,
+        });
+        self.queue
+            .push_back(responses_sse_event("response.output_text.delta", payload));
+    }
+
+    fn push_chunk(&mut self, chunk: GenChunk) {
+        if chunk.prompt_tokens > 0 {
+            self.prompt_tokens = chunk.prompt_tokens;
+        }
+        if chunk.completion_tokens > 0 {
+            self.completion_tokens = chunk.completion_tokens;
+        }
+        if chunk.finish_reason.is_some() {
+            self.finish_reason = chunk.finish_reason.clone();
+        }
+        if !chunk.text.is_empty() {
+            self.raw_full.push_str(&chunk.text);
+            if !self.suppress_after_tool {
+                self.pending.push_str(&chunk.text);
+                self.drain_pending();
+            }
+        }
+        if self.finish_reason.is_some() {
+            self.finish();
+        }
+    }
+
+    fn drain_pending(&mut self) {
+        loop {
+            if self.pending.is_empty() || self.suppress_after_tool {
+                return;
+            }
+            if self.in_think {
+                if let Some(close_idx) = self.pending.find(THINK_CLOSE) {
+                    let after = &self.pending[close_idx + THINK_CLOSE.len()..];
+                    self.pending = after.trim_start_matches(['\r', '\n']).to_string();
+                    self.in_think = false;
+                    self.saw_first_non_ws = true;
+                    continue;
+                }
+                // Keep only a small tail that could be a partial `</think>` tag.
+                let keep = THINK_CLOSE.len().saturating_sub(1);
+                if self.pending.len() > keep {
+                    let mut cut = self.pending.len() - keep;
+                    while cut < self.pending.len() && !self.pending.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    self.pending.drain(..cut);
+                }
+                return;
+            }
+
+            if !self.saw_first_non_ws {
+                let trimmed = self.pending.trim_start();
+                if let Some(after_open) = trimmed.strip_prefix(THINK_OPEN) {
+                    self.pending = after_open.to_string();
+                    self.in_think = true;
+                    continue;
+                }
+                if !trimmed.is_empty() && THINK_OPEN.starts_with(trimmed) {
+                    return;
+                }
+                if !trimmed.is_empty() {
+                    self.saw_first_non_ws = true;
+                }
+            }
+
+            if self.tools_active {
+                if let Some(tc_idx) = self.pending.find(TOOL_CALL_OPEN) {
+                    let before = self.pending[..tc_idx].to_string();
+                    self.emit_delta(&before);
+                    self.pending.clear();
+                    self.suppress_after_tool = true;
+                    return;
+                }
+                let safe_end = safe_prefix_len_excluding_tag_tail(&self.pending, TOOL_CALL_OPEN);
+                if safe_end > 0 {
+                    let piece = self.pending[..safe_end].to_string();
+                    self.pending.drain(..safe_end);
+                    self.emit_delta(&piece);
+                }
+                return;
+            }
+
+            let piece = std::mem::take(&mut self.pending);
+            self.emit_delta(&piece);
+            return;
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.done = true;
+
+        if !self.in_think && !self.suppress_after_tool && !self.pending.is_empty() {
+            let rem = std::mem::take(&mut self.pending);
+            self.emit_delta(&rem);
+        }
+
+        let (final_text, tool_calls) = if self.tools_active {
+            let parsed = parse_assistant_output_with_finish(
+                &self.raw_full,
+                self.effective_tools.as_deref(),
+                self.enable_thinking,
+                self.finish_reason.as_deref(),
+            );
+            let txt = if self.emitted_text.is_empty() {
+                parsed.content
+            } else {
+                self.emitted_text.clone()
+            };
+            (txt, parsed.tool_calls)
+        } else {
+            let txt = if self.emitted_text.is_empty() {
+                let (_, body) = extract_thinking(&self.raw_full, self.enable_thinking);
+                body.to_string()
+            } else {
+                self.emitted_text.clone()
+            };
+            (txt, Vec::new())
+        };
+
+        let done_payload = json!({
+            "type": "response.output_text.done",
+            "sequence_number": self.next_seq(),
+            "item_id": self.msg_id,
+            "output_index": 0,
+            "content_index": 0,
+            "text": final_text,
+        });
+        self.queue
+            .push_back(responses_sse_event("response.output_text.done", done_payload));
+
+        let completed_resp = build_responses_json(
+            &self.resp_id,
+            &self.msg_id,
+            self.created_at,
+            &self.model,
+            &final_text,
+            &tool_calls,
+            self.prompt_tokens,
+            self.completion_tokens,
+        );
+        let completed_payload = json!({
+            "type": "response.completed",
+            "sequence_number": self.next_seq(),
+            "response": completed_resp,
+        });
+        self.queue.push_back(responses_sse_event(
+            "response.completed",
+            completed_payload,
+        ));
+    }
+}
+
+fn safe_prefix_len_excluding_tag_tail(s: &str, tag: &str) -> usize {
+    let max_hold = tag.len().saturating_sub(1);
+    let check_from = s.len().saturating_sub(max_hold);
+    for (idx, _) in s.char_indices() {
+        if idx >= check_from && tag.starts_with(&s[idx..]) {
+            return idx;
+        }
+    }
+    s.len()
+}
+
+async fn handle_responses(
+    State(state): State<ServerState>,
+    Json(req): Json<ResponsesRequest>,
+) -> Response {
+    if let Some(resp) = check_memory_pressure_admission(&state, false) {
+        return resp;
+    }
+
+    let (mut raw_messages, mut messages) =
+        match normalize_responses_input(req.instructions.as_deref(), req.input.as_ref()) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+            }
+        };
+
+    let model_name = req
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| state.backend.model_id().to_string());
+
+    let reasoning_effort = normalize_reasoning_effort(
+        req.reasoning
+            .as_ref()
+            .and_then(|r| r.effort.as_deref())
+            .or(req.reasoning_effort.as_deref()),
+    );
+    let enable_thinking = req
+        .enable_thinking
+        .unwrap_or_else(|| reasoning_effort.as_deref().is_some_and(|e| e != "none"));
+
+    let max_tokens = req.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS).max(1);
+    let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let top_p = req.top_p.unwrap_or(DEFAULT_TOP_P);
+    let is_stream = req.stream.unwrap_or(false);
+    let stop = parse_stop_sequences(req.stop.as_ref());
+
+    let mut effective_tools = normalize_responses_tools(req.tools.as_deref());
+    let mut tools_active = effective_tools.is_some() && !is_tool_choice_none(req.tool_choice.as_ref());
+    if !tools_active {
+        effective_tools = None;
+    }
+
+    if tools_active && let Some(trip) = detect_stuck_loop(&raw_messages, &state.stuck_cfg) {
+        state.stuck_stats.record(trip.kind);
+        if state.stuck_cfg.mode == StuckDetectorMode::Enforce {
+            tools_active = false;
+            effective_tools = None;
+            let note = format!(
+                "[System notice: {} Tools are temporarily disabled for this turn. Do NOT repeat the same tool call; concisely diagnose the root cause and provide your final answer or concrete next step.]",
+                trip.summary
+            );
+            raw_messages.push(json!({ "role": "user", "content": note }));
+            messages.push(("user".to_string(), note));
+        }
+    }
+
+    let is_aux_request = is_auxiliary_side_request(is_stream, tools_active, messages.len());
+    let gen_req = GenRequest {
+        messages,
+        raw_messages,
+        raw_prompt: None,
+        tools: effective_tools.clone(),
+        tool_choice: req.tool_choice,
+        stop,
+        max_tokens,
+        temperature,
+        top_p,
+        enable_thinking,
+        reasoning_effort,
+        think_leash: req.think_leash.unwrap_or(state.think_leash_default),
+        logprobs: false,
+        top_logprobs: 0,
+        is_aux_request,
+        use_dflash: req.use_dflash.unwrap_or(true),
+        response_format: None,
+    };
+
+    let resp_id = next_response_id();
+    let msg_id = next_response_msg_id();
+    let created_at = unix_timestamp();
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<Result<GenChunk>>();
+    let backend = Arc::clone(&state.backend);
+
+    tokio::task::spawn_blocking(move || {
+        let _ = crate::sysmon::elevate_inference_qos();
+        let tx_err = tx.clone();
+        if let Err(err) = backend.generate_stream(gen_req, tx) {
+            let _ = tx_err.send(Err(err));
+        }
+    });
+
+    if is_stream {
+        let first_peek = peek_first_chunk(&mut rx).await;
+        if let FirstChunkPeek::Err(err) = first_peek {
+            if is_memory_pressure_error(&err) {
+                return memory_pressure_503_response(false, 0, 0);
+            }
+            if is_context_overflow_error(&err) {
+                return error_response_with_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    Some("context_length_exceeded"),
+                    format!("{err:#}"),
+                );
+            }
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                format!("{err:#}"),
+            );
+        }
+
+        let mut init = ResponsesSseState::new(
+            rx,
+            resp_id,
+            msg_id,
+            created_at,
+            model_name,
+            tools_active,
+            effective_tools,
+            enable_thinking,
+        );
+        match first_peek {
+            FirstChunkPeek::Chunk(chunk) => init.push_chunk(chunk),
+            FirstChunkPeek::Closed => init.finish(),
+            FirstChunkPeek::Pending | FirstChunkPeek::Err(_) => {}
+        }
+
+        let sse_stream = stream::unfold(init, |mut st| async move {
+            loop {
+                if let Some(ev) = st.queue.pop_front() {
+                    return Some((Ok::<Event, Infallible>(ev), st));
+                }
+                if st.done {
+                    return None;
+                }
+                match st.rx.recv().await {
+                    Some(Ok(chunk)) => st.push_chunk(chunk),
+                    Some(Err(err)) => {
+                        st.done = true;
+                        let ev = responses_sse_event(
+                            "error",
+                            json!({
+                                "type": "error",
+                                "message": format!("{err:#}"),
+                            }),
+                        );
+                        return Some((Ok::<Event, Infallible>(ev), st));
+                    }
+                    None => st.finish(),
+                }
+            }
+        });
+        proxy_safe_sse_response(sse_stream)
+    } else {
+        let mut full_text = String::new();
+        let mut finish_reason: Option<String> = None;
+        let mut prompt_tokens = 0usize;
+        let mut completion_tokens = 0usize;
+
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok(chunk) => {
+                    full_text.push_str(&chunk.text);
+                    if chunk.finish_reason.is_some() {
+                        finish_reason = chunk.finish_reason;
+                    }
+                    if chunk.prompt_tokens > 0 {
+                        prompt_tokens = chunk.prompt_tokens;
+                    }
+                    if chunk.completion_tokens > 0 {
+                        completion_tokens = chunk.completion_tokens;
+                    }
+                }
+                Err(err) => {
+                    if is_memory_pressure_error(&err) {
+                        return memory_pressure_503_response(false, 0, 0);
+                    }
+                    if is_context_overflow_error(&err) {
+                        return error_response_with_code(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            Some("context_length_exceeded"),
+                            format!("{err:#}"),
+                        );
+                    }
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        format!("{err:#}"),
+                    );
+                }
+            }
+        }
+
+        let (visible_text, tool_calls) = if tools_active {
+            let parsed = parse_assistant_output_with_finish(
+                &full_text,
+                effective_tools.as_deref(),
+                enable_thinking,
+                finish_reason.as_deref(),
+            );
+            (parsed.content, parsed.tool_calls)
+        } else {
+            let (_, body) = extract_thinking(&full_text, enable_thinking);
+            (body.to_string(), Vec::new())
+        };
+
+        let body = build_responses_json(
+            &resp_id,
+            &msg_id,
+            created_at,
+            &model_name,
+            &visible_text,
+            &tool_calls,
+            prompt_tokens,
+            completion_tokens,
+        );
         (StatusCode::OK, Json(body)).into_response()
     }
 }
@@ -4186,6 +5123,9 @@ async fn handle_anthropic_messages(
     State(state): State<ServerState>,
     Json(req): Json<AnthropicMessagesRequest>,
 ) -> Response {
+    if let Some(resp) = check_memory_pressure_admission(&state, true) {
+        return resp;
+    }
     if req.messages.is_empty() {
         return anthropic_error_response(
             StatusCode::BAD_REQUEST,
@@ -4358,6 +5298,9 @@ async fn handle_anthropic_messages(
                     }
                 }
                 Err(err) => {
+                    if is_memory_pressure_error(&err) {
+                        return memory_pressure_503_response(true, 0, 0);
+                    }
                     if is_context_overflow_error(&err) {
                         return anthropic_error_response_with_code(
                             StatusCode::BAD_REQUEST,
@@ -5043,6 +5986,9 @@ async fn handle_ollama_chat(
     State(state): State<ServerState>,
     Json(req): Json<OllamaChatRequest>,
 ) -> Response {
+    if let Some(resp) = check_memory_pressure_admission(&state, false) {
+        return resp;
+    }
     if req.messages.is_empty() {
         return ollama_error_response(StatusCode::BAD_REQUEST, "messages must not be empty");
     }
@@ -5520,6 +6466,9 @@ async fn handle_ollama_generate(
     State(state): State<ServerState>,
     Json(req): Json<OllamaGenerateRequest>,
 ) -> Response {
+    if let Some(resp) = check_memory_pressure_admission(&state, false) {
+        return resp;
+    }
     let model_name = req
         .model
         .filter(|m| !m.trim().is_empty())
@@ -8041,5 +8990,243 @@ mod tests {
         assert_eq!(backend.persisted_calls.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn responses_input_and_tools_normalization_covers_strings_messages_and_tools() {
+        // 1. Plain string input + instructions.
+        let (raw, simple) =
+            normalize_responses_input(Some("Be concise."), Some(&json!("Hello world"))).unwrap();
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw[0], json!({"role": "system", "content": "Be concise."}));
+        assert_eq!(raw[1], json!({"role": "user", "content": "Hello world"}));
+        assert_eq!(simple[0], ("system".to_string(), "Be concise.".to_string()));
+        assert_eq!(simple[1], ("user".to_string(), "Hello world".to_string()));
+
+        // 2. Array of `{role, content}` and `{type: "message", role, content: [parts]}` items.
+        let arr_input = json!([
+            {"role": "developer", "content": "Follow rules."},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Part A "}, {"type": "input_text", "text": "Part B"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "ls", "arguments": "{\"path\":\".\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "Cargo.toml"}
+        ]);
+        let (raw2, _) = normalize_responses_input(None, Some(&arr_input)).unwrap();
+        assert_eq!(raw2.len(), 4);
+        assert_eq!(raw2[0]["role"], "system");
+        assert_eq!(raw2[1]["content"], "Part A Part B");
+        assert_eq!(raw2[2]["role"], "assistant");
+        assert_eq!(raw2[2]["tool_calls"][0]["function"]["name"], "ls");
+        assert_eq!(raw2[3]["role"], "tool");
+        assert_eq!(raw2[3]["tool_call_id"], "call_1");
+        assert_eq!(raw2[3]["content"], "Cargo.toml");
+
+        // 3. Flat and nested tools both normalize cleanly.
+        let tools = vec![
+            json!({"type": "function", "name": "read_file", "description": "Read", "parameters": {"type": "object"}}),
+            json!({"type": "function", "function": {"name": "bash", "description": "Run", "parameters": {"type": "object"}}}),
+        ];
+        let norm_tools = normalize_responses_tools(Some(&tools)).unwrap();
+        assert_eq!(norm_tools.len(), 2);
+        assert_eq!(norm_tools[0]["function"]["name"], "read_file");
+        assert_eq!(norm_tools[1]["function"]["name"], "bash");
+
+        // 4. Missing or empty input returns an error.
+        assert!(normalize_responses_input(None, None).is_err());
+        assert!(normalize_responses_input(None, Some(&json!(""))).is_err());
+    }
+
+    #[tokio::test]
+    async fn responses_endpoint_non_streaming_and_streaming_sse() {
+        let backend = Arc::new(MockBackend {
+            chunks: vec!["Hello ".to_string(), "from Responses!".to_string()],
+        });
+        let state = ServerState {
+            backend,
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        // Non-streaming JSON response
+        let req_json = json!({
+            "model": "LoyalAI/Pack-of-Pups",
+            "instructions": "You are helpful.",
+            "input": "Say hi",
+            "max_output_tokens": 64,
+            "temperature": 0.0,
+            "stream": false
+        });
+        let req: ResponsesRequest = serde_json::from_value(req_json).unwrap();
+        let resp = handle_responses(State(state.clone()), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(val["id"].as_str().unwrap().starts_with("resp_"));
+        assert_eq!(val["object"], "response");
+        assert_eq!(val["status"], "completed");
+        assert_eq!(val["model"], "LoyalAI/Pack-of-Pups");
+        assert_eq!(val["output_text"], "Hello from Responses!");
+        assert_eq!(val["output"][0]["type"], "message");
+        assert_eq!(val["output"][0]["status"], "completed");
+        assert_eq!(val["output"][0]["role"], "assistant");
+        assert_eq!(val["output"][0]["content"][0]["type"], "output_text");
+        assert_eq!(val["output"][0]["content"][0]["text"], "Hello from Responses!");
+        assert_eq!(val["output"][0]["content"][0]["annotations"], json!([]));
+        assert!(val["usage"]["input_tokens"].as_u64().unwrap() > 0);
+        assert!(val["usage"]["output_tokens"].as_u64().unwrap() > 0);
+        assert_eq!(
+            val["usage"]["total_tokens"].as_u64().unwrap(),
+            val["usage"]["input_tokens"].as_u64().unwrap()
+                + val["usage"]["output_tokens"].as_u64().unwrap()
+        );
+
+        // Streaming SSE response
+        let req_stream_json = json!({
+            "model": "LoyalAI/Pack-of-Pups",
+            "input": [{"type": "message", "role": "user", "content": "Say hi"}],
+            "stream": true
+        });
+        let req_stream: ResponsesRequest = serde_json::from_value(req_stream_json).unwrap();
+        let sse_resp = handle_responses(State(state), Json(req_stream)).await;
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let sse_bytes = axum::body::to_bytes(sse_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body_str = String::from_utf8(sse_bytes.to_vec()).unwrap();
+        let mut event_names: Vec<String> = Vec::new();
+        let mut deltas = String::new();
+        let mut completed_text = String::new();
+        let mut cur_ev = String::new();
+        for line in body_str.lines() {
+            if let Some(ev) = line.strip_prefix("event:") {
+                cur_ev = ev.trim().to_string();
+                event_names.push(cur_ev.clone());
+            } else if let Some(data) = line.strip_prefix("data:") {
+                if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                    if cur_ev == "response.output_text.delta"
+                        && let Some(d) = v["delta"].as_str()
+                    {
+                        deltas.push_str(d);
+                    } else if cur_ev == "response.completed"
+                        && let Some(t) = v["response"]["output_text"].as_str()
+                    {
+                        completed_text = t.to_string();
+                    }
+                }
+            }
+        }
+        assert_eq!(event_names.first().map(String::as_str), Some("response.created"));
+        assert!(event_names.iter().any(|e| e == "response.output_text.delta"));
+        assert!(event_names.iter().any(|e| e == "response.output_text.done"));
+        assert_eq!(event_names.last().map(String::as_str), Some("response.completed"));
+        assert_eq!(deltas, "Hello from Responses!");
+        assert_eq!(completed_text, "Hello from Responses!");
+    }
+
+    #[tokio::test]
+    async fn critical_memory_pressure_guard_returns_503_retry_after_and_trims_checkpoints() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct TrimHookBackend {
+            trim_calls: AtomicUsize,
+        }
+
+        impl InferenceBackend for TrimHookBackend {
+            fn model_id(&self) -> &str {
+                "LoyalAI/Pack-of-Pups"
+            }
+            fn generate_stream(
+                &self,
+                _req: GenRequest,
+                _tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn trim_idle_checkpoints(&self, critical: bool) -> (usize, usize) {
+                if critical {
+                    self.trim_calls.fetch_add(1, Ordering::SeqCst);
+                    (2, 64 * 1024 * 1024)
+                } else {
+                    (0, 0)
+                }
+            }
+        }
+
+        // Pure decision + env override parser checks.
+        assert!(!should_reject_for_memory_pressure(0, false));
+        assert!(!should_reject_for_memory_pressure(1, false));
+        assert!(should_reject_for_memory_pressure(2, false));
+        assert!(!should_reject_for_memory_pressure(2, true));
+        assert!(is_pressure_guard_disabled_str(Some("1")));
+        assert!(is_pressure_guard_disabled_str(Some("true")));
+        assert!(!is_pressure_guard_disabled_str(Some("0")));
+        assert!(!is_pressure_guard_disabled_str(None));
+
+        let backend = Arc::new(TrimHookBackend {
+            trim_calls: AtomicUsize::new(0),
+        });
+        let state = ServerState {
+            backend: backend.clone(),
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            think_leash_default: false,
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        // Normal & Warn pressure pass admission without trimming.
+        assert!(check_memory_pressure_admission_with_level(&state, 0, false, false).is_none());
+        assert!(check_memory_pressure_admission_with_level(&state, 1, false, false).is_none());
+        assert_eq!(backend.trim_calls.load(Ordering::SeqCst), 0);
+
+        // Critical pressure when override is enabled passes admission.
+        assert!(check_memory_pressure_admission_with_level(&state, 2, true, false).is_none());
+        assert_eq!(backend.trim_calls.load(Ordering::SeqCst), 0);
+
+        // Critical pressure without override triggers checkpoint trim and returns 503 + Retry-After: 5.
+        let resp = check_memory_pressure_admission_with_level(&state, 2, false, false)
+            .expect("Critical pressure must return 503");
+        assert_eq!(backend.trim_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "memory_pressure_critical");
+        assert!(body["error"]["message"].as_str().unwrap().contains("trimmed 2 idle checkpoint"));
+
+        // Anthropic format uses `overloaded_error` + Retry-After: 5.
+        let anth_resp = check_memory_pressure_admission_with_level(&state, 2, false, true)
+            .expect("Critical pressure must return 503 for Anthropic");
+        assert_eq!(anth_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            anth_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let anth_bytes = axum::body::to_bytes(anth_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let anth_body: Value = serde_json::from_slice(&anth_bytes).unwrap();
+        assert_eq!(anth_body["type"], "error");
+        assert_eq!(anth_body["error"]["type"], "overloaded_error");
     }
 }

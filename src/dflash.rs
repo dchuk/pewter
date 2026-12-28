@@ -2564,6 +2564,841 @@ pub fn verify_greedy(drafts: &[u32; DFLASH_NUM_PROPOSALS], target_preds: &[u32])
     verify_greedy_k(drafts, target_preds)
 }
 
+// =============================================================================
+// Zero-Probe p_top1 Wakeup + MoE Unique-Expert Saturation Adaptive Controller
+// (inspired by Neroued/ninfer)
+// =============================================================================
+
+/// Default target `p_top1` confidence threshold that immediately wakes up bypassed/cooled-down
+/// speculative decoding without waiting for a forced probe step.
+pub const DEFAULT_WAKEUP_P_TOP1_THRESHOLD: f32 = 0.72;
+
+/// Default MoE layer count for the SLRU saturation cost model (`Pack-of-Pups` = 40 layers).
+pub const DEFAULT_MOE_NUM_LAYERS: usize = 40;
+/// Default total experts per MoE layer (`Pack-of-Pups` = 256 experts).
+pub const DEFAULT_MOE_TOTAL_EXPERTS: usize = 256;
+/// Default active top-K experts per token per layer (`Pack-of-Pups` = 8 experts).
+pub const DEFAULT_MOE_TOP_K: usize = 8;
+
+/// Compute the numerically stable top-1 softmax probability `exp(max - lse)` over a logits slice.
+///
+/// Accumulates `log-sum-exp` in `f64` so large vocabularies (e.g. `248,320` Qwen4 tokens)
+/// never overflow, underflow, or lose precision. Non-finite elements (`NaN`, `±inf`) are ignored;
+/// returns `0.0` when `logits` is empty or has no finite entries.
+pub fn compute_top1_prob(logits: &[f32]) -> f32 {
+    if logits.is_empty() {
+        return 0.0;
+    }
+    let mut max_v = f32::NEG_INFINITY;
+    for &x in logits {
+        if x.is_finite() && x > max_v {
+            max_v = x;
+        }
+    }
+    if !max_v.is_finite() {
+        return 0.0;
+    }
+    let max_f64 = max_v as f64;
+    let mut sum_exp = 0.0f64;
+    for &x in logits {
+        if x.is_finite() {
+            sum_exp += ((x as f64) - max_f64).exp();
+        }
+    }
+    if !sum_exp.is_finite() || sum_exp <= 0.0 {
+        return 0.0;
+    }
+    let lse = max_f64 + sum_exp.ln();
+    (max_f64 - lse).exp().clamp(0.0, 1.0) as f32
+}
+
+/// Configuration for [`DFlashAdaptiveController`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DFlashAdaptiveConfig {
+    /// Target `T=1` top-1 probability threshold that immediately clears bypass/cooldown (`0.72`).
+    pub wakeup_p_top1_threshold: f32,
+    /// Enable MoE/SLRU unique-expert saturation cost modeling (`--pups-low-ram` / `--pups-ultra-low`).
+    pub moe_slru_cost_mode: bool,
+    /// Number of MoE transformer layers (`40` for Pack-of-Pups).
+    pub moe_num_layers: usize,
+    /// Total experts per MoE layer (`E_total = 256`).
+    pub moe_total_experts: usize,
+    /// Top-K experts routed per token per layer (`K_top = 8`).
+    pub moe_top_k: usize,
+    /// Baseline fixed GPU forward latency for `T=1` verify step in milliseconds.
+    pub base_gpu_ms: f64,
+    /// Marginal GPU compute latency per extra verified draft token in milliseconds.
+    pub per_token_gpu_ms: f64,
+    /// Fixed DFlash-2 draft proposal + context-append overhead when `k > 0` in milliseconds.
+    pub draft_overhead_ms: f64,
+    /// Estimated NVMe miss latency per uncached expert read in milliseconds (`~0.16 ms` at QD=4).
+    pub nvme_miss_cost_ms: f64,
+    /// EWMA smoothing factor for online `actual_ms / predicted_ms` calibration (`0.20`).
+    pub timing_ewma_alpha: f64,
+    /// EWMA smoothing factor for observed SLRU hit rate (`0.25`).
+    pub slru_ewma_alpha: f64,
+    /// EWMA smoothing factor for per-token acceptance probability (`0.25`).
+    pub acc_ewma_alpha: f64,
+    /// Minimum bypass cooldown rounds after consecutive zero-accept rounds (`4`).
+    pub min_cooldown_rounds: usize,
+    /// Maximum bypass cooldown rounds (`16`).
+    pub max_cooldown_rounds: usize,
+    /// Initial per-token acceptance probability prior (`0.72`).
+    pub initial_alpha: f64,
+    /// Initial SLRU hit-rate prior (`0.55`).
+    pub initial_slru_hit_rate: f64,
+}
+
+impl Default for DFlashAdaptiveConfig {
+    fn default() -> Self {
+        Self {
+            wakeup_p_top1_threshold: DEFAULT_WAKEUP_P_TOP1_THRESHOLD,
+            moe_slru_cost_mode: false,
+            moe_num_layers: DEFAULT_MOE_NUM_LAYERS,
+            moe_total_experts: DEFAULT_MOE_TOTAL_EXPERTS,
+            moe_top_k: DEFAULT_MOE_TOP_K,
+            base_gpu_ms: 22.0,
+            per_token_gpu_ms: 2.5,
+            draft_overhead_ms: 3.0,
+            nvme_miss_cost_ms: 0.16,
+            timing_ewma_alpha: 0.20,
+            slru_ewma_alpha: 0.25,
+            acc_ewma_alpha: 0.25,
+            min_cooldown_rounds: 4,
+            max_cooldown_rounds: 16,
+            initial_alpha: 0.72,
+            initial_slru_hit_rate: 0.55,
+        }
+    }
+}
+
+/// Adaptive DFlash-2 speculative draft-length controller combining:
+/// 1. **Zero-Probe `p_top1` Wakeup** (`observe_t1_p_top1`): while speculation is bypassed or in
+///    cooldown, monitors target `T=1` top-1 softmax probability and immediately wakes speculation
+///    on the next round when `p_top1 >= threshold` without waiting for a forced probe step.
+/// 2. **MoE Unique-Expert Saturation Cost Model + EWMA Calibration** (`set_moe_slru_cost_mode`,
+///    `update_step_timing`): maximizes `expected_emitted_tokens(k) / predicted_step_ms(k)`, where
+///    `predicted_step_ms(k)` accounts for non-linear MoE unique-expert saturation
+///    `E_unique(k) = E_total * (1 - (1 - K_top / E_total)^(k + 1))` scaled by
+///    `(1 - slru_hit_rate) * nvme_miss_cost_ms` and calibrated online via an EWMA of
+///    `actual_ms / raw_predicted_ms`.
+#[derive(Debug, Clone)]
+pub struct DFlashAdaptiveController {
+    cfg: DFlashAdaptiveConfig,
+    ema_alpha: f64,
+    ema_acc: f64,
+    slru_hit_rate_ewma: f64,
+    timing_correction_ewma: f64,
+    timing_samples: u64,
+    bypass_active: bool,
+    cooldown_remaining: usize,
+    low_acc_streak: usize,
+    last_t1_p_top1: Option<f32>,
+    wakeup_count: u64,
+}
+
+impl Default for DFlashAdaptiveController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DFlashAdaptiveController {
+    /// Create a controller with default Pack-of-Pups parameters.
+    pub fn new() -> Self {
+        Self::with_config(DFlashAdaptiveConfig::default())
+    }
+
+    /// Create a controller with explicit [`DFlashAdaptiveConfig`].
+    pub fn with_config(cfg: DFlashAdaptiveConfig) -> Self {
+        Self {
+            ema_alpha: cfg.initial_alpha.clamp(0.05, 0.98),
+            ema_acc: 4.5,
+            slru_hit_rate_ewma: cfg.initial_slru_hit_rate.clamp(0.0, 1.0),
+            timing_correction_ewma: 1.0,
+            timing_samples: 0,
+            bypass_active: false,
+            cooldown_remaining: 0,
+            low_acc_streak: 0,
+            last_t1_p_top1: None,
+            wakeup_count: 0,
+            cfg,
+        }
+    }
+
+    /// Reset per-sequence acceptance and bypass/cooldown state while preserving online hardware
+    /// timing calibration (`timing_correction_ewma`) and `slru_hit_rate_ewma`.
+    pub fn reset_sequence(&mut self) {
+        self.ema_alpha = self.cfg.initial_alpha.clamp(0.05, 0.98);
+        self.ema_acc = 4.5;
+        self.bypass_active = false;
+        self.cooldown_remaining = 0;
+        self.low_acc_streak = 0;
+        self.last_t1_p_top1 = None;
+    }
+
+    /// Enable or disable the MoE/SLRU unique-expert saturation cost model.
+    #[inline]
+    pub fn set_moe_slru_cost_mode(&mut self, enabled: bool) {
+        self.cfg.moe_slru_cost_mode = enabled;
+    }
+
+    /// Returns `true` when the MoE/SLRU unique-expert saturation cost model is enabled.
+    #[inline]
+    pub fn is_moe_slru_cost_mode(&self) -> bool {
+        self.cfg.moe_slru_cost_mode
+    }
+
+    /// Configure MoE geometry and per-expert NVMe miss cost for non-default models.
+    pub fn set_moe_geometry(
+        &mut self,
+        num_layers: usize,
+        total_experts: usize,
+        top_k_experts: usize,
+        nvme_miss_cost_ms: f64,
+    ) {
+        self.cfg.moe_num_layers = num_layers.max(1);
+        self.cfg.moe_total_experts = total_experts.max(1);
+        self.cfg.moe_top_k = top_k_experts.clamp(1, self.cfg.moe_total_experts);
+        if nvme_miss_cost_ms.is_finite() && nvme_miss_cost_ms >= 0.0 {
+            self.cfg.nvme_miss_cost_ms = nvme_miss_cost_ms;
+        }
+    }
+
+    /// Configure the `p_top1` threshold required to wake up bypassed speculation.
+    #[inline]
+    pub fn set_wakeup_p_top1_threshold(&mut self, threshold: f32) {
+        if threshold.is_finite() {
+            self.cfg.wakeup_p_top1_threshold = threshold.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Configured `p_top1` wakeup threshold.
+    #[inline]
+    pub fn wakeup_p_top1_threshold(&self) -> f32 {
+        self.cfg.wakeup_p_top1_threshold
+    }
+
+    /// Override the per-token acceptance probability estimate (`ema_alpha`).
+    #[inline]
+    pub fn set_acceptance_alpha(&mut self, alpha: f64) {
+        if alpha.is_finite() {
+            self.ema_alpha = alpha.clamp(0.05, 0.98);
+        }
+    }
+
+    /// Current EWMA per-token acceptance probability estimate.
+    #[inline]
+    pub fn ema_alpha(&self) -> f64 {
+        self.ema_alpha
+    }
+
+    /// Current EWMA accepted tokens per speculative round.
+    #[inline]
+    pub fn ema_acc(&self) -> f64 {
+        self.ema_acc
+    }
+
+    /// Current EWMA SLRU expert cache hit rate in `[0.0, 1.0]`.
+    #[inline]
+    pub fn slru_hit_rate_ewma(&self) -> f64 {
+        self.slru_hit_rate_ewma
+    }
+
+    /// Current online EWMA calibration multiplier (`actual_ms / raw_predicted_ms`).
+    #[inline]
+    pub fn timing_correction_ewma(&self) -> f64 {
+        self.timing_correction_ewma
+    }
+
+    /// Most recent `T=1` target top-1 probability observed via [`Self::observe_t1_p_top1`].
+    #[inline]
+    pub fn last_t1_p_top1(&self) -> Option<f32> {
+        self.last_t1_p_top1
+    }
+
+    /// Number of zero-probe high-`p_top1` wakeups triggered so far.
+    #[inline]
+    pub fn wakeup_count(&self) -> u64 {
+        self.wakeup_count
+    }
+
+    /// Returns `true` if speculative drafting is currently bypassed or cooling down (`k = 0`).
+    #[inline]
+    pub fn is_bypassed(&self) -> bool {
+        self.bypass_active || self.cooldown_remaining > 0
+    }
+
+    /// Remaining cooldown rounds before a normal probe would occur (`0` if not in finite cooldown).
+    #[inline]
+    pub fn cooldown_remaining(&self) -> usize {
+        self.cooldown_remaining
+    }
+
+    /// Place speculative drafting into bypass/cooldown for `rounds` standalone `T=1` steps
+    /// (or indefinite throttled bypass until high `p_top1` wakeup when `rounds == 0`).
+    pub fn enter_bypass_cooldown(&mut self, rounds: usize) {
+        self.bypass_active = true;
+        self.cooldown_remaining = rounds;
+    }
+
+    /// Observe the target model's top-1 softmax probability `p_top1` on a standalone `T=1` step
+    /// (computed via [`compute_top1_prob`]).
+    ///
+    /// When speculation is currently bypassed/throttled:
+    /// - If `p_top1 >= wakeup_p_top1_threshold`, immediately clears bypass & cooldown so
+    ///   speculation resumes on the very next round without waiting for a forced probe step,
+    ///   and returns `true`.
+    /// - Otherwise, decrements any finite cooldown counter by 1 round (clearing bypass when it
+    ///   reaches `0`) and returns `false`.
+    pub fn observe_t1_p_top1(&mut self, p_top1: f32) -> bool {
+        self.last_t1_p_top1 = Some(p_top1);
+        if !self.is_bypassed() {
+            return false;
+        }
+        if p_top1.is_finite() && p_top1 >= self.cfg.wakeup_p_top1_threshold {
+            self.bypass_active = false;
+            self.cooldown_remaining = 0;
+            self.low_acc_streak = 0;
+            self.wakeup_count = self.wakeup_count.saturating_add(1);
+            // Lift collapsed acceptance priors so the woken speculative round actually drafts.
+            let wakeup_alpha = ((p_top1 as f64) * 0.80).clamp(0.45, 0.80);
+            if self.ema_alpha < wakeup_alpha {
+                self.ema_alpha = wakeup_alpha;
+            }
+            if self.ema_acc < 2.0 {
+                self.ema_acc = 2.0;
+            }
+            return true;
+        }
+        if self.cooldown_remaining > 0 {
+            self.cooldown_remaining -= 1;
+            if self.cooldown_remaining == 0 {
+                self.bypass_active = false;
+            }
+        }
+        false
+    }
+
+    /// Record the verification outcome of a speculative round (`draft_k` proposed, `accepted`
+    /// matched), updating acceptance EWMAs and engaging bypass cooldown after sustained
+    /// zero-accept rounds.
+    pub fn observe_spec_outcome(&mut self, draft_k: usize, accepted: usize) {
+        if draft_k == 0 {
+            return;
+        }
+        let acc = accepted.min(draft_k);
+        let trials = (acc + 1).min(draft_k).max(1);
+        let alpha_cyc = (acc as f64) / (trials as f64);
+        let a = self.cfg.acc_ewma_alpha.clamp(0.01, 1.0);
+        self.ema_alpha = ((1.0 - a) * self.ema_alpha + a * alpha_cyc).clamp(0.05, 0.98);
+        self.ema_acc = (1.0 - a) * self.ema_acc + a * (acc as f64);
+
+        if acc == 0 {
+            self.low_acc_streak = self.low_acc_streak.saturating_add(1);
+            if self.low_acc_streak >= 2 {
+                let mult = self.low_acc_streak - 1;
+                let cd = self
+                    .cfg
+                    .min_cooldown_rounds
+                    .saturating_mul(mult)
+                    .min(self.cfg.max_cooldown_rounds);
+                self.bypass_active = true;
+                self.cooldown_remaining = cd;
+            }
+        } else {
+            self.low_acc_streak = 0;
+            self.bypass_active = false;
+            self.cooldown_remaining = 0;
+        }
+    }
+
+    /// Non-linear expected unique experts activated per MoE layer for a verify batch of `k + 1`
+    /// tokens: `E_unique(k) = E_total * (1 - (1 - K_top / E_total)^(k + 1))`.
+    #[inline]
+    pub fn expected_unique_experts(&self, draft_k: usize) -> f64 {
+        let e_total = self.cfg.moe_total_experts.max(1) as f64;
+        let k_top = self.cfg.moe_top_k.min(self.cfg.moe_total_experts) as f64;
+        let p_not_picked = (1.0 - k_top / e_total).clamp(0.0, 1.0);
+        e_total * (1.0 - p_not_picked.powi((draft_k.saturating_add(1)) as i32))
+    }
+
+    /// Expected emitted tokens for draft length `draft_k` under truncated geometric acceptance:
+    /// `E[emit(k)] = 1 + sum_{i=1..=k} ema_alpha^i`.
+    #[inline]
+    pub fn expected_emitted_tokens(&self, draft_k: usize) -> f64 {
+        let mut emitted = 1.0f64;
+        let mut pow_a = self.ema_alpha;
+        for _ in 0..draft_k {
+            emitted += pow_a;
+            pow_a *= self.ema_alpha;
+        }
+        emitted
+    }
+
+    /// Expected emitted tokens for draft length `draft_k` using explicit per-slot acceptance
+    /// probabilities: `E[emit(k)] = 1 + sum_{j=0..k} prod_{i=0..=j} slot_probs[i]`.
+    #[inline]
+    pub fn expected_emitted_tokens_from_probs(slot_probs: &[f32], draft_k: usize) -> f64 {
+        let cap = draft_k.min(slot_probs.len());
+        let mut emitted = 1.0f64;
+        let mut prod = 1.0f64;
+        for &p in &slot_probs[..cap] {
+            let pf = if p.is_finite() {
+                (p as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            prod *= pf;
+            emitted += prod;
+        }
+        emitted
+    }
+
+    /// Uncalibrated step latency prediction (ms) for draft length `draft_k` and `slru_hit_rate`.
+    #[inline]
+    pub fn raw_predicted_step_ms(&self, draft_k: usize, slru_hit_rate: f64) -> f64 {
+        let hit = if slru_hit_rate.is_finite() {
+            slru_hit_rate.clamp(0.0, 1.0)
+        } else {
+            self.slru_hit_rate_ewma
+        };
+        let draft_ms = if draft_k > 0 {
+            self.cfg.draft_overhead_ms
+        } else {
+            0.0
+        };
+        let gpu_ms =
+            self.cfg.base_gpu_ms + self.cfg.per_token_gpu_ms * (draft_k as f64) + draft_ms;
+        let nvme_ms = if self.cfg.moe_slru_cost_mode {
+            (self.cfg.moe_num_layers as f64)
+                * self.expected_unique_experts(draft_k)
+                * (1.0 - hit)
+                * self.cfg.nvme_miss_cost_ms
+        } else {
+            0.0
+        };
+        (gpu_ms + nvme_ms).max(1e-3)
+    }
+
+    /// Online-calibrated step latency prediction (ms) for draft length `draft_k`:
+    /// `raw_predicted_step_ms(draft_k, slru_hit_rate_ewma) * timing_correction_ewma`.
+    #[inline]
+    pub fn predicted_step_ms(&self, draft_k: usize) -> f64 {
+        self.raw_predicted_step_ms(draft_k, self.slru_hit_rate_ewma) * self.timing_correction_ewma
+    }
+
+    /// Calibrate the MoE/SLRU cost model online from an observed step duration `actual_ms`
+    /// and SLRU cache hit rate `slru_hit_rate` (`0.0..=1.0`) for `draft_k` drafted tokens.
+    ///
+    /// Updates `timing_correction_ewma` via an EWMA of `actual_ms / raw_predicted_ms` and updates
+    /// `slru_hit_rate_ewma`.
+    pub fn update_step_timing(&mut self, draft_k: usize, actual_ms: f64, slru_hit_rate: f64) {
+        if !actual_ms.is_finite() || actual_ms <= 0.0 {
+            return;
+        }
+        let hit = if slru_hit_rate.is_finite() {
+            slru_hit_rate.clamp(0.0, 1.0)
+        } else {
+            self.slru_hit_rate_ewma
+        };
+        let raw_pred = self.raw_predicted_step_ms(draft_k, hit);
+        let ratio = (actual_ms / raw_pred.max(1e-6)).clamp(0.25, 4.0);
+        let t_alpha = self.cfg.timing_ewma_alpha.clamp(0.01, 1.0);
+        self.timing_correction_ewma =
+            ((1.0 - t_alpha) * self.timing_correction_ewma + t_alpha * ratio).clamp(0.25, 4.0);
+
+        if self.timing_samples == 0 {
+            self.slru_hit_rate_ewma = hit;
+        } else {
+            let s_alpha = self.cfg.slru_ewma_alpha.clamp(0.01, 1.0);
+            self.slru_hit_rate_ewma =
+                ((1.0 - s_alpha) * self.slru_hit_rate_ewma + s_alpha * hit).clamp(0.0, 1.0);
+        }
+        self.timing_samples = self.timing_samples.saturating_add(1);
+    }
+
+    /// Select the optimal draft length `k in 0..=max_k` (capped at `DFLASH_NUM_PROPOSALS`).
+    ///
+    /// - Returns `0` immediately while bypassed/cooled-down.
+    /// - In MoE/SLRU cost mode (`set_moe_slru_cost_mode(true)`), maximizes
+    ///   `expected_emitted_tokens(k) / predicted_step_ms(k)` across `k in 0..=cap`, naturally
+    ///   shrinking draft lengths (or bypassing at `k = 0`) when SLRU hit rate is low and
+    ///   extending drafts up to `cap` when SLRU hit rate and acceptance are high.
+    /// - In resident mode, selects tiered adaptive length (`3 / 5 / cap`) based on `ema_acc`.
+    pub fn choose_k_draft(&self, max_k: usize) -> usize {
+        if max_k == 0 || self.is_bypassed() {
+            return 0;
+        }
+        let cap = max_k.min(DFLASH_NUM_PROPOSALS);
+        if !self.cfg.moe_slru_cost_mode {
+            return if self.ema_acc < 1.8 {
+                3.min(cap)
+            } else if self.ema_acc < 3.2 {
+                5.min(cap)
+            } else {
+                cap
+            };
+        }
+
+        let mut best_k = 0usize;
+        let mut best_tps = f64::NEG_INFINITY;
+        for k in 0..=cap {
+            let tps = self.expected_emitted_tokens(k) / self.predicted_step_ms(k).max(1e-6);
+            if tps > best_tps + 1e-12 {
+                best_tps = tps;
+                best_k = k;
+            }
+        }
+        best_k
+    }
+
+    /// Select optimal draft length `k in 0..=max_k` using explicit per-slot acceptance
+    /// probabilities `slot_probs` under the `expected_emitted_tokens / predicted_step_ms` model.
+    pub fn choose_k_draft_with_probs(&self, slot_probs: &[f32], max_k: usize) -> usize {
+        if max_k == 0 || self.is_bypassed() {
+            return 0;
+        }
+        let cap = max_k.min(slot_probs.len()).min(DFLASH_NUM_PROPOSALS);
+        let mut best_k = 0usize;
+        let mut best_tps = f64::NEG_INFINITY;
+        for k in 0..=cap {
+            let emit = Self::expected_emitted_tokens_from_probs(slot_probs, k);
+            let tps = emit / self.predicted_step_ms(k).max(1e-6);
+            if tps > best_tps + 1e-12 {
+                best_tps = tps;
+                best_k = k;
+            }
+        }
+        best_k
+    }
+}
+
+// =============================================================================
+// Copy-Only Long-Suffix Fast-Path + Per-Session Exponential Backoff
+// (inspired by ashhart/TensorFold)
+// =============================================================================
+
+/// Minimum suffix length required for a multi-occurrence corroborated copy-only match.
+pub const COPY_ONLY_DEFAULT_MIN_SUFFIX: usize = 4;
+/// Minimum agreed continuation prefix length across >= 2 prior occurrences for corroboration.
+pub const COPY_ONLY_DEFAULT_MIN_CORROBORATED_CONT: usize = 3;
+/// Minimum suffix length for a single-occurrence high-confidence verbatim copy fast-path.
+pub const COPY_ONLY_DEFAULT_HIGH_CONF_SUFFIX: usize = 6;
+/// Minimum continuation length (`>= 6` tokens) for a single-occurrence high-confidence copy.
+pub const COPY_ONLY_DEFAULT_HIGH_CONF_CONT: usize = 6;
+/// Maximum backwards scan window for copy-only suffix search (keeps lookup `< 0.05 ms`).
+pub const COPY_ONLY_DEFAULT_MAX_SCAN_WINDOW: usize = 32_768;
+/// Exponential backoff cap (`2 -> 4 -> 8 -> ... -> 256` rounds).
+pub const COPY_ONLY_MAX_BACKOFF: usize = 256;
+
+/// Configuration for [`CopyOnlyFastPath`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyOnlyConfig {
+    /// Minimum suffix length for a corroborated multi-occurrence match (default `4`).
+    pub min_suffix_len: usize,
+    /// Minimum common continuation length agreed by `>= 2` prior occurrences (default `3`).
+    pub min_corroborated_cont: usize,
+    /// Minimum suffix length for a single-occurrence high-confidence match (default `6`).
+    pub high_conf_suffix_len: usize,
+    /// Minimum continuation length for a single-occurrence high-confidence match (default `6`).
+    pub high_conf_min_cont: usize,
+    /// Maximum trailing context tokens scanned backwards (default `32,768`).
+    pub max_scan_window: usize,
+    /// Maximum exponential backoff rounds (default `256`).
+    pub max_backoff_rounds: usize,
+}
+
+impl Default for CopyOnlyConfig {
+    fn default() -> Self {
+        Self {
+            min_suffix_len: COPY_ONLY_DEFAULT_MIN_SUFFIX,
+            min_corroborated_cont: COPY_ONLY_DEFAULT_MIN_CORROBORATED_CONT,
+            high_conf_suffix_len: COPY_ONLY_DEFAULT_HIGH_CONF_SUFFIX,
+            high_conf_min_cont: COPY_ONLY_DEFAULT_HIGH_CONF_CONT,
+            max_scan_window: COPY_ONLY_DEFAULT_MAX_SCAN_WINDOW,
+            max_backoff_rounds: COPY_ONLY_MAX_BACKOFF,
+        }
+    }
+}
+
+/// Returns `true` if matching `[pos..pos+n]` against the active suffix starting at `suffix_start`
+/// merely echoes a recent short-period self-repetition cycle.
+#[inline]
+fn is_copy_self_cycle(context: &[u32], pos: usize, suffix_start: usize, max_period: usize) -> bool {
+    let span = suffix_start.saturating_sub(pos);
+    if span == 0 {
+        return true;
+    }
+    if span <= max_period
+        && pos >= span
+        && context[pos - span..pos] == context[pos..suffix_start]
+    {
+        return true;
+    }
+    let max_p = max_period.min(span / 2);
+    for p in 1..=max_p {
+        if span.is_multiple_of(p) {
+            let tail_p = &context[suffix_start - p..suffix_start];
+            if context[suffix_start - 2 * p..suffix_start - p] == *tail_p
+                && context[pos..suffix_start]
+                    .chunks_exact(p)
+                    .all(|chunk| chunk == tail_p)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Per-session copy-only long-suffix fast-path with exponential backoff (`2 -> 4 -> ... -> 256`).
+///
+/// When [`Self::propose_copy_only_window`] returns `Some(tokens)`, the caller can skip running
+/// the neural DFlash-2 drafter forward pass for that round and verify the verbatim copy window
+/// directly on the target model.
+///
+/// A match qualifies ONLY if it is:
+/// - **Corroborated**: at least 2 distinct earlier non-overlapping occurrences of a suffix
+///   (`len >= min_suffix_len`) agree on the same continuation prefix (`len >= min_corroborated_cont`), OR
+/// - **High-confidence long suffix**: a single earlier occurrence of a suffix of length
+///   `>= high_conf_suffix_len` (`6`) with a non-overlapping continuation of `>= high_conf_min_cont` (`6`) tokens.
+///
+/// Any partial or full target rejection doubles the session backoff (`2 -> 4 -> 8 -> ... -> 256`
+/// rounds); a full accept (`accepted >= proposed`) immediately resets failure count and backoff to `0`.
+#[derive(Debug, Clone)]
+pub struct CopyOnlyFastPath {
+    cfg: CopyOnlyConfig,
+    failure_count: u32,
+    backoff_remaining: usize,
+    full_accepts: u64,
+    rejections: u64,
+}
+
+impl Default for CopyOnlyFastPath {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CopyOnlyFastPath {
+    /// Construct a new copy-only fast-path controller with default thresholds and `2..=256` backoff.
+    pub fn new() -> Self {
+        Self::with_config(CopyOnlyConfig::default())
+    }
+
+    /// Construct with custom [`CopyOnlyConfig`].
+    pub fn with_config(cfg: CopyOnlyConfig) -> Self {
+        Self {
+            cfg,
+            failure_count: 0,
+            backoff_remaining: 0,
+            full_accepts: 0,
+            rejections: 0,
+        }
+    }
+
+    /// Reset per-session failure count, backoff counter, and stats.
+    pub fn reset(&mut self) {
+        self.failure_count = 0;
+        self.backoff_remaining = 0;
+        self.full_accepts = 0;
+        self.rejections = 0;
+    }
+
+    /// Returns `true` when copy-only proposals are currently suppressed by exponential backoff.
+    #[inline]
+    pub fn is_in_backoff(&self) -> bool {
+        self.backoff_remaining > 0
+    }
+
+    /// Remaining rounds before copy-only proposals are re-enabled.
+    #[inline]
+    pub fn backoff_remaining(&self) -> usize {
+        self.backoff_remaining
+    }
+
+    /// Consecutive partial/full rejection count driving `2^failure_count` backoff.
+    #[inline]
+    pub fn failure_count(&self) -> u32 {
+        self.failure_count
+    }
+
+    /// Lifetime `(full_accepts, rejections)` counters for telemetry.
+    #[inline]
+    pub fn stats(&self) -> (u64, u64) {
+        (self.full_accepts, self.rejections)
+    }
+
+    /// Advance one decode round, decrementing active exponential backoff by 1 (saturating at `0`).
+    #[inline]
+    pub fn tick_round(&mut self) {
+        self.backoff_remaining = self.backoff_remaining.saturating_sub(1);
+    }
+
+    /// Record target verification outcome for a copy-only proposal window:
+    /// - Full accept (`accepted >= proposed`): resets `failure_count` and `backoff_remaining` to `0`.
+    /// - Partial or full rejection (`accepted < proposed`): increments `failure_count` and sets
+    ///   exponential backoff `2 -> 4 -> 8 -> ... -> max_backoff_rounds` (`256`).
+    pub fn record_copy_outcome(&mut self, proposed: usize, accepted: usize) {
+        if proposed == 0 {
+            return;
+        }
+        if accepted >= proposed {
+            self.failure_count = 0;
+            self.backoff_remaining = 0;
+            self.full_accepts = self.full_accepts.saturating_add(1);
+        } else {
+            self.failure_count = self.failure_count.saturating_add(1);
+            let shift = self.failure_count.min(30);
+            let backoff = 1usize.checked_shl(shift).unwrap_or(usize::MAX);
+            self.backoff_remaining = backoff.min(self.cfg.max_backoff_rounds.max(2));
+            self.rejections = self.rejections.saturating_add(1);
+        }
+    }
+
+    /// Propose a verbatim copy-only continuation window (up to `max_len` tokens) from `context`,
+    /// allowing the caller to skip the neural DFlash-2 forward pass for this round.
+    ///
+    /// Returns `None` while in backoff, when `context` is too short, on recent self-repetition
+    /// cycles, or when neither a corroborated multi-occurrence match nor a high-confidence
+    /// long-suffix (`>= 6` suffix & `>= 6` continuation) match exists.
+    pub fn propose_copy_only_window(&self, context: &[u32], max_len: usize) -> Option<Vec<u32>> {
+        if max_len == 0 || self.backoff_remaining > 0 {
+            return None;
+        }
+        let len = context.len();
+        let min_suffix = self.cfg.min_suffix_len.max(1);
+        if len < 2 * min_suffix + 1 {
+            return None;
+        }
+
+        let max_end = len - min_suffix - 1;
+        let min_end = if self.cfg.max_scan_window < len {
+            (len - self.cfg.max_scan_window).max(min_suffix - 1)
+        } else {
+            min_suffix - 1
+        };
+        if min_end > max_end {
+            return None;
+        }
+
+        let last_tok = context[len - 1];
+        let min_prefix_len = min_suffix - 1;
+        let min_prefix = &context[len - min_suffix..len - 1];
+
+        // Collect recent non-overlapping, non-cyclic suffix matches `(matched_n, cont_start, take)`.
+        // Keeping up to 16 recent occurrences bounds corroboration checking to O(1).
+        const MAX_MATCH_RECORDS: usize = 16;
+        let mut matches: Vec<(usize, usize, usize)> = Vec::with_capacity(MAX_MATCH_RECORDS);
+        let mut best_high_conf: Option<(usize, usize, usize)> = None;
+
+        let mut end = max_end;
+        loop {
+            if context[end] == last_tok && context[end - min_prefix_len..end] == *min_prefix {
+                // Maximal matching suffix length ending at `end`, bounded so `cont_start < suffix_start`.
+                let max_n_here = (end + 1).min(len - 1 - end);
+                let mut matched_n = min_suffix;
+                while matched_n < max_n_here
+                    && context[end - matched_n] == context[len - 1 - matched_n]
+                {
+                    matched_n += 1;
+                }
+
+                // Walk down if the full match overlaps a recent self-repetition cycle.
+                let mut valid_n = matched_n;
+                let mut accepted_match = None;
+                while valid_n >= min_suffix {
+                    let pos = end + 1 - valid_n;
+                    let suffix_start = len - valid_n;
+                    let cont_start = end + 1;
+                    let avail = suffix_start.saturating_sub(cont_start);
+                    let take = avail.min(max_len);
+                    if take > 0
+                        && !is_copy_self_cycle(context, pos, suffix_start, max_len + valid_n)
+                    {
+                        accepted_match = Some((valid_n, cont_start, take));
+                        break;
+                    }
+                    valid_n -= 1;
+                }
+
+                if let Some((n, cont_start, take)) = accepted_match {
+                    if n >= self.cfg.high_conf_suffix_len && take >= self.cfg.high_conf_min_cont {
+                        let better = match best_high_conf {
+                            None => true,
+                            Some((bn, _, bt)) => n > bn || (n == bn && take > bt),
+                        };
+                        if better {
+                            best_high_conf = Some((n, cont_start, take));
+                        }
+                    }
+                    if matches.len() < MAX_MATCH_RECORDS {
+                        matches.push((n, cont_start, take));
+                    }
+                }
+            }
+
+            if end == min_end {
+                break;
+            }
+            end -= 1;
+        }
+
+        // Check for corroboration across >= 2 distinct non-overlapping prior occurrences:
+        // find the longest agreed continuation prefix `lcp >= min_corroborated_cont`.
+        let mut best_corroborated: Option<(usize, usize, usize)> = None; // (lcp, min_n, cont_start)
+        let min_corr = self.cfg.min_corroborated_cont.max(1);
+        for i in 0..matches.len() {
+            let (ni, ci, ti) = matches[i];
+            for &(nj, cj, tj) in &matches[i + 1..] {
+                let cmp_len = ti.min(tj).min(max_len);
+                if cmp_len < min_corr {
+                    continue;
+                }
+                let mut lcp = 0usize;
+                while lcp < cmp_len && context[ci + lcp] == context[cj + lcp] {
+                    lcp += 1;
+                }
+                if lcp >= min_corr {
+                    let pair_n = ni.min(nj);
+                    let better = match best_corroborated {
+                        None => true,
+                        Some((blcp, bn, _)) => lcp > blcp || (lcp == blcp && pair_n > bn),
+                    };
+                    if better {
+                        best_corroborated = Some((lcp, pair_n, ci));
+                    }
+                }
+            }
+        }
+
+        match (best_corroborated, best_high_conf) {
+            (Some((lcp, _, c_start)), Some((_, h_start, h_take))) => {
+                if h_take > lcp {
+                    Some(context[h_start..h_start + h_take].to_vec())
+                } else {
+                    Some(context[c_start..c_start + lcp].to_vec())
+                }
+            }
+            (Some((lcp, _, c_start)), None) => Some(context[c_start..c_start + lcp].to_vec()),
+            (None, Some((_, h_start, h_take))) => Some(context[h_start..h_start + h_take].to_vec()),
+            (None, None) => None,
+        }
+    }
+
+    /// Convenience wrapper querying [`Self::propose_copy_only_window`] directly against the token
+    /// history indexed by an incremental [`crate::prompt_lookup::SuffixAutomatonDrafter`].
+    #[inline]
+    pub fn propose_copy_only_window_with_sam(
+        &self,
+        sam: &crate::prompt_lookup::SuffixAutomatonDrafter,
+        max_len: usize,
+    ) -> Option<Vec<u32>> {
+        self.propose_copy_only_window(sam.tokens(), max_len)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2589,6 +3424,249 @@ mod tests {
         let preds = [10, 20, 30, 40, 99, 60, 70, 80];
         assert_eq!(verify_greedy(&drafts, &preds), (4, 99));
         assert_eq!(verify_greedy_k(&drafts, &preds), (4, 99));
+    }
+
+    #[test]
+    fn compute_top1_prob_is_numerically_stable_and_exact() {
+        assert_eq!(compute_top1_prob(&[]), 0.0);
+        assert_eq!(compute_top1_prob(&[f32::NAN, f32::NEG_INFINITY]), 0.0);
+        assert!((compute_top1_prob(&[42.0]) - 1.0).abs() < 1e-6);
+
+        // Uniform distribution over 4 tokens -> 0.25
+        let p_unif = compute_top1_prob(&[1.0, 1.0, 1.0, 1.0]);
+        assert!((p_unif - 0.25).abs() < 1e-6, "got {p_unif}");
+
+        // Large positive shift (+1000) must not overflow exp()
+        let p_large = compute_top1_prob(&[1000.0, 1002.0, 998.0, f32::NAN, f32::NEG_INFINITY]);
+        let expected = 1.0 / (1.0 + (-2.0f64).exp() + (-4.0f64).exp());
+        assert!(
+            ((p_large as f64) - expected).abs() < 1e-6,
+            "got {p_large}, expected {expected}"
+        );
+
+        // Large negative shift (-1000) must not underflow to 0/0
+        let p_neg = compute_top1_prob(&[-1000.0, -998.0, -1002.0]);
+        assert!(
+            ((p_neg as f64) - expected).abs() < 1e-6,
+            "got {p_neg}, expected {expected}"
+        );
+
+        // Strongly peaked logits -> ~1.0
+        let p_peak = compute_top1_prob(&[0.0, 25.0, -5.0, 1.0]);
+        assert!(p_peak > 0.9999 && p_peak <= 1.0, "got {p_peak}");
+    }
+
+    #[test]
+    fn zero_probe_p_top1_wakeup_clears_bypass_immediately() {
+        let mut ctrl = DFlashAdaptiveController::new();
+        assert!(!ctrl.is_bypassed());
+        assert_eq!(ctrl.wakeup_p_top1_threshold(), DEFAULT_WAKEUP_P_TOP1_THRESHOLD);
+
+        // Engage bypass cooldown via 2 consecutive zero-accept rounds
+        ctrl.observe_spec_outcome(5, 0);
+        assert!(!ctrl.is_bypassed());
+        ctrl.observe_spec_outcome(5, 0);
+        assert!(ctrl.is_bypassed());
+        let initial_cd = ctrl.cooldown_remaining();
+        assert!(initial_cd >= 4);
+        assert_eq!(ctrl.choose_k_draft(7), 0);
+
+        // Low p_top1 below threshold keeps bypass active and decrements cooldown by 1
+        assert!(!ctrl.observe_t1_p_top1(0.35));
+        assert!(ctrl.is_bypassed());
+        assert_eq!(ctrl.cooldown_remaining(), initial_cd - 1);
+        assert_eq!(ctrl.wakeup_count(), 0);
+        assert_eq!(ctrl.choose_k_draft(7), 0);
+
+        // High p_top1 >= 0.72 immediately clears bypass/cooldown with zero probe delay!
+        assert!(ctrl.observe_t1_p_top1(0.81));
+        assert!(!ctrl.is_bypassed());
+        assert_eq!(ctrl.cooldown_remaining(), 0);
+        assert_eq!(ctrl.wakeup_count(), 1);
+        assert!(ctrl.choose_k_draft(7) > 0);
+
+        // Also test indefinite throttled bypass (rounds == 0) + custom threshold
+        ctrl.set_wakeup_p_top1_threshold(0.80);
+        ctrl.enter_bypass_cooldown(0);
+        assert!(ctrl.is_bypassed());
+        assert!(!ctrl.observe_t1_p_top1(0.75));
+        assert!(ctrl.is_bypassed());
+        assert!(ctrl.observe_t1_p_top1(0.80));
+        assert!(!ctrl.is_bypassed());
+        assert_eq!(ctrl.wakeup_count(), 2);
+
+        // Natural cooldown expiration when p_top1 stays low
+        ctrl.enter_bypass_cooldown(2);
+        assert!(!ctrl.observe_t1_p_top1(0.20));
+        assert!(ctrl.is_bypassed());
+        assert_eq!(ctrl.cooldown_remaining(), 1);
+        assert!(!ctrl.observe_t1_p_top1(0.20));
+        assert!(!ctrl.is_bypassed());
+        assert_eq!(ctrl.cooldown_remaining(), 0);
+    }
+
+    #[test]
+    fn moe_slru_saturation_cost_model_and_ewma_calibration() {
+        let mut ctrl = DFlashAdaptiveController::new();
+        ctrl.set_moe_slru_cost_mode(true);
+        assert!(ctrl.is_moe_slru_cost_mode());
+
+        // 1. Verify exact non-linear MoE unique-expert saturation formula
+        let e_tot = 256.0f64;
+        let p_miss = 1.0 - 8.0 / e_tot;
+        for k in [0usize, 1, 3, 5, 7] {
+            let expected = e_tot * (1.0 - p_miss.powi((k + 1) as i32));
+            let got = ctrl.expected_unique_experts(k);
+            assert!(
+                (got - expected).abs() < 1e-9,
+                "k={k}: got {got}, expected {expected}"
+            );
+        }
+        // Strictly sub-linear saturation: marginal unique experts shrink with k
+        let d01 = ctrl.expected_unique_experts(1) - ctrl.expected_unique_experts(0);
+        let d67 = ctrl.expected_unique_experts(7) - ctrl.expected_unique_experts(6);
+        assert!(d67 < d01, "Expected concave saturation: d67={d67} >= d01={d01}");
+
+        // 2. Low SLRU hit rate (0.15) with moderate acceptance (0.65) -> avoids wasteful long k!
+        ctrl.set_acceptance_alpha(0.65);
+        ctrl.update_step_timing(3, ctrl.raw_predicted_step_ms(3, 0.15), 0.15);
+        let k_low_hit = ctrl.choose_k_draft(7);
+        assert!(
+            k_low_hit <= 2,
+            "Low SLRU hit rate should pick short draft or bypass (k<=2), got k={k_low_hit}"
+        );
+
+        // 3. High SLRU hit rate (0.94) with high acceptance (0.88) -> allows long drafts!
+        let mut ctrl_hi = DFlashAdaptiveController::new();
+        ctrl_hi.set_moe_slru_cost_mode(true);
+        ctrl_hi.set_acceptance_alpha(0.88);
+        ctrl_hi.update_step_timing(5, ctrl_hi.raw_predicted_step_ms(5, 0.94), 0.94);
+        let k_high_hit = ctrl_hi.choose_k_draft(7);
+        assert!(
+            k_high_hit >= 5,
+            "High SLRU hit rate + high acceptance should pick long draft (k>=5), got k={k_high_hit}"
+        );
+        assert!(k_high_hit > k_low_hit);
+
+        // 4. Online EWMA timing calibration converges toward 2x slower actual hardware latency
+        let mut ctrl_cal = DFlashAdaptiveController::new();
+        ctrl_cal.set_moe_slru_cost_mode(true);
+        let raw_k4 = ctrl_cal.raw_predicted_step_ms(4, 0.60);
+        let target_actual = raw_k4 * 2.0;
+        for _ in 0..30 {
+            ctrl_cal.update_step_timing(4, target_actual, 0.60);
+        }
+        assert!(
+            (ctrl_cal.timing_correction_ewma() - 2.0).abs() < 0.02,
+            "Expected EWMA correction ~2.0, got {}",
+            ctrl_cal.timing_correction_ewma()
+        );
+        assert!(
+            (ctrl_cal.predicted_step_ms(4) - target_actual).abs() < target_actual * 0.02,
+            "Predicted ms {} did not converge to actual {}",
+            ctrl_cal.predicted_step_ms(4),
+            target_actual
+        );
+
+        // 5. Per-slot probability variant picks k=0 when first slot probability collapses
+        let low_probs = [0.05f32, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90];
+        assert_eq!(ctrl_hi.choose_k_draft_with_probs(&low_probs, 7), 0);
+        let high_probs = [0.95f32; 7];
+        assert!(ctrl_hi.choose_k_draft_with_probs(&high_probs, 7) >= 5);
+    }
+
+    #[test]
+    fn copy_only_fast_path_corroboration_high_conf_and_exponential_backoff() {
+        let mut fp = CopyOnlyFastPath::new();
+
+        // 1. Single short 4-gram match is NOT corroborated and < 6 suffix -> None
+        let single_4gram = vec![
+            1, 2, 10, 20, 30, 40, 101, 102, 103, 104, 105, 106, 107, 999, 10, 20, 30, 40,
+        ];
+        assert_eq!(fp.propose_copy_only_window(&single_4gram, 7), None);
+
+        // 2. Two occurrences of 4-gram with DISAGREEING continuations -> NOT corroborated -> None
+        let conflicting = vec![
+            10, 20, 30, 40, 101, 102, 103, 104, 888, 10, 20, 30, 40, 201, 202, 203, 204, 999, 10,
+            20, 30, 40,
+        ];
+        assert_eq!(fp.propose_copy_only_window(&conflicting, 7), None);
+
+        // 3. Corroborated match: 2 distinct occurrences of [10,20,30,40] agreeing on [101,102,103,104]
+        let corroborated = vec![
+            10, 20, 30, 40, 101, 102, 103, 104, 777, 888, 10, 20, 30, 40, 101, 102, 103, 104, 555,
+            999, 10, 20, 30, 40,
+        ];
+        assert_eq!(
+            fp.propose_copy_only_window(&corroborated, 7),
+            Some(vec![101, 102, 103, 104])
+        );
+
+        // 4. Single high-confidence long suffix (>= 6 tokens) with >= 6 continuation tokens
+        let high_conf = vec![
+            11, 12, 13, 14, 15, 16, 201, 202, 203, 204, 205, 206, 207, 999, 888, 11, 12, 13, 14,
+            15, 16,
+        ];
+        assert_eq!(
+            fp.propose_copy_only_window(&high_conf, 7),
+            Some(vec![201, 202, 203, 204, 205, 206, 207])
+        );
+        // Same 6-token suffix with only 4 tokens of continuation (< 6) -> rejected!
+        let short_cont = vec![11, 12, 13, 14, 15, 16, 201, 202, 203, 204, 11, 12, 13, 14, 15, 16];
+        assert_eq!(fp.propose_copy_only_window(&short_cont, 7), None);
+
+        // 5. Self-repetition cycles must be rejected
+        let mono_cycle = vec![7u32; 32];
+        assert_eq!(fp.propose_copy_only_window(&mono_cycle, 7), None);
+        let period_cycle: Vec<u32> = [1, 2, 3, 4, 5, 6].repeat(5);
+        assert_eq!(fp.propose_copy_only_window(&period_cycle, 7), None);
+
+        // 6. SAM integration helper matches verbatim
+        let mut sam = crate::prompt_lookup::SuffixAutomatonDrafter::new();
+        sam.feed_slice(&high_conf);
+        assert_eq!(
+            fp.propose_copy_only_window_with_sam(&sam, 7),
+            Some(vec![201, 202, 203, 204, 205, 206, 207])
+        );
+
+        // 7. Exponential backoff: 2 -> 4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 256 -> 256 (capped!)
+        let expected_backoffs = [2usize, 4, 8, 16, 32, 64, 128, 256, 256, 256];
+        for (i, &exp_bo) in expected_backoffs.iter().enumerate() {
+            // Alternate partial and full rejections
+            let accepted = if i % 2 == 0 { 3 } else { 0 };
+            fp.record_copy_outcome(7, accepted);
+            assert!(fp.is_in_backoff());
+            assert_eq!(fp.backoff_remaining(), exp_bo, "step {i}");
+            assert_eq!(fp.failure_count(), (i + 1) as u32);
+            // Suppressed while in backoff
+            assert_eq!(fp.propose_copy_only_window(&high_conf, 7), None);
+        }
+
+        // Countdown via tick_round() works down to 0 and re-enables proposals
+        for rem in (1..=256).rev() {
+            assert_eq!(fp.backoff_remaining(), rem);
+            fp.tick_round();
+        }
+        assert!(!fp.is_in_backoff());
+        assert_eq!(fp.backoff_remaining(), 0);
+        assert!(fp.propose_copy_only_window(&high_conf, 7).is_some());
+
+        // Full accept immediately resets failure_count & backoff to 0!
+        fp.record_copy_outcome(7, 7);
+        assert_eq!(fp.failure_count(), 0);
+        assert_eq!(fp.backoff_remaining(), 0);
+        assert!(!fp.is_in_backoff());
+
+        // Next rejection starts fresh at backoff == 2 (not 256!)
+        fp.record_copy_outcome(6, 5);
+        assert_eq!(fp.failure_count(), 1);
+        assert_eq!(fp.backoff_remaining(), 2);
+        fp.tick_round();
+        assert_eq!(fp.backoff_remaining(), 1);
+        assert_eq!(fp.propose_copy_only_window(&high_conf, 7), None);
+        fp.tick_round();
+        assert_eq!(fp.backoff_remaining(), 0);
+        assert!(fp.propose_copy_only_window(&high_conf, 7).is_some());
     }
 
     #[test]

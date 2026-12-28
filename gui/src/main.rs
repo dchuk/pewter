@@ -1013,7 +1013,14 @@ impl PewterApp {
                 let def_ctx = p.default_max_seq;
                 let row_is_downloading = self.downloading_slug.as_deref() == Some(p.slug.as_str());
                 let any_downloading = self.downloading_slug.is_some();
-                let ram_tag = if p.fits_ram {
+                let mem_label = p.format_memory_for_seq(self.max_seq);
+                let fits_for_ctx = match p.planned_metal_gb_for_seq(self.max_seq) {
+                    Some(gb) if self.catalog.sys_ram_gb > 0.0 => {
+                        p.fits_ram && gb <= self.catalog.sys_ram_gb * 0.75
+                    }
+                    _ => p.fits_ram,
+                };
+                let ram_tag = if fits_for_ctx {
                     Tag::info().outline().xsmall().child(format!(
                         "Fits {} GB Mac",
                         self.catalog.sys_ram_gb.round() as u32
@@ -1121,7 +1128,7 @@ impl PewterApp {
                                             .text_xs()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(rgb(ACCENT_CYAN))
-                                            .child(p.ram_summary.clone()),
+                                            .child(mem_label),
                                     ),
                             )
                             .child(

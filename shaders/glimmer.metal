@@ -232,6 +232,7 @@ struct GlimmerRmsNormParams {
     float eps;        // e.g. 1e-5f
 };
 
+[[max_total_threads_per_threadgroup(256)]]
 kernel void glimmer_rmsnorm(
     const device bfloat* x          [[buffer(0)]], // [T, D]
     const device float*  w          [[buffer(1)]], // [D] F32 (unused if has_weight == 0)
@@ -382,6 +383,7 @@ struct GlimmerPostNormAddParams {
     uint  pad;
 };
 
+[[max_total_threads_per_threadgroup(256)]]
 kernel void glimmer_post_norm_add(
     device bfloat*       h              [[buffer(0)]], // [T, D] updated in-place
     const device bfloat* sub            [[buffer(1)]], // [T, D] sublayer output
@@ -530,6 +532,7 @@ struct GlimmerPostNormAddPreNormParams {
     uint  tap_slot_offset; // element offset for tap slot (e.g. slot * D)
 };
 
+[[max_total_threads_per_threadgroup(256)]]
 kernel void glimmer_post_norm_add_prenorm(
     device bfloat*       h         [[buffer(0)]], // [T, D] updated in-place
     const device bfloat* sub       [[buffer(1)]], // [T, D] sublayer output
@@ -811,6 +814,7 @@ static inline uint glimmer_unpack_u8_16(uint4 packed, uint idx) {
     return (w >> ((idx & 3u) * 8u)) & 0xFFu;
 }
 
+[[max_total_threads_per_threadgroup(32)]]
 kernel void glimmer_qk_norm_rope_kv_write(
     const device bfloat* q_in          [[buffer(0)]], // [T, q_row_stride]
     const device bfloat* k_in          [[buffer(1)]], // [T, k_row_stride]
@@ -941,6 +945,7 @@ struct GlimmerGqaAttnParams {
     uint  tree_anc_mask[8]; // 16 packed u16 ancestor masks (bit j == 1 iff node j is ancestor of q_idx, incl. self)
 };
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void glimmer_gqa_attn_gated_p1(
     const device bfloat* q          [[buffer(0)]], // [T, num_q_heads, 128]
     const device char*   k_q        [[buffer(1)]], // [num_kv_heads, k_cap, 128]
@@ -976,16 +981,26 @@ kernel void glimmer_gqa_attn_gated_p1(
     const uint sg_q = sg >> 1; // 0 -> Q rows 0..7, 1 -> Q rows 8..15
     const uint sg_d = sg & 1u; // 0 -> dims 0..63,  1 -> dims 64..127
 
-    // 11.4 KB TG SRAM (smem aliases kv_s[16,136] half = 4,352 B and out_s[16,128] float = 8,192 B)
-    alignas(16) threadgroup uint  smem[2048];        // 8,192 B
-    threadgroup half*  kv_s  = reinterpret_cast<threadgroup half*>(smem);
-    threadgroup float* out_s = reinterpret_cast<threadgroup float*>(smem);
-    alignas(16) threadgroup float s_sg[4 * 8 * BK];  // 2,048 B
-    alignas(16) threadgroup half  p_s[GQA * BK];     //   512 B
-    alignas(16) threadgroup float diag_m[2 * 64];    //   512 B
+    // 8.3 KB TG SRAM (down from 11.4 KB -> 3 TGs/core on 32 KB TG SRAM!):
+    // Loop-only scratch (kv_s + s_sg + p_s + diag_m + row_rs = 7,440 B) aliases epilogue out_s (8,192 B).
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half  kv_s[16 * D_PAD];      // 4,352 B
+            alignas(16) float s_sg[4 * 8 * BK];      // 2,048 B
+            alignas(16) half  p_s[GQA * BK];         //   512 B
+            alignas(16) float diag_m[2 * 64];        //   512 B
+            alignas(8)  uchar row_rs[GQA];           //    16 B (zero atomics!)
+        } loop;
+        alignas(16) float out_s[GQA * D];            // 8,192 B
+    } smem;
+    threadgroup half*  kv_s   = smem.loop.kv_s;
+    threadgroup float* s_sg   = smem.loop.s_sg;
+    threadgroup half*  p_s    = smem.loop.p_s;
+    threadgroup float* diag_m = smem.loop.diag_m;
+    threadgroup uchar* row_rs = smem.loop.row_rs;
+    threadgroup float* out_s  = smem.out_s;
     threadgroup float row_m[GQA];                    //    64 B
     threadgroup float row_l[GQA];                    //    64 B
-    alignas(8) threadgroup uchar row_rs[GQA];        //    16 B (zero atomics!)
 
     diag_m[tid] = 0.0f;
     if (tid < GQA) {
@@ -1225,6 +1240,7 @@ kernel void glimmer_gqa_attn_gated_p1(
     }
 }
 
+[[max_total_threads_per_threadgroup(32)]]
 kernel void glimmer_gqa_attn_gated_p2(
     const device float*  part_o [[buffer(0)]], // [num_q_heads, T, splits, 128]
     const device float*  part_m [[buffer(1)]], // [num_q_heads, T, splits]
@@ -1296,6 +1312,7 @@ struct GlimmerSwiGluParams {
     uint up_stride;   // element stride per token in up   (typically inter)
 };
 
+[[max_total_threads_per_threadgroup(256)]]
 kernel void glimmer_swiglu(
     const device bfloat* gate        [[buffer(0)]], // [T, gate_stride]
     const device bfloat* up          [[buffer(1)]], // [T, up_stride]
@@ -1328,6 +1345,7 @@ struct GlimmerArgmaxParams {
     uint parts;        // (valid_vocab + 8191) / 8192 (25 for 202048)
 };
 
+[[max_total_threads_per_threadgroup(256)]]
 kernel void glimmer_argmax_p1(
     const device float* logits       [[buffer(0)]], // [B, vocab_stride]
     device float*       part_val     [[buffer(1)]], // [B, parts]
@@ -1411,6 +1429,7 @@ kernel void glimmer_argmax_p1(
     }
 }
 
+[[max_total_threads_per_threadgroup(32)]]
 kernel void glimmer_argmax_p2(
     const device float* part_val     [[buffer(0)]], // [B, parts]
     const device uint*  part_idx     [[buffer(1)]], // [B, parts]
@@ -1467,6 +1486,7 @@ struct GlimmerDFlashConvParams {
     uint pad;
 };
 
+[[max_total_threads_per_threadgroup(256)]]
 kernel void glimmer_dflash_conv(
     const device bfloat* x           [[buffer(0)]], // [L, H]
     const device bfloat* proj        [[buffer(1)]], // [L, 2 * taps * G] ([16, 1664])
@@ -1520,6 +1540,7 @@ struct GlimmerBf16MatmulParams {
     uint pad;
 };
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void glimmer_dflash_bf16_matmul(
     const device bfloat* x           [[buffer(0)]], // [B, K]
     const device bfloat* w           [[buffer(1)]], // [M, K] row-major
@@ -1541,9 +1562,17 @@ kernel void glimmer_dflash_bf16_matmul(
     const uint b_cnt = metal::min(BB, p.B - b_base);
     const uint tid   = sg * 32u + lane;
 
-    // 6.5 KB TG SRAM: shared between MMA fast path (sX[16,136] + sW[8,136]) and fallback (a_s)
-    alignas(16) threadgroup half sX[16 * 136];
-    alignas(16) threadgroup half sW[ 8 * 136];
+    // 6.5 KB TG SRAM: typed union aliases MMA tiles (sX, sW), epilogue c_all, and fallback a_s
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half sX[16 * 136];
+            alignas(16) half sW[ 8 * 136];
+        } tiles;
+        alignas(16) float c_all[4 * 128];
+        alignas(16) ushort2 a_s[16 * 64];
+    } smem;
+    threadgroup half* sX = smem.tiles.sX;
+    threadgroup half* sW = smem.tiles.sW;
 
     // Hardware simdgroup_half8x8 MMA Split-K fast path for 16B-aligned K % 128 == 0 (covers K=6656!)
     if ((p.K & 127u) == 0u && p.K > 0u &&
@@ -1639,7 +1668,7 @@ kernel void glimmer_dflash_bf16_matmul(
             }
         }
 
-        threadgroup float* c_all = reinterpret_cast<threadgroup float*>(sX);
+        threadgroup float* c_all = smem.c_all;
         threadgroup float* myC   = c_all + sg * 128u;
         simdgroup_store(C0, myC +  0u, 8ul);
         simdgroup_store(C1, myC + 64u, 8ul);
@@ -1665,7 +1694,7 @@ kernel void glimmer_dflash_bf16_matmul(
     // Exact scalar BF16->F32 fallback for non-multiple-of-128 K or unaligned pointers
     const uint m = m0 + sg;
     const bool m_valid = (m < p.M);
-    threadgroup ushort2* a_s = reinterpret_cast<threadgroup ushort2*>(sX);
+    threadgroup ushort2* a_s = smem.a_s;
 
     float acc[BB];
     #pragma unroll
@@ -1748,6 +1777,7 @@ kernel void glimmer_dflash_bf16_matmul(
 // =============================================================================
 // Grid:  threadgroups = ((M + 15) / 16, (B + 15) / 16, 1), threadsPerThreadgroup = (128, 1, 1)
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void glimmer_dflash_bf16_matmul_mma(
     const device bfloat* x           [[buffer(0)]], // [B, K]
     const device bfloat* w           [[buffer(1)]], // [M, K] row-major
@@ -1765,9 +1795,16 @@ kernel void glimmer_dflash_bf16_matmul_mma(
     }
     const uint nb = metal::min(16u, p.B - b0);
 
-    // 4,608 B TG SRAM (6 TGs/core, maxTG = 1024 on M1 Pro!)
-    alignas(16) threadgroup half sX[16 * 72];
-    alignas(16) threadgroup half sW[16 * 72];
+    // 4,608 B TG SRAM (6 TGs/core, maxTG = 1024 on M1 Pro!); union aliases input tiles & epilogue c_all
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half sX[16 * 72];
+            alignas(16) half sW[16 * 72];
+        } tiles;
+        alignas(16) float c_all[4 * 128]; // 2,048 B (disjoint epilogue staging)
+    } smem;
+    threadgroup half* sX = smem.tiles.sX;
+    threadgroup half* sW = smem.tiles.sW;
 
     const uint r16  = tid >> 3; // 0..15 (row within 16-row tile)
     const uint k8   = tid & 7u; // 0..7  (8 lanes x 8 BF16 = 64 K = exact 128B cache line!)
@@ -1885,9 +1922,94 @@ kernel void glimmer_dflash_bf16_matmul_mma(
         }
     }
 
-    // Reduce 2 K-halves (sg 0+2 -> cols r0..r0+7, sg 1+3 -> cols r0+8..r0+15) in sW (2,304 B >= 2,048 B)
-    threadgroup float* c_all = reinterpret_cast<threadgroup float*>(sW);
+    // Reduce 2 K-halves (sg 0+2 -> cols r0..r0+7, sg 1+3 -> cols r0+8..r0+15) in aliased epilogue union
+    threadgroup float* c_all = smem.c_all;
     threadgroup float* myC   = c_all + sg * 128u;
+    simdgroup_store(C0, myC +  0u, 8ul);
+    simdgroup_store(C1, myC + 64u, 8ul);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < 2u) {
+        const uint lr0 = lane >> 3;
+        const uint lc  = lane & 7u;
+        const uint col = r0 + sg * 8u + lc;
+        if (col < p.M) {
+            for (uint r = lr0; r < nb; r += 4u) {
+                const uint idx = r * 8u + lc;
+                const float sum = c_all[sg * 128u + idx] + c_all[(sg + 2u) * 128u + idx];
+                out[ulong(b0 + r) * ulong(p.M) + ulong(col)] = bfloat(sum);
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 8c. glimmer_dflash_bf16_matmul_mma_direct_l1:
+//     M3+ (Apple9+ Dynamic Caching) Direct-L1 Zero-K-Barrier BF16 MMA Matmul!
+//     Loads simdgroup_bfloat8x8 tiles directly from device L1/L2 memory with
+//     ZERO threadgroup input staging and ZERO threadgroup_barrier inside K-loop.
+//     Only 2,048 B TG SRAM for final K-split epilogue reduction.
+//     Preconditions (enforced by runtime arch_gen >= 15 dispatcher):
+//       M % 16 == 0, K % 64 == 0, B % 8 == 0, M <= 4096.
+// =============================================================================
+// Grid:  threadgroups = ((M + 15) / 16, (B + 15) / 16, 1), threadsPerThreadgroup = (128, 1, 1)
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void glimmer_dflash_bf16_matmul_mma_direct_l1(
+    const device bfloat* x           [[buffer(0)]], // [B, K]
+    const device bfloat* w           [[buffer(1)]], // [M, K] row-major
+    device bfloat*       out         [[buffer(2)]], // [B, M]
+    constant GlimmerBf16MatmulParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]], // 0..3
+    uint  lane [[thread_index_in_simdgroup]])      // 0..31
+{
+    const uint r0 = tgid.x * 16u;
+    const uint b0 = tgid.y * 16u;
+    if (r0 >= p.M || b0 >= p.B || p.K == 0u) {
+        return;
+    }
+    const uint nb = metal::min(16u, p.B - b0);
+    const uint sg_n = (sg & 1u) * 8u;
+    const uint sg_k = (sg >> 1) * 32u;
+    const ulong K = ulong(p.K);
+
+    simdgroup_float8x8 C0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const device bfloat* x_b0 = x + ulong(b0) * K;
+    const device bfloat* w_r  = w + ulong(r0 + sg_n) * K;
+
+    if (nb <= 8u) {
+        for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
+            const ulong kb = ulong(k0 + sg_k);
+            #pragma unroll
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                simdgroup_bfloat8x8 A0, B0;
+                simdgroup_load(A0, x_b0 + kb + ulong(ks), K);
+                simdgroup_load(B0, w_r  + kb + ulong(ks), K, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(C0, A0, B0, C0);
+            }
+        }
+    } else {
+        const device bfloat* x_b1 = x + ulong(b0 + 8u) * K;
+        for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
+            const ulong kb = ulong(k0 + sg_k);
+            #pragma unroll
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                simdgroup_bfloat8x8 A0, A1, B0;
+                simdgroup_load(A0, x_b0 + kb + ulong(ks), K);
+                simdgroup_load(A1, x_b1 + kb + ulong(ks), K);
+                simdgroup_load(B0, w_r  + kb + ulong(ks), K, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(C0, A0, B0, C0);
+                simdgroup_multiply_accumulate(C1, A1, B0, C1);
+            }
+        }
+    }
+
+    // Single epilogue barrier to reduce K-halves (sg 0+2 and sg 1+3): 2,048 B TG SRAM total.
+    alignas(16) threadgroup float c_all[4 * 128];
+    threadgroup float* myC = c_all + sg * 128u;
     simdgroup_store(C0, myC +  0u, 8ul);
     simdgroup_store(C1, myC + 64u, 8ul);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1930,6 +2052,7 @@ struct GlimmerDFlashRopeParams {
     uint  pad;
 };
 
+[[max_total_threads_per_threadgroup(32)]]
 kernel void glimmer_dflash_qk_rope(
     const device bfloat* q_in          [[buffer(0)]], // [L, q_row_stride] (unused in mode=1)
     const device bfloat* k_in          [[buffer(1)]], // [L, k_row_stride]
@@ -2076,6 +2199,7 @@ struct GlimmerDFlashRingAttnParams {
     uint  pad;
 };
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void glimmer_dflash_ring_attn_p1(
     const device bfloat* q          [[buffer(0)]], // [32, blk_len, 128]
     const device bfloat* ring_k     [[buffer(1)]], // [8, cap, 128]
@@ -2112,13 +2236,22 @@ kernel void glimmer_dflash_ring_attn_p1(
     const uint sg_q = sg >> 1; // 0 -> rows 0..7, 1 -> rows 8..15
     const uint sg_d = sg & 1u; // 0 -> dims 0..63, 1 -> dims 64..127
 
-    // 11.4 KB TG SRAM
-    alignas(16) threadgroup uint  smem[2048];        // 8,192 B (kv_s[16,128] half / out_s[16,128] float)
-    threadgroup half*  kv_s  = reinterpret_cast<threadgroup half*>(smem);
-    threadgroup float* out_s = reinterpret_cast<threadgroup float*>(smem);
-    alignas(16) threadgroup float s_sg[4 * 8 * BK];  // 2,048 B
-    alignas(16) threadgroup half  p_s[ROWS * BK];    //   512 B
-    alignas(16) threadgroup float diag_m[2 * 64];    //   512 B
+    // 8.3 KB TG SRAM (down from 11.4 KB -> 3 TGs/core on 32 KB TG SRAM!):
+    // Loop-only scratch (kv_s + s_sg + p_s + diag_m = 7,168 B) aliases epilogue out_s (8,192 B).
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half  kv_s[16 * D];          // 4,096 B
+            alignas(16) float s_sg[4 * 8 * BK];      // 2,048 B
+            alignas(16) half  p_s[ROWS * BK];        //   512 B
+            alignas(16) float diag_m[2 * 64];        //   512 B
+        } loop;
+        alignas(16) float out_s[ROWS * D];           // 8,192 B
+    } smem;
+    threadgroup half*  kv_s   = smem.loop.kv_s;
+    threadgroup float* s_sg   = smem.loop.s_sg;
+    threadgroup half*  p_s    = smem.loop.p_s;
+    threadgroup float* diag_m = smem.loop.diag_m;
+    threadgroup float* out_s  = smem.out_s;
     threadgroup float row_m[ROWS];                   //    64 B
     threadgroup float row_l[ROWS];                   //    64 B
     threadgroup atomic_uint need_rescale[2];         //     8 B
@@ -2376,6 +2509,7 @@ kernel void glimmer_dflash_ring_attn_p1(
     }
 }
 
+[[max_total_threads_per_threadgroup(32)]]
 kernel void glimmer_dflash_ring_attn_p2(
     const device float* part_o [[buffer(0)]], // [32, blk_len, splits, 128]
     const device float* part_m [[buffer(1)]], // [32, blk_len, splits]
@@ -2447,6 +2581,7 @@ struct GlimmerDFlashTopk16Params {
     uint  pad2;
 };
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void glimmer_dflash_topk16_shortlist(
     const device float* logits       [[buffer(0)]], // [S, V_short]
     const device uint*  tile_ids     [[buffer(1)]], // [M_active] (unused if map_tiles == 0)
@@ -2466,7 +2601,7 @@ kernel void glimmer_dflash_topk16_shortlist(
     threadgroup float tg_buf_v[512];
     threadgroup uint  tg_buf_i[512];
     threadgroup atomic_uint tg_cnt;
-    threadgroup float tg_cutoff;
+    threadgroup float tg_cutoff[1];
     threadgroup float tg_v[4];
     threadgroup uint  tg_i[4];
     threadgroup uint  tg_win_idx;
@@ -2535,12 +2670,12 @@ kernel void glimmer_dflash_topk16_shortlist(
                 }
             }
             if (lane == 0u) {
-                tg_cutoff = kth;
+                tg_cutoff[0] = kth;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float cutoff = tg_cutoff;
+        const float cutoff = tg_cutoff[0];
 
         // Pass 2: L2-cached filter collecting all elements >= cutoff (~17 elements out of 202,048!)
         col = tid * 4u;
@@ -2855,6 +2990,7 @@ struct GlimmerCompactKvTreeParams {
     uint4 win_nodes; // 16 packed u8 winning tree node indices (strictly ascending, win_nodes[d] >= d)
 };
 
+[[max_total_threads_per_threadgroup(32)]]
 kernel void glimmer_compact_kv_tree(
     device char*                          k_q [[buffer(0)]], // [num_kv_heads, k_cap, 128]
     device half*                          k_s [[buffer(1)]], // [num_kv_heads, k_cap, 4]

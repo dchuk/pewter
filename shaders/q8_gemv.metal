@@ -9,10 +9,6 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
-static inline half q8_to_half_clamped(float v) {
-    return half(metal::clamp(v, -65504.0f, 65504.0f));
-}
-
 // Convert 4 packed bfloats in `u2` (uint2) to float4 once (exact IEEE-754 bit-shift).
 static inline float4 bf4_to_f4(uint2 u2) {
     return float4(
@@ -49,16 +45,6 @@ static inline half4 bf4_u2_to_half4_fast(uint2 u2) {
         half(as_type<float>(u2.x & 0xFFFF0000u)),
         half(as_type<float>(u2.y << 16)),
         half(as_type<float>(u2.y & 0xFFFF0000u))
-    );
-}
-
-// Convert 4 packed bfloats in `u2` (uint2) into a clamped half4.
-static inline half4 bf4_u2_to_half4(uint2 u2) {
-    return half4(
-        q8_to_half_clamped(as_type<float>(u2.x << 16)),
-        q8_to_half_clamped(as_type<float>(u2.x & 0xFFFF0000u)),
-        q8_to_half_clamped(as_type<float>(u2.y << 16)),
-        q8_to_half_clamped(as_type<float>(u2.y & 0xFFFF0000u))
     );
 }
 
@@ -318,6 +304,7 @@ kernel void q8_gemv_t1_shortk(
 // =============================================================================
 // Grid:  threadgroups = ((M + 15) / 16, 1, 1), threadsPerThreadgroup = (128, 1, 1)
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void q8_gemv_m23(
     const device bfloat* x  [[buffer(0)]],
     const device uchar*  q  [[buffer(1)]],
@@ -421,6 +408,7 @@ kernel void q8_gemv_m23(
 // =============================================================================
 // Grid:  threadgroups = ((M + 15) / 16, 1, 1), threadsPerThreadgroup = (64, 1, 1)
 
+[[max_total_threads_per_threadgroup(64)]]
 kernel void q8_gemv_smallb_16(
     const device bfloat* x  [[buffer(0)]],
     const device uchar*  q  [[buffer(1)]],
@@ -438,8 +426,15 @@ kernel void q8_gemv_smallb_16(
         return;
     }
 
-    alignas(16) threadgroup half sX[8 * 72];  // 1,152 B
-    alignas(16) threadgroup half sW[64 * 20]; // 2,560 B (stride 20 -> 0 bank conflicts)
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half sX[8 * 72];  // 1,152 B
+            alignas(16) half sW[64 * 20]; // 2,560 B (stride 20 -> 0 bank conflicts)
+        } tiles;
+        alignas(16) float c_out[2 * 64];  // 512 B (disjoint epilogue staging)
+    } smem;
+    threadgroup half* sX = smem.tiles.sX;
+    threadgroup half* sW = smem.tiles.sW;
 
     const uint n_groups = p.N >> 7;
     const uint row_u1   = p.N >> 2;
@@ -503,7 +498,7 @@ kernel void q8_gemv_smallb_16(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        threadgroup float* myC = reinterpret_cast<threadgroup float*>(sW) + sg * 64u;
+        threadgroup float* myC = smem.c_out + sg * 64u;
         simdgroup_store(C, myC, 8ul);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         const uint c_base = r0 + sg * 8u;
@@ -529,6 +524,7 @@ kernel void q8_gemv_smallb_16(
 // =============================================================================
 // Grid:  threadgroups = ((M + 3) / 4, 1, 1), threadsPerThreadgroup = (128, 1, 1)
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void q8_gemv_smallb(
     const device bfloat* x  [[buffer(0)]],
     const device uchar*  q  [[buffer(1)]],
@@ -597,8 +593,15 @@ kernel void q8_gemv_smallb(
         return;
     }
 
-    alignas(16) threadgroup half sX[8 * 72];  // 1,152 B
-    alignas(16) threadgroup half sW[64 * 36]; // 4,608 B (transposed [K=64][N=32], padded stride 36)
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half sX[8 * 72];  // 1,152 B
+            alignas(16) half sW[64 * 36]; // 4,608 B (transposed [K=64][N=32], padded stride 36)
+        } tiles;
+        alignas(16) float c_out[4 * 64];  // 1,024 B (disjoint epilogue staging)
+    } smem;
+    threadgroup half* sX = smem.tiles.sX;
+    threadgroup half* sW = smem.tiles.sW;
 
     const uint n_groups = p.N >> 7;
     const uint row_u1   = p.N >> 2;
@@ -661,7 +664,7 @@ kernel void q8_gemv_smallb(
         }
 
         // Store C[8, 8] per SG via sW staging (4 SGs x 64 floats = 1,024 B <= 4,608 B).
-        threadgroup float* myC = reinterpret_cast<threadgroup float*>(sW) + sg * 64u;
+        threadgroup float* myC = smem.c_out + sg * 64u;
         simdgroup_store(C, myC, 8ul);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         const uint c_base = r0 + sg * 8u;
@@ -698,6 +701,7 @@ static inline void q8_dequant_u32_col_swar(uint qw, half2 sc2, threadgroup half*
     dst[1u * stride] = w13.x; dst[3u * stride] = w13.y;
 }
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void q8_gemm_prefill(
     const device bfloat* x  [[buffer(0)]],
     const device uchar*  q  [[buffer(1)]],
@@ -726,8 +730,15 @@ kernel void q8_gemm_prefill(
         return;
     }
 
-    alignas(16) threadgroup half sX[32 * 36]; // 2,304 B (32 tokens x 32 K, stride 36)
-    alignas(16) threadgroup half sW[32 * 72]; // 4,608 B (32 K x 64 N-rows, transposed, stride 72 -> 0 bank conflicts)
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half sX[32 * 36]; // 2,304 B (32 tokens x 32 K, stride 36)
+            alignas(16) half sW[32 * 72]; // 4,608 B (32 K x 64 N-rows, transposed, stride 72 -> 0 bank conflicts)
+        } tiles;
+        alignas(16) float c_out[4 * 128]; // 2,048 B (disjoint epilogue staging)
+    } smem;
+    threadgroup half* sX = smem.tiles.sX;
+    threadgroup half* sW = smem.tiles.sW;
 
     simdgroup_float8x8 C[4][2];
     #pragma unroll
@@ -792,7 +803,7 @@ kernel void q8_gemm_prefill(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float* myC = reinterpret_cast<threadgroup float*>(sW) + sg * 128u;
+    threadgroup float* myC = smem.c_out + sg * 128u;
     const uint cb = r0 + sg * 16u;
     for (uint bi = 0u; bi < 4u; ++bi) {
         const uint t_base = t0 + bi * 8u;
@@ -1002,6 +1013,7 @@ kernel void q8_lm_head_t1_shortk(
 }
 
 // High-bandwidth LM head for B >= 2: 64 rows/TG, K=32, 5,184 B TG SRAM, hardware MMA (~110 GB/s at B=8!).
+[[max_total_threads_per_threadgroup(128)]]
 kernel void q8_lm_head_batch(
     const device bfloat* x      [[buffer(0)]],
     const device uchar*  q      [[buffer(1)]],
@@ -1059,8 +1071,15 @@ kernel void q8_lm_head_batch(
         return;
     }
 
-    alignas(16) threadgroup half sX[8 * 72];  // 1,152 B
-    alignas(16) threadgroup half sW[64 * 36]; // 4,608 B (transposed [K=64][N=32], padded stride 36)
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half sX[8 * 72];  // 1,152 B
+            alignas(16) half sW[64 * 36]; // 4,608 B (transposed [K=64][N=32], padded stride 36)
+        } tiles;
+        alignas(16) float c_out[4 * 64];  // 1,024 B (disjoint epilogue staging)
+    } smem;
+    threadgroup half* sX = smem.tiles.sX;
+    threadgroup half* sW = smem.tiles.sW;
 
     const uint n_groups = p.N >> 7;
     const uint row_u1   = p.N >> 2;
@@ -1122,7 +1141,7 @@ kernel void q8_lm_head_batch(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        threadgroup float* myC = reinterpret_cast<threadgroup float*>(sW) + sg * 64u;
+        threadgroup float* myC = smem.c_out + sg * 64u;
         simdgroup_store(C, myC, 8ul);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         const uint c_base = r0 + sg * 8u;
@@ -1144,6 +1163,7 @@ kernel void q8_lm_head_batch(
 // Zero-copy 16-row tile shortlist LM head for DFlash2 drafting (64 rows = 4 exact 16-row tiles/TG, MMA).
 // Grid:  threadgroups = ((M_active * 16 + 3) / 4, 1, 1), threadsPerThreadgroup = (128, 1, 1)
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void q8_lm_head_shortlist(
     const device bfloat* x         [[buffer(0)]],
     const device uchar*  q         [[buffer(1)]],
@@ -1210,8 +1230,15 @@ kernel void q8_lm_head_shortlist(
         return;
     }
 
-    alignas(16) threadgroup half sX[8 * 72];  // 1,152 B
-    alignas(16) threadgroup half sW[64 * 36]; // 4,608 B
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half sX[8 * 72];  // 1,152 B
+            alignas(16) half sW[64 * 36]; // 4,608 B
+        } tiles;
+        alignas(16) float c_out[4 * 64];  // 1,024 B (disjoint epilogue staging)
+    } smem;
+    threadgroup half* sX = smem.tiles.sX;
+    threadgroup half* sW = smem.tiles.sW;
 
     const uint n_groups = p.N >> 7;
     const uint row_u1   = p.N >> 2;
@@ -1278,7 +1305,7 @@ kernel void q8_lm_head_shortlist(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        threadgroup float* myC = reinterpret_cast<threadgroup float*>(sW) + sg * 64u;
+        threadgroup float* myC = smem.c_out + sg * 64u;
         simdgroup_store(C, myC, 8ul);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         const uint c_base = r0 + sg * 8u;
@@ -1306,6 +1333,7 @@ kernel void q8_lm_head_shortlist(
 // bf16_gemv_small:  Grid threadgroups = ((M + 3) / 4, 1, 1), threadsPerThreadgroup = (128, 1, 1)
 // bf16_gemm_prefill: Grid threadgroups = ((M + 63) / 64, (B + 31) / 32, 1), threads = (128, 1, 1)
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void bf16_gemv_small(
     const device bfloat* x  [[buffer(0)]],
     const device bfloat* w  [[buffer(1)]],
@@ -1476,6 +1504,7 @@ kernel void bf16_gemv_small(
 }
 
 // Same as bf16_gemv_small but emits FP32 output (e.g., router_logits [B, 256] or s_gate [B, 1]).
+[[max_total_threads_per_threadgroup(128)]]
 kernel void bf16_gemv_small_f32(
     const device bfloat* x  [[buffer(0)]],
     const device bfloat* w  [[buffer(1)]],
@@ -1603,6 +1632,7 @@ kernel void bf16_gemv_small_f32(
     }
 }
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void bf16_gemm_prefill(
     const device bfloat* x  [[buffer(0)]],
     const device bfloat* w  [[buffer(1)]],
@@ -1629,8 +1659,15 @@ kernel void bf16_gemm_prefill(
         return;
     }
 
-    alignas(16) threadgroup half sX[32 * 36]; // 2,304 B
-    alignas(16) threadgroup half sW[32 * 72]; // 4,608 B (transposed [K][N], padded stride 72)
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half sX[32 * 36]; // 2,304 B
+            alignas(16) half sW[32 * 72]; // 4,608 B (transposed [K][N], padded stride 72)
+        } tiles;
+        alignas(16) float c_out[4 * 128]; // 2,048 B (disjoint epilogue staging)
+    } smem;
+    threadgroup half* sX = smem.tiles.sX;
+    threadgroup half* sW = smem.tiles.sW;
 
     simdgroup_float8x8 C[4][2];
     #pragma unroll
@@ -1740,7 +1777,7 @@ kernel void bf16_gemm_prefill(
         }
     }
 
-    threadgroup float* myC = reinterpret_cast<threadgroup float*>(sW) + sg * 128u;
+    threadgroup float* myC = smem.c_out + sg * 128u;
     const uint cb = r0 + sg * 16u;
     for (uint bi = 0u; bi < 4u; ++bi) {
         const uint t_base = t0 + bi * 8u;
