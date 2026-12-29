@@ -1002,3 +1002,169 @@ kernel void ane_dequant_bf16_tile_to_fp16(
         w_bf16 + ulong(src_row) * ulong(p.K_full) + ulong(src_col)));
     *dst4 = ane_f4_to_clamped_h4(ane_bf4_u16x4_to_f4(raw));
 }
+
+// =============================================================================
+// 7. Gated DeltaNet Chunk-16 ANE Bridge Pack/Unpack & State Transpose Kernels
+//    Bridges Pack-of-Pups GDN buffers:
+//      q_in / k_in : BF16 [T, 16, 128] (hk = hv >> 1 broadcast to 2 value heads)
+//      v_in / y_out: BF16 [T, 32, 128]
+//      g_in / beta : FP32 [T, 32] (g_in is already gamma = exp(...) in [0, 1])
+//      ssm_state   : FP32 [32, 128, 128] laid out [hv, dv, dk]
+//    to/from 64-byte-aligned ANE FP16 IOSurfaces:
+//      dst_q/k/v/y : FP16 [1, h_count, 16, 128]
+//      dst_gb      : FP16 [1, h_count, 1, 32] ([0..16] = g_log, [16..32] = beta)
+//      dst_state   : FP16 [1, h_count, 128, 128] laid out [h_loc, dk, dv] (transposed!)
+// =============================================================================
+
+struct AneGdnPackParams {
+    uint t0;
+    uint h_start;
+    uint h_count;
+    uint head_dim;
+};
+
+struct AneGdnStateParams {
+    uint h_start;
+    uint h_count;
+    uint head_dim;
+    uint pad;
+};
+
+// Grid: (1, 16, h_count), TG: (32, 1, 1) -> 32 threads x 4 elems = 128 head_dim
+kernel void ane_gdn_pack_chunk16(
+    const device bfloat*      q_in    [[buffer(0)]],
+    const device bfloat*      k_in    [[buffer(1)]],
+    const device bfloat*      v_in    [[buffer(2)]],
+    const device float*       g_in    [[buffer(3)]],
+    const device float*       beta_in [[buffer(4)]],
+    device half*              dst_q   [[buffer(5)]],
+    device half*              dst_k   [[buffer(6)]],
+    device half*              dst_v   [[buffer(7)]],
+    device half*              dst_gb  [[buffer(8)]],
+    constant AneGdnPackParams& p      [[buffer(9)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const uint d4    = gid.x;
+    const uint ti    = gid.y;
+    const uint h_loc = gid.z;
+    const uint d     = d4 * 4u;
+    if (h_loc >= p.h_count || ti >= 16u || d >= p.head_dim) {
+        return;
+    }
+
+    const uint hv = p.h_start + h_loc;
+    const uint hk = hv >> 1u;
+    const ulong t = ulong(p.t0 + ti);
+
+    const ulong src_qk_off = t * 2048ul + ulong(hk) * 128ul + ulong(d);
+    const ulong src_v_off  = t * 4096ul + ulong(hv) * 128ul + ulong(d);
+    const ulong dst_off    = (ulong(h_loc) * 16ul + ulong(ti)) * ulong(p.head_dim) + ulong(d);
+
+    const ushort4 q_raw = *(reinterpret_cast<const device ushort4*>(q_in + src_qk_off));
+    const ushort4 k_raw = *(reinterpret_cast<const device ushort4*>(k_in + src_qk_off));
+    const ushort4 v_raw = *(reinterpret_cast<const device ushort4*>(v_in + src_v_off));
+
+    *(reinterpret_cast<device half4*>(dst_q + dst_off)) = ane_f4_to_clamped_h4(ane_bf4_u16x4_to_f4(q_raw) * 16.0f);
+    *(reinterpret_cast<device half4*>(dst_k + dst_off)) = ane_f4_to_clamped_h4(ane_bf4_u16x4_to_f4(k_raw));
+    *(reinterpret_cast<device half4*>(dst_v + dst_off)) = ane_f4_to_clamped_h4(ane_bf4_u16x4_to_f4(v_raw));
+
+    if (d4 == 0u) {
+        const ulong gb_src = t * 32ul + ulong(hv);
+        const float g_val  = g_in[gb_src];
+        const float b_val  = beta_in[gb_src];
+        const float g_log  = metal::max(metal::log(metal::max(g_val, 1e-13f)), -16.0f);
+        const ulong gb_dst = ulong(h_loc) * 32ul;
+        dst_gb[gb_dst + ulong(ti)]       = half(g_log);
+        dst_gb[gb_dst + 16ul + ulong(ti)] = half(metal::clamp(b_val, -65504.0f, 65504.0f));
+    }
+}
+
+// Grid: (1, 16, h_count), TG: (32, 1, 1) -> 32 threads x 4 elems = 128 head_dim
+kernel void ane_gdn_unpack_chunk16(
+    const device half*        src_y [[buffer(0)]],
+    device bfloat*            y_out [[buffer(1)]],
+    constant AneGdnPackParams& p    [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const uint d4    = gid.x;
+    const uint ti    = gid.y;
+    const uint h_loc = gid.z;
+    const uint d     = d4 * 4u;
+    if (h_loc >= p.h_count || ti >= 16u || d >= p.head_dim) {
+        return;
+    }
+
+    const uint hv = p.h_start + h_loc;
+    const ulong t = ulong(p.t0 + ti);
+    const ulong src_off = (ulong(h_loc) * 16ul + ulong(ti)) * ulong(p.head_dim) + ulong(d);
+    const ulong dst_off = t * 4096ul + ulong(hv) * 128ul + ulong(d);
+
+    const float4 yf = float4(*(reinterpret_cast<const device half4*>(src_y + src_off))) * 0.0625f;
+    *(reinterpret_cast<device bfloat4*>(y_out + dst_off)) = ane_f4_to_bf4(yf);
+}
+
+// Transpose & convert FP32 S[hv, dv, dk] -> FP16 S^T[h_loc, dk, dv]
+// Grid: (head_dim / 16, head_dim / 16, h_count), TG: (16, 16, 1)
+kernel void ane_gdn_pack_state(
+    const device float*        state_in  [[buffer(0)]],
+    device half*               dst_state [[buffer(1)]],
+    constant AneGdnStateParams& p        [[buffer(2)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid  [[thread_position_in_threadgroup]])
+{
+    const uint h_loc = tgid.z;
+    if (h_loc >= p.h_count) {
+        return;
+    }
+    const uint D = p.head_dim;
+    const uint hv = p.h_start + h_loc;
+    const uint dk_in = tgid.x * 16u + tid.x;
+    const uint dv_in = tgid.y * 16u + tid.y;
+
+    threadgroup half tile[16][17];
+    if (dv_in < D && dk_in < D) {
+        const ulong src_off = (ulong(hv) * ulong(D) + ulong(dv_in)) * ulong(D) + ulong(dk_in);
+        tile[tid.y][tid.x] = half(metal::clamp(state_in[src_off], -65504.0f, 65504.0f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint dv_out = tgid.y * 16u + tid.x;
+    const uint dk_out = tgid.x * 16u + tid.y;
+    if (dk_out < D && dv_out < D) {
+        const ulong dst_off = (ulong(h_loc) * ulong(D) + ulong(dk_out)) * ulong(D) + ulong(dv_out);
+        dst_state[dst_off] = tile[tid.x][tid.y];
+    }
+}
+
+// Transpose & convert FP16 S^T[h_loc, dk, dv] -> FP32 S[hv, dv, dk]
+// Grid: (head_dim / 16, head_dim / 16, h_count), TG: (16, 16, 1)
+kernel void ane_gdn_unpack_state(
+    const device half*         src_state [[buffer(0)]],
+    device float*              state_out [[buffer(1)]],
+    constant AneGdnStateParams& p        [[buffer(2)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid  [[thread_position_in_threadgroup]])
+{
+    const uint h_loc = tgid.z;
+    if (h_loc >= p.h_count) {
+        return;
+    }
+    const uint D = p.head_dim;
+    const uint hv = p.h_start + h_loc;
+    const uint dv_in = tgid.x * 16u + tid.x;
+    const uint dk_in = tgid.y * 16u + tid.y;
+
+    threadgroup float tile[16][17];
+    if (dk_in < D && dv_in < D) {
+        const ulong src_off = (ulong(h_loc) * ulong(D) + ulong(dk_in)) * ulong(D) + ulong(dv_in);
+        tile[tid.y][tid.x] = float(src_state[src_off]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint dk_out = tgid.y * 16u + tid.x;
+    const uint dv_out = tgid.x * 16u + tid.y;
+    if (dv_out < D && dk_out < D) {
+        const ulong dst_off = (ulong(hv) * ulong(D) + ulong(dv_out)) * ulong(D) + ulong(dk_out);
+        state_out[dst_off] = tile[tid.x][tid.y];
+    }
+}

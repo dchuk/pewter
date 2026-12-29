@@ -135,7 +135,7 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
 1. Partition the discovered GitHub repositories into **3–5 balanced domain
    batches** (~4–6 repos per subagent), e.g.:
    - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `ashhart/TensorFold`, `mrv777/TensorFold`, `Kith-Precision-Services/annul`, `1picassoai/orochi`, `AtomicBot-ai/atomic-engine`, `Neroued/ninfer`, `a2o-labs/zipsr-mlx`, `Anemll/anemll-forge`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `DeeStiz/quench`, `oxinfer`, `nanoattention`, `mist`
-   - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `andginja/spark.cu`, `VibeCodyH/glimmer15-16gb-mac`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`, plus HuggingFace availability check for `nvidia/FuseSpec-*` checkpoints (`arXiv:2612.37709v1`)
+   - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `andginja/spark.cu`, `VibeCodyH/glimmer15-16gb-mac`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`, `b-ostrov/PreCog-kv`, plus HuggingFace availability check for `nvidia/FuseSpec-*` checkpoints (`arXiv:2612.37709v1`)
    - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `NakliTechie/mlx-nvme`, `oxil`
    - *Batch D (Serving, Launchers & Telemetry):* `jundot/omlx`, `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`
 2. Spawn one subagent per batch **in parallel** (using `invoke_subagent` with a

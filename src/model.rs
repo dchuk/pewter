@@ -26,7 +26,8 @@ use objc2_metal::{
 };
 
 use crate::ane::{
-    AneBridgePipelines, AneRuntime, AneTilePool, ane_prefill_enabled_from_env,
+    AneBridgePipelines, AneDoubleBufPool, AneGdnChunk16Program, AneRuntime, AneTilePool,
+    ane_gdn_enabled_from_env, ane_prefill_enabled_from_env, ane_seqlock_enabled_from_env,
     ane_split_pct_from_env,
 };
 use crate::embed_stream::{EmbedMode, EmbedTable};
@@ -561,18 +562,110 @@ impl ForwardOut {
 // PupEngine
 // =============================================================================
 
+enum PupAnePool {
+    Single(AneTilePool),
+    DoubleBuf(AneDoubleBufPool),
+}
+
+impl PupAnePool {
+    fn new(rt: AneRuntime, use_seqlock: bool) -> Self {
+        if use_seqlock {
+            Self::DoubleBuf(AneDoubleBufPool::new(rt))
+        } else {
+            Self::Single(AneTilePool::new(rt))
+        }
+    }
+
+    fn get_or_compile_program(&mut self, b: usize, k_t: usize, n_t: usize) -> Result<()> {
+        match self {
+            Self::Single(p) => {
+                let _ = p.get_or_compile_program(b, k_t, n_t)?;
+            }
+            Self::DoubleBuf(p) => {
+                let _ = p.get_or_compile_program(b, k_t, n_t)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn release_scratch(&mut self) {
+        match self {
+            Self::Single(p) => p.release_scratch(),
+            Self::DoubleBuf(p) => p.reclaim(),
+        }
+    }
+
+    fn scratch_bytes(&self) -> usize {
+        match self {
+            Self::Single(p) => p.scratch_bytes(),
+            Self::DoubleBuf(p) => p.scratch_bytes(),
+        }
+    }
+}
+
 /// Hybrid concurrent GPU || ANE prefill state for Pack-of-Pups Q8 (`PEWTER_ANE_PREFILL=1`).
 ///
 /// Compiles only 2 fixed-bucket dynamic-weight MIL programs (`pool_qkv` for `gdn.qkvz`/`qsa.qkv`
 /// and `pool_out` for `gdn.out`/`qsa.o`) so compilation stays far below Apple's ~119-compile
 /// limit, and releases all ephemeral IOSurface scratch immediately after prefill via
 /// [`Self::release_scratch`] (0 B extra decode RAM).
+///
+/// When `PEWTER_ANE_SEQLOCK=1` is set, uses [`AneDoubleBufPool`] ping-pong slots (`0`/`1`) and
+/// a persistent `pewter-ane-seqlock` worker synchronized via the 4 KiB lock-free seqlock page.
 struct PupAnePrefill {
     bridge: AneBridgePipelines,
     split_pct: usize,
     enable_out_proj: bool,
-    pool_qkv: AneTilePool,
-    pool_out: AneTilePool,
+    pool_qkv: PupAnePool,
+    pool_out: PupAnePool,
+}
+
+/// Opt-in 100%-ANE chunk-16 Euler-product Gated DeltaNet prefill state (`PUPS_ANE_GDN=1`).
+struct PupAneGdn {
+    bridge: AneBridgePipelines,
+    program: AneGdnChunk16Program,
+}
+
+impl PupAneGdn {
+    fn init(ctx: &mut MetalContext) -> Option<Self> {
+        if !ane_gdn_enabled_from_env() {
+            return None;
+        }
+        let rt = match AneRuntime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("[pewter] ANE GDN unavailable ({e}); falling back to 100% Metal");
+                return None;
+            }
+        };
+        let bridge = match AneBridgePipelines::compile(ctx) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "[pewter] ANE GDN bridge shader compile failed ({e}); falling back to 100% Metal"
+                );
+                return None;
+            }
+        };
+        let program = match AneGdnChunk16Program::compile(&rt, 32, 128) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!(
+                    "[pewter] ANE GDN chunk16 compile failed ({e}); falling back to 100% Metal"
+                );
+                return None;
+            }
+        };
+        Some(Self { bridge, program })
+    }
+
+    fn release_scratch(&mut self) {
+        self.program.release_scratch();
+    }
+
+    fn scratch_bytes(&self) -> usize {
+        self.program.scratch_bytes()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -629,6 +722,7 @@ impl PupAnePrefill {
             }
         };
         let split_pct = ane_split_pct_from_env(PUPS_DEFAULT_ANE_SPLIT_PCT);
+        let use_seqlock = ane_seqlock_enabled_from_env();
         let enable_out_proj = std::env::var("PEWTER_ANE_OUT_PROJ")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(true);
@@ -637,8 +731,8 @@ impl PupAnePrefill {
             bridge,
             split_pct,
             enable_out_proj,
-            pool_qkv: AneTilePool::new(rt),
-            pool_out: AneTilePool::new(rt),
+            pool_qkv: PupAnePool::new(rt, use_seqlock),
+            pool_out: PupAnePool::new(rt, use_seqlock),
         };
 
         // Pre-compile default B=512 MIL programs once at startup (0 IOSurfaces allocated)
@@ -935,6 +1029,7 @@ pub struct PupEngine {
     use_split_moe: bool,
     use_cauchy_lm_head: bool,
     ane_prefill: Option<PupAnePrefill>,
+    ane_gdn: Option<PupAneGdn>,
     /// Precomputed `[valid_vocab, 16]` FP16 rounded-up Q8 `lm_head` segment L2 norms (~7.58 MB),
     /// built on GPU in ~3 ms at startup for exact 0-ULP T=1 Cauchy-Schwarz pruning.
     lm_head_norms_s16: Option<MtlBuffer>,
@@ -1113,6 +1208,7 @@ impl PupEngine {
         } else {
             None
         };
+        let ane_gdn = PupAneGdn::init(&mut ctx);
         let lm_head_norms_s16 = None;
         let slot_map_pass2_u32 = MtlBuffer::alloc(&ctx.device, 256 * 4)?;
         let moe_gu_pass2_bytes = if expert_store.is_resident() {
@@ -1142,6 +1238,7 @@ impl PupEngine {
             use_split_moe,
             use_cauchy_lm_head,
             ane_prefill,
+            ane_gdn,
             lm_head_norms_s16,
             lazy_logits_tpl,
             slot_map_pass2_u32,
@@ -1191,7 +1288,8 @@ impl PupEngine {
             .ane_prefill
             .as_ref()
             .map(|a| a.scratch_bytes())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            + self.ane_gdn.as_ref().map(|g| g.scratch_bytes()).unwrap_or(0);
         self.shared_buf.len()
             + embed_bytes
             + self.expert_store.resident_bytes()
@@ -1787,6 +1885,9 @@ impl PupEngine {
             if let Some(ref mut ane) = self.ane_prefill {
                 ane.release_scratch();
             }
+            if let Some(ref mut ane_gdn) = self.ane_gdn {
+                ane_gdn.release_scratch();
+            }
         }
 
         Ok(last_out)
@@ -2254,6 +2355,9 @@ impl PupEngine {
         state.scratch.reclaim_prefill_scratch(&self.ctx.device)?;
         if let Some(ref mut ane) = self.ane_prefill {
             ane.release_scratch();
+        }
+        if let Some(ref mut ane_gdn) = self.ane_gdn {
+            ane_gdn.release_scratch();
         }
         state
             .scratch
@@ -2948,6 +3052,9 @@ impl PupEngine {
         if let Some(ref mut ane) = self.ane_prefill {
             ane.release_scratch();
         }
+        if let Some(ref mut ane_gdn) = self.ane_gdn {
+            ane_gdn.release_scratch();
+        }
         let sum = hc_ms + gdn_ms + qsa_ms + moe_ms + lm_ms;
         println!(
             "PROFILE T={:<3}: sum={:6.2}ms | 81xHC={:5.2}ms | 30xGDN={:6.2}ms | 10xQSA={:5.2}ms | 40xMoE={:6.2}ms | LM(B={})={:5.2}ms",
@@ -3461,17 +3568,28 @@ impl PupEngine {
         let gpu_rows = m_full - ane_rows;
 
         // 1. Prepare zero-copy IOSurfaces (reused with 0 allocs across all 40 layers).
-        {
+        //    In `PEWTER_ANE_SEQLOCK=1` mode, ping-pong between slots 0 and 1 via `AneDoubleBufPool`.
+        let seqlock_slot: Option<usize> = {
             let pool = match pool_kind {
                 PupAnePoolKind::Qkv => &mut ane.pool_qkv,
                 PupAnePoolKind::Out => &mut ane.pool_out,
             };
-            pool.prepare(&self.ctx.device, t_len, k_full, ane_rows, 1, 1)?;
+            let (slot_opt, pool_ref): (Option<usize>, &AneTilePool) = match pool {
+                PupAnePool::Single(p) => {
+                    p.prepare(&self.ctx.device, t_len, k_full, ane_rows, 1, 1)?;
+                    (None, &*p)
+                }
+                PupAnePool::DoubleBuf(db) => {
+                    let (slot, pref) =
+                        db.prepare_next_slot(&self.ctx.device, t_len, k_full, ane_rows, 1, 1)?;
+                    (Some(slot), pref)
+                }
+            };
             ane.bridge.encode_bf16_to_fp16_tile(
                 &enc,
                 x_buf,
                 0,
-                pool.x_surfs()[0].mtl_buf(),
+                pool_ref.x_surfs()[0].mtl_buf(),
                 t_len,
                 k_full,
                 0,
@@ -3483,7 +3601,7 @@ impl PupEngine {
                 w_q8.q,
                 &self.shared_buf,
                 w_q8.s,
-                pool.w_surfs()[0].mtl_buf(),
+                pool_ref.w_surfs()[0].mtl_buf(),
                 m_full,
                 k_full,
                 gpu_rows,
@@ -3491,14 +3609,34 @@ impl PupEngine {
                 ane_rows,
                 k_full,
             )?;
-        }
+            slot_opt
+        };
         enc.endEncoding();
         cb.commit();
         // Sleep-wait instead of CPU spin-waiting during multi-millisecond prefill CBs
         // so the CPU P-core doesn't compete for SoC power/thermal headroom with GPU + ANE!
         cb.waitUntilCompleted();
 
-        // 2. Launch Metal GPU slice (`0..gpu_rows`) + optional companion BF16 asynchronously!
+        // 2. If `PEWTER_ANE_SEQLOCK=1`, wake the persistent ANE worker thread asynchronously
+        //    before encoding `cb_gpu` so ANE and Metal GPU overlap cleanly.
+        let seqlock_frame: Option<(usize, u64)> = if let Some(slot) = seqlock_slot {
+            let ane = self
+                .ane_prefill
+                .as_mut()
+                .ok_or_else(|| anyhow!("PupAnePrefill missing"))?;
+            let pool = match pool_kind {
+                PupAnePoolKind::Qkv => &mut ane.pool_qkv,
+                PupAnePoolKind::Out => &mut ane.pool_out,
+            };
+            match pool {
+                PupAnePool::DoubleBuf(db) => Some((slot, db.submit_eval_async(slot, 1))),
+                PupAnePool::Single(_) => unreachable!(),
+            }
+        } else {
+            None
+        };
+
+        // 3. Launch Metal GPU slice (`0..gpu_rows`) + optional companion BF16 asynchronously!
         let cb_gpu = self.ctx.new_command_buffer();
         let enc_gpu = MetalContext::new_concurrent_encoder(&cb_gpu);
         self.encode_q8_prefill_strided(
@@ -3510,7 +3648,7 @@ impl PupEngine {
         enc_gpu.endEncoding();
         cb_gpu.commit();
 
-        // 3. Execute ANE slice (`gpu_rows..m_full`) synchronously while GPU executes `cb_gpu`!
+        // 4. Execute or synchronize ANE slice (`gpu_rows..m_full`) while GPU executes `cb_gpu`!
         let ane = self
             .ane_prefill
             .as_ref()
@@ -3519,15 +3657,25 @@ impl PupEngine {
             PupAnePoolKind::Qkv => &ane.pool_qkv,
             PupAnePoolKind::Out => &ane.pool_out,
         };
-        pool.eval_tiles(1)?;
+        let y_ane_buf = match (pool, seqlock_frame) {
+            (PupAnePool::Single(p), None) => {
+                p.eval_tiles(1)?;
+                p.y_surfs()[0].mtl_buf()
+            }
+            (PupAnePool::DoubleBuf(db), Some((slot, target_frame))) => {
+                let _snap = db.wait_eval(target_frame)?;
+                db.slot(slot).y_surfs()[0].mtl_buf()
+            }
+            _ => unreachable!(),
+        };
 
-        // 4. Open next CB on the same FIFO queue: GPU writes ANE rows into `y_buf[gpu_rows..m_full]`
+        // 5. Open next CB on the same FIFO queue: GPU writes ANE rows into `y_buf[gpu_rows..m_full]`
         //    strictly after `cb_gpu` completes, with zero CPU wait on `cb_gpu`.
         let cb_next = self.ctx.new_command_buffer();
         let enc_next = MetalContext::new_concurrent_encoder(&cb_next);
         ane.bridge.encode_accum_fp16_to_bf16(
             &enc_next,
-            pool.y_surfs()[0].mtl_buf(),
+            y_ane_buf,
             y_buf,
             0,
             t_len,
@@ -4385,7 +4533,106 @@ impl PupEngine {
             );
 
             // 3. Delta-Rule Recurrence + Gated RMSNorm (raw `norm_w`, NO +1.0!)
-            if t_len >= 16 {
+            let use_ane_gdn = t_len >= 64
+                && t_len.is_multiple_of(16)
+                && !capture_snapshots
+                && self.ane_gdn.is_some();
+            if use_ane_gdn {
+                let n_chunks = t_len / 16;
+                {
+                    let ane_gdn = self
+                        .ane_gdn
+                        .as_mut()
+                        .ok_or_else(|| anyhow!("PupAneGdn missing"))?;
+                    ane_gdn.program.prepare_chunks(&self.ctx.device, n_chunks)?;
+                    ane_gdn.bridge.encode_gdn_pack_state(
+                        &enc,
+                        &gdn.ssm_state,
+                        ane_gdn.program.state_a().unwrap().mtl_buf(),
+                        0,
+                        32,
+                        128,
+                    );
+                    for c in 0..n_chunks {
+                        ane_gdn.bridge.encode_gdn_pack_chunk16(
+                            &enc,
+                            &state.scratch.gdn_q,
+                            k_buf,
+                            k_off,
+                            v_buf,
+                            v_off,
+                            g_buf,
+                            g_off,
+                            b_buf,
+                            b_off,
+                            ane_gdn.program.q_surfs()[c].mtl_buf(),
+                            ane_gdn.program.k_surfs()[c].mtl_buf(),
+                            ane_gdn.program.v_surfs()[c].mtl_buf(),
+                            ane_gdn.program.gb_surfs()[c].mtl_buf(),
+                            c * 16,
+                            0,
+                            32,
+                            128,
+                        );
+                    }
+                }
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+
+                let ane_gdn = self
+                    .ane_gdn
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("PupAneGdn missing"))?;
+                let final_state = ane_gdn.program.eval_chunks(n_chunks)?;
+
+                cb = self.ctx.new_command_buffer();
+                enc = MetalContext::new_concurrent_encoder(&cb);
+                ane_gdn.bridge.encode_gdn_unpack_state(
+                    &enc,
+                    final_state.mtl_buf(),
+                    &gdn.ssm_state,
+                    0,
+                    32,
+                    128,
+                );
+                if !kv_only {
+                    for c in 0..n_chunks {
+                        ane_gdn.bridge.encode_gdn_unpack_chunk16(
+                            &enc,
+                            ane_gdn.program.y_surfs()[c].mtl_buf(),
+                            &state.scratch.attn_y,
+                            c * 16,
+                            0,
+                            32,
+                            128,
+                        );
+                    }
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+
+                    let pso_norm = self.ctx.pipeline("gdn_norm_sigmoid_128")?;
+                    let norm_p = GdnNormGatedParams {
+                        t: t_len as u32,
+                        z_stride: 12288,
+                        z_offset: 8192,
+                        eps: NORM_EPS,
+                    };
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        pso_norm,
+                        &[
+                            (state.scratch.attn_y.raw(), 0),
+                            (state.scratch.qkvz.raw(), 0),
+                            (self.shared_buf.raw(), w.norm_w),
+                            (state.scratch.attn_y.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&norm_p))],
+                        (t_len * 32, 1, 1),
+                        (32, 1, 1),
+                    );
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+                }
+            } else if t_len >= 16 {
                 let (pso_rec, rec_grid, rec_tg) = if t_len >= 32 && self.use_gdn_wy16 {
                     (
                         self.ctx.pipeline("gdn_recurrence_prefill_wy16")?,
@@ -10830,6 +11077,101 @@ mod tests {
 
         pool.release_scratch();
         assert_eq!(pool.scratch_bytes(), 0);
+
+        // 3. Verify `AneDoubleBufPool` (`PEWTER_ANE_SEQLOCK=1`) ping-pong slots 0 & 1 match
+        //    the standard `AneTilePool` hybrid path with exact 0-ULP bit identity!
+        let mut db_pool = AneDoubleBufPool::new(rt);
+        let y_seqlock = MtlBuffer::alloc(&ctx.device, b * m_full * 2).unwrap();
+        for iter in 0..2usize {
+            y_seqlock.as_mut_slice::<u16>(b * m_full).fill(0x7FC0);
+            let (slot, pref) = db_pool
+                .prepare_next_slot(&ctx.device, b, k, ane_rows, 1, 1)
+                .unwrap();
+            assert_eq!(slot, iter & 1);
+            {
+                let cb_prep = ctx.new_command_buffer();
+                let enc_prep = MetalContext::new_concurrent_encoder(&cb_prep);
+                bridge.encode_bf16_to_fp16_tile(
+                    &enc_prep,
+                    &x_buf,
+                    0,
+                    pref.x_surfs()[0].mtl_buf(),
+                    b,
+                    k,
+                    0,
+                    k,
+                );
+                bridge
+                    .encode_dequant_q8_tile(
+                        &enc_prep,
+                        &q_buf,
+                        0,
+                        &s_buf,
+                        0,
+                        pref.w_surfs()[0].mtl_buf(),
+                        m_full,
+                        k,
+                        gpu_rows,
+                        0,
+                        ane_rows,
+                        k,
+                    )
+                    .unwrap();
+                enc_prep.endEncoding();
+                cb_prep.commit();
+                cb_prep.waitUntilCompleted();
+            }
+
+            let target_frame = db_pool.submit_eval_async(slot, 1);
+            let cb_gpu = ctx.new_command_buffer();
+            let enc_gpu = MetalContext::new_concurrent_encoder(&cb_gpu);
+            MetalContext::dispatch_2d(
+                &enc_gpu,
+                pso_prefill,
+                &[
+                    (x_buf.raw(), 0),
+                    (q_buf.raw(), 0),
+                    (s_buf.raw(), 0),
+                    (y_seqlock.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&p_strided))],
+                (gpu_rows.div_ceil(64), b.div_ceil(32), 1),
+                (128, 1, 1),
+            );
+            enc_gpu.endEncoding();
+            cb_gpu.commit();
+
+            let snap = db_pool.wait_eval(target_frame).unwrap();
+            assert_eq!(snap.error_code, 0);
+            assert_eq!(snap.active_surface_slot, slot as u32);
+            assert!(snap.eval_us > 0);
+
+            let cb_post = ctx.new_command_buffer();
+            let enc_post = MetalContext::new_serial_encoder(&cb_post);
+            bridge.encode_accum_fp16_to_bf16(
+                &enc_post,
+                db_pool.slot(slot).y_surfs()[0].mtl_buf(),
+                &y_seqlock,
+                0,
+                b,
+                m_full,
+                gpu_rows,
+                ane_rows,
+                ane_rows,
+                false,
+            );
+            enc_post.endEncoding();
+            cb_post.commit();
+            cb_post.waitUntilCompleted();
+
+            let seq_slice = y_seqlock.as_slice::<u16>(b * m_full);
+            assert_eq!(
+                seq_slice, got_slice,
+                "AneDoubleBufPool seqlock slot {slot} must be 0-ULP bit-identical to standard PupAnePrefill!"
+            );
+        }
+        db_pool.reclaim();
+        assert_eq!(db_pool.scratch_bytes(), 0);
     }
 
     #[test]

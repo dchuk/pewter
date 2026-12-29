@@ -16,13 +16,18 @@
 //!   `IQ2_XXS`, `IQ1_M`) weight tile dequantization directly into `AneSurface`s, and
 //!   pure-FP32 multi-K-tile reduction back into BF16 outputs.
 
-use std::collections::HashMap;
+use std::cell::UnsafeCell;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_void};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytemuck::{Pod, Zeroable};
+use half::f16;
 use objc2::encode::{Encoding, RefEncode};
 use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
@@ -121,6 +126,22 @@ pub fn ane_prefill_enabled_from_env() -> bool {
     std::env::var("PEWTER_ANE_PREFILL")
         .map(|v| parse_ane_prefill_flag(&v))
         .unwrap_or(true)
+}
+
+/// Returns whether the lock-free 4 KiB atomic seqlock + double-buffered `IOSurface` ping-pong
+/// bridge is enabled via `PEWTER_ANE_SEQLOCK` (defaults to `false` for clean A/B testing).
+pub fn ane_seqlock_enabled_from_env() -> bool {
+    std::env::var("PEWTER_ANE_SEQLOCK")
+        .map(|v| parse_ane_prefill_flag(&v))
+        .unwrap_or(false)
+}
+
+/// Returns whether the 100%-ANE chunk-16 Euler-product Gated DeltaNet kernel is enabled via
+/// `PUPS_ANE_GDN` (defaults to `false` for clean A/B testing).
+pub fn ane_gdn_enabled_from_env() -> bool {
+    std::env::var("PUPS_ANE_GDN")
+        .map(|v| parse_ane_prefill_flag(&v))
+        .unwrap_or(false)
 }
 
 /// Returns the ANE row-split percentage from `PEWTER_ANE_SPLIT_PCT` (clamped to `10..=75`),
@@ -472,13 +493,13 @@ impl AneSurface {
 // 4. Pre-Bound `_ANERequest` & Compiled Dynamic-Weight `AneMatmulProgram`
 // =============================================================================
 
-/// Pre-bound `_ANERequest` pairing input surfaces `(A, B)` with output surface `Y`.
+/// Pre-bound `_ANERequest` pairing input surfaces with output surfaces.
 ///
 /// The caller must keep the referenced `AneSurface`s alive for as long as this
 /// `AneRequest` is evaluated or retained.
 pub struct AneRequest {
     raw: Retained<AnyObject>,
-    _io_objs: [Retained<AnyObject>; 3],
+    _io_objs: Vec<Retained<AnyObject>>,
 }
 
 unsafe impl Send for AneRequest {}
@@ -492,45 +513,81 @@ impl AneRequest {
         b: &AneSurface,
         out: &AneSurface,
     ) -> Result<Self> {
+        Self::new_multi(rt, &[a, b], &[out])
+    }
+
+    /// Build a reusable multi-input / multi-output `_ANERequest` with zero per-eval allocations.
+    ///
+    /// Note: Apple's `_ANEInMemoryModel` binds input and output indices in alphabetical order
+    /// of the MIL `func main` parameter and return variable names.
+    pub fn new_multi(
+        rt: &AneRuntime,
+        inputs: &[&AneSurface],
+        outputs: &[&AneSurface],
+    ) -> Result<Self> {
+        if inputs.is_empty() || outputs.is_empty() {
+            bail!(
+                "AneRequest::new_multi requires non-empty inputs ({}) and outputs ({})",
+                inputs.len(),
+                outputs.len()
+            );
+        }
         autoreleasepool(|_| {
             let wrap_surf = |surf: &AneSurface, label: &str| -> Result<Retained<AnyObject>> {
                 let surf_ptr: *mut __IOSurface = surf.iosurface_raw().cast::<__IOSurface>();
                 let obj: Option<Retained<AnyObject>> = unsafe {
                     msg_send![rt.cls_io_surf, objectWithIOSurface: surf_ptr]
                 };
-                obj.ok_or_else(|| anyhow!("+[_ANEIOSurfaceObject objectWithIOSurface:] returned nil for {label}"))
+                obj.ok_or_else(|| {
+                    anyhow!(
+                        "+[_ANEIOSurfaceObject objectWithIOSurface:] returned nil for {label}"
+                    )
+                })
             };
 
-            let obj_a = wrap_surf(a, "input A")?;
-            let obj_b = wrap_surf(b, "input B")?;
-            let obj_out = wrap_surf(out, "output Y")?;
+            let mut io_objs = Vec::with_capacity(inputs.len() + outputs.len());
+            let mut in_idx_objs = Vec::with_capacity(inputs.len());
+            for (i, surf) in inputs.iter().enumerate() {
+                io_objs.push(wrap_surf(surf, &format!("input[{i}]"))?);
+                in_idx_objs.push(ns_number_usize(i)?);
+            }
+            let n_in = inputs.len();
+            let mut out_idx_objs = Vec::with_capacity(outputs.len());
+            for (i, surf) in outputs.iter().enumerate() {
+                io_objs.push(wrap_surf(surf, &format!("output[{i}]"))?);
+                out_idx_objs.push(ns_number_usize(i)?);
+            }
 
-            let idx0 = ns_number_usize(0)?;
-            let idx1 = ns_number_usize(1)?;
+            let in_refs: Vec<&AnyObject> = io_objs[..n_in].iter().map(|o| &**o).collect();
+            let in_idx_refs: Vec<&AnyObject> = in_idx_objs.iter().map(|o| &**o).collect();
+            let out_refs: Vec<&AnyObject> = io_objs[n_in..].iter().map(|o| &**o).collect();
+            let out_idx_refs: Vec<&AnyObject> = out_idx_objs.iter().map(|o| &**o).collect();
 
-            let inputs = ns_array_from_objects(&[&*obj_a, &*obj_b])?;
-            let in_indices = ns_array_from_objects(&[&*idx0, &*idx1])?;
-            let outputs = ns_array_from_objects(&[&*obj_out])?;
-            let out_indices = ns_array_from_objects(&[&*idx0])?;
+            let ns_inputs = ns_array_from_objects(&in_refs)?;
+            let ns_in_indices = ns_array_from_objects(&in_idx_refs)?;
+            let ns_outputs = ns_array_from_objects(&out_refs)?;
+            let ns_out_indices = ns_array_from_objects(&out_idx_refs)?;
+            let proc_idx = ns_number_usize(0)?;
 
             let nil_obj: *mut AnyObject = std::ptr::null_mut();
             let raw: Option<Retained<AnyObject>> = unsafe {
                 msg_send![
                     rt.cls_request,
-                    requestWithInputs: &*inputs,
-                    inputIndices: &*in_indices,
-                    outputs: &*outputs,
-                    outputIndices: &*out_indices,
+                    requestWithInputs: &*ns_inputs,
+                    inputIndices: &*ns_in_indices,
+                    outputs: &*ns_outputs,
+                    outputIndices: &*ns_out_indices,
                     weightsBuffer: nil_obj,
                     perfStats: nil_obj,
-                    procedureIndex: &*idx0
+                    procedureIndex: &*proc_idx
                 ]
             };
-            let raw = raw.ok_or_else(|| anyhow!("+[_ANERequest requestWithInputs:...] returned nil"))?;
+            let raw = raw
+                .ok_or_else(|| anyhow!("+[_ANERequest requestWithInputs:...] returned nil"))?;
 
             Ok(Self {
                 raw,
-                _io_objs: [obj_a, obj_b, obj_out],
+                _io_objs: io_objs,
             })
         })
     }
@@ -818,6 +875,12 @@ impl AneTilePool {
         Ok(prog)
     }
 
+    /// Insert a pre-compiled shared [`AneMatmulProgram`] for `(b, k_t, n_t)` so multiple
+    /// ping-pong [`AneTilePool`] slots reuse one compiled `_ANEInMemoryModel` without extra compiles.
+    pub fn insert_program(&mut self, b: usize, k_t: usize, n_t: usize, prog: Arc<AneMatmulProgram>) {
+        self.programs.insert((b, k_t, n_t), prog);
+    }
+
     /// Ensure the active tile workspace is ready for `(b, k_t, n_t)` with `n_k` activation
     /// surfaces and `n_tiles` weight/output surfaces where tile `t` reads `x_surfs[t % n_k]`.
     ///
@@ -1012,6 +1075,915 @@ impl AneTilePool {
 }
 
 // =============================================================================
+// 5b. 4 KiB Lock-Free Atomic Seqlock + Double-Buffered `IOSurface` Ping-Pong Pool
+// =============================================================================
+
+#[inline]
+fn monotonic_now_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe {
+        let _ = libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    (ts.tv_sec as u64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(ts.tv_nsec as u64)
+}
+
+/// Consistent snapshot read atomically from [`AneSeqlockPage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AneSeqlockSnapshot {
+    pub seq: u64,
+    pub publish_timestamp_ns: u64,
+    pub active_surface_slot: u32,
+    pub tiles_completed: u32,
+    pub eval_us: u64,
+    pub frames_published: u64,
+    pub error_code: u32,
+}
+
+/// Single-writer, multi-reader 4 KiB page-aligned lock-free seqlock status page
+/// synchronizing the persistent ANE worker thread with the Metal GPU host thread.
+///
+/// Protocol (ARM64 acquire/release):
+/// - `seq` is even when stable, odd while the writer is updating payload fields.
+/// - Writer increments `seq` (odd) + `Release` fence, updates atomic payload fields, then
+///   increments `seq` (even) with `Ordering::Release`.
+/// - Reader loads `seq1` (`Acquire`), retries if odd, loads payload atomics (`Relaxed`),
+///   executes `Acquire` fence, loads `seq2` (`Relaxed`), and retries if `seq1 != seq2`.
+#[repr(C, align(4096))]
+pub struct AneSeqlockPage {
+    pub seq: AtomicU64,
+    pub publish_timestamp_ns: AtomicU64,
+    pub active_surface_slot: AtomicU32,
+    pub tiles_completed: AtomicU32,
+    pub eval_us: AtomicU64,
+    pub frames_published: AtomicU64,
+    pub error_code: AtomicU32,
+}
+
+impl Default for AneSeqlockPage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AneSeqlockPage {
+    /// Create a zero-initialized 4 KiB seqlock page (`seq = 0`, `frames_published = 0`).
+    pub const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            publish_timestamp_ns: AtomicU64::new(0),
+            active_surface_slot: AtomicU32::new(0),
+            tiles_completed: AtomicU32::new(0),
+            eval_us: AtomicU64::new(0),
+            frames_published: AtomicU64::new(0),
+            error_code: AtomicU32::new(0),
+        }
+    }
+
+    /// Begin a writer critical section: transitions `seq` from even -> odd and prevents
+    /// subsequent payload stores from reordering before the odd `seq` store.
+    #[inline]
+    pub fn write_begin(&self) {
+        let cur = self.seq.load(Ordering::Relaxed);
+        debug_assert_eq!(cur & 1, 0, "AneSeqlockPage::write_begin called with odd seq");
+        self.seq.store(cur.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+    }
+
+    /// End a writer critical section: publishes all preceding payload stores before
+    /// transitioning `seq` from odd -> even with `Ordering::Release`.
+    #[inline]
+    pub fn write_end(&self) {
+        let cur = self.seq.load(Ordering::Relaxed);
+        debug_assert_eq!(cur & 1, 1, "AneSeqlockPage::write_end called with even seq");
+        self.seq.store(cur.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Atomically publish a completed ANE frame into the seqlock page and return the new
+    /// monotonic `frames_published` counter.
+    #[inline]
+    pub fn publish_frame(
+        &self,
+        active_surface_slot: u32,
+        tiles_completed: u32,
+        eval_us: u64,
+        error_code: u32,
+    ) -> u64 {
+        let ts_ns = monotonic_now_ns();
+        let next_frame = self.frames_published.load(Ordering::Relaxed).wrapping_add(1);
+        self.write_begin();
+        self.publish_timestamp_ns.store(ts_ns, Ordering::Relaxed);
+        self.active_surface_slot
+            .store(active_surface_slot, Ordering::Relaxed);
+        self.tiles_completed
+            .store(tiles_completed, Ordering::Relaxed);
+        self.eval_us.store(eval_us, Ordering::Relaxed);
+        self.frames_published.store(next_frame, Ordering::Relaxed);
+        self.error_code.store(error_code, Ordering::Relaxed);
+        self.write_end();
+        next_frame
+    }
+
+    /// Lock-free torn-read-free snapshot of all fields in this seqlock page.
+    #[inline]
+    pub fn read_snapshot(&self) -> AneSeqlockSnapshot {
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let publish_timestamp_ns = self.publish_timestamp_ns.load(Ordering::Relaxed);
+            let active_surface_slot = self.active_surface_slot.load(Ordering::Relaxed);
+            let tiles_completed = self.tiles_completed.load(Ordering::Relaxed);
+            let eval_us = self.eval_us.load(Ordering::Relaxed);
+            let frames_published = self.frames_published.load(Ordering::Relaxed);
+            let error_code = self.error_code.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return AneSeqlockSnapshot {
+                    seq: s1,
+                    publish_timestamp_ns,
+                    active_surface_slot,
+                    tiles_completed,
+                    eval_us,
+                    frames_published,
+                    error_code,
+                };
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Wait lock-free until `frames_published >= target_frame` and return the consistent snapshot.
+    #[inline]
+    pub fn wait_for_frame(&self, target_frame: u64) -> AneSeqlockSnapshot {
+        let mut spins = 0u32;
+        loop {
+            let snap = self.read_snapshot();
+            if snap.frames_published >= target_frame {
+                return snap;
+            }
+            if spins < 256 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+struct SlotCell(UnsafeCell<AneTilePool>);
+
+// SAFETY: Slot `i` is only read by the single `pewter-ane-seqlock` worker thread while
+// `slot_in_flight[i]` is active (synchronized via worker queue Mutex + seqlock Acquire/Release),
+// and only mutated by the owning `AneDoubleBufPool` thread after `wait_eval` completes.
+unsafe impl Send for SlotCell {}
+unsafe impl Sync for SlotCell {}
+
+enum SeqlockWorkerCmd {
+    Eval { slot: usize, n_tiles: usize },
+    Shutdown,
+}
+
+/// Double-buffered `IOSurface` ping-pong ANE tile pool backed by a persistent
+/// `pewter-ane-seqlock` worker thread and a 4 KiB lock-free [`AneSeqlockPage`].
+pub struct AneDoubleBufPool {
+    rt: AneRuntime,
+    programs: HashMap<(usize, usize, usize), Arc<AneMatmulProgram>>,
+    slots: Arc<[SlotCell; 2]>,
+    seqlock: Arc<AneSeqlockPage>,
+    cmd_queue: Arc<(Mutex<VecDeque<SeqlockWorkerCmd>>, Condvar)>,
+    last_error: Arc<Mutex<Option<String>>>,
+    worker: Option<JoinHandle<()>>,
+    next_slot: usize,
+    submitted_frames: u64,
+    slot_in_flight: [Option<u64>; 2],
+}
+
+unsafe impl Send for AneDoubleBufPool {}
+
+impl AneDoubleBufPool {
+    /// Create a double-buffered ping-pong pool and spawn its persistent `pewter-ane-seqlock`
+    /// worker thread.
+    pub fn new(rt: AneRuntime) -> Self {
+        let slots = Arc::new([
+            SlotCell(UnsafeCell::new(AneTilePool::new(rt))),
+            SlotCell(UnsafeCell::new(AneTilePool::new(rt))),
+        ]);
+        let seqlock = Arc::new(AneSeqlockPage::new());
+        let cmd_queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let w_slots = Arc::clone(&slots);
+        let w_seqlock = Arc::clone(&seqlock);
+        let w_queue = Arc::clone(&cmd_queue);
+        let w_err = Arc::clone(&last_error);
+
+        let worker = std::thread::Builder::new()
+            .name("pewter-ane-seqlock".to_string())
+            .spawn(move || {
+                loop {
+                    let cmd = {
+                        let (lock, cvar) = &*w_queue;
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front().unwrap()
+                    };
+                    match cmd {
+                        SeqlockWorkerCmd::Shutdown => break,
+                        SeqlockWorkerCmd::Eval { slot, n_tiles } => {
+                            let t0 = Instant::now();
+                            // SAFETY: Caller guarantees `slot` is not mutated while in flight.
+                            let res = unsafe { (&*w_slots[slot].0.get()).eval_tiles(n_tiles) };
+                            let elapsed_us = (t0.elapsed().as_nanos() / 1000).max(1) as u64;
+                            match res {
+                                Ok(()) => {
+                                    w_seqlock.publish_frame(
+                                        slot as u32,
+                                        n_tiles as u32,
+                                        elapsed_us,
+                                        0,
+                                    );
+                                }
+                                Err(e) => {
+                                    if let Ok(mut guard) = w_err.lock() {
+                                        *guard = Some(e.to_string());
+                                    }
+                                    w_seqlock.publish_frame(slot as u32, 0, elapsed_us, 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn pewter-ane-seqlock worker thread");
+
+        Self {
+            rt,
+            programs: HashMap::new(),
+            slots,
+            seqlock,
+            cmd_queue,
+            last_error,
+            worker: Some(worker),
+            next_slot: 0,
+            submitted_frames: 0,
+            slot_in_flight: [None, None],
+        }
+    }
+
+    /// Most recently published ANE surface slot (`0` or `1`) from the lock-free seqlock page.
+    #[inline]
+    pub fn active_slot(&self) -> usize {
+        self.seqlock.active_surface_slot.load(Ordering::Acquire) as usize
+    }
+
+    /// Borrow the underlying [`AneSeqlockPage`].
+    #[inline]
+    pub fn seqlock(&self) -> &AneSeqlockPage {
+        &self.seqlock
+    }
+
+    /// Borrow a specific ping-pong slot (`0` or `1`) for reading output surfaces after [`Self::wait_eval`].
+    #[inline]
+    pub fn slot(&self, slot: usize) -> &AneTilePool {
+        debug_assert!(slot < 2);
+        // SAFETY: Caller only reads `y_surfs()` after `wait_eval` has completed for `slot`.
+        unsafe { &*self.slots[slot].0.get() }
+    }
+
+    /// Compile and cache one shared [`AneMatmulProgram`] for `(b, k_t, n_t)` across both slots.
+    pub fn get_or_compile_program(
+        &mut self,
+        b: usize,
+        k_t: usize,
+        n_t: usize,
+    ) -> Result<Arc<AneMatmulProgram>> {
+        let key = (b, k_t, n_t);
+        if let Some(prog) = self.programs.get(&key) {
+            return Ok(Arc::clone(prog));
+        }
+        let prog = Arc::new(AneMatmulProgram::compile(&self.rt, b, k_t, n_t)?);
+        self.programs.insert(key, Arc::clone(&prog));
+        Ok(prog)
+    }
+
+    /// Select the next ping-pong slot (`0` <-> `1`), wait if that slot still has an in-flight
+    /// ANE evaluation, prepare its `IOSurface`s for `(b, k_t, n_t, n_k_tiles, n_n_tiles)`, and
+    /// return `(slot_index, &AneTilePool)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_next_slot(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        b: usize,
+        k_t: usize,
+        n_t: usize,
+        n_k_tiles: usize,
+        n_n_tiles: usize,
+    ) -> Result<(usize, &AneTilePool)> {
+        if n_k_tiles == 0 || n_n_tiles == 0 {
+            bail!(
+                "AneDoubleBufPool::prepare_next_slot requires n_k_tiles ({n_k_tiles}) > 0 and n_n_tiles ({n_n_tiles}) > 0"
+            );
+        }
+        let slot = self.next_slot;
+        self.next_slot = 1 - slot;
+
+        if let Some(frame) = self.slot_in_flight[slot].take() {
+            self.wait_eval(frame)?;
+        }
+
+        let prog = self.get_or_compile_program(b, k_t, n_t)?;
+        let n_tiles = n_k_tiles * n_n_tiles;
+
+        // SAFETY: `slot` is confirmed idle (`slot_in_flight[slot]` was waited on and cleared).
+        let pool_mut = unsafe { &mut *self.slots[slot].0.get() };
+        pool_mut.insert_program(b, k_t, n_t, prog);
+        pool_mut.prepare(device, b, k_t, n_t, n_k_tiles, n_tiles)?;
+        Ok((slot, &*pool_mut))
+    }
+
+    /// Submit `n_tiles` on `slot` asynchronously to the persistent `pewter-ane-seqlock` worker
+    /// thread and return the target monotonic frame number to pass to [`Self::wait_eval`].
+    pub fn submit_eval_async(&mut self, slot: usize, n_tiles: usize) -> u64 {
+        debug_assert!(slot < 2);
+        self.submitted_frames = self.submitted_frames.wrapping_add(1);
+        let target_frame = self.submitted_frames;
+        self.slot_in_flight[slot] = Some(target_frame);
+
+        let (lock, cvar) = &*self.cmd_queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(SeqlockWorkerCmd::Eval { slot, n_tiles });
+        cvar.notify_one();
+        target_frame
+    }
+
+    /// Wait lock-free on the [`AneSeqlockPage`] until `target_frame` is published by the worker.
+    pub fn wait_eval(&self, target_frame: u64) -> Result<AneSeqlockSnapshot> {
+        let snap = self.seqlock.wait_for_frame(target_frame);
+        if snap.error_code != 0 {
+            let detail = self
+                .last_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| format!("ANE seqlock error_code={}", snap.error_code));
+            bail!("ANE seqlock worker failed (frame {target_frame}): {detail}");
+        }
+        Ok(snap)
+    }
+
+    /// Wait for any in-flight evaluations on both slots and reclaim all ephemeral `IOSurface`s
+    /// while preserving compiled `_ANEInMemoryModel` programs.
+    pub fn reclaim(&mut self) {
+        for slot in 0..2 {
+            if let Some(frame) = self.slot_in_flight[slot].take() {
+                let _ = self.wait_eval(frame);
+            }
+            // SAFETY: Both slots are idle after waiting on any in-flight frame.
+            unsafe {
+                (&mut *self.slots[slot].0.get()).release_scratch();
+            }
+        }
+    }
+
+    /// Total aligned bytes currently held across both ping-pong slots.
+    pub fn scratch_bytes(&self) -> usize {
+        // SAFETY: `scratch_bytes` only inspects slice metadata on idle or active workspaces;
+        // caller calls this between prefill/decode steps when no mutation is in progress.
+        unsafe {
+            (&*self.slots[0].0.get()).scratch_bytes() + (&*self.slots[1].0.get()).scratch_bytes()
+        }
+    }
+}
+
+impl Drop for AneDoubleBufPool {
+    fn drop(&mut self) {
+        // Drain any pending frames before sending shutdown so the worker finishes cleanly.
+        for slot in 0..2 {
+            if let Some(frame) = self.slot_in_flight[slot].take() {
+                let _ = self.wait_eval(frame);
+            }
+        }
+        {
+            let (lock, cvar) = &*self.cmd_queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back(SeqlockWorkerCmd::Shutdown);
+            cvar.notify_one();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+// =============================================================================
+// 5c. Pure-Rust 100%-ANE Exact Chunk-16 Euler-Product Gated DeltaNet MIL Kernel
+// =============================================================================
+
+/// Generate a 100% static 4D FP16 MIL v1.3 program for exact chunk-16 Gated DeltaNet
+/// recurrence using the closed-form Euler product `(I + M)^{-1} = (I - M)(I + M^2)(I + M^4)(I + M^8)`
+/// with `P^2 = matmul(P, I + P) - P` (zero loops, zero `cumsum`, zero `matmul(X, X)`).
+///
+/// Alphabetical input/output naming guarantees exact `_ANERequest` index binding:
+/// - `in0_q`:     `[1, H, 16, D]` (already L2-normalized and scaled by `1/sqrt(D)`)
+/// - `in1_k`:     `[1, H, 16, D]` (already L2-normalized)
+/// - `in2_v`:     `[1, H, 16, D]`
+/// - `in3_gb`:    `[1, H, 1, 32]` (`[0..16]` = `g_log`, `[16..32]` = `beta`; 64-byte row stride)
+/// - `in4_state`: `[1, H, D, D]`  (`S_0^T` laid out `[h, dk, dv]`)
+/// - `in5_masks`: `[1, 1, 32, 32]` static 2 KiB constant table (`cumsum_mat`, `tril_inc`,
+///                `tril_strict`, `eye_16` packed in 2x2 `16x16` quadrants)
+/// - `out0_y`:    `[1, H, 16, D]`
+/// - `out1_state`:`[1, H, D, D]`  (`S_16^T` laid out `[h, dk, dv]`)
+pub fn build_gdn_chunk16_mil(heads: usize, head_dim: usize) -> String {
+    let h = heads;
+    let d = head_dim;
+    format!(
+        "program(1.3)\n\
+         [buildInfo = dict<string, string>({{{{\"coremlc-component-MIL\", \"3510.2.1\"}}, \
+         {{\"coremlc-version\", \"3505.4.1\"}}, \
+         {{\"coremltools-component-milinternal\", \"\"}}, \
+         {{\"coremltools-version\", \"9.0\"}}}})]\n\
+         {{\n\
+             func main<ios18>(\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> in0_q,\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> in1_k,\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> in2_v,\n\
+                 tensor<fp16, [1, {h}, 1, 32]> in3_gb,\n\
+                 tensor<fp16, [1, {h}, {d}, {d}]> in4_state,\n\
+                 tensor<fp16, [1, 1, 32, 32]> in5_masks\n\
+             ) {{\n\
+                 bool f_false = const()[name = string(\"f_false\"), val = bool(false)];\n\
+                 bool f_true = const()[name = string(\"f_true\"), val = bool(true)];\n\
+                 fp16 c_min = const()[name = string(\"c_min\"), val = fp16(-30.0)];\n\
+                 fp16 c_max = const()[name = string(\"c_max\"), val = fp16(0.0)];\n\
+                 tensor<int32, [4]> perm0132 = const()[name = string(\"perm0132\"), val = tensor<int32, [4]>([0, 1, 3, 2])];\n\
+                 tensor<int32, [4]> b_0000 = const()[name = string(\"b_0000\"), val = tensor<int32, [4]>([0, 0, 0, 0])];\n\
+                 tensor<int32, [4]> b_00016 = const()[name = string(\"b_00016\"), val = tensor<int32, [4]>([0, 0, 0, 16])];\n\
+                 tensor<int32, [4]> b_00160 = const()[name = string(\"b_00160\"), val = tensor<int32, [4]>([0, 0, 16, 0])];\n\
+                 tensor<int32, [4]> b_001616 = const()[name = string(\"b_001616\"), val = tensor<int32, [4]>([0, 0, 16, 16])];\n\
+                 tensor<int32, [4]> b_00150 = const()[name = string(\"b_00150\"), val = tensor<int32, [4]>([0, 0, 15, 0])];\n\
+                 tensor<int32, [4]> s_111616 = const()[name = string(\"s_111616\"), val = tensor<int32, [4]>([1, 1, 16, 16])];\n\
+                 tensor<int32, [4]> s_1h116 = const()[name = string(\"s_1h116\"), val = tensor<int32, [4]>([1, {h}, 1, 16])];\n\
+                 tensor<int32, [4]> s_1h11 = const()[name = string(\"s_1h11\"), val = tensor<int32, [4]>([1, {h}, 1, 1])];\n\
+                 tensor<fp16, [1, 1, 16, 16]> cumsum_mat = slice_by_size(begin = b_0000, size = s_111616, x = in5_masks)[name = string(\"cumsum_mat\")];\n\
+                 tensor<fp16, [1, 1, 16, 16]> tril_inc = slice_by_size(begin = b_00016, size = s_111616, x = in5_masks)[name = string(\"tril_inc\")];\n\
+                 tensor<fp16, [1, 1, 16, 16]> tril_strict = slice_by_size(begin = b_00160, size = s_111616, x = in5_masks)[name = string(\"tril_strict\")];\n\
+                 tensor<fp16, [1, 1, 16, 16]> eye_16 = slice_by_size(begin = b_001616, size = s_111616, x = in5_masks)[name = string(\"eye_16\")];\n\
+                 tensor<fp16, [1, {h}, 1, 16]> g_log_row = slice_by_size(begin = b_0000, size = s_1h116, x = in3_gb)[name = string(\"g_log_row\")];\n\
+                 tensor<fp16, [1, {h}, 1, 16]> beta_row = slice_by_size(begin = b_00016, size = s_1h116, x = in3_gb)[name = string(\"beta_row\")];\n\
+                 tensor<fp16, [1, {h}, 16, 1]> beta = transpose(perm = perm0132, x = beta_row)[name = string(\"beta\")];\n\
+                 tensor<fp16, [1, {h}, 1, 16]> g_row = matmul(transpose_x = f_false, transpose_y = f_false, x = g_log_row, y = cumsum_mat)[name = string(\"g_row\")];\n\
+                 tensor<fp16, [1, {h}, 16, 1]> gi = transpose(perm = perm0132, x = g_row)[name = string(\"gi\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> g_diff = sub(x = gi, y = g_row)[name = string(\"g_diff\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> g_diff_m = mul(x = g_diff, y = tril_inc)[name = string(\"g_diff_m\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> g_diff_c = clip(alpha = c_min, beta = c_max, x = g_diff_m)[name = string(\"g_diff_c\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> dmi_raw = exp(x = g_diff_c)[name = string(\"dmi_raw\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> dmi = mul(x = dmi_raw, y = tril_inc)[name = string(\"dmi\")];\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> kbi = mul(x = in1_k, y = beta)[name = string(\"kbi\")];\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> vbi = mul(x = in2_v, y = beta)[name = string(\"vbi\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> kk = matmul(transpose_x = f_false, transpose_y = f_true, x = kbi, y = in1_k)[name = string(\"kk\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> m_d = mul(x = kk, y = dmi)[name = string(\"m_d\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> m_mat = mul(x = m_d, y = tril_strict)[name = string(\"m_mat\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> a0 = sub(x = eye_16, y = m_mat)[name = string(\"a0\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> ipm = add(x = eye_16, y = m_mat)[name = string(\"ipm\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> p1_raw = matmul(transpose_x = f_false, transpose_y = f_false, x = m_mat, y = ipm)[name = string(\"p1_raw\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> p1 = sub(x = p1_raw, y = m_mat)[name = string(\"p1\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> q1 = add(x = eye_16, y = p1)[name = string(\"q1\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> a1 = matmul(transpose_x = f_false, transpose_y = f_false, x = a0, y = q1)[name = string(\"a1\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> p2_raw = matmul(transpose_x = f_false, transpose_y = f_false, x = p1, y = q1)[name = string(\"p2_raw\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> p2 = sub(x = p2_raw, y = p1)[name = string(\"p2\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> q2 = add(x = eye_16, y = p2)[name = string(\"q2\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> a2 = matmul(transpose_x = f_false, transpose_y = f_false, x = a1, y = q2)[name = string(\"a2\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> p3_raw = matmul(transpose_x = f_false, transpose_y = f_false, x = p2, y = q2)[name = string(\"p3_raw\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> p3 = sub(x = p3_raw, y = p2)[name = string(\"p3\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> q3 = add(x = eye_16, y = p3)[name = string(\"q3\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> a_inv = matmul(transpose_x = f_false, transpose_y = f_false, x = a2, y = q3)[name = string(\"a_inv\")];\n\
+                 tensor<fp16, [1, {h}, 16, 1]> gi_c = clip(alpha = c_min, beta = c_max, x = gi)[name = string(\"gi_c\")];\n\
+                 tensor<fp16, [1, {h}, 16, 1]> gei = exp(x = gi_c)[name = string(\"gei\")];\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> u_mat = matmul(transpose_x = f_false, transpose_y = f_false, x = a_inv, y = vbi)[name = string(\"u_mat\")];\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> kbi_gei = mul(x = kbi, y = gei)[name = string(\"kbi_gei\")];\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> w_mat = matmul(transpose_x = f_false, transpose_y = f_false, x = a_inv, y = kbi_gei)[name = string(\"w_mat\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> qk = matmul(transpose_x = f_false, transpose_y = f_true, x = in0_q, y = in1_k)[name = string(\"qk\")];\n\
+                 tensor<fp16, [1, {h}, 16, 16]> attn = mul(x = qk, y = dmi)[name = string(\"attn\")];\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> ws = matmul(transpose_x = f_false, transpose_y = f_false, x = w_mat, y = in4_state)[name = string(\"ws\")];\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> v_new = sub(x = u_mat, y = ws)[name = string(\"v_new\")];\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> q_gei = mul(x = in0_q, y = gei)[name = string(\"q_gei\")];\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> y_state = matmul(transpose_x = f_false, transpose_y = f_false, x = q_gei, y = in4_state)[name = string(\"y_state\")];\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> y_intra = matmul(transpose_x = f_false, transpose_y = f_false, x = attn, y = v_new)[name = string(\"y_intra\")];\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> out0_y = add(x = y_state, y = y_intra)[name = string(\"out0_y\")];\n\
+                 tensor<fp16, [1, {h}, 1, 1]> g_last = slice_by_size(begin = b_00150, size = s_1h11, x = gi)[name = string(\"g_last\")];\n\
+                 tensor<fp16, [1, {h}, 16, 1]> kd_diff = sub(x = g_last, y = gi)[name = string(\"kd_diff\")];\n\
+                 tensor<fp16, [1, {h}, 16, 1]> kd_c = clip(alpha = c_min, beta = c_max, x = kd_diff)[name = string(\"kd_c\")];\n\
+                 tensor<fp16, [1, {h}, 16, 1]> kd = exp(x = kd_c)[name = string(\"kd\")];\n\
+                 tensor<fp16, [1, {h}, 16, {d}]> k_kd = mul(x = in1_k, y = kd)[name = string(\"k_kd\")];\n\
+                 tensor<fp16, [1, {h}, 1, 1]> g_last_c = clip(alpha = c_min, beta = c_max, x = g_last)[name = string(\"g_last_c\")];\n\
+                 tensor<fp16, [1, {h}, 1, 1]> g_last_e = exp(x = g_last_c)[name = string(\"g_last_e\")];\n\
+                 tensor<fp16, [1, {h}, {d}, {d}]> s_dec = mul(x = in4_state, y = g_last_e)[name = string(\"s_dec\")];\n\
+                 tensor<fp16, [1, {h}, {d}, {d}]> s_upd = matmul(transpose_x = f_true, transpose_y = f_false, x = k_kd, y = v_new)[name = string(\"s_upd\")];\n\
+                 tensor<fp16, [1, {h}, {d}, {d}]> out1_state = add(x = s_dec, y = s_upd)[name = string(\"out1_state\")];\n\
+             }} -> (out0_y, out1_state);\n\
+         }}\n"
+    )
+}
+
+fn fill_gdn_chunk16_masks(dst: &mut [u16]) {
+    assert!(dst.len() >= 32 * 32);
+    dst[..32 * 32].fill(0);
+    let one = f16::from_f32(1.0).to_bits();
+    for r in 0..16usize {
+        for c in 0..16usize {
+            // Top-left [0..16, 0..16]: cumsum_mat[m, j] = 1 iff m <= j (upper triangular)
+            if r <= c {
+                dst[r * 32 + c] = one;
+            }
+            // Top-right [0..16, 16..32]: tril_inc[i, j] = 1 iff i >= j
+            if r >= c {
+                dst[r * 32 + (16 + c)] = one;
+            }
+            // Bottom-left [16..32, 0..16]: tril_strict[i, j] = 1 iff i > j
+            if r > c {
+                dst[(16 + r) * 32 + c] = one;
+            }
+            // Bottom-right [16..32, 16..32]: eye_16[i, j] = 1 iff i == j
+            if r == c {
+                dst[(16 + r) * 32 + (16 + c)] = one;
+            }
+        }
+    }
+}
+
+struct GdnChunkWorkspace {
+    // Field order is load-bearing: `requests` MUST drop BEFORE the `AneSurface` buffers!
+    requests: Vec<AneRequest>,
+    q_surfs: Vec<AneSurface>,
+    k_surfs: Vec<AneSurface>,
+    v_surfs: Vec<AneSurface>,
+    gb_surfs: Vec<AneSurface>,
+    y_surfs: Vec<AneSurface>,
+    state_a: AneSurface,
+    state_b: AneSurface,
+    masks_surf: AneSurface,
+}
+
+/// Compiled 100%-ANE chunk-16 Euler-product Gated DeltaNet program with zero-copy ping-pong
+/// `state_a`/`state_b` `IOSurface`s so multi-chunk sequences (`T = 64..1024`) execute back-to-back
+/// on ANE with zero mid-sequence state copies or Metal syncs.
+pub struct AneGdnChunk16Program {
+    rt: AneRuntime,
+    model: Retained<AnyObject>,
+    compile_dir: PathBuf,
+    heads: usize,
+    head_dim: usize,
+    loaded: bool,
+    workspace: Option<GdnChunkWorkspace>,
+}
+
+unsafe impl Send for AneGdnChunk16Program {}
+unsafe impl Sync for AneGdnChunk16Program {}
+
+impl AneGdnChunk16Program {
+    /// Compile and load the chunk-16 Euler-product GDN MIL v1.3 program for `(heads, head_dim)`.
+    pub fn compile(rt: &AneRuntime, heads: usize, head_dim: usize) -> Result<Self> {
+        if heads == 0 || head_dim == 0 || !head_dim.is_multiple_of(32) {
+            bail!(
+                "AneGdnChunk16Program requires heads ({heads}) > 0 and head_dim ({head_dim}) multiple of 32"
+            );
+        }
+        let mil_text = build_gdn_chunk16_mil(heads, head_dim);
+
+        autoreleasepool(|_| {
+            let mil_data = NSData::with_bytes(mil_text.as_bytes());
+            let empty_dict = ns_empty_dictionary()?;
+            let nil_plist: *mut AnyObject = std::ptr::null_mut();
+
+            let desc: Option<Retained<AnyObject>> = unsafe {
+                msg_send![
+                    rt.cls_descriptor,
+                    modelWithMILText: &*mil_data,
+                    weights: &*empty_dict,
+                    optionsPlist: nil_plist
+                ]
+            };
+            let desc = desc.ok_or_else(|| {
+                anyhow!(
+                    "+[_ANEInMemoryModelDescriptor modelWithMILText:weights:optionsPlist:] returned nil for GDN chunk16"
+                )
+            })?;
+
+            let model: Option<Retained<AnyObject>> =
+                unsafe { msg_send![rt.cls_model, inMemoryModelWithDescriptor: &*desc] };
+            let model = model.ok_or_else(|| {
+                anyhow!("+[_ANEInMemoryModel inMemoryModelWithDescriptor:] returned nil for GDN chunk16")
+            })?;
+
+            let hex_id: Option<Retained<NSString>> =
+                unsafe { msg_send![&*model, hexStringIdentifier] };
+            let hex_id = hex_id
+                .ok_or_else(|| anyhow!("-[_ANEInMemoryModel hexStringIdentifier] returned nil"))?;
+            let hex_id_str = hex_id.to_string();
+            if hex_id_str.is_empty() || hex_id_str.contains('/') || hex_id_str.contains("..") {
+                bail!("Unexpected ANE hexStringIdentifier: {hex_id_str:?}");
+            }
+
+            let compile_dir = ns_temp_directory()?.join(&hex_id_str);
+            std::fs::create_dir_all(&compile_dir).with_context(|| {
+                format!(
+                    "Failed to create ANE GDN compile dir '{}'",
+                    compile_dir.display()
+                )
+            })?;
+            if let Err(e) = std::fs::write(compile_dir.join("model.mil"), mil_text.as_bytes()) {
+                let _ = std::fs::remove_dir_all(&compile_dir);
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to write GDN model.mil into '{}'",
+                        compile_dir.display()
+                    )
+                });
+            }
+
+            let mut err_ptr: *mut NSError = std::ptr::null_mut();
+            let compiled: bool = unsafe {
+                msg_send![
+                    &*model,
+                    compileWithQoS: ANE_DEFAULT_QOS,
+                    options: &*empty_dict,
+                    error: &mut err_ptr
+                ]
+            };
+            if !compiled {
+                let detail = format_ns_error(err_ptr);
+                let _ = std::fs::remove_dir_all(&compile_dir);
+                bail!(
+                    "ANE GDN chunk16 compileWithQoS failed for (H={heads}, D={head_dim}): {detail}"
+                );
+            }
+
+            let mut load_err: *mut NSError = std::ptr::null_mut();
+            let loaded: bool = unsafe {
+                msg_send![
+                    &*model,
+                    loadWithQoS: ANE_DEFAULT_QOS,
+                    options: &*empty_dict,
+                    error: &mut load_err
+                ]
+            };
+            if !loaded {
+                let detail = format_ns_error(load_err);
+                let _ = std::fs::remove_dir_all(&compile_dir);
+                bail!(
+                    "ANE GDN chunk16 loadWithQoS failed for (H={heads}, D={head_dim}): {detail}"
+                );
+            }
+
+            Ok(Self {
+                rt: *rt,
+                model,
+                compile_dir,
+                heads,
+                head_dim,
+                loaded: true,
+                workspace: None,
+            })
+        })
+    }
+
+    /// Number of value heads compiled into this program.
+    #[inline]
+    pub fn heads(&self) -> usize {
+        self.heads
+    }
+
+    /// Head dimension (`D = 128`) compiled into this program.
+    #[inline]
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
+    /// Allocate (or reuse) zero-copy `IOSurface` buffers and ping-pong `_ANERequest`s for
+    /// `n_chunks` sequential 16-token chunks (`T = 16 * n_chunks`).
+    ///
+    /// Chunk `c` reads `state_a` -> writes `state_b` when `c` is even, and reads `state_b` ->
+    /// writes `state_a` when `c` is odd (zero state copies across all chunks!).
+    pub fn prepare_chunks(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        n_chunks: usize,
+    ) -> Result<()> {
+        if n_chunks == 0 {
+            bail!("AneGdnChunk16Program::prepare_chunks requires n_chunks > 0");
+        }
+        if let Some(ref ws) = self.workspace
+            && ws.requests.len() >= n_chunks
+        {
+            return Ok(());
+        }
+
+        // Release old scratch before reallocating to avoid 2x peak RSS.
+        self.workspace = None;
+
+        let qkv_bytes = self.heads * 16 * self.head_dim * 2;
+        let gb_bytes = self.heads * 32 * 2;
+        let state_bytes = self.heads * self.head_dim * self.head_dim * 2;
+        let masks_bytes = 32 * 32 * 2;
+
+        let state_a = AneSurface::new(device, state_bytes)?;
+        let state_b = AneSurface::new(device, state_bytes)?;
+        let masks_surf = AneSurface::new(device, masks_bytes)?;
+        fill_gdn_chunk16_masks(masks_surf.as_mut_slice::<u16>(32 * 32));
+
+        let mut q_surfs = Vec::with_capacity(n_chunks);
+        let mut k_surfs = Vec::with_capacity(n_chunks);
+        let mut v_surfs = Vec::with_capacity(n_chunks);
+        let mut gb_surfs = Vec::with_capacity(n_chunks);
+        let mut y_surfs = Vec::with_capacity(n_chunks);
+        for _ in 0..n_chunks {
+            q_surfs.push(AneSurface::new(device, qkv_bytes)?);
+            k_surfs.push(AneSurface::new(device, qkv_bytes)?);
+            v_surfs.push(AneSurface::new(device, qkv_bytes)?);
+            gb_surfs.push(AneSurface::new(device, gb_bytes)?);
+            y_surfs.push(AneSurface::new(device, qkv_bytes)?);
+        }
+
+        let mut requests = Vec::with_capacity(n_chunks);
+        for c in 0..n_chunks {
+            let (st_in, st_out) = if (c & 1) == 0 {
+                (&state_a, &state_b)
+            } else {
+                (&state_b, &state_a)
+            };
+            requests.push(AneRequest::new_multi(
+                &self.rt,
+                &[
+                    &q_surfs[c],
+                    &k_surfs[c],
+                    &v_surfs[c],
+                    &gb_surfs[c],
+                    st_in,
+                    &masks_surf,
+                ],
+                &[&y_surfs[c], st_out],
+            )?);
+        }
+
+        self.workspace = Some(GdnChunkWorkspace {
+            requests,
+            q_surfs,
+            k_surfs,
+            v_surfs,
+            gb_surfs,
+            y_surfs,
+            state_a,
+            state_b,
+            masks_surf,
+        });
+        Ok(())
+    }
+
+    /// Execute `n_chunks` sequential chunks on ANE via ping-pong `state_a <-> state_b`.
+    ///
+    /// Initial state must be written into [`Self::state_a`] before calling.
+    /// Returns the final state surface (`state_a` if `n_chunks` is even, `state_b` if odd).
+    pub fn eval_chunks(&self, n_chunks: usize) -> Result<&AneSurface> {
+        let ws = self.workspace.as_ref().ok_or_else(|| {
+            anyhow!("AneGdnChunk16Program has no active workspace; call prepare_chunks() first")
+        })?;
+        if n_chunks == 0 || n_chunks > ws.requests.len() {
+            bail!(
+                "AneGdnChunk16Program::eval_chunks({n_chunks}) out of bounds (allocated {})",
+                ws.requests.len()
+            );
+        }
+        autoreleasepool(|_| {
+            let empty_dict = ns_empty_dictionary()?;
+            for (c, req) in ws.requests[..n_chunks].iter().enumerate() {
+                let mut err_ptr: *mut NSError = std::ptr::null_mut();
+                let ok: bool = unsafe {
+                    msg_send![
+                        &*self.model,
+                        evaluateWithQoS: ANE_DEFAULT_QOS,
+                        options: &*empty_dict,
+                        request: &*req.raw,
+                        error: &mut err_ptr
+                    ]
+                };
+                if !ok {
+                    let detail = format_ns_error(err_ptr);
+                    bail!("ANE GDN chunk16 evaluateWithQoS failed at chunk {c}/{n_chunks}: {detail}");
+                }
+            }
+            Ok(())
+        })?;
+        Ok(if (n_chunks & 1) == 0 {
+            &ws.state_a
+        } else {
+            &ws.state_b
+        })
+    }
+
+    /// Reclaim all ephemeral `IOSurface` chunk buffers while keeping the compiled MIL program cached.
+    pub fn release_scratch(&mut self) {
+        self.workspace = None;
+    }
+
+    /// Total aligned bytes currently held by active chunk `IOSurface`s.
+    pub fn scratch_bytes(&self) -> usize {
+        let Some(ref ws) = self.workspace else {
+            return 0;
+        };
+        let sum = |s: &[AneSurface]| -> usize { s.iter().map(AneSurface::aligned_bytes).sum() };
+        sum(&ws.q_surfs)
+            + sum(&ws.k_surfs)
+            + sum(&ws.v_surfs)
+            + sum(&ws.gb_surfs)
+            + sum(&ws.y_surfs)
+            + ws.state_a.aligned_bytes()
+            + ws.state_b.aligned_bytes()
+            + ws.masks_surf.aligned_bytes()
+    }
+
+    #[inline]
+    pub fn q_surfs(&self) -> &[AneSurface] {
+        self.workspace
+            .as_ref()
+            .map(|w| w.q_surfs.as_slice())
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn k_surfs(&self) -> &[AneSurface] {
+        self.workspace
+            .as_ref()
+            .map(|w| w.k_surfs.as_slice())
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn v_surfs(&self) -> &[AneSurface] {
+        self.workspace
+            .as_ref()
+            .map(|w| w.v_surfs.as_slice())
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn gb_surfs(&self) -> &[AneSurface] {
+        self.workspace
+            .as_ref()
+            .map(|w| w.gb_surfs.as_slice())
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn y_surfs(&self) -> &[AneSurface] {
+        self.workspace
+            .as_ref()
+            .map(|w| w.y_surfs.as_slice())
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn state_a(&self) -> Option<&AneSurface> {
+        self.workspace.as_ref().map(|w| &w.state_a)
+    }
+
+    #[inline]
+    pub fn state_b(&self) -> Option<&AneSurface> {
+        self.workspace.as_ref().map(|w| &w.state_b)
+    }
+}
+
+impl Drop for AneGdnChunk16Program {
+    fn drop(&mut self) {
+        self.workspace = None;
+        if self.loaded {
+            autoreleasepool(|_| {
+                let mut err_ptr: *mut NSError = std::ptr::null_mut();
+                let _ok: bool = unsafe {
+                    msg_send![
+                        &*self.model,
+                        unloadWithQoS: ANE_DEFAULT_QOS,
+                        error: &mut err_ptr
+                    ]
+                };
+            });
+            self.loaded = false;
+        }
+        let _ = std::fs::remove_dir_all(&self.compile_dir);
+    }
+}
+
+// =============================================================================
 // 6. Metal Bridge Parameter Structs & `AneBridgePipelines`
 // =============================================================================
 
@@ -1050,6 +2022,24 @@ pub struct AneDequantTileParams {
     pub pad1: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct AneGdnPackParams {
+    pub t0: u32,
+    pub h_start: u32,
+    pub h_count: u32,
+    pub head_dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct AneGdnStateParams {
+    pub h_start: u32,
+    pub h_count: u32,
+    pub head_dim: u32,
+    pub pad: u32,
+}
+
 /// Compiled Metal compute pipelines for `shaders/ane_bridge.metal`.
 pub struct AneBridgePipelines {
     pub bf16_to_fp16_tile: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -1075,6 +2065,10 @@ pub struct AneBridgePipelines {
     pub dequant_iq4nl_tile_to_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub dequant_q2_0_tile_to_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub dequant_bf16_tile_to_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub gdn_pack_chunk16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub gdn_unpack_chunk16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub gdn_pack_state: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub gdn_unpack_state: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
 unsafe impl Send for AneBridgePipelines {}
@@ -1136,6 +2130,10 @@ impl AneBridgePipelines {
             dequant_iq4nl_tile_to_fp16: get("ane_dequant_iq4nl_tile_to_fp16")?,
             dequant_q2_0_tile_to_fp16: get("ane_dequant_q2_0_tile_to_fp16")?,
             dequant_bf16_tile_to_fp16: get("ane_dequant_bf16_tile_to_fp16")?,
+            gdn_pack_chunk16: get("ane_gdn_pack_chunk16")?,
+            gdn_unpack_chunk16: get("ane_gdn_unpack_chunk16")?,
+            gdn_pack_state: get("ane_gdn_pack_state")?,
+            gdn_unpack_state: get("ane_gdn_unpack_state")?,
         })
     }
 
@@ -1755,6 +2753,154 @@ impl AneBridgePipelines {
             (32, 4, 1),
         );
         Ok(())
+    }
+
+    /// Encode `ane_gdn_pack_chunk16`: pack one 16-token GDN chunk (`t0..t0+16`, heads
+    /// `h_start..h_start+h_count`) from Pack-of-Pups buffers into zero-copy FP16 ANE surfaces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gdn_pack_chunk16(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        q_in: &MtlBuffer,
+        k_in: &MtlBuffer,
+        k_off: usize,
+        v_in: &MtlBuffer,
+        v_off: usize,
+        g_in: &MtlBuffer,
+        g_off: usize,
+        beta_in: &MtlBuffer,
+        b_off: usize,
+        dst_q: &MtlBuffer,
+        dst_k: &MtlBuffer,
+        dst_v: &MtlBuffer,
+        dst_gb: &MtlBuffer,
+        t0: usize,
+        h_start: usize,
+        h_count: usize,
+        head_dim: usize,
+    ) {
+        if h_count == 0 || head_dim == 0 {
+            return;
+        }
+        let params = AneGdnPackParams {
+            t0: t0 as u32,
+            h_start: h_start as u32,
+            h_count: h_count as u32,
+            head_dim: head_dim as u32,
+        };
+        let gx = (head_dim / 4).div_ceil(32);
+        MetalContext::dispatch_3d(
+            enc,
+            &self.gdn_pack_chunk16,
+            &[
+                (q_in.raw(), 0),
+                (k_in.raw(), k_off),
+                (v_in.raw(), v_off),
+                (g_in.raw(), g_off),
+                (beta_in.raw(), b_off),
+                (dst_q.raw(), 0),
+                (dst_k.raw(), 0),
+                (dst_v.raw(), 0),
+                (dst_gb.raw(), 0),
+            ],
+            &[(9, bytemuck::bytes_of(&params))],
+            (gx, 16, h_count),
+            (32, 1, 1),
+        );
+    }
+
+    /// Encode `ane_gdn_unpack_chunk16`: unpack one 16-token FP16 ANE output chunk into BF16 `y_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gdn_unpack_chunk16(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        src_y: &MtlBuffer,
+        y_out: &MtlBuffer,
+        t0: usize,
+        h_start: usize,
+        h_count: usize,
+        head_dim: usize,
+    ) {
+        if h_count == 0 || head_dim == 0 {
+            return;
+        }
+        let params = AneGdnPackParams {
+            t0: t0 as u32,
+            h_start: h_start as u32,
+            h_count: h_count as u32,
+            head_dim: head_dim as u32,
+        };
+        let gx = (head_dim / 4).div_ceil(32);
+        MetalContext::dispatch_3d(
+            enc,
+            &self.gdn_unpack_chunk16,
+            &[(src_y.raw(), 0), (y_out.raw(), 0)],
+            &[(2, bytemuck::bytes_of(&params))],
+            (gx, 16, h_count),
+            (32, 1, 1),
+        );
+    }
+
+    /// Encode `ane_gdn_pack_state`: transpose & convert FP32 `S[hv, dv, dk]` -> FP16 `S^T[h_loc, dk, dv]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gdn_pack_state(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state_in: &MtlBuffer,
+        dst_state: &MtlBuffer,
+        h_start: usize,
+        h_count: usize,
+        head_dim: usize,
+    ) {
+        if h_count == 0 || head_dim == 0 {
+            return;
+        }
+        let params = AneGdnStateParams {
+            h_start: h_start as u32,
+            h_count: h_count as u32,
+            head_dim: head_dim as u32,
+            pad: 0,
+        };
+        let g = head_dim.div_ceil(16);
+        MetalContext::dispatch_3d(
+            enc,
+            &self.gdn_pack_state,
+            &[(state_in.raw(), 0), (dst_state.raw(), 0)],
+            &[(2, bytemuck::bytes_of(&params))],
+            (g, g, h_count),
+            (16, 16, 1),
+        );
+    }
+
+    /// Encode `ane_gdn_unpack_state`: transpose & convert FP16 `S^T[h_loc, dk, dv]` -> FP32 `S[hv, dv, dk]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gdn_unpack_state(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        src_state: &MtlBuffer,
+        state_out: &MtlBuffer,
+        h_start: usize,
+        h_count: usize,
+        head_dim: usize,
+    ) {
+        if h_count == 0 || head_dim == 0 {
+            return;
+        }
+        let params = AneGdnStateParams {
+            h_start: h_start as u32,
+            h_count: h_count as u32,
+            head_dim: head_dim as u32,
+            pad: 0,
+        };
+        let g = head_dim.div_ceil(16);
+        MetalContext::dispatch_3d(
+            enc,
+            &self.gdn_unpack_state,
+            &[(src_state.raw(), 0), (state_out.raw(), 0)],
+            &[(2, bytemuck::bytes_of(&params))],
+            (g, g, h_count),
+            (16, 16, 1),
+        );
     }
 }
 
@@ -2501,5 +3647,395 @@ mod tests {
         pool.eval_tiles(1).unwrap();
         pool.release_scratch();
         assert_eq!(pool.scratch_bytes(), 0);
+    }
+
+    #[test]
+    fn ane_seqlock_page_alignment_and_concurrent_read_write_consistency() {
+        assert_eq!(std::mem::align_of::<AneSeqlockPage>(), 4096);
+        assert_eq!(std::mem::size_of::<AneSeqlockPage>(), 4096);
+
+        let page = Arc::new(AneSeqlockPage::new());
+        const TOTAL_UPDATES: u64 = 10_000;
+        const N_READERS: usize = 4;
+
+        let torn_count = Arc::new(AtomicU64::new(0));
+        let snapshots_checked = Arc::new(AtomicU64::new(0));
+
+        std::thread::scope(|s| {
+            let mut reader_handles = Vec::with_capacity(N_READERS);
+            for _ in 0..N_READERS {
+                let p = Arc::clone(&page);
+                let torn = Arc::clone(&torn_count);
+                let checked = Arc::clone(&snapshots_checked);
+                reader_handles.push(s.spawn(move || {
+                    let mut prev_frame = 0u64;
+                    loop {
+                        let snap = p.read_snapshot();
+                        checked.fetch_add(1, Ordering::Relaxed);
+                        if (snap.seq & 1) != 0 {
+                            torn.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let f = snap.frames_published;
+                        if f < prev_frame {
+                            torn.fetch_add(1, Ordering::Relaxed);
+                        }
+                        prev_frame = f;
+                        if f > 0 {
+                            // Writer encodes deterministic per-frame invariants across all fields:
+                            //   seq == 2 * f
+                            //   active_surface_slot == (f & 1)
+                            //   tiles_completed == (f % 64) + 1
+                            //   eval_us == f * 10 + 7
+                            //   error_code == (f % 3)
+                            let expected_slot = (f & 1) as u32;
+                            let expected_tiles = ((f % 64) + 1) as u32;
+                            let expected_eval_us = f * 10 + 7;
+                            let expected_err = (f % 3) as u32;
+                            if snap.seq != f * 2
+                                || snap.active_surface_slot != expected_slot
+                                || snap.tiles_completed != expected_tiles
+                                || snap.eval_us != expected_eval_us
+                                || snap.error_code != expected_err
+                                || snap.publish_timestamp_ns == 0
+                            {
+                                torn.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        if f >= TOTAL_UPDATES {
+                            break;
+                        }
+                    }
+                }));
+            }
+
+            // Single writer publishing 10,000 updates.
+            for f in 1..=TOTAL_UPDATES {
+                let published = page.publish_frame(
+                    (f & 1) as u32,
+                    ((f % 64) + 1) as u32,
+                    f * 10 + 7,
+                    (f % 3) as u32,
+                );
+                assert_eq!(published, f);
+            }
+
+            for h in reader_handles {
+                h.join().expect("reader thread panicked");
+            }
+        });
+
+        assert_eq!(
+            torn_count.load(Ordering::Relaxed),
+            0,
+            "seqlock produced torn snapshots!"
+        );
+        assert!(snapshots_checked.load(Ordering::Relaxed) >= N_READERS as u64);
+        let final_snap = page.wait_for_frame(TOTAL_UPDATES);
+        assert_eq!(final_snap.frames_published, TOTAL_UPDATES);
+        assert_eq!(final_snap.seq, TOTAL_UPDATES * 2);
+    }
+
+    #[test]
+    fn ane_double_buf_pool_ping_pong_parity_on_live_ane() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let Ok(rt) = AneRuntime::new() else {
+            return;
+        };
+
+        let b = 64usize;
+        let k = 256usize;
+        let n = 128usize;
+        let mut rng = Lcg::new(0x5E01_0C42);
+
+        let mut db_pool = AneDoubleBufPool::new(rt);
+        let mut prev_frame = 0u64;
+
+        for iter in 0..6usize {
+            let x_f16: Vec<u16> = (0..b * k)
+                .map(|_| f16::from_f32(rng.next_f32() * 0.25).to_bits())
+                .collect();
+            let w_f16: Vec<u16> = (0..n * k)
+                .map(|_| f16::from_f32(rng.next_f32() * 0.25).to_bits())
+                .collect();
+
+            let (slot, pool_ref) = db_pool
+                .prepare_next_slot(&ctx.device, b, k, n, 1, 1)
+                .expect("prepare_next_slot");
+            assert_eq!(slot, iter & 1, "slots must ping-pong 0, 1, 0, 1...");
+            pool_ref.x_surfs()[0]
+                .as_mut_slice::<u16>(b * k)
+                .copy_from_slice(&x_f16);
+            pool_ref.w_surfs()[0]
+                .as_mut_slice::<u16>(n * k)
+                .copy_from_slice(&w_f16);
+
+            let frame = db_pool.submit_eval_async(slot, 1);
+            assert_eq!(frame, (iter + 1) as u64);
+            let snap = db_pool.wait_eval(frame).expect("wait_eval");
+            assert_eq!(snap.error_code, 0);
+            assert_eq!(snap.active_surface_slot, slot as u32);
+            assert_eq!(snap.tiles_completed, 1);
+            assert!(snap.frames_published > prev_frame);
+            assert!(snap.eval_us > 0, "expected non-zero eval_us on live ANE");
+            assert_eq!(db_pool.active_slot(), slot);
+            prev_frame = snap.frames_published;
+
+            let y_got = db_pool.slot(slot).y_surfs()[0].as_slice::<u16>(b * n);
+            let mut max_abs = 0.0f32;
+            for bi in 0..b {
+                for ni in 0..n {
+                    let mut acc = 0.0f32;
+                    for ki in 0..k {
+                        let xv = f16::from_bits(x_f16[bi * k + ki]).to_f32();
+                        let wv = f16::from_bits(w_f16[ni * k + ki]).to_f32();
+                        acc += xv * wv;
+                    }
+                    let got = f16::from_bits(y_got[bi * n + ni]).to_f32();
+                    max_abs = max_abs.max((got - acc).abs());
+                }
+            }
+            assert!(
+                max_abs < 5e-3,
+                "AneDoubleBufPool ping-pong parity failed on iter {iter} (slot {slot}): max_abs={max_abs}"
+            );
+        }
+
+        db_pool.reclaim();
+        assert_eq!(db_pool.scratch_bytes(), 0);
+    }
+
+    #[test]
+    fn ane_gdn_chunk16_euler_product_parity_and_timing() {
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        let Ok(rt) = AneRuntime::new() else {
+            return;
+        };
+        let bridge = AneBridgePipelines::compile(&mut ctx).expect("compile ane_bridge.metal");
+
+        let heads = 32usize;
+        let head_dim = 128usize;
+        let t_len = 64usize; // 4 chunks of 16 tokens
+        let n_chunks = t_len / 16;
+
+        let t_compile0 = Instant::now();
+        let mut gdn_prog = AneGdnChunk16Program::compile(&rt, heads, head_dim)
+            .expect("compile AneGdnChunk16Program on live ANE");
+        let compile_ms = t_compile0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut rng = Lcg::new(0x6D17_C116);
+        let q_scale = 1.0f32 / (head_dim as f32).sqrt();
+        let mut q_bf16 = vec![0u16; t_len * 16 * head_dim];
+        let mut k_bf16 = vec![0u16; t_len * 16 * head_dim];
+        for t in 0..t_len {
+            for hk in 0..16 {
+                let base = (t * 16 + hk) * head_dim;
+                let mut qv = [0.0f32; 128];
+                let mut kv = [0.0f32; 128];
+                let mut q_sq = 0.0f32;
+                let mut k_sq = 0.0f32;
+                for d in 0..head_dim {
+                    qv[d] = rng.next_f32();
+                    kv[d] = rng.next_f32();
+                    q_sq += qv[d] * qv[d];
+                    k_sq += kv[d] * kv[d];
+                }
+                let q_inv = q_scale / (q_sq + 1e-6).sqrt();
+                let k_inv = 1.0 / (k_sq + 1e-6).sqrt();
+                for d in 0..head_dim {
+                    q_bf16[base + d] = f32_to_bf16_rne(qv[d] * q_inv);
+                    k_bf16[base + d] = f32_to_bf16_rne(kv[d] * k_inv);
+                }
+            }
+        }
+        let v_bf16: Vec<u16> = (0..t_len * heads * head_dim)
+            .map(|_| f32_to_bf16_rne(rng.next_f32() * 0.5))
+            .collect();
+        let g_f32: Vec<f32> = (0..t_len * heads)
+            .map(|_| 0.55 + 0.43 * (rng.next_f32() * 0.5 + 0.5))
+            .collect();
+        let beta_f32: Vec<f32> = (0..t_len * heads)
+            .map(|_| 0.05 + 0.85 * (rng.next_f32() * 0.5 + 0.5))
+            .collect();
+        let state_init: Vec<f32> = (0..heads * head_dim * head_dim)
+            .map(|_| rng.next_f32() * 0.25)
+            .collect();
+
+        // Exact FP32 CPU reference matching `gdn_recurrence_prefill_4lane`:
+        //   mem = S @ k_t
+        //   delta = (v_t - g_t * mem) * beta_t
+        //   S = g_t * S + outer(delta, k_t)
+        //   y_t = S @ q_t
+        let mut s_ref = state_init.clone();
+        let mut y_ref = vec![0.0f32; t_len * heads * head_dim];
+        for hv in 0..heads {
+            let hk = hv >> 1;
+            let s_base = hv * head_dim * head_dim;
+            for t in 0..t_len {
+                let qk_base = (t * 16 + hk) * head_dim;
+                let vy_base = (t * heads + hv) * head_dim;
+                let gt = g_f32[t * heads + hv];
+                let bt = beta_f32[t * heads + hv];
+                let mut q_vec = [0.0f32; 128];
+                let mut k_vec = [0.0f32; 128];
+                for d in 0..head_dim {
+                    q_vec[d] = bf16_to_f32(q_bf16[qk_base + d]);
+                    k_vec[d] = bf16_to_f32(k_bf16[qk_base + d]);
+                }
+                for dv in 0..head_dim {
+                    let row = s_base + dv * head_dim;
+                    let mut mem = 0.0f32;
+                    for dk in 0..head_dim {
+                        mem += s_ref[row + dk] * k_vec[dk];
+                    }
+                    let vt = bf16_to_f32(v_bf16[vy_base + dv]);
+                    let delta = (vt - gt * mem) * bt;
+                    let mut yt = 0.0f32;
+                    for dk in 0..head_dim {
+                        let s_new = s_ref[row + dk] * gt + delta * k_vec[dk];
+                        s_ref[row + dk] = s_new;
+                        yt += s_new * q_vec[dk];
+                    }
+                    y_ref[vy_base + dv] = yt;
+                }
+            }
+        }
+
+        // Run through Metal pack -> ANE ping-pong chunks -> Metal unpack!
+        let q_mtl = MtlBuffer::from_slice(&ctx.device, &q_bf16).unwrap();
+        let k_mtl = MtlBuffer::from_slice(&ctx.device, &k_bf16).unwrap();
+        let v_mtl = MtlBuffer::from_slice(&ctx.device, &v_bf16).unwrap();
+        let g_mtl = MtlBuffer::from_slice(&ctx.device, &g_f32).unwrap();
+        let b_mtl = MtlBuffer::from_slice(&ctx.device, &beta_f32).unwrap();
+        let s_mtl = MtlBuffer::from_slice(&ctx.device, &state_init).unwrap();
+        let y_mtl = MtlBuffer::alloc(&ctx.device, t_len * heads * head_dim * 2).unwrap();
+
+        gdn_prog
+            .prepare_chunks(&ctx.device, n_chunks)
+            .expect("prepare_chunks");
+
+        let cb_pack = ctx.new_command_buffer();
+        let enc_pack = MetalContext::new_concurrent_encoder(&cb_pack);
+        bridge.encode_gdn_pack_state(
+            &enc_pack,
+            &s_mtl,
+            gdn_prog.state_a().unwrap().mtl_buf(),
+            0,
+            heads,
+            head_dim,
+        );
+        for c in 0..n_chunks {
+            bridge.encode_gdn_pack_chunk16(
+                &enc_pack,
+                &q_mtl,
+                &k_mtl,
+                0,
+                &v_mtl,
+                0,
+                &g_mtl,
+                0,
+                &b_mtl,
+                0,
+                gdn_prog.q_surfs()[c].mtl_buf(),
+                gdn_prog.k_surfs()[c].mtl_buf(),
+                gdn_prog.v_surfs()[c].mtl_buf(),
+                gdn_prog.gb_surfs()[c].mtl_buf(),
+                c * 16,
+                0,
+                heads,
+                head_dim,
+            );
+        }
+        enc_pack.endEncoding();
+        cb_pack.commit();
+        ctx.wait_cb(&cb_pack);
+
+        // Warmup + timed ANE execution across all 4 chunks.
+        let final_state_surf = gdn_prog.eval_chunks(n_chunks).expect("eval_chunks");
+        let cb_unpack = ctx.new_command_buffer();
+        let enc_unpack = MetalContext::new_concurrent_encoder(&cb_unpack);
+        bridge.encode_gdn_unpack_state(
+            &enc_unpack,
+            final_state_surf.mtl_buf(),
+            &s_mtl,
+            0,
+            heads,
+            head_dim,
+        );
+        for c in 0..n_chunks {
+            bridge.encode_gdn_unpack_chunk16(
+                &enc_unpack,
+                gdn_prog.y_surfs()[c].mtl_buf(),
+                &y_mtl,
+                c * 16,
+                0,
+                heads,
+                head_dim,
+            );
+        }
+        enc_unpack.endEncoding();
+        cb_unpack.commit();
+        ctx.wait_cb(&cb_unpack);
+
+        // Microbenchmark steady-state per-chunk & 512-token (32-chunk) ANE latency.
+        const BENCH_ITERS: usize = 8;
+        let t_eval0 = Instant::now();
+        for _ in 0..BENCH_ITERS {
+            let _ = gdn_prog.eval_chunks(n_chunks).unwrap();
+        }
+        let per_chunk_ms =
+            t_eval0.elapsed().as_secs_f64() * 1000.0 / (BENCH_ITERS * n_chunks) as f64;
+        let est_512_ms = per_chunk_ms * 32.0;
+
+        let cosine_and_rel_l2 = |got: &[f32], expected: &[f32]| -> (f64, f64) {
+            let mut dot = 0.0f64;
+            let mut norm_g = 0.0f64;
+            let mut norm_e = 0.0f64;
+            let mut err_sq = 0.0f64;
+            for (&g, &e) in got.iter().zip(expected.iter()) {
+                assert!(g.is_finite(), "NaN/Inf in ANE GDN output!");
+                let gf = g as f64;
+                let ef = e as f64;
+                dot += gf * ef;
+                norm_g += gf * gf;
+                norm_e += ef * ef;
+                let d = gf - ef;
+                err_sq += d * d;
+            }
+            let cos = dot / (norm_g.sqrt() * norm_e.sqrt()).max(1e-12);
+            let rel_l2 = (err_sq / norm_e.max(1e-12)).sqrt();
+            (cos, rel_l2)
+        };
+
+        let y_got_f32: Vec<f32> = y_mtl
+            .as_slice::<u16>(t_len * heads * head_dim)
+            .iter()
+            .map(|&b| bf16_to_f32(b))
+            .collect();
+        let s_got_f32 = s_mtl.as_slice::<f32>(heads * head_dim * head_dim);
+
+        let (y_cos, y_rel_l2) = cosine_and_rel_l2(&y_got_f32, &y_ref);
+        let (s_cos, s_rel_l2) = cosine_and_rel_l2(s_got_f32, &s_ref);
+
+        eprintln!(
+            "[ANE GDN chunk16] H={heads} D={head_dim} T={t_len} ({n_chunks} chunks) | \
+             compile={compile_ms:.1} ms | per_chunk={per_chunk_ms:.3} ms | est_512tok={est_512_ms:.2} ms | \
+             y: cos={y_cos:.6} rel_l2={y_rel_l2:.5} | state: cos={s_cos:.6} rel_l2={s_rel_l2:.5}"
+        );
+
+        assert!(
+            y_cos > 0.998 && y_rel_l2 < 1.5e-2,
+            "ANE GDN y_out parity failed: cos={y_cos:.6} rel_l2={y_rel_l2:.5}"
+        );
+        assert!(
+            s_cos > 0.998 && s_rel_l2 < 1.5e-2,
+            "ANE GDN state_out parity failed: cos={s_cos:.6} rel_l2={s_rel_l2:.5}"
+        );
+
+        gdn_prog.release_scratch();
+        assert_eq!(gdn_prog.scratch_bytes(), 0);
     }
 }
