@@ -1794,3 +1794,525 @@ kernel void bf16_gemm_prefill(
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// =============================================================================
+// 11. Exact 0-ULP Two-Phase Segmented Cauchy-Schwarz Pruned Q8 LM Head (T = 1)
+//     (Inspired by `andginja/spark.cu`, adapted to 16-segment progressive early-exit)
+// =============================================================================
+// - `q8_lm_head_build_norms_s16`: one-time GPU startup builder computing FP16
+//   rounded-up segment L2 norms `||W_{v,g}||_2` (128 elems/seg = Q8 group, 7.58 MB).
+// - `q8_lm_head_cauchy_prep_s16`: computes `||h_g||_2`, sorts `seg_order[16]`
+//   descending by `||h_g||_2`, pre-permutes `x -> x_sorted_f32[2048]`, resets atomics.
+// - `q8_lm_head_cauchy_seed_s16`: exact canonical dot product on frequent rows
+//   `0..seed_rows` + `prev_top1` to seed the monotonic `atomic_uint` threshold `tau`.
+// - `q8_lm_head_cauchy_t1_s16`: Two-Phase 2-Row/SubWarp progressive early-exit sweep:
+//   Phase 1 (`k = 0..7`) runs unpruned with zero shuffles and 2-row ILP (~190 GB/s);
+//   Phase 2 (`k = 8..15`) loads only the 8 suffix norms (1 half/lane) and skips Q8
+//   weight loads independently per row once `partial + rem_ub + eps < tau`.
+// - `q8_lm_head_cauchy_finalize_s16`: re-evaluates surviving candidates in exact
+//   canonical `q8_lm_head_t1_shortk` order -> guaranteed 0-ULP lowest-index-wins argmax.
+
+struct Q8CauchyParams {
+    uint valid_vocab;
+    uint N;          // 2048 (must be 16 * 128)
+    uint seed_rows;  // e.g. 1024
+    uint prev_top1;  // previous step top-1 token (or 0xFFFFFFFFu)
+    uint max_surv;   // survivor list capacity (e.g. 8192)
+    uint count_segs; // 0 in production, 1 for diagnostic segment counter
+    uint pad0;
+    uint pad1;
+};
+
+static inline uint cauchy_f32_to_ordered(float f) {
+    const uint u = as_type<uint>(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+static inline float cauchy_ordered_to_f32(uint o) {
+    const uint u = (o & 0x80000000u) ? (o & 0x7FFFFFFFu) : ~o;
+    return as_type<float>(u);
+}
+
+static inline half cauchy_f32_to_f16_round_up(float x) {
+    if (x <= 0.0f) {
+        return half(0.0h);
+    }
+    const float safe_x = x * 1.0005f + 1e-6f;
+    half h = half(safe_x);
+    if (float(h) < safe_x) {
+        const ushort bits = as_type<ushort>(h);
+        if (bits < 0x7BFFu) {
+            h = as_type<half>(ushort(bits + 1u));
+        }
+    }
+    return h;
+}
+
+static inline float cauchy_sq_u32(uint pw, float acc) {
+    const float4 w = float4(as_type<uchar4>(pw)) - 127.0f;
+    acc = metal::fma(w.x, w.x, acc);
+    acc = metal::fma(w.y, w.y, acc);
+    acc = metal::fma(w.z, w.z, acc);
+    acc = metal::fma(w.w, w.w, acc);
+    return acc;
+}
+
+static inline bool cauchy_argmax_better(float cur_v, uint cur_i, float best_v, uint best_i) {
+    const bool cur_nan = metal::isnan(cur_v);
+    const bool best_nan = metal::isnan(best_v);
+    if (cur_nan) {
+        return false;
+    }
+    if (best_nan) {
+        return true;
+    }
+    return (cur_v > best_v) || ((cur_v == best_v) && (cur_i < best_i));
+}
+
+// Build [valid_vocab, 16] FP16 rounded-up segment L2 norms (128 elems/segment = Q8 group).
+// Grid = ((valid_vocab + 3) / 4, 1, 1), TG = (32, 1, 1)
+kernel void q8_lm_head_build_norms_s16(
+    const device uchar* q         [[buffer(0)]],
+    const device half*  s         [[buffer(1)]],
+    device half*        norms_out [[buffer(2)]],
+    constant Q8CauchyParams& p    [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint sub_id = lane >> 3;
+    const uint sub_l  = lane & 7u;
+    const uint row = tg_id * 4u + sub_id;
+    if (row >= p.valid_vocab) {
+        return;
+    }
+    const uint n_groups = p.N >> 7;
+    const uint row_u4 = p.N >> 4;
+    const device uint4* q4 = reinterpret_cast<const device uint4*>(q) + ulong(row) * ulong(row_u4);
+    const device half*  sr = s + ulong(row) * ulong(n_groups);
+    device half*        nr = norms_out + ulong(row) * ulong(n_groups);
+
+    for (uint g = 0u; g < n_groups; ++g) {
+        const uint4 v = q4[g * 8u + sub_l];
+        float ss = 0.0f;
+        ss = cauchy_sq_u32(v.x, ss);
+        ss = cauchy_sq_u32(v.y, ss);
+        ss = cauchy_sq_u32(v.z, ss);
+        ss = cauchy_sq_u32(v.w, ss);
+        ss += metal::simd_shuffle_xor(ss, ushort(1));
+        ss += metal::simd_shuffle_xor(ss, ushort(2));
+        ss += metal::simd_shuffle_xor(ss, ushort(4));
+        if (sub_l == 0u) {
+            const float nrm = metal::sqrt(ss) * metal::fabs(float(sr[g]));
+            nr[g] = cauchy_f32_to_f16_round_up(nrm);
+        }
+    }
+}
+
+// Prep: compute ||h_g||_2, sort segments descending, pre-permute x -> FP32, reset atomics.
+// If x contains NaN/Inf, sets meta[1] = max_surv + 1 so host triggers exact full fallback.
+// Grid = (1, 1, 1), TG = (256, 1, 1)
+kernel void q8_lm_head_cauchy_prep_s16(
+    const device bfloat* x              [[buffer(0)]],
+    device float*        x_sorted_f32   [[buffer(1)]], // [2048]
+    device float*        h_norms_sorted [[buffer(2)]], // [16]
+    device uint*         seg_order      [[buffer(3)]], // [16]
+    device atomic_uint*  meta           [[buffer(4)]], // [0]=tau_u32, [1]=surv_count, [2]=segs_read
+    constant Q8CauchyParams& p          [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float tg_hnorms[16];
+    threadgroup uint  tg_order[16];
+    threadgroup uint  tg_nonfinite;
+
+    if (tid == 0u) {
+        tg_nonfinite = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 16u) {
+        const uint c0 = tid * 128u;
+        float ss = 0.0f;
+        bool bad = false;
+        for (uint i = 0u; i < 128u; ++i) {
+            const float v = float(x[c0 + i]);
+            if (!metal::isfinite(v)) {
+                bad = true;
+            }
+            ss = metal::fma(v, v, ss);
+        }
+        const float nrm = metal::sqrt(ss) * 1.0005f + 1e-6f;
+        if (bad || !metal::isfinite(nrm)) {
+            tg_nonfinite = 1u;
+            tg_hnorms[tid] = 0.0f;
+        } else {
+            tg_hnorms[tid] = nrm;
+        }
+        tg_order[tid] = tid;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        for (uint i = 1u; i < 16u; ++i) {
+            const uint key_o = tg_order[i];
+            const float key_v = tg_hnorms[key_o];
+            int j = int(i) - 1;
+            while (j >= 0 && tg_hnorms[tg_order[j]] < key_v) {
+                tg_order[j + 1] = tg_order[j];
+                --j;
+            }
+            tg_order[j + 1] = key_o;
+        }
+        for (uint i = 0u; i < 16u; ++i) {
+            const uint g = tg_order[i];
+            seg_order[i] = g;
+            h_norms_sorted[i] = tg_hnorms[g];
+        }
+        atomic_store_explicit(&meta[0], cauchy_f32_to_ordered(-INFINITY), memory_order_relaxed);
+        atomic_store_explicit(&meta[1], tg_nonfinite ? (p.max_surv + 1u) : 0u, memory_order_relaxed);
+        atomic_store_explicit(&meta[2], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < p.N; idx += 256u) {
+        const uint k = idx >> 7;
+        const uint off = idx & 127u;
+        const uint g = tg_order[k];
+        x_sorted_f32[idx] = float(x[g * 128u + off]);
+    }
+}
+
+// Seed monotonic tau from frequent rows [0..seed_rows) + optional prev_top1.
+// Grid = ((seed_rows + 1 + 3) / 4, 1, 1), TG = (32, 1, 1)
+kernel void q8_lm_head_cauchy_seed_s16(
+    const device bfloat* x         [[buffer(0)]],
+    const device uchar*  q         [[buffer(1)]],
+    const device half*   s         [[buffer(2)]],
+    device atomic_uint*  meta      [[buffer(3)]],
+    device uint*         surv_id   [[buffer(4)]],
+    constant Q8CauchyParams& p     [[buffer(5)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint sub_id = lane >> 3;
+    const uint sub_l  = lane & 7u;
+    const uint slot_idx = tg_id * 4u + sub_id;
+    const uint has_prev = (p.prev_top1 >= p.seed_rows && p.prev_top1 < p.valid_vocab) ? 1u : 0u;
+    if (slot_idx >= p.seed_rows + has_prev) {
+        return;
+    }
+    const uint row = (slot_idx < p.seed_rows) ? slot_idx : p.prev_top1;
+    if (row >= p.valid_vocab) {
+        return;
+    }
+
+    const uint n_groups = p.N >> 7;
+    const uint row_u4 = p.N >> 4;
+    const device uint4* q4 = reinterpret_cast<const device uint4*>(q) + ulong(row) * ulong(row_u4);
+    const device half*  sr = s + ulong(row) * ulong(n_groups);
+    const device uint4* x4 = reinterpret_cast<const device uint4*>(x);
+
+    float acc = 0.0f;
+    for (uint g = 0u; g < n_groups; ++g) {
+        const uint u4_idx = g * 8u + sub_l;
+        const uint4 xa = x4[ulong(u4_idx) * 2ul];
+        const uint4 xc = x4[ulong(u4_idx) * 2ul + 1ul];
+        const uint4 v0 = q4[u4_idx];
+        float d0 = 0.0f;
+        d0 = q8_dot_u32_f4(v0.x, bf4_to_f4(xa.xy), d0);
+        d0 = q8_dot_u32_f4(v0.y, bf4_to_f4(xa.zw), d0);
+        d0 = q8_dot_u32_f4(v0.z, bf4_to_f4(xc.xy), d0);
+        d0 = q8_dot_u32_f4(v0.w, bf4_to_f4(xc.zw), d0);
+        acc = metal::fma(float(sr[g]), d0, acc);
+    }
+    acc += metal::simd_shuffle_xor(acc, ushort(1));
+    acc += metal::simd_shuffle_xor(acc, ushort(2));
+    acc += metal::simd_shuffle_xor(acc, ushort(4));
+
+    if (sub_l == 0u && !metal::isnan(acc)) {
+        const float eps = 1e-3f + metal::fabs(acc) * 1e-4f;
+        const uint u_lo = cauchy_f32_to_ordered(acc - eps);
+        const uint u_hi = cauchy_f32_to_ordered(acc + eps);
+        const uint prev = atomic_fetch_max_explicit(&meta[0], u_lo, memory_order_relaxed);
+        if (u_hi >= prev) {
+            const uint dst = atomic_fetch_add_explicit(&meta[1], 1u, memory_order_relaxed);
+            if (dst < p.max_surv) {
+                surv_id[dst] = row;
+            }
+        }
+    }
+}
+
+// Two-Phase 2-Row/SubWarp S=16 Sorted Progressive Cauchy-Schwarz Q8 LM Head (T = 1).
+// Grid = ((valid_vocab - seed_rows + 7) / 8, 1, 1), TG = (32, 1, 1)
+kernel void q8_lm_head_cauchy_t1_s16(
+    const device float*  x_sorted_f32   [[buffer(0)]],
+    const device uchar*  q              [[buffer(1)]],
+    const device half*   s              [[buffer(2)]],
+    const device half*   norms_s16      [[buffer(3)]],
+    const device float*  h_norms_sorted [[buffer(4)]],
+    const device uint*   seg_order      [[buffer(5)]],
+    device atomic_uint*  meta           [[buffer(6)]],
+    device uint*         surv_id        [[buffer(7)]],
+    constant Q8CauchyParams& p          [[buffer(8)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint sub_id = lane >> 3;
+    const uint sub_l  = lane & 7u;
+    const uint row0 = p.seed_rows + (tg_id * 4u + sub_id) * 2u;
+    const bool valid0 = row0 < p.valid_vocab;
+    const bool valid1 = (row0 + 1u) < p.valid_vocab;
+
+    threadgroup uint  tg_order[16];
+    threadgroup float tg_hnorm[16];
+    if (lane < 16u) {
+        tg_order[lane] = seg_order[lane];
+        tg_hnorm[lane] = h_norms_sorted[lane];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!metal::simd_any(valid0)) {
+        return;
+    }
+
+    const uint row_u4 = p.N >> 4;
+    const device uint4* q4_0 = reinterpret_cast<const device uint4*>(q) + ulong(row0) * ulong(row_u4);
+    const device uint4* q4_1 = q4_0 + ulong(row_u4);
+    const device half*  s0   = s + ulong(row0) * 16ul;
+    const device half*  s1   = s0 + 16ul;
+    const device float4* x4  = reinterpret_cast<const device float4*>(x_sorted_f32);
+
+    // Phase 1: k = 0..7 (8 highest-energy segments, ZERO intra-loop shuffles, 2-row ILP!)
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    if (valid1) {
+        for (uint k = 0u; k < 8u; ++k) {
+            const uint g = tg_order[k];
+            const uint x_base = k * 32u + sub_l * 4u;
+            const float4 xf0 = x4[x_base + 0u];
+            const float4 xf1 = x4[x_base + 1u];
+            const float4 xf2 = x4[x_base + 2u];
+            const float4 xf3 = x4[x_base + 3u];
+            const uint4 v0 = q4_0[g * 8u + sub_l];
+            const uint4 v1 = q4_1[g * 8u + sub_l];
+            float d0 = 0.0f;
+            float d1 = 0.0f;
+            d0 = q8_dot_u32_f4(v0.x, xf0, d0);
+            d1 = q8_dot_u32_f4(v1.x, xf0, d1);
+            d0 = q8_dot_u32_f4(v0.y, xf1, d0);
+            d1 = q8_dot_u32_f4(v1.y, xf1, d1);
+            d0 = q8_dot_u32_f4(v0.z, xf2, d0);
+            d1 = q8_dot_u32_f4(v1.z, xf2, d1);
+            d0 = q8_dot_u32_f4(v0.w, xf3, d0);
+            d1 = q8_dot_u32_f4(v1.w, xf3, d1);
+            acc0 = metal::fma(float(s0[g]), d0, acc0);
+            acc1 = metal::fma(float(s1[g]), d1, acc1);
+        }
+    } else if (valid0) {
+        for (uint k = 0u; k < 8u; ++k) {
+            const uint g = tg_order[k];
+            const uint x_base = k * 32u + sub_l * 4u;
+            const uint4 v0 = q4_0[g * 8u + sub_l];
+            float d0 = 0.0f;
+            d0 = q8_dot_u32_f4(v0.x, x4[x_base + 0u], d0);
+            d0 = q8_dot_u32_f4(v0.y, x4[x_base + 1u], d0);
+            d0 = q8_dot_u32_f4(v0.z, x4[x_base + 2u], d0);
+            d0 = q8_dot_u32_f4(v0.w, x4[x_base + 3u], d0);
+            acc0 = metal::fma(float(s0[g]), d0, acc0);
+        }
+    }
+
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(1));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(2));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(4));
+    acc1 += metal::simd_shuffle_xor(acc1, ushort(1));
+    acc1 += metal::simd_shuffle_xor(acc1, ushort(2));
+    acc1 += metal::simd_shuffle_xor(acc1, ushort(4));
+
+    // Load ONLY the 8 suffix norms (k = 8..15): 1 half/lane!
+    const uint g_suf = tg_order[8u + sub_l];
+    const float h_suf = tg_hnorm[8u + sub_l];
+    const float ub0 = valid0 ? (float(norms_s16[ulong(row0) * 16ul + g_suf]) * h_suf) : 0.0f;
+    const float ub1 = valid1 ? (float(norms_s16[ulong(row0 + 1u) * 16ul + g_suf]) * h_suf) : 0.0f;
+    float rem0 = ub0;
+    rem0 += metal::simd_shuffle_xor(rem0, ushort(1));
+    rem0 += metal::simd_shuffle_xor(rem0, ushort(2));
+    rem0 += metal::simd_shuffle_xor(rem0, ushort(4));
+    float rem1 = ub1;
+    rem1 += metal::simd_shuffle_xor(rem1, ushort(1));
+    rem1 += metal::simd_shuffle_xor(rem1, ushort(2));
+    rem1 += metal::simd_shuffle_xor(rem1, ushort(4));
+
+    const float tau = cauchy_ordered_to_f32(atomic_load_explicit(&meta[0], memory_order_relaxed));
+    const float eps0 = 1e-3f + rem0 * 2e-4f;
+    const float eps1 = 1e-3f + rem1 * 2e-4f;
+    bool alive0 = valid0 && ((acc0 + rem0 + eps0) >= tau);
+    bool alive1 = valid1 && ((acc1 + rem1 + eps1) >= tau);
+
+    const uint base_lane = sub_id * 8u;
+    uint segs_r0 = 8u;
+    uint segs_r1 = 8u;
+
+    // Phase 2: k = 8..15 (independent per-row Q8 weight load skip once pruned!)
+    for (uint k = 8u; k < 16u; ++k) {
+        if (!metal::simd_any(alive0 || alive1)) {
+            break;
+        }
+        const uint g = tg_order[k];
+        const uint src_lane = base_lane + (k - 8u);
+        const float uk0 = metal::simd_shuffle(ub0, ushort(src_lane));
+        const float uk1 = metal::simd_shuffle(ub1, ushort(src_lane));
+        const uint x_base = k * 32u + sub_l * 4u;
+        const float4 xf0 = x4[x_base + 0u];
+        const float4 xf1 = x4[x_base + 1u];
+        const float4 xf2 = x4[x_base + 2u];
+        const float4 xf3 = x4[x_base + 3u];
+
+        float d0 = 0.0f;
+        float d1 = 0.0f;
+        if (alive0) {
+            const uint4 v0 = q4_0[g * 8u + sub_l];
+            d0 = q8_dot_u32_f4(v0.x, xf0, d0);
+            d0 = q8_dot_u32_f4(v0.y, xf1, d0);
+            d0 = q8_dot_u32_f4(v0.z, xf2, d0);
+            d0 = q8_dot_u32_f4(v0.w, xf3, d0);
+            segs_r0 += 1u;
+        }
+        if (alive1) {
+            const uint4 v1 = q4_1[g * 8u + sub_l];
+            d1 = q8_dot_u32_f4(v1.x, xf0, d1);
+            d1 = q8_dot_u32_f4(v1.y, xf1, d1);
+            d1 = q8_dot_u32_f4(v1.z, xf2, d1);
+            d1 = q8_dot_u32_f4(v1.w, xf3, d1);
+            segs_r1 += 1u;
+        }
+        d0 += metal::simd_shuffle_xor(d0, ushort(1));
+        d0 += metal::simd_shuffle_xor(d0, ushort(2));
+        d0 += metal::simd_shuffle_xor(d0, ushort(4));
+        d1 += metal::simd_shuffle_xor(d1, ushort(1));
+        d1 += metal::simd_shuffle_xor(d1, ushort(2));
+        d1 += metal::simd_shuffle_xor(d1, ushort(4));
+
+        if (alive0) {
+            acc0 = metal::fma(float(s0[g]), d0, acc0);
+            rem0 -= uk0;
+            if (acc0 + rem0 + eps0 < tau) {
+                alive0 = false;
+            }
+        }
+        if (alive1) {
+            acc1 = metal::fma(float(s1[g]), d1, acc1);
+            rem1 -= uk1;
+            if (acc1 + rem1 + eps1 < tau) {
+                alive1 = false;
+            }
+        }
+    }
+
+    if (p.count_segs != 0u && sub_l == 0u) {
+        const uint total_s = (valid0 ? segs_r0 : 0u) + (valid1 ? segs_r1 : 0u);
+        atomic_fetch_add_explicit(&meta[2], total_s, memory_order_relaxed);
+    }
+
+    if (sub_l == 0u) {
+        if (alive0 && !metal::isnan(acc0) && (acc0 + eps0 >= tau)) {
+            const float e0 = metal::fmax(eps0, 1e-3f + metal::fabs(acc0) * 1e-4f);
+            const uint u_lo = cauchy_f32_to_ordered(acc0 - e0);
+            const uint u_hi = cauchy_f32_to_ordered(acc0 + e0);
+            const uint prev = atomic_fetch_max_explicit(&meta[0], u_lo, memory_order_relaxed);
+            if (u_hi >= prev) {
+                const uint dst = atomic_fetch_add_explicit(&meta[1], 1u, memory_order_relaxed);
+                if (dst < p.max_surv) {
+                    surv_id[dst] = row0;
+                }
+            }
+        }
+        if (alive1 && !metal::isnan(acc1) && (acc1 + eps1 >= tau)) {
+            const float e1 = metal::fmax(eps1, 1e-3f + metal::fabs(acc1) * 1e-4f);
+            const uint u_lo = cauchy_f32_to_ordered(acc1 - e1);
+            const uint u_hi = cauchy_f32_to_ordered(acc1 + e1);
+            const uint prev = atomic_fetch_max_explicit(&meta[0], u_lo, memory_order_relaxed);
+            if (u_hi >= prev) {
+                const uint dst = atomic_fetch_add_explicit(&meta[1], 1u, memory_order_relaxed);
+                if (dst < p.max_surv) {
+                    surv_id[dst] = row0 + 1u;
+                }
+            }
+        }
+    }
+}
+
+// Finalize: re-evaluate every surviving candidate in exact canonical q8_lm_head_t1_shortk order
+// and select exact lowest-index-wins argmax -> out_id[0].
+// Grid = (1, 1, 1), TG = (256, 1, 1)
+kernel void q8_lm_head_cauchy_finalize_s16(
+    const device bfloat* x         [[buffer(0)]],
+    const device uchar*  q         [[buffer(1)]],
+    const device half*   s         [[buffer(2)]],
+    const device uint*   meta      [[buffer(3)]],
+    const device uint*   surv_id   [[buffer(4)]],
+    device uint*         out_id    [[buffer(5)]],
+    constant Q8CauchyParams& p     [[buffer(6)]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint n_surv = metal::min(meta[1], p.max_surv);
+    const uint sub_id = (sg * 4u) + (lane >> 3);
+    const uint sub_l  = lane & 7u;
+    const uint n_groups = p.N >> 7;
+    const uint row_u4 = p.N >> 4;
+    const device uint4* x4 = reinterpret_cast<const device uint4*>(x);
+
+    float best_v = -INFINITY;
+    uint  best_i = 0u;
+
+    for (uint idx = sub_id; idx < n_surv; idx += 32u) {
+        const uint row = surv_id[idx];
+        const device uint4* q4 = reinterpret_cast<const device uint4*>(q) + ulong(row) * ulong(row_u4);
+        const device half*  sr = s + ulong(row) * ulong(n_groups);
+        float acc = 0.0f;
+        for (uint g = 0u; g < n_groups; ++g) {
+            const uint u4_idx = g * 8u + sub_l;
+            const uint4 xa = x4[ulong(u4_idx) * 2ul];
+            const uint4 xc = x4[ulong(u4_idx) * 2ul + 1ul];
+            const uint4 v0 = q4[u4_idx];
+            float d0 = 0.0f;
+            d0 = q8_dot_u32_f4(v0.x, bf4_to_f4(xa.xy), d0);
+            d0 = q8_dot_u32_f4(v0.y, bf4_to_f4(xa.zw), d0);
+            d0 = q8_dot_u32_f4(v0.z, bf4_to_f4(xc.xy), d0);
+            d0 = q8_dot_u32_f4(v0.w, bf4_to_f4(xc.zw), d0);
+            acc = metal::fma(float(sr[g]), d0, acc);
+        }
+        acc += metal::simd_shuffle_xor(acc, ushort(1));
+        acc += metal::simd_shuffle_xor(acc, ushort(2));
+        acc += metal::simd_shuffle_xor(acc, ushort(4));
+        if (sub_l == 0u && cauchy_argmax_better(acc, row, best_v, best_i)) {
+            best_v = acc;
+            best_i = row;
+        }
+    }
+
+    threadgroup float sm_v[32];
+    threadgroup uint  sm_i[32];
+    if (sub_l == 0u) {
+        sm_v[sub_id] = best_v;
+        sm_i[sub_id] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float sv = sm_v[lane];
+        uint  si = sm_i[lane];
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const float ov = metal::simd_shuffle_down(sv, off);
+            const uint  oi = metal::simd_shuffle_down(si, off);
+            if (cauchy_argmax_better(ov, oi, sv, si)) {
+                sv = ov;
+                si = oi;
+            }
+        }
+        if (lane == 0u) {
+            out_id[0] = (n_surv > 0u) ? si : 0u;
+        }
+    }
+}

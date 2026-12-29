@@ -9,7 +9,10 @@
 //!   `min_match_len` tightening (`4..6 -> 8`), 2–4 round rejection cooldown, and
 //!   self-repetition cycle exclusion.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
 
 /// Maximum speculative draft length supported by stateless [`propose_prompt_lookup`]
 /// (matches `DFLASH_NUM_PROPOSALS`).
@@ -681,6 +684,483 @@ impl SuffixAutomatonDrafter {
             self.find_best_continuation(q, matched_len, total_len, cur_end_exclusive, max_draft)?;
         Some(self.tokens[cont_start..cont_start + take].to_vec())
     }
+
+    /// Query the longest suffix of `tail` (of length `>= min_match_len`) present anywhere in
+    /// `self.tokens`, returning up to `max_draft` continuation tokens and stopping strictly
+    /// before any token where `is_separator(tok)` returns `true`.
+    ///
+    /// Runs in `O(min(|tail|, 256))` time without mutating automaton state or cooldown counters.
+    pub fn propose_for_suffix<F>(
+        &self,
+        tail: &[u32],
+        max_draft: usize,
+        min_match_len: usize,
+        is_separator: F,
+    ) -> Option<Vec<u32>>
+    where
+        F: Fn(u32) -> bool,
+    {
+        if max_draft == 0
+            || min_match_len == 0
+            || tail.len() < min_match_len
+            || self.tokens.len() <= min_match_len
+        {
+            return None;
+        }
+
+        // Bound walk length to 256 trailing tokens for guaranteed `< 0.01 ms` lookup latency
+        // even on 128K-token contexts while supporting arbitrarily long practical code/schema matches.
+        let walk_tail = if tail.len() > 256 {
+            &tail[tail.len() - 256..]
+        } else {
+            tail
+        };
+
+        let mut state = 0usize;
+        let mut matched_len = 0usize;
+        for &tok in walk_tail {
+            if is_separator(tok) {
+                state = 0;
+                matched_len = 0;
+                continue;
+            }
+            while state != 0 && self.states[state].next.get(tok).is_none() {
+                state = self.states[state].link.max(0) as usize;
+                matched_len = self.states[state].len;
+            }
+            if let Some(next_s) = self.states[state].next.get(tok) {
+                state = next_s;
+                matched_len += 1;
+            } else {
+                state = 0;
+                matched_len = 0;
+            }
+        }
+
+        let mut s = state as i32;
+        let mut cap_len = matched_len;
+        while s > 0 {
+            let st = &self.states[s as usize];
+            let n = st.len.min(cap_len);
+            if n < min_match_len {
+                break;
+            }
+
+            let candidates = [st.last_pos, st.prev_pos, st.first_pos];
+            for (ci, &end_u32) in candidates.iter().enumerate() {
+                if end_u32 == NO_POS || candidates[..ci].contains(&end_u32) {
+                    continue;
+                }
+                let end_pos = end_u32 as usize;
+                let cont_start = end_pos + 1;
+                if end_pos + 1 < n || cont_start >= self.tokens.len() {
+                    continue;
+                }
+
+                let max_end = (cont_start + max_draft).min(self.tokens.len());
+                let mut take = 0usize;
+                while cont_start + take < max_end {
+                    if is_separator(self.tokens[cont_start + take]) {
+                        break;
+                    }
+                    take += 1;
+                }
+                if take > 0 {
+                    return Some(self.tokens[cont_start..cont_start + take].to_vec());
+                }
+            }
+
+            s = st.link;
+            cap_len = if s > 0 { self.states[s as usize].len } else { 0 };
+        }
+
+        None
+    }
+}
+
+// =============================================================================
+// Zero-RAM ContextCopyOnly Widening Burst Window (`7 -> 15`, wide_after_one_window)
+// =============================================================================
+
+/// Initial burst window for zero-RAM `ContextCopyOnly` speculation (`7` drafts, `T=8` verify).
+pub const CONTEXT_COPY_BASE_WINDOW: usize = 7;
+
+/// Widened burst window after a full-window hit (`15` drafts, `T=16` verify).
+pub const CONTEXT_COPY_WIDE_WINDOW: usize = 15;
+
+/// Stateful widening burst-window controller (`7 -> 15`, `wide_after_one_window`) for zero-RAM
+/// `ContextCopyOnly` speculative decoding (`VibeCodyH/glimmer15-16gb-mac`).
+///
+/// - Starts proposing up to `base_window` (`7`) tokens on a suffix match.
+/// - After a full-window hit (`proposed >= base_window && accepted == proposed`), widens to
+///   `wide_window` (`15`) tokens to ride consecutive verbatim bursts (code edits, refactoring,
+///   JSON/tool schemas, and repeated blocks).
+/// - Resets immediately back to `base_window` (`7`) on any partial accept (`accepted < proposed`)
+///   or suffix miss (`proposed == 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextCopyWindow {
+    base_window: usize,
+    wide_window: usize,
+    wide_active: bool,
+}
+
+impl Default for ContextCopyWindow {
+    fn default() -> Self {
+        Self::new(CONTEXT_COPY_BASE_WINDOW, CONTEXT_COPY_WIDE_WINDOW)
+    }
+}
+
+impl ContextCopyWindow {
+    /// Create a widening burst-window controller with explicit `base_window` and `wide_window`.
+    pub fn new(base_window: usize, wide_window: usize) -> Self {
+        let base = base_window.max(1);
+        let wide = wide_window.max(base);
+        Self {
+            base_window: base,
+            wide_window: wide,
+            wide_active: false,
+        }
+    }
+
+    /// Returns `true` when the widened burst window (`15`) is currently active.
+    #[inline]
+    pub fn is_wide(&self) -> bool {
+        self.wide_active
+    }
+
+    /// Effective draft window for the next speculative step, clamped to `max_k`.
+    #[inline]
+    pub fn current_window(&self, max_k: usize) -> usize {
+        let target = if self.wide_active {
+            self.wide_window
+        } else {
+            self.base_window
+        };
+        target.min(max_k)
+    }
+
+    /// Update widening state from a verified draft step (`proposed` drafted, `accepted` accepted).
+    #[inline]
+    pub fn observe(&mut self, proposed: usize, accepted: usize) {
+        if proposed >= self.base_window && accepted >= proposed {
+            self.wide_active = true;
+        } else {
+            self.wide_active = false;
+        }
+    }
+
+    /// Record a suffix miss (0 drafts proposed, running pure `T=1` solo) and reset window.
+    #[inline]
+    pub fn observe_miss(&mut self) {
+        self.wide_active = false;
+    }
+
+    /// Reset controller back to the initial `base_window` (`7`).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.wide_active = false;
+    }
+}
+
+// =============================================================================
+// Opt-In Cross-Request Global SAM Cache (`PEWTER_GLOBAL_SAM=1`, `andginja/spark.cu`)
+// =============================================================================
+
+/// Default bounded token capacity for [`GlobalSamCache`] (`65,536` tokens).
+pub const DEFAULT_GLOBAL_SAM_CAPACITY: usize = 65_536;
+
+/// Reserved high-bit sentinel range (equivalent to unique negative `i32` IDs in
+/// `[0x8000_0000, 0xFFFF_FFFD]`) used as unique request-boundary separators so suffix
+/// matches and continuations NEVER bridge across two unrelated requests.
+pub const GLOBAL_SAM_SENTINEL_BASE: u32 = 0x8000_0000;
+const GLOBAL_SAM_SENTINEL_SPAN: u32 = 0x7FFF_FFFD;
+
+/// Returns `true` iff `tok` lies in the reserved [`GlobalSamCache`] request-separator range.
+#[inline]
+pub fn is_global_sam_sentinel(tok: u32) -> bool {
+    tok >= GLOBAL_SAM_SENTINEL_BASE
+}
+
+/// Parse an environment flag string for `PEWTER_GLOBAL_SAM` (`1|true|yes|on`).
+pub fn parse_global_sam_env_str(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Configuration for the opt-in cross-request [`GlobalSamCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalSamConfig {
+    /// Opt-in flag (`PEWTER_GLOBAL_SAM=1`, default `false` for strict per-request isolation).
+    pub enabled: bool,
+    /// Maximum total tokens (including request separators) retained in the global SAM.
+    pub capacity: usize,
+    /// Minimum suffix match length for cross-request proposals (default `4`).
+    pub min_match_len: usize,
+}
+
+impl Default for GlobalSamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            capacity: DEFAULT_GLOBAL_SAM_CAPACITY,
+            min_match_len: DEFAULT_MIN_NGRAM,
+        }
+    }
+}
+
+impl GlobalSamConfig {
+    /// Build [`GlobalSamConfig`] from environment variables (disabled by default):
+    /// - `PEWTER_GLOBAL_SAM=1|true|yes|on` enables cross-request sharing.
+    /// - `PEWTER_GLOBAL_SAM_CAPACITY` overrides bounded capacity (default `65536`).
+    /// - `PEWTER_GLOBAL_SAM_MIN_MATCH` overrides minimum suffix match length (default `4`).
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        let raw = std::env::var("PEWTER_GLOBAL_SAM").ok();
+        cfg.enabled = parse_global_sam_env_str(raw.as_deref());
+        if let Ok(cap) = std::env::var("PEWTER_GLOBAL_SAM_CAPACITY")
+            && let Ok(parsed) = cap.trim().parse::<usize>()
+        {
+            cfg.capacity = parsed;
+        }
+        if let Ok(mm) = std::env::var("PEWTER_GLOBAL_SAM_MIN_MATCH")
+            && let Ok(parsed) = mm.trim().parse::<usize>()
+        {
+            cfg.min_match_len = parsed.max(1);
+        }
+        cfg
+    }
+}
+
+/// Snapshot of [`GlobalSamCache`] counters exposed on `GET /v1/global-sam/stats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalSamStats {
+    pub enabled: bool,
+    pub capacity: usize,
+    pub tokens: usize,
+    pub requests_ingested: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub resets: u64,
+}
+
+struct GlobalSamInner {
+    sam: SuffixAutomatonDrafter,
+    segments: VecDeque<Vec<u32>>,
+    next_sentinel_idx: u32,
+    requests_ingested: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    resets: u64,
+}
+
+impl GlobalSamInner {
+    fn new(min_match_len: usize) -> Self {
+        let cfg = SamDrafterConfig {
+            base_min_match_len: min_match_len.max(1),
+            ..SamDrafterConfig::default()
+        };
+        Self {
+            sam: SuffixAutomatonDrafter::with_config(cfg),
+            segments: VecDeque::new(),
+            next_sentinel_idx: 0,
+            requests_ingested: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            resets: 0,
+        }
+    }
+
+    #[inline]
+    fn alloc_sentinel(&mut self) -> u32 {
+        let s = GLOBAL_SAM_SENTINEL_BASE.wrapping_add(self.next_sentinel_idx);
+        self.next_sentinel_idx = (self.next_sentinel_idx + 1) % GLOBAL_SAM_SENTINEL_SPAN;
+        s
+    }
+
+    fn rebuild_from_segments(&mut self) {
+        self.sam.reset();
+        self.next_sentinel_idx = 0;
+        let total: usize = self.segments.iter().map(|s| s.len() + 1).sum();
+        self.sam.tokens.reserve(total);
+        self.sam.states.reserve(total.saturating_mul(2));
+        for idx in 0..self.segments.len() {
+            let sep = self.alloc_sentinel();
+            let seg = &self.segments[idx];
+            for &tok in seg {
+                self.sam.feed_token(tok);
+            }
+            self.sam.feed_token(sep);
+        }
+    }
+}
+
+/// Thread-safe, bounded-capacity cross-request Suffix Automaton cache (`PEWTER_GLOBAL_SAM=1`).
+///
+/// Separates every ingested request with a unique reserved sentinel token
+/// (`>= 0x8000_0000`, equivalent to unique negative `i32` IDs) so suffix matches and
+/// proposed continuations NEVER bridge across two unrelated requests, while recalling
+/// repeated code, tool schemas, and structured blocks across turns in single-user serving.
+pub struct GlobalSamCache {
+    cfg: GlobalSamConfig,
+    inner: Mutex<GlobalSamInner>,
+}
+
+impl GlobalSamCache {
+    /// Create a new [`GlobalSamCache`] with explicit [`GlobalSamConfig`].
+    pub fn new(cfg: GlobalSamConfig) -> Self {
+        let min_match = cfg.min_match_len.max(1);
+        Self {
+            cfg: GlobalSamConfig {
+                min_match_len: min_match,
+                ..cfg
+            },
+            inner: Mutex::new(GlobalSamInner::new(min_match)),
+        }
+    }
+
+    /// Create an enabled [`GlobalSamCache`] with the specified bounded token `capacity`.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self::new(GlobalSamConfig {
+            enabled: true,
+            capacity,
+            min_match_len: DEFAULT_MIN_NGRAM,
+        })
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.cfg.enabled
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.cfg.capacity
+    }
+
+    #[inline]
+    pub fn config(&self) -> &GlobalSamConfig {
+        &self.cfg
+    }
+
+    /// Number of indexed tokens (including unique request separators) currently held in the SAM.
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).sam.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Clear all indexed requests and reset the underlying Suffix Automaton cleanly.
+    pub fn reset(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sam.reset();
+        inner.segments.clear();
+        inner.next_sentinel_idx = 0;
+        inner.resets += 1;
+    }
+
+    /// Ingest a completed request's token sequence, isolating it with a unique sentinel separator
+    /// and evicting oldest requests if needed to stay strictly within `capacity`.
+    pub fn ingest_request(&self, tokens: &[u32]) {
+        if !self.cfg.enabled || self.cfg.capacity <= 1 || tokens.is_empty() {
+            return;
+        }
+
+        let max_seg_len = self.cfg.capacity - 1;
+        let mut truncated = false;
+        let clean: Vec<u32> = if tokens.iter().any(|&t| is_global_sam_sentinel(t)) {
+            let filtered: Vec<u32> = tokens
+                .iter()
+                .copied()
+                .filter(|&t| !is_global_sam_sentinel(t))
+                .collect();
+            if filtered.len() > max_seg_len {
+                truncated = true;
+                filtered[filtered.len() - max_seg_len..].to_vec()
+            } else {
+                filtered
+            }
+        } else if tokens.len() > max_seg_len {
+            truncated = true;
+            tokens[tokens.len() - max_seg_len..].to_vec()
+        } else {
+            tokens.to_vec()
+        };
+
+        if clean.is_empty() {
+            return;
+        }
+
+        let needed = clean.len() + 1; // tokens + 1 unique sentinel separator
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if truncated {
+            inner.evictions += 1;
+        }
+
+        if inner.sam.len() + needed > self.cfg.capacity {
+            let mut retained: usize = inner.segments.iter().map(|s| s.len() + 1).sum();
+            while retained + needed > self.cfg.capacity {
+                if let Some(old) = inner.segments.pop_front() {
+                    retained = retained.saturating_sub(old.len() + 1);
+                    inner.evictions += 1;
+                } else {
+                    break;
+                }
+            }
+            inner.rebuild_from_segments();
+        }
+
+        let sep = inner.alloc_sentinel();
+        inner.sam.feed_slice(&clean);
+        inner.sam.feed_token(sep);
+        inner.segments.push_back(clean);
+        inner.requests_ingested += 1;
+    }
+
+    /// Propose up to `k` verbatim continuation tokens matching the longest suffix of `tail`
+    /// stored in a prior request. Stops strictly before any request-boundary sentinel so
+    /// continuations NEVER leak across unrelated requests.
+    pub fn propose_suffix(&self, tail: &[u32], k: usize) -> Option<Vec<u32>> {
+        if !self.cfg.enabled || k == 0 || tail.is_empty() {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let res = inner.sam.propose_for_suffix(
+            tail,
+            k,
+            self.cfg.min_match_len,
+            is_global_sam_sentinel,
+        );
+        if res.is_some() {
+            inner.hits += 1;
+        } else {
+            inner.misses += 1;
+        }
+        res
+    }
+
+    /// Snapshot exact cache statistics.
+    pub fn stats(&self) -> GlobalSamStats {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        GlobalSamStats {
+            enabled: self.cfg.enabled,
+            capacity: self.cfg.capacity,
+            tokens: inner.sam.len(),
+            requests_ingested: inner.requests_ingested,
+            hits: inner.hits,
+            misses: inner.misses,
+            evictions: inner.evictions,
+            resets: inner.resets,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -957,5 +1437,221 @@ mod tests {
         // Now feeding 40 and calling propose(7) yields the exact same continuation.
         sam.feed_token(40);
         assert_eq!(sam.propose(7), Some(vec![50, 60, 70, 80, 90, 100, 110]));
+    }
+
+    #[test]
+    fn context_copy_window_widens_7_to_15_and_resets_on_partial_or_miss() {
+        let mut win = ContextCopyWindow::default();
+        assert!(!win.is_wide());
+        assert_eq!(win.current_window(15), 7);
+        assert_eq!(win.current_window(5), 5);
+
+        // Partial accept on base window stays at 7.
+        win.observe(7, 5);
+        assert!(!win.is_wide());
+        assert_eq!(win.current_window(15), 7);
+
+        // Short sub-window hit (< 7 proposed) does not prematurely widen.
+        win.observe(4, 4);
+        assert!(!win.is_wide());
+        assert_eq!(win.current_window(15), 7);
+
+        // Full base-window hit (7/7) widens immediately to 15!
+        win.observe(7, 7);
+        assert!(win.is_wide());
+        assert_eq!(win.current_window(15), 15);
+        assert_eq!(win.current_window(12), 12);
+
+        // Consecutive full wide-window hit (15/15) stays widened at 15!
+        win.observe(15, 15);
+        assert!(win.is_wide());
+        assert_eq!(win.current_window(15), 15);
+
+        // Partial accept (14/15) resets back to 7!
+        win.observe(15, 14);
+        assert!(!win.is_wide());
+        assert_eq!(win.current_window(15), 7);
+
+        // Re-widen, then suffix miss (0 drafts, pure T=1 solo) resets back to 7!
+        win.observe(7, 7);
+        assert!(win.is_wide());
+        win.observe_miss();
+        assert!(!win.is_wide());
+        assert_eq!(win.current_window(15), 7);
+
+        // Explicit reset restores base window.
+        win.observe(7, 7);
+        assert!(win.is_wide());
+        win.reset();
+        assert!(!win.is_wide());
+        assert_eq!(win.current_window(15), 7);
+    }
+
+    #[test]
+    fn global_sam_disabled_by_default_isolates_requests() {
+        let cfg = GlobalSamConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.capacity, DEFAULT_GLOBAL_SAM_CAPACITY);
+
+        let cache = GlobalSamCache::new(cfg);
+        assert!(!cache.is_enabled());
+        cache.ingest_request(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        assert!(cache.is_empty());
+        assert_eq!(cache.propose_suffix(&[10, 20, 30, 40], 7), None);
+        let st = cache.stats();
+        assert_eq!(st.requests_ingested, 0);
+        assert_eq!(st.hits, 0);
+        assert_eq!(st.misses, 0);
+
+        assert!(parse_global_sam_env_str(Some("1")));
+        assert!(parse_global_sam_env_str(Some("true")));
+        assert!(parse_global_sam_env_str(Some("YES")));
+        assert!(!parse_global_sam_env_str(Some("0")));
+        assert!(!parse_global_sam_env_str(Some("false")));
+        assert!(!parse_global_sam_env_str(None));
+    }
+
+    #[test]
+    fn global_sam_separator_prevents_cross_request_bridge_and_continuation_leak() {
+        let cache = GlobalSamCache::with_capacity(DEFAULT_GLOBAL_SAM_CAPACITY);
+
+        // Request 1 ends with [10, 20, 30, 40, 50, 60]
+        let req1 = vec![1, 2, 10, 20, 30, 40, 50, 60];
+        // Request 2 starts with [70, 80, 90, 91, 92, 93]
+        let req2 = vec![70, 80, 90, 91, 92, 93, 94, 95];
+        cache.ingest_request(&req1);
+        cache.ingest_request(&req2);
+
+        // 1. Bridging query spanning tail of req1 + head of req2 MUST NOT match!
+        assert_eq!(
+            cache.propose_suffix(&[50, 60, 70, 80], 7),
+            None,
+            "unique sentinel separator must block cross-request bridge matches"
+        );
+
+        // 2. Query matching [10, 20, 30, 40] in req1 MUST truncate strictly before req1's
+        //    sentinel and NEVER emit the sentinel or any token from req2!
+        let prop = cache
+            .propose_suffix(&[10, 20, 30, 40], 7)
+            .expect("expected in-request continuation from req1");
+        assert_eq!(prop, vec![50, 60]);
+        assert!(prop.iter().all(|&t| !is_global_sam_sentinel(t)));
+
+        // 3. Query matching the exact end of req1 [30, 40, 50, 60] has 0 continuation before
+        //    sentinel -> must return None (NOT leak 70 from req2!).
+        assert_eq!(cache.propose_suffix(&[30, 40, 50, 60], 7), None);
+
+        // 4. Crafted query containing a sentinel value must never traverse separator edges.
+        assert_eq!(
+            cache.propose_suffix(&[50, 60, GLOBAL_SAM_SENTINEL_BASE, 70, 80], 4),
+            None
+        );
+    }
+
+    #[test]
+    fn global_sam_bounded_capacity_evicts_oldest_and_resets_cleanly() {
+        // Capacity = 32 tokens (each 10-token request + 1 separator = 11 slots; max 2 requests fit).
+        let cache = GlobalSamCache::with_capacity(32);
+
+        let req1: Vec<u32> = (100..110).collect(); // 100..109 (+1 sep = 11)
+        let req2: Vec<u32> = (200..210).collect(); // 200..209 (+1 sep = 22)
+        let req3: Vec<u32> = (300..310).collect(); // 300..309 -> evicts req1, keeps req2 + req3 (22 <= 32)
+
+        cache.ingest_request(&req1);
+        cache.ingest_request(&req2);
+        assert_eq!(cache.len(), 22);
+        assert_eq!(
+            cache.propose_suffix(&[100, 101, 102, 103], 4),
+            Some(vec![104, 105, 106, 107])
+        );
+
+        cache.ingest_request(&req3);
+        assert!(cache.len() <= 32);
+        assert_eq!(cache.len(), 22);
+        let st = cache.stats();
+        assert_eq!(st.evictions, 1);
+        assert_eq!(st.requests_ingested, 3);
+
+        // req1 was evicted!
+        assert_eq!(cache.propose_suffix(&[100, 101, 102, 103], 4), None);
+        // req2 and req3 remain intact and isolated!
+        assert_eq!(
+            cache.propose_suffix(&[200, 201, 202, 203], 4),
+            Some(vec![204, 205, 206, 207])
+        );
+        assert_eq!(
+            cache.propose_suffix(&[300, 301, 302, 303], 4),
+            Some(vec![304, 305, 306, 307])
+        );
+
+        // Single oversized request > capacity truncates safely to trailing capacity-1 tokens.
+        let huge: Vec<u32> = (1000..1100).collect();
+        cache.ingest_request(&huge);
+        assert_eq!(cache.len(), 32);
+        assert_eq!(
+            cache.propose_suffix(&[1070, 1071, 1072, 1073], 4),
+            Some(vec![1074, 1075, 1076, 1077])
+        );
+
+        // Explicit reset clears everything cleanly.
+        cache.reset();
+        assert!(cache.is_empty());
+        assert_eq!(cache.propose_suffix(&[1070, 1071, 1072, 1073], 4), None);
+        assert_eq!(cache.stats().resets, 1);
+    }
+
+    #[test]
+    fn global_sam_multi_turn_recall_and_thread_safety() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let cache = Arc::new(GlobalSamCache::with_capacity(DEFAULT_GLOBAL_SAM_CAPACITY));
+
+        // Turn 1: ingests a 24-token code/schema block.
+        let turn1: Vec<u32> = (500..524).collect();
+        cache.ingest_request(&turn1);
+
+        // Turn 2: unrelated prompt hits the shared schema prefix from turn 1 and recalls 15 tokens!
+        let recall = cache
+            .propose_suffix(&[9999, 500, 501, 502, 503, 504], 15)
+            .expect("expected multi-turn recall from turn 1");
+        assert_eq!(recall, (505..520).collect::<Vec<u32>>());
+
+        // Turn 2 adds a newer continuation for the same prefix; most-recent occurrence wins!
+        let mut turn2 = vec![500, 501, 502, 503, 504];
+        turn2.extend(700..715);
+        cache.ingest_request(&turn2);
+        let recall2 = cache
+            .propose_suffix(&[500, 501, 502, 503, 504], 15)
+            .expect("expected updated multi-turn recall from turn 2");
+        assert_eq!(recall2, (700..715).collect::<Vec<u32>>());
+
+        // Concurrent readers & writers remain race-free and consistent.
+        let mut handles = Vec::new();
+        for t in 0..4u32 {
+            let c = Arc::clone(&cache);
+            handles.push(thread::spawn(move || {
+                let base = 10_000 + t * 100;
+                let req: Vec<u32> = (base..base + 20).collect();
+                c.ingest_request(&req);
+                let got = c.propose_suffix(&[base, base + 1, base + 2, base + 3], 7);
+                assert_eq!(
+                    got,
+                    Some(vec![
+                        base + 4,
+                        base + 5,
+                        base + 6,
+                        base + 7,
+                        base + 8,
+                        base + 9,
+                        base + 10
+                    ])
+                );
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(cache.stats().hits >= 6);
     }
 }

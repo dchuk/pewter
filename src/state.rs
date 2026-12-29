@@ -7,6 +7,7 @@
 //! - `ScratchArena` for all activations up to `max_chunk` (default 512) and `max_verify` (8)
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use anyhow::{Result, bail};
 use objc2::runtime::ProtocolObject;
@@ -17,6 +18,8 @@ use crate::metal::MtlBuffer;
 
 /// Default maximum prefill chunk length allocated in `ScratchArena`.
 pub const DEFAULT_MAX_CHUNK: usize = 512;
+/// Survivor buffer capacity for T=1 Segmented Cauchy-Schwarz Q8 LM head.
+pub const CAUCHY_MAX_SURV: usize = 8192;
 
 /// Maximum supported dynamic prefill chunk length for `ScratchArena::ensure_prefill_capacity`.
 /// Supports up to 1024-token chunks (e.g. Low-RAM SLRU prefill in 1 NVMe expert stream instead of 2).
@@ -762,6 +765,18 @@ pub struct ScratchArena {
     pub argmax_part_idx: MtlBuffer,
     pub out_ids_u32: MtlBuffer,
     pub taps_buf: MtlBuffer,
+
+    // Exact 0-ULP T=1 Segmented Cauchy-Schwarz Q8 LM head scratch (~41 KB total)
+    pub cauchy_x_sorted_f32: MtlBuffer,
+    pub cauchy_h_norms_f32: MtlBuffer,
+    pub cauchy_seg_order_u32: MtlBuffer,
+    pub cauchy_meta_u32: MtlBuffer,
+    pub cauchy_surv_id_u32: MtlBuffer,
+    /// Previous decode step's top-1 token ID used to seed Cauchy-Schwarz `tau` (`u32::MAX` if none).
+    pub cauchy_prev_top1: AtomicU32,
+    /// Sticky hint set automatically if a caller requests full `logits_slice()` during decode
+    /// (e.g. non-greedy sampling, grammar, logprobs), avoiding redundant Cauchy+full work.
+    pub prefer_full_logits: AtomicBool,
 }
 
 impl ScratchArena {
@@ -882,6 +897,14 @@ impl ScratchArena {
             argmax_part_idx: MtlBuffer::alloc(device, logits_verify * max_argmax_parts * 4)?,
             out_ids_u32: MtlBuffer::alloc(device, logits_verify * 4)?,
             taps_buf,
+
+            cauchy_x_sorted_f32: MtlBuffer::alloc(device, 2048 * 4)?,
+            cauchy_h_norms_f32: MtlBuffer::alloc(device, 16 * 4)?,
+            cauchy_seg_order_u32: MtlBuffer::alloc(device, 16 * 4)?,
+            cauchy_meta_u32: MtlBuffer::alloc(device, 4 * 4)?,
+            cauchy_surv_id_u32: MtlBuffer::alloc(device, CAUCHY_MAX_SURV * 4)?,
+            cauchy_prev_top1: AtomicU32::new(u32::MAX),
+            prefer_full_logits: AtomicBool::new(false),
         })
     }
 
@@ -1012,7 +1035,7 @@ impl ScratchArena {
 
     /// Exact unique resident Metal bytes owned by this `ScratchArena` (deduplicated across aliased pools).
     pub fn resident_bytes(&self) -> usize {
-        let bufs: [&MtlBuffer; 61] = [
+        let bufs: [&MtlBuffer; 66] = [
             &self.tokens_u32,
             &self.h_4stream,
             &self.hc_normed,
@@ -1074,6 +1097,11 @@ impl ScratchArena {
             &self.argmax_part_idx,
             &self.out_ids_u32,
             &self.taps_buf,
+            &self.cauchy_x_sorted_f32,
+            &self.cauchy_h_norms_f32,
+            &self.cauchy_seg_order_u32,
+            &self.cauchy_meta_u32,
+            &self.cauchy_surv_id_u32,
         ];
         let mut seen = HashSet::with_capacity(bufs.len());
         let mut total = 0usize;
@@ -1199,6 +1227,8 @@ impl ModelState {
         self.snap_seq_pos = 0;
         self.gdn_log_bank = 0;
         self.pending_gdn_accept = None;
+        self.scratch.cauchy_prev_top1.store(u32::MAX, Ordering::Relaxed);
+        self.scratch.prefer_full_logits.store(false, Ordering::Relaxed);
 
         if self.qsa.first().is_some_and(|q| q.max_seq >= 4096) {
             let _ = self.trim_idle_memory();

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::grammar::ResponseFormatSpec;
+use crate::prompt_lookup::{GlobalSamCache, GlobalSamConfig, GlobalSamStats};
 use crate::sysmon::SysMonitor;
 use crate::telemetry::TelemetryStore;
 use anyhow::{Context, Result};
@@ -222,6 +223,10 @@ pub trait InferenceBackend: Send + Sync + 'static {
     fn trim_idle_checkpoints(&self, _critical: bool) -> (usize, usize) {
         (0, 0)
     }
+
+    /// Optional hook invoked on server startup to attach the server's opt-in cross-request
+    /// [`GlobalSamCache`] (`PEWTER_GLOBAL_SAM=1`, default OFF for strict per-request isolation).
+    fn attach_global_sam(&self, _sam: Arc<GlobalSamCache>) {}
 }
 
 /// Consolidated runtime configuration for [`serve_openai_with_server_config`] and
@@ -230,6 +235,7 @@ pub trait InferenceBackend: Send + Sync + 'static {
 pub struct ServerConfig {
     pub stuck_cfg: StuckDetectorConfig,
     pub result_cache_cfg: ResultCacheConfig,
+    pub global_sam_cfg: GlobalSamConfig,
     pub think_leash_default: bool,
     pub quiet_stderr: bool,
     /// Optional persistent cold-restart NVMe session directory (`--session-dir`).
@@ -241,6 +247,7 @@ impl Default for ServerConfig {
         Self {
             stuck_cfg: StuckDetectorConfig::default(),
             result_cache_cfg: ResultCacheConfig::from_env(),
+            global_sam_cfg: GlobalSamConfig::from_env(),
             think_leash_default: crate::think_leash::ThinkLeashConfig::from_env().enabled,
             quiet_stderr: false,
             session_dir: None,
@@ -2482,6 +2489,15 @@ impl ResultCache {
         true
     }
 
+    /// Clear all cached entries while preserving configuration.
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.clear();
+        inner.head = None;
+        inner.tail = None;
+        inner.bytes = 0;
+    }
+
     /// Snapshot exact cache statistics.
     pub fn stats(&self) -> ResultCacheStats {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2728,6 +2744,7 @@ struct ServerState {
     stuck_cfg: StuckDetectorConfig,
     stuck_stats: Arc<StuckStats>,
     result_cache: Arc<ResultCache>,
+    global_sam: Arc<GlobalSamCache>,
     think_leash_default: bool,
     telemetry: Option<TelemetryStore>,
     sysmon: Arc<std::sync::Mutex<SysMonitor>>,
@@ -3020,6 +3037,8 @@ pub fn build_router_with_telemetry(
 }
 
 /// Build the OpenAI-compatible `axum::Router` with explicit [`ResultCacheConfig`] and think-leash default.
+///
+/// Respects `PEWTER_GLOBAL_SAM=1` (opt-in, default OFF) via [`GlobalSamConfig::from_env`].
 pub fn build_router_with_options(
     backend: Arc<dyn InferenceBackend>,
     stuck_cfg: StuckDetectorConfig,
@@ -3028,22 +3047,52 @@ pub fn build_router_with_options(
     result_cache_cfg: ResultCacheConfig,
     think_leash_default: bool,
 ) -> Router {
+    let cfg = ServerConfig {
+        stuck_cfg,
+        result_cache_cfg,
+        global_sam_cfg: GlobalSamConfig::from_env(),
+        think_leash_default,
+        quiet_stderr,
+        session_dir: None,
+    };
+    build_router_with_server_config(backend, cfg, telemetry)
+}
+
+/// Build the OpenAI-compatible `axum::Router` from a consolidated [`ServerConfig`],
+/// attaching the shared [`GlobalSamCache`] to `backend` when configured.
+pub fn build_router_with_server_config(
+    backend: Arc<dyn InferenceBackend>,
+    cfg: ServerConfig,
+    telemetry: Option<TelemetryStore>,
+) -> Router {
+    let global_sam = Arc::new(GlobalSamCache::new(cfg.global_sam_cfg));
+    backend.attach_global_sam(Arc::clone(&global_sam));
+    if global_sam.is_enabled() && !cfg.quiet_stderr {
+        eprintln!(
+            "[pewter] Cross-request Global SAM enabled (PEWTER_GLOBAL_SAM=1, capacity={} tokens)",
+            global_sam.capacity()
+        );
+    }
     let state = ServerState {
         backend,
         started_unix: unix_timestamp(),
-        stuck_cfg,
+        stuck_cfg: cfg.stuck_cfg,
         stuck_stats: Arc::new(StuckStats::default()),
-        result_cache: Arc::new(ResultCache::new(result_cache_cfg)),
-        think_leash_default,
+        result_cache: Arc::new(ResultCache::new(cfg.result_cache_cfg)),
+        global_sam,
+        think_leash_default: cfg.think_leash_default,
         telemetry,
         sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
-        quiet_stderr,
+        quiet_stderr: cfg.quiet_stderr,
     };
     Router::new()
         .route("/health", get(handle_health))
         .route("/v1/models", get(handle_models))
         .route("/v1/metrics", get(handle_metrics))
         .route("/v1/result-cache/stats", get(handle_result_cache_stats))
+        .route("/v1/global-sam/stats", get(handle_global_sam_stats))
+        .route("/v1/global-sam/reset", post(handle_global_sam_reset))
+        .route("/v1/cache/reset", post(handle_cache_reset))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/completions", post(handle_completions))
         .route("/v1/responses", post(handle_responses))
@@ -3151,6 +3200,7 @@ pub async fn serve_on_listener(
     let cfg = ServerConfig {
         stuck_cfg,
         result_cache_cfg,
+        global_sam_cfg: GlobalSamConfig::from_env(),
         think_leash_default,
         quiet_stderr,
         session_dir: None,
@@ -3178,14 +3228,7 @@ pub async fn serve_on_listener_with_server_config(
     let has_session_dir = cfg.session_dir.is_some();
     let quiet_stderr = cfg.quiet_stderr;
 
-    let app = build_router_with_options(
-        backend,
-        cfg.stuck_cfg,
-        telemetry,
-        cfg.quiet_stderr,
-        cfg.result_cache_cfg,
-        cfg.think_leash_default,
-    );
+    let app = build_router_with_server_config(backend, cfg, telemetry);
 
     let serve_res = if let Some(rx) = shutdown {
         axum::serve(listener, app)
@@ -3238,6 +3281,28 @@ fn json_bytes_response(bytes: Vec<u8>) -> Response {
 
 async fn handle_result_cache_stats(State(state): State<ServerState>) -> Json<ResultCacheStats> {
     Json(state.result_cache.stats())
+}
+
+async fn handle_global_sam_stats(State(state): State<ServerState>) -> Json<GlobalSamStats> {
+    Json(state.global_sam.stats())
+}
+
+async fn handle_global_sam_reset(State(state): State<ServerState>) -> Json<Value> {
+    state.global_sam.reset();
+    Json(json!({
+        "status": "ok",
+        "global_sam": state.global_sam.stats(),
+    }))
+}
+
+async fn handle_cache_reset(State(state): State<ServerState>) -> Json<Value> {
+    state.result_cache.clear();
+    state.global_sam.reset();
+    Json(json!({
+        "status": "ok",
+        "result_cache": state.result_cache.stats(),
+        "global_sam": state.global_sam.stats(),
+    }))
 }
 
 async fn handle_metrics(State(state): State<ServerState>) -> Response {
@@ -6929,6 +6994,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -7049,6 +7115,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -7145,6 +7212,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -7240,6 +7308,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -7394,6 +7463,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -7430,6 +7500,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -7853,6 +7924,7 @@ mod tests {
                 max_bytes: 1024 * 1024,
                 max_value_bytes: 256 * 1024,
             })),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -8039,6 +8111,7 @@ mod tests {
                 max_bytes: 1024 * 1024,
                 max_value_bytes: 256 * 1024,
             })),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -8123,6 +8196,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -8287,6 +8361,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -8522,6 +8597,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -8596,6 +8672,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -8764,6 +8841,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -8853,6 +8931,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -9082,6 +9161,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -9214,6 +9294,7 @@ mod tests {
             stuck_cfg: StuckDetectorConfig::default(),
             stuck_stats: Arc::new(StuckStats::default()),
             result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
             think_leash_default: false,
             telemetry: None,
             sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
@@ -9312,5 +9393,125 @@ mod tests {
         raw_req.raw_prompt = Some("def fib(n):".to_string());
         assert!(!is_completed_multi_turn_request(&raw_req));
         assert_eq!(classify_checkpoint_turn_eligibility(&raw_req, 0, true), (true, false));
+    }
+
+    #[tokio::test]
+    async fn global_sam_server_wiring_defaults_off_attaches_and_resets_cleanly() {
+        struct SamHookBackend {
+            sam: std::sync::Mutex<Option<Arc<GlobalSamCache>>>,
+        }
+
+        impl InferenceBackend for SamHookBackend {
+            fn model_id(&self) -> &str {
+                "test-sam"
+            }
+
+            fn attach_global_sam(&self, sam: Arc<GlobalSamCache>) {
+                *self.sam.lock().unwrap() = Some(sam);
+            }
+
+            fn generate_stream(
+                &self,
+                _req: GenRequest,
+                tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                let _ = tx.send(Ok(GenChunk {
+                    text: "ok".to_string(),
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: 4,
+                    completion_tokens: 1,
+                    tok_per_sec: 10.0,
+                    token_logprobs: None,
+                }));
+                Ok(())
+            }
+        }
+
+        // 1. Default config keeps Global SAM OFF for strict per-request isolation.
+        let default_backend = Arc::new(SamHookBackend {
+            sam: std::sync::Mutex::new(None),
+        });
+        let _default_router = build_router_with_server_config(
+            default_backend.clone(),
+            ServerConfig {
+                global_sam_cfg: GlobalSamConfig::default(),
+                quiet_stderr: true,
+                ..Default::default()
+            },
+            None,
+        );
+        let default_sam = default_backend
+            .sam
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("router should attach GlobalSamCache handle");
+        assert!(!default_sam.is_enabled());
+        default_sam.ingest_request(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        assert_eq!(default_sam.propose_suffix(&[10, 20, 30, 40], 7), None);
+
+        // 2. Opt-in enabled config shares repeated bursts across turns and clears on cache reset.
+        let enabled_backend = Arc::new(SamHookBackend {
+            sam: std::sync::Mutex::new(None),
+        });
+        let _enabled_router = build_router_with_server_config(
+            enabled_backend.clone(),
+            ServerConfig {
+                global_sam_cfg: GlobalSamConfig {
+                    enabled: true,
+                    capacity: 65_536,
+                    min_match_len: 4,
+                },
+                quiet_stderr: true,
+                ..Default::default()
+            },
+            None,
+        );
+        let attached = enabled_backend
+            .sam
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("router should attach enabled GlobalSamCache");
+        assert!(attached.is_enabled());
+
+        // Turn 1 ingests a tool schema / code block; Turn 2 recalls it!
+        attached.ingest_request(&[100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110]);
+        assert_eq!(
+            attached.propose_suffix(&[100, 101, 102, 103], 7),
+            Some(vec![104, 105, 106, 107, 108, 109, 110])
+        );
+
+        // Resetting server caches via handle_cache_reset clears both ResultCache and GlobalSamCache.
+        let state = ServerState {
+            backend: enabled_backend,
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig {
+                enabled: true,
+                ..ResultCacheConfig::default()
+            })),
+            global_sam: Arc::clone(&attached),
+            think_leash_default: false,
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+        let key = ResultCacheKey(sha256(b"test-cache-entry"));
+        assert!(state.result_cache.insert(key, b"{}".to_vec()));
+        assert_eq!(state.result_cache.stats().entries, 1);
+
+        let stats_before = handle_global_sam_stats(State(state.clone())).await;
+        assert!(stats_before.0.enabled);
+        assert_eq!(stats_before.0.hits, 1);
+        assert!(stats_before.0.tokens > 0);
+
+        let reset_resp = handle_cache_reset(State(state.clone())).await;
+        assert_eq!(reset_resp.0["status"], "ok");
+        assert_eq!(state.result_cache.stats().entries, 0);
+        assert!(attached.is_empty());
+        assert_eq!(attached.propose_suffix(&[100, 101, 102, 103], 7), None);
+        assert_eq!(attached.stats().resets, 1);
     }
 }

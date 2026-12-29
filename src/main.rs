@@ -82,7 +82,7 @@ use crate::grammar::{JsonGrammarState, select_constrained_token};
 use crate::metal::MtlBuffer;
 use crate::model::{LogitsMode, PupEngine};
 use crate::pack::PackOptions;
-use crate::prompt_lookup::propose_prompt_lookup;
+use crate::prompt_lookup::{GlobalSamCache, GlobalSamConfig, propose_prompt_lookup};
 use crate::sampling::{
     Rng64, SamplingParams, adaptive_slru_p_min, sample_dflash_drafts, sample_from_logits,
     truncate_draft_by_confidence, verify_speculative_exact,
@@ -290,6 +290,9 @@ enum Command {
         /// Maximum speculative proposals per verify step for Muse Glimmer DFlash-2 (1..=15)
         #[arg(long)]
         dflash_k: Option<usize>,
+        /// Zero-RAM ContextCopyOnly speculation for Muse Glimmer (skip loading DFlash-2, widen SAM 7->15; also via `GLIMMER_CONTEXT_COPY_ONLY=1`)
+        #[arg(long)]
+        context_copy_only: bool,
         /// Encrypt NVMe-parked session checkpoints & cold KV blocks with a per-session AES-256-GCM key (crypto-shredded on exit; also via `PEWTER_ENCRYPT_CACHE=1`)
         #[arg(long)]
         encrypt_cache: bool,
@@ -349,6 +352,9 @@ enum Command {
         /// Maximum speculative proposals per verify step for Muse Glimmer DFlash-2 (1..=15)
         #[arg(long)]
         dflash_k: Option<usize>,
+        /// Zero-RAM ContextCopyOnly speculation for Muse Glimmer (skip loading DFlash-2, widen SAM 7->15; also via `GLIMMER_CONTEXT_COPY_ONLY=1`)
+        #[arg(long)]
+        context_copy_only: bool,
         /// Encrypt NVMe-parked session checkpoints & cold KV blocks with a per-session AES-256-GCM key (crypto-shredded on exit; also via `PEWTER_ENCRYPT_CACHE=1`)
         #[arg(long)]
         encrypt_cache: bool,
@@ -405,6 +411,9 @@ enum Command {
         /// Maximum speculative proposals per verify step for Muse Glimmer DFlash-2 (1..=15)
         #[arg(long)]
         dflash_k: Option<usize>,
+        /// Zero-RAM ContextCopyOnly speculation for Muse Glimmer (skip loading DFlash-2, widen SAM 7->15; also via `GLIMMER_CONTEXT_COPY_ONLY=1`)
+        #[arg(long)]
+        context_copy_only: bool,
         /// Encrypt NVMe-parked session checkpoints & cold KV blocks with a per-session AES-256-GCM key (crypto-shredded on exit; also via `PEWTER_ENCRYPT_CACHE=1`)
         #[arg(long)]
         encrypt_cache: bool,
@@ -511,6 +520,9 @@ enum Command {
         /// Maximum speculative proposals per verify step for Muse Glimmer DFlash-2 (1..=15)
         #[arg(long)]
         dflash_k: Option<usize>,
+        /// Zero-RAM ContextCopyOnly speculation for Muse Glimmer (skip loading DFlash-2, widen SAM 7->15; also via `GLIMMER_CONTEXT_COPY_ONLY=1`)
+        #[arg(long)]
+        context_copy_only: bool,
         /// Encrypt NVMe-parked session checkpoints & cold KV blocks with a per-session AES-256-GCM key (crypto-shredded on exit; also via `PEWTER_ENCRYPT_CACHE=1`)
         #[arg(long)]
         encrypt_cache: bool,
@@ -601,6 +613,9 @@ enum Command {
         layer_cache_mib: Option<usize>,
         #[arg(long)]
         dflash_k: Option<usize>,
+        /// Zero-RAM ContextCopyOnly speculation for Muse Glimmer (skip loading DFlash-2, widen SAM 7->15; also via `GLIMMER_CONTEXT_COPY_ONLY=1`)
+        #[arg(long)]
+        context_copy_only: bool,
         /// Extra arguments forwarded verbatim to the harness after `--`
         #[arg(last = true)]
         extra_args: Vec<String>,
@@ -624,6 +639,7 @@ fn build_glimmer_config(
     dflash_path: Option<PathBuf>,
     max_seq: usize,
     enable_dflash: bool,
+    context_copy_only: bool,
     dflash_k: Option<usize>,
     dflash_p_min: Option<f32>,
     layer_cache_mib: Option<usize>,
@@ -631,9 +647,11 @@ fn build_glimmer_config(
     quiet: bool,
 ) -> glimmer::GlimmerConfig {
     let mut cfg = glimmer::GlimmerConfig::for_model(model_path);
-    cfg.dflash_path = dflash_path;
+    let force_copy_only = context_copy_only || glimmer::glimmer_context_copy_only_enabled();
+    cfg.context_copy_only = force_copy_only;
+    cfg.dflash_path = if force_copy_only { None } else { dflash_path };
     cfg.max_seq = max_seq;
-    cfg.enable_dflash = enable_dflash;
+    cfg.enable_dflash = enable_dflash && !force_copy_only;
     if let Some(k) = dflash_k {
         cfg.dflash_k = k.clamp(1, 15);
     }
@@ -747,6 +765,7 @@ struct RuntimeBundle {
     /// Exact sequence of token IDs currently committed in `self.state` (and `self.df_ring`)
     /// for zero-copy multi-turn prefix reuse in `pups serve`.
     fed_tokens: Vec<u32>,
+    global_sam: Option<Arc<GlobalSamCache>>,
     checkpoint_bank: PrefixCheckpointBank,
     prefill_chunk_size: usize,
     engram_mode: EngramMode,
@@ -914,6 +933,7 @@ impl RuntimeBundle {
             lm_qh_off,
             lm_s_off,
             fed_tokens: Vec::new(),
+            global_sam: None,
             checkpoint_bank: PrefixCheckpointBank::new(0),
             prefill_chunk_size,
             engram_mode,
@@ -1687,6 +1707,7 @@ impl RuntimeBundle {
                 ema_pf_hit,
                 true,
             );
+            let global_sam_ref = self.global_sam.clone();
             let try_copy_draft = |fed: &[u32], cur: u32, max_k: usize, cf: &CopyOnlyFastPath| -> Option<([u32; 7], usize)> {
                 if cf.is_in_backoff() || max_k == 0 {
                     return None;
@@ -1704,6 +1725,16 @@ impl RuntimeBundle {
                     && pl_len >= 3.min(max_k)
                 {
                     return Some((pl_drafts, pl_len));
+                }
+                if let Some(ref gsam) = global_sam_ref
+                    && gsam.is_enabled()
+                    && let Some(g_win) = gsam.propose_suffix(&ctx, max_k.min(7))
+                    && g_win.len() >= 3.min(max_k)
+                {
+                    let mut arr = [0u32; 7];
+                    let n = g_win.len().min(7);
+                    arr[..n].copy_from_slice(&g_win[..n]);
+                    return Some((arr, n));
                 }
                 None
             };
@@ -2165,6 +2196,12 @@ impl InferenceBackend for PupsServerBackend {
         (0, 0)
     }
 
+    fn attach_global_sam(&self, sam: Arc<GlobalSamCache>) {
+        if let Ok(mut guard) = self.bundle.lock() {
+            guard.global_sam = Some(sam);
+        }
+    }
+
     fn generate_stream(
         &self,
         req: GenRequest,
@@ -2321,6 +2358,15 @@ impl InferenceBackend for PupsServerBackend {
         };
         let gen_ids = stats.tokens;
         let dec_sec = stats.elapsed_sec;
+
+        if let Some(ref gsam) = guard.global_sam
+            && gsam.is_enabled()
+        {
+            let mut req_tokens = Vec::with_capacity(prompt_ids.len() + gen_ids.len());
+            req_tokens.extend_from_slice(&prompt_ids);
+            req_tokens.extend_from_slice(&gen_ids);
+            gsam.ingest_request(&req_tokens);
+        }
 
         let finish = if gen_ids.last().is_some_and(|&t| tok_ref.is_eos(t)) {
             "stop"
@@ -2770,6 +2816,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             dflash_gguf: None,
             layer_cache_mib: None,
             dflash_k: None,
+            context_copy_only: false,
             encrypt_cache: false,
             kv_gpu_tokens: None,
         },
@@ -2805,6 +2852,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             dflash_gguf: None,
             layer_cache_mib: None,
             dflash_k: None,
+            context_copy_only: false,
             encrypt_cache: false,
             kv_gpu_tokens: None,
         },
@@ -2833,6 +2881,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             dflash_gguf: None,
             layer_cache_mib: None,
             dflash_k: None,
+            context_copy_only: false,
             extra_args: Vec::new(),
         },
         picker::PickerAction::BenchTui => Command::Bench {
@@ -2855,6 +2904,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             dflash_gguf: None,
             layer_cache_mib: None,
             dflash_k: None,
+            context_copy_only: false,
             encrypt_cache: false,
             kv_gpu_tokens: None,
         },
@@ -2999,6 +3049,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             dflash_gguf,
             layer_cache_mib,
             dflash_k,
+            context_copy_only,
             encrypt_cache,
             kv_gpu_tokens,
         } => {
@@ -3045,6 +3096,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                     dflash_gguf,
                     max_seq,
                     dflash,
+                    context_copy_only,
                     dflash_k,
                     dflash_p_min,
                     layer_cache_mib,
@@ -3149,6 +3201,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             dflash_gguf,
             layer_cache_mib,
             dflash_k,
+            context_copy_only,
             encrypt_cache,
             kv_gpu_tokens,
         } => {
@@ -3195,6 +3248,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                     dflash_gguf,
                     max_seq,
                     dflash,
+                    context_copy_only,
                     dflash_k,
                     dflash_p_min,
                     layer_cache_mib,
@@ -3321,6 +3375,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             dflash_gguf,
             layer_cache_mib,
             dflash_k,
+            context_copy_only,
             encrypt_cache,
             kv_gpu_tokens,
         } => {
@@ -3367,6 +3422,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                     dflash_gguf,
                     max_seq,
                     dflash,
+                    context_copy_only,
                     dflash_k,
                     dflash_p_min,
                     layer_cache_mib,
@@ -3416,6 +3472,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                     dflash_gguf,
                     max_seq,
                     true,
+                    false,
                     None,
                     None,
                     layer_cache_mib,
@@ -3531,6 +3588,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             dflash_gguf,
             layer_cache_mib,
             dflash_k,
+            context_copy_only,
             encrypt_cache,
             kv_gpu_tokens,
         } => {
@@ -3603,6 +3661,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                         dflash_gguf,
                         max_seq,
                         dflash,
+                        context_copy_only,
                         dflash_k,
                         dflash_p_min,
                         layer_cache_mib,
@@ -3678,6 +3737,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let server_cfg = server::ServerConfig {
                 stuck_cfg,
                 result_cache_cfg,
+                global_sam_cfg: GlobalSamConfig::from_env(),
                 think_leash_default,
                 quiet_stderr: tui,
                 session_dir,
@@ -3868,6 +3928,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             dflash_gguf,
             layer_cache_mib,
             dflash_k,
+            context_copy_only,
             extra_args,
         } => {
             let locked_act = if print_args_only {
@@ -3941,6 +4002,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                         dflash_gguf,
                         max_seq,
                         dflash,
+                        context_copy_only,
                         dflash_k,
                         dflash_p_min,
                         layer_cache_mib,

@@ -14,13 +14,15 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, anyhow, bail};
 use bytemuck::{Pod, Zeroable};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder,
+    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePipelineState,
 };
 
 use crate::embed_stream::{EmbedMode, EmbedTable};
@@ -28,7 +30,7 @@ use crate::engram::{AsyncEngramPrefetch, EngramMode, EngramTable};
 use crate::expert_cache::ExpertStore;
 use crate::format::{DFlashSplitBufs, PupBinFile, PupBinManifest};
 use crate::metal::{MetalContext, MtlBuffer};
-use crate::state::{GdnLayerState, MAX_VERIFY_LEN, ModelState, QSA_K_SEL};
+use crate::state::{CAUCHY_MAX_SURV, GdnLayerState, MAX_VERIFY_LEN, ModelState, QSA_K_SEL};
 
 /// Layers whose post-`attn_hyper_connection` `x_mixed` feeds DFlash2's 5 context taps.
 /// (`post_next_hc_mix` for `k in [19, 23, 27, 31, 35]` -> layers `[20, 24, 28, 32, 36]`).
@@ -112,6 +114,19 @@ struct Q8GemvParams {
     n: u32,
     b: u32,
     out_f32: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Q8CauchyParams {
+    valid_vocab: u32,
+    n: u32,
+    seed_rows: u32,
+    prev_top1: u32,
+    max_surv: u32,
+    count_segs: u32,
+    pad0: u32,
+    pad1: u32,
 }
 
 #[repr(C)]
@@ -447,21 +462,86 @@ pub enum LogitsMode {
     AllTokens,
 }
 
+/// Immutable GPU handles used by [`ForwardOut::logits_slice`] to lazily materialize full FP32
+/// logits from `state.scratch.x_mixed` if a caller requests them after a Cauchy-Schwarz T=1 step.
+struct LazyFullLogitsTemplate {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    pso_lm_t1: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    shared_buf: MtlBuffer,
+    q_off: usize,
+    s_off: usize,
+    vocab_size: usize,
+    hidden_size: usize,
+    is_resident: bool,
+}
+
+#[derive(Clone)]
+struct LazyLogitsHandle {
+    tpl: Arc<LazyFullLogitsTemplate>,
+    materialized: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for LazyLogitsHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazyLogitsHandle")
+            .field("materialized", &self.materialized.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
 /// Output of `PupEngine::forward_step`.
 ///
 /// Full FP32 logits reside in `state.scratch.logits_f32` (`logits_rows * vocab_size` floats)
 /// to avoid per-step heap copies; call [`ForwardOut::logits_slice`] to borrow them directly.
+/// When a `T == 1` decode step ran via the Exact 0-ULP Segmented Cauchy-Schwarz Q8 LM head,
+/// calling [`ForwardOut::logits_slice`] transparently materializes full FP32 logits on demand
+/// and marks `state.scratch.prefer_full_logits` so subsequent steps in non-greedy/grammar/logprob
+/// requests dispatch full logits directly.
 #[derive(Debug, Clone)]
 pub struct ForwardOut {
     /// GPU-computed greedy argmax token IDs over `0..valid_vocab` (`len == logits_rows`).
     pub argmax_ids: Vec<u32>,
     /// Number of valid logit rows written into `state.scratch.logits_f32` (`0`, `1`, or `T`).
     pub logits_rows: usize,
+    lazy_logits: Option<LazyLogitsHandle>,
 }
 
 impl ForwardOut {
     /// Borrow the FP32 logits slice (`[logits_rows * vocab_size]`) from `state.scratch.logits_f32`.
     pub fn logits_slice<'a>(&self, state: &'a ModelState, vocab_size: usize) -> &'a [f32] {
+        if let Some(ref handle) = self.lazy_logits
+            && !handle.materialized.swap(true, Ordering::AcqRel)
+        {
+            state.scratch.prefer_full_logits.store(true, Ordering::Relaxed);
+            let tpl = &handle.tpl;
+            let params = Q8GemvParams {
+                m: tpl.vocab_size as u32,
+                n: tpl.hidden_size as u32,
+                b: 1,
+                out_f32: 1,
+            };
+            let cb = tpl
+                .queue
+                .commandBuffer()
+                .expect("MTLCommandQueue.commandBuffer() returned nil in lazy logits_slice");
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_1d(
+                &enc,
+                &tpl.pso_lm_t1,
+                &[
+                    (state.scratch.x_mixed.raw(), 0),
+                    (tpl.shared_buf.raw(), tpl.q_off),
+                    (tpl.shared_buf.raw(), tpl.s_off),
+                    (state.scratch.logits_f32.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&params))],
+                (tpl.vocab_size.div_ceil(8), 1, 1),
+                (32, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            crate::metal::wait_command_buffer_if(&cb, tpl.is_resident);
+        }
         state
             .scratch
             .logits_f32
@@ -489,6 +569,11 @@ pub struct PupEngine {
     use_lazy_gdn: bool,
     use_qmv_m23: bool,
     use_split_moe: bool,
+    use_cauchy_lm_head: bool,
+    /// Precomputed `[valid_vocab, 16]` FP16 rounded-up Q8 `lm_head` segment L2 norms (~7.58 MB),
+    /// built on GPU in ~3 ms at startup for exact 0-ULP T=1 Cauchy-Schwarz pruning.
+    lm_head_norms_s16: Option<MtlBuffer>,
+    lazy_logits_tpl: Option<Arc<LazyFullLogitsTemplate>>,
     slot_map_pass2_u32: MtlBuffer,
     /// Separate Pass-2 `gate_up` FP32 output buffer (`<= MAX_VERIFY_LEN * 8 * 1024 * 4 = 256 KiB`)
     /// so Pass 2 `pup_moe_gu` never aliases Pass 1's `state.scratch.moe_dn_out` (`pool_a`).
@@ -616,6 +701,30 @@ impl PupEngine {
         let use_split_moe = std::env::var("PUPS_SPLIT_MOE")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(true);
+        let use_cauchy_lm_head = std::env::var("PEWTER_CAUCHY_LM_HEAD")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .unwrap_or(true);
+        let lazy_logits_tpl = if use_cauchy_lm_head
+            && manifest.lm_head_bits == 8
+            && manifest.hidden_size == 2048
+            && manifest.valid_vocab > 1024
+        {
+            let pso_lm_t1: Retained<ProtocolObject<dyn MTLComputePipelineState>> =
+                ctx.pipeline("q8_lm_head_t1_shortk")?.into();
+            Some(Arc::new(LazyFullLogitsTemplate {
+                queue: ctx.queue.clone(),
+                pso_lm_t1,
+                shared_buf: shared_buf.clone(),
+                q_off: shared.lm_head.q,
+                s_off: shared.lm_head.s,
+                vocab_size: manifest.vocab_size,
+                hidden_size: manifest.hidden_size,
+                is_resident: expert_store.is_resident(),
+            }))
+        } else {
+            None
+        };
+        let lm_head_norms_s16 = None;
         let slot_map_pass2_u32 = MtlBuffer::alloc(&ctx.device, 256 * 4)?;
         let moe_gu_pass2_bytes = if expert_store.is_resident() {
             16
@@ -639,6 +748,9 @@ impl PupEngine {
             use_lazy_gdn,
             use_qmv_m23,
             use_split_moe,
+            use_cauchy_lm_head,
+            lm_head_norms_s16,
+            lazy_logits_tpl,
             slot_map_pass2_u32,
             moe_gu_pass2_f32,
             shared,
@@ -677,11 +789,17 @@ impl PupEngine {
             .map(|s| s.resident_bytes())
             .unwrap_or(0)
             + self.dflash_buf.as_ref().map(|b| b.len()).unwrap_or(0);
+        let cauchy_norm_bytes = self
+            .lm_head_norms_s16
+            .as_ref()
+            .map(|b| b.len())
+            .unwrap_or(0);
         self.shared_buf.len()
             + embed_bytes
             + self.expert_store.resident_bytes()
             + engram_bytes
             + dflash_bytes
+            + cauchy_norm_bytes
             + self.slot_map_pass2_u32.len()
             + self.moe_gu_pass2_f32.len()
             + state.resident_bytes()
@@ -966,6 +1084,186 @@ impl PupEngine {
         Ok(())
     }
 
+    /// Returns `true` when the Exact 0-ULP T=1 Segmented Cauchy-Schwarz Q8 LM head can safely run
+    /// for a single-token decode step (`seq_pos > 0`, greedy/no-logits-yet sequence).
+    #[inline]
+    fn can_use_cauchy_t1(&self, state: &ModelState) -> bool {
+        self.use_cauchy_lm_head
+            && self.lazy_logits_tpl.is_some()
+            && !state.scratch.prefer_full_logits.load(Ordering::Relaxed)
+    }
+
+    /// Lazily build `[valid_vocab, 16]` FP16 rounded-up segment L2 norms on GPU (~3 ms, 7.58 MB)
+    /// on the first `T == 1` decode step, leaving `B >= 2` DFlash-2 runs at 0 extra RAM & 0 startup work.
+    pub fn ensure_cauchy_norms_s16(&mut self) -> Result<()> {
+        if self.lm_head_norms_s16.is_some() || self.lazy_logits_tpl.is_none() {
+            return Ok(());
+        }
+        let norms_buf = MtlBuffer::alloc(&self.ctx.device, self.manifest.valid_vocab * 16 * 2)?;
+        let build_params = Q8CauchyParams {
+            valid_vocab: self.manifest.valid_vocab as u32,
+            n: self.manifest.hidden_size as u32,
+            seed_rows: 1024,
+            prev_top1: u32::MAX,
+            max_surv: CAUCHY_MAX_SURV as u32,
+            count_segs: 0,
+            pad0: 0,
+            pad1: 0,
+        };
+        let pso_build = self.ctx.pipeline("q8_lm_head_build_norms_s16")?;
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        MetalContext::dispatch_1d(
+            &enc,
+            pso_build,
+            &[
+                (self.shared_buf.raw(), self.shared.lm_head.q),
+                (self.shared_buf.raw(), self.shared.lm_head.s),
+                (norms_buf.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&build_params))],
+            (self.manifest.valid_vocab.div_ceil(4), 1, 1),
+            (32, 1, 1),
+        );
+        enc.endEncoding();
+        cb.commit();
+        crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
+        self.ctx.register_resident(&[&norms_buf]);
+        self.lm_head_norms_s16 = Some(norms_buf);
+        Ok(())
+    }
+
+    /// Encode the Exact 0-ULP Two-Phase 2-Row/SubWarp S=16 Sorted Progressive Cauchy-Schwarz Q8
+    /// LM head (`T = 1`) onto an active compute encoder, writing the exact lowest-index-wins
+    /// argmax token ID into `state.scratch.out_ids_u32[0]`.
+    pub fn encode_lm_head_cauchy_t1(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &ModelState,
+        x_buf: &MtlBuffer,
+        x_byte_off: usize,
+        prev_top1: u32,
+        count_segs: bool,
+    ) -> Result<()> {
+        let norms_buf = self
+            .lm_head_norms_s16
+            .as_ref()
+            .ok_or_else(|| anyhow!("Cauchy-Schwarz S=16 norms not initialized"))?;
+        let valid_vocab = self.manifest.valid_vocab;
+        let seed_rows = 1024usize.min(valid_vocab);
+        let params = Q8CauchyParams {
+            valid_vocab: valid_vocab as u32,
+            n: self.manifest.hidden_size as u32,
+            seed_rows: seed_rows as u32,
+            prev_top1,
+            max_surv: CAUCHY_MAX_SURV as u32,
+            count_segs: u32::from(count_segs),
+            pad0: 0,
+            pad1: 0,
+        };
+        let pso_prep = self.ctx.pipeline("q8_lm_head_cauchy_prep_s16")?;
+        let pso_seed = self.ctx.pipeline("q8_lm_head_cauchy_seed_s16")?;
+        let pso_sweep = self.ctx.pipeline("q8_lm_head_cauchy_t1_s16")?;
+        let pso_fin = self.ctx.pipeline("q8_lm_head_cauchy_finalize_s16")?;
+
+        // 1. Prep: segment L2 norms of x, descending sort, FP32 permute, reset atomics
+        MetalContext::dispatch_1d(
+            encoder,
+            pso_prep,
+            &[
+                (x_buf.raw(), x_byte_off),
+                (state.scratch.cauchy_x_sorted_f32.raw(), 0),
+                (state.scratch.cauchy_h_norms_f32.raw(), 0),
+                (state.scratch.cauchy_seg_order_u32.raw(), 0),
+                (state.scratch.cauchy_meta_u32.raw(), 0),
+            ],
+            &[(5, bytemuck::bytes_of(&params))],
+            (1, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_buffers(
+            encoder,
+            &[
+                state.scratch.cauchy_x_sorted_f32.raw(),
+                state.scratch.cauchy_h_norms_f32.raw(),
+                state.scratch.cauchy_seg_order_u32.raw(),
+                state.scratch.cauchy_meta_u32.raw(),
+            ],
+        );
+
+        // 2. Seed monotonic tau from frequent rows [0..seed_rows) + prev_top1
+        let seed_total = seed_rows
+            + usize::from((prev_top1 as usize) >= seed_rows && (prev_top1 as usize) < valid_vocab);
+        MetalContext::dispatch_1d(
+            encoder,
+            pso_seed,
+            &[
+                (x_buf.raw(), x_byte_off),
+                (self.shared_buf.raw(), self.shared.lm_head.q),
+                (self.shared_buf.raw(), self.shared.lm_head.s),
+                (state.scratch.cauchy_meta_u32.raw(), 0),
+                (state.scratch.cauchy_surv_id_u32.raw(), 0),
+            ],
+            &[(5, bytemuck::bytes_of(&params))],
+            (seed_total.div_ceil(4), 1, 1),
+            (32, 1, 1),
+        );
+        MetalContext::barrier_buffers(
+            encoder,
+            &[
+                state.scratch.cauchy_meta_u32.raw(),
+                state.scratch.cauchy_surv_id_u32.raw(),
+            ],
+        );
+
+        // 3. Two-Phase 2-Row/SubWarp progressive Cauchy-Schwarz sweep over [seed_rows..valid_vocab)
+        let rem = valid_vocab.saturating_sub(seed_rows);
+        if rem > 0 {
+            MetalContext::dispatch_1d(
+                encoder,
+                pso_sweep,
+                &[
+                    (state.scratch.cauchy_x_sorted_f32.raw(), 0),
+                    (self.shared_buf.raw(), self.shared.lm_head.q),
+                    (self.shared_buf.raw(), self.shared.lm_head.s),
+                    (norms_buf.raw(), 0),
+                    (state.scratch.cauchy_h_norms_f32.raw(), 0),
+                    (state.scratch.cauchy_seg_order_u32.raw(), 0),
+                    (state.scratch.cauchy_meta_u32.raw(), 0),
+                    (state.scratch.cauchy_surv_id_u32.raw(), 0),
+                ],
+                &[(8, bytemuck::bytes_of(&params))],
+                (rem.div_ceil(8), 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_buffers(
+                encoder,
+                &[
+                    state.scratch.cauchy_meta_u32.raw(),
+                    state.scratch.cauchy_surv_id_u32.raw(),
+                ],
+            );
+        }
+
+        // 4. Canonical FP32 survivor finalizer -> out_ids_u32[0]
+        MetalContext::dispatch_1d(
+            encoder,
+            pso_fin,
+            &[
+                (x_buf.raw(), x_byte_off),
+                (self.shared_buf.raw(), self.shared.lm_head.q),
+                (self.shared_buf.raw(), self.shared.lm_head.s),
+                (state.scratch.cauchy_meta_u32.raw(), 0),
+                (state.scratch.cauchy_surv_id_u32.raw(), 0),
+                (state.scratch.out_ids_u32.raw(), 0),
+            ],
+            &[(6, bytemuck::bytes_of(&params))],
+            (1, 1, 1),
+            (256, 1, 1),
+        );
+        Ok(())
+    }
+
     /// Run a full 40-layer forward pass over `tokens` (seamlessly supporting `T == 1` decode,
     /// `2 <= T <= 8` DFlash2 verify, and arbitrary-length prompt prefill auto-chunked by `max_chunk`).
     ///
@@ -987,6 +1285,7 @@ impl PupEngine {
             return Ok(ForwardOut {
                 argmax_ids: Vec::new(),
                 logits_rows: 0,
+                lazy_logits: None,
             });
         }
         if capture_snapshots && tokens.len() > MAX_VERIFY_LEN {
@@ -1041,6 +1340,7 @@ impl PupEngine {
         let mut last_out = ForwardOut {
             argmax_ids: Vec::new(),
             logits_rows: 0,
+            lazy_logits: None,
         };
 
         let mut offset = 0usize;
@@ -1309,6 +1609,16 @@ impl PupEngine {
         let t_len = tokens.len();
         let use_t1_fast = t_len == 1 && !capture_snapshots;
         let is_prefill = t_len > MAX_VERIFY_LEN;
+
+        // Lazily build S=16 Cauchy-Schwarz segment norms once before opening the command buffer
+        // on the very first T=1 decode step (0 ms / 0 bytes overhead for B>=2 DFlash-2 runs!).
+        let want_cauchy_t1 = t_len == 1
+            && state.seq_pos > 0
+            && compute_logits != LogitsMode::None
+            && self.can_use_cauchy_t1(state);
+        if want_cauchy_t1 {
+            self.ensure_cauchy_norms_s16()?;
+        }
 
         // Keep `MTLResidencySet` warm at prefill chunk boundaries so macOS never unwires
         // resident weights during multi-second wide prompt prefills (TensorFold `#2725`).
@@ -1595,37 +1905,64 @@ impl PupEngine {
         }
 
         // ---------------------------------------------------------------------
-        // 3. Final HC Mixer + LM Head + 2-Stage GPU ArgMax
+        // 3. Final HC Mixer + LM Head + GPU ArgMax (Cauchy-Schwarz fast path for T == 1 decode)
         // ---------------------------------------------------------------------
+        let mut used_cauchy_t1 = false;
         let logits_rows = match compute_logits {
             LogitsMode::None => 0usize,
             LogitsMode::LastTokenOnly => {
                 let last_h_byte_off = (t_len - 1) * 8192 * 2;
                 self.encode_hc_mix(&enc, state, self.shared.hc_mixer, 1, false, last_h_byte_off)?;
-                self.encode_lm_head_full(
-                    &enc,
-                    &state.scratch.x_mixed,
-                    0,
-                    &state.scratch.logits_f32,
-                    0,
-                    1,
-                )?;
-                MetalContext::barrier_buffers(&enc, &[state.scratch.logits_f32.raw()]);
-                self.encode_argmax_2stage(&enc, state, 1)?;
+                if want_cauchy_t1 && self.lm_head_norms_s16.is_some() {
+                    let prev_top1 = state.scratch.cauchy_prev_top1.load(Ordering::Relaxed);
+                    self.encode_lm_head_cauchy_t1(
+                        &enc,
+                        state,
+                        &state.scratch.x_mixed,
+                        0,
+                        prev_top1,
+                        false,
+                    )?;
+                    used_cauchy_t1 = true;
+                } else {
+                    self.encode_lm_head_full(
+                        &enc,
+                        &state.scratch.x_mixed,
+                        0,
+                        &state.scratch.logits_f32,
+                        0,
+                        1,
+                    )?;
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.logits_f32.raw()]);
+                    self.encode_argmax_2stage(&enc, state, 1)?;
+                }
                 1usize
             }
             LogitsMode::AllTokens => {
                 self.encode_hc_mix(&enc, state, self.shared.hc_mixer, t_len, false, 0)?;
-                self.encode_lm_head_full(
-                    &enc,
-                    &state.scratch.x_mixed,
-                    0,
-                    &state.scratch.logits_f32,
-                    0,
-                    t_len,
-                )?;
-                MetalContext::barrier_buffers(&enc, &[state.scratch.logits_f32.raw()]);
-                self.encode_argmax_2stage(&enc, state, t_len)?;
+                if want_cauchy_t1 && self.lm_head_norms_s16.is_some() {
+                    let prev_top1 = state.scratch.cauchy_prev_top1.load(Ordering::Relaxed);
+                    self.encode_lm_head_cauchy_t1(
+                        &enc,
+                        state,
+                        &state.scratch.x_mixed,
+                        0,
+                        prev_top1,
+                        false,
+                    )?;
+                    used_cauchy_t1 = true;
+                } else {
+                    self.encode_lm_head_full(
+                        &enc,
+                        &state.scratch.x_mixed,
+                        0,
+                        &state.scratch.logits_f32,
+                        0,
+                        t_len,
+                    )?;
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.logits_f32.raw()]);
+                    self.encode_argmax_2stage(&enc, state, t_len)?;
+                }
                 t_len
             }
         };
@@ -1633,6 +1970,29 @@ impl PupEngine {
         enc.endEncoding();
         cb.commit();
         crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
+
+        // Soundness guard: if Cauchy-Schwarz encountered non-finite `x` or survivor overflow
+        // (`meta[1] > CAUCHY_MAX_SURV`), transparently fall back to full `lm_head` + 2-stage argmax.
+        if used_cauchy_t1
+            && state.scratch.cauchy_meta_u32.as_slice::<u32>(4)[1] > CAUCHY_MAX_SURV as u32
+        {
+            let fb_cb = self.ctx.new_command_buffer();
+            let fb_enc = MetalContext::new_serial_encoder(&fb_cb);
+            self.encode_lm_head_full(
+                &fb_enc,
+                &state.scratch.x_mixed,
+                0,
+                &state.scratch.logits_f32,
+                0,
+                1,
+            )?;
+            MetalContext::barrier_buffers(&fb_enc, &[state.scratch.logits_f32.raw()]);
+            self.encode_argmax_2stage(&fb_enc, state, 1)?;
+            fb_enc.endEncoding();
+            fb_cb.commit();
+            crate::metal::wait_command_buffer_if(&fb_cb, self.expert_store.is_resident());
+            used_cauchy_t1 = false;
+        }
 
         if pending_gdn.is_some() {
             state.pending_gdn_accept = None;
@@ -1665,14 +2025,28 @@ impl PupEngine {
         state.seq_pos += t_len;
 
         let argmax_ids = if logits_rows > 0 {
-            state.scratch.out_ids_u32.as_slice::<u32>(logits_rows).to_vec()
+            let ids = state.scratch.out_ids_u32.as_slice::<u32>(logits_rows).to_vec();
+            if let Some(&last_id) = ids.last() {
+                state.scratch.cauchy_prev_top1.store(last_id, Ordering::Relaxed);
+            }
+            ids
         } else {
             Vec::new()
+        };
+
+        let lazy_logits = if used_cauchy_t1 {
+            self.lazy_logits_tpl.as_ref().map(|tpl| LazyLogitsHandle {
+                tpl: Arc::clone(tpl),
+                materialized: Arc::new(AtomicBool::new(false)),
+            })
+        } else {
+            None
         };
 
         Ok(ForwardOut {
             argmax_ids,
             logits_rows,
+            lazy_logits,
         })
     }
 
@@ -8361,5 +8735,362 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_cauchy_lm_head_t1_synthetic_0ulp() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+
+        let valid_vocab = 8192usize;
+        let hidden = 2048usize;
+        let n_groups = hidden / 128; // 16
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+
+        let mut q_host = vec![127u8; valid_vocab * hidden];
+        let mut s_host = vec![0u16; valid_vocab * n_groups];
+        for r in 0..valid_vocab {
+            for g in 0..n_groups {
+                let sc = (lcg_next(&mut seed).abs() * 0.02 + 0.002).min(0.05);
+                s_host[r * n_groups + g] = f16::from_f32(sc).to_bits();
+                for c in 0..128 {
+                    let qv = ((lcg_next(&mut seed) * 120.0).round() as i32 + 127).clamp(0, 255) as u8;
+                    q_host[r * hidden + g * 128 + c] = qv;
+                }
+            }
+        }
+        // Plant an exact duplicate row tie (rows 2048 and 5000 identical) so lowest-index-wins is tested
+        let src_q = q_host[2048 * hidden..2049 * hidden].to_vec();
+        let src_s = s_host[2048 * n_groups..2049 * n_groups].to_vec();
+        q_host[5000 * hidden..5001 * hidden].copy_from_slice(&src_q);
+        s_host[5000 * n_groups..5001 * n_groups].copy_from_slice(&src_s);
+
+        let q_buf = MtlBuffer::from_slice(&ctx.device, &q_host).unwrap();
+        let s_buf = MtlBuffer::from_slice(&ctx.device, &s_host).unwrap();
+        let norms_buf = MtlBuffer::alloc(&ctx.device, valid_vocab * 16 * 2).unwrap();
+        let x_buf = MtlBuffer::alloc(&ctx.device, hidden * 2).unwrap();
+        let logits_buf = MtlBuffer::alloc(&ctx.device, valid_vocab * 4).unwrap();
+        let x_sorted_buf = MtlBuffer::alloc(&ctx.device, hidden * 4).unwrap();
+        let h_norms_buf = MtlBuffer::alloc(&ctx.device, 16 * 4).unwrap();
+        let seg_order_buf = MtlBuffer::alloc(&ctx.device, 16 * 4).unwrap();
+        let meta_buf = MtlBuffer::alloc(&ctx.device, 4 * 4).unwrap();
+        let surv_id_buf = MtlBuffer::alloc(&ctx.device, CAUCHY_MAX_SURV * 4).unwrap();
+        let out_id_buf = MtlBuffer::alloc(&ctx.device, 4).unwrap();
+
+        let pso_build = ctx.pipeline("q8_lm_head_build_norms_s16").unwrap();
+        let pso_ref = ctx.pipeline("q8_lm_head_t1_shortk").unwrap();
+        let pso_prep = ctx.pipeline("q8_lm_head_cauchy_prep_s16").unwrap();
+        let pso_seed = ctx.pipeline("q8_lm_head_cauchy_seed_s16").unwrap();
+        let pso_sweep = ctx.pipeline("q8_lm_head_cauchy_t1_s16").unwrap();
+        let pso_fin = ctx.pipeline("q8_lm_head_cauchy_finalize_s16").unwrap();
+
+        let cp = Q8CauchyParams {
+            valid_vocab: valid_vocab as u32,
+            n: hidden as u32,
+            seed_rows: 1024,
+            prev_top1: u32::MAX,
+            max_surv: CAUCHY_MAX_SURV as u32,
+            count_segs: 0,
+            pad0: 0,
+            pad1: 0,
+        };
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        MetalContext::dispatch_1d(
+            &enc,
+            pso_build,
+            &[(q_buf.raw(), 0), (s_buf.raw(), 0), (norms_buf.raw(), 0)],
+            &[(3, bytemuck::bytes_of(&cp))],
+            (valid_vocab.div_ceil(4), 1, 1),
+            (32, 1, 1),
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        let run_case = |x_f32: &[f32], prev_top1: u32| -> (u32, u32, u32) {
+            let x_dst = x_buf.as_mut_slice::<u16>(hidden);
+            for (i, &v) in x_f32.iter().enumerate() {
+                x_dst[i] = f32_to_bf16_rne(v);
+            }
+            // Reference full q8_lm_head_t1_shortk
+            let gp = Q8GemvParams {
+                m: valid_vocab as u32,
+                n: hidden as u32,
+                b: 1,
+                out_f32: 1,
+            };
+            let cb_r = ctx.new_command_buffer();
+            let enc_r = MetalContext::new_serial_encoder(&cb_r);
+            MetalContext::dispatch_1d(
+                &enc_r,
+                pso_ref,
+                &[(x_buf.raw(), 0), (q_buf.raw(), 0), (s_buf.raw(), 0), (logits_buf.raw(), 0)],
+                &[(4, bytemuck::bytes_of(&gp))],
+                (valid_vocab.div_ceil(8), 1, 1),
+                (32, 1, 1),
+            );
+            enc_r.endEncoding();
+            cb_r.commit();
+            cb_r.waitUntilCompleted();
+            let logits = logits_buf.as_slice::<f32>(valid_vocab);
+            let mut ref_id = 0u32;
+            let mut ref_val = f32::NEG_INFINITY;
+            for (i, &v) in logits.iter().enumerate() {
+                if !v.is_nan() && (v > ref_val || (v == ref_val && (i as u32) < ref_id)) {
+                    ref_val = v;
+                    ref_id = i as u32;
+                }
+            }
+
+            // Cauchy-Schwarz pipeline
+            let p = Q8CauchyParams { prev_top1, ..cp };
+            let cb_c = ctx.new_command_buffer();
+            let enc_c = MetalContext::new_serial_encoder(&cb_c);
+            MetalContext::dispatch_1d(
+                &enc_c,
+                pso_prep,
+                &[
+                    (x_buf.raw(), 0),
+                    (x_sorted_buf.raw(), 0),
+                    (h_norms_buf.raw(), 0),
+                    (seg_order_buf.raw(), 0),
+                    (meta_buf.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&p))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_buffers(
+                &enc_c,
+                &[x_sorted_buf.raw(), h_norms_buf.raw(), seg_order_buf.raw(), meta_buf.raw()],
+            );
+            let seed_total = 1024usize + usize::from((prev_top1 as usize) >= 1024 && (prev_top1 as usize) < valid_vocab);
+            MetalContext::dispatch_1d(
+                &enc_c,
+                pso_seed,
+                &[(x_buf.raw(), 0), (q_buf.raw(), 0), (s_buf.raw(), 0), (meta_buf.raw(), 0), (surv_id_buf.raw(), 0)],
+                &[(5, bytemuck::bytes_of(&p))],
+                (seed_total.div_ceil(4), 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc_c, &[meta_buf.raw(), surv_id_buf.raw()]);
+            MetalContext::dispatch_1d(
+                &enc_c,
+                pso_sweep,
+                &[
+                    (x_sorted_buf.raw(), 0),
+                    (q_buf.raw(), 0),
+                    (s_buf.raw(), 0),
+                    (norms_buf.raw(), 0),
+                    (h_norms_buf.raw(), 0),
+                    (seg_order_buf.raw(), 0),
+                    (meta_buf.raw(), 0),
+                    (surv_id_buf.raw(), 0),
+                ],
+                &[(8, bytemuck::bytes_of(&p))],
+                ((valid_vocab - 1024).div_ceil(8), 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc_c, &[meta_buf.raw(), surv_id_buf.raw()]);
+            MetalContext::dispatch_1d(
+                &enc_c,
+                pso_fin,
+                &[
+                    (x_buf.raw(), 0),
+                    (q_buf.raw(), 0),
+                    (s_buf.raw(), 0),
+                    (meta_buf.raw(), 0),
+                    (surv_id_buf.raw(), 0),
+                    (out_id_buf.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&p))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            enc_c.endEncoding();
+            cb_c.commit();
+            cb_c.waitUntilCompleted();
+            (ref_id, out_id_buf.as_slice::<u32>(1)[0], meta_buf.as_slice::<u32>(4)[1])
+        };
+
+        // 1. 12 random hidden states (including high-magnitude outliers and negative-heavy vectors)
+        let mut prev = u32::MAX;
+        for tc in 0..12 {
+            let mut x = vec![0.0f32; hidden];
+            for (c, v) in x.iter_mut().enumerate() {
+                *v = lcg_next(&mut seed) * if tc % 3 == 0 { 0.05 } else { 3.0 };
+                if c == (tc * 131) % hidden {
+                    *v *= 25.0; // outlier channel
+                }
+            }
+            let (ref_id, got_id, n_surv) = run_case(&x, prev);
+            assert!(n_surv <= CAUCHY_MAX_SURV as u32);
+            assert_eq!(got_id, ref_id, "0-ULP mismatch on random case {tc}");
+            prev = got_id;
+        }
+
+        // 2. Exact tie test: align x with row 2048 (which is bit-identical to row 5000) -> must pick 2048!
+        let mut x_tie = vec![0.0f32; hidden];
+        for c in 0..hidden {
+            let sc = f16::from_bits(s_host[2048 * n_groups + (c >> 7)]).to_f32();
+            x_tie[c] = (q_host[2048 * hidden + c] as f32 - 127.0) * sc * 5.0;
+        }
+        let (ref_id, got_id, _) = run_case(&x_tie, 5000);
+        assert_eq!(ref_id, 2048);
+        assert_eq!(got_id, 2048, "Exact tie must choose lowest index 2048 even when seeded with 5000");
+
+        // 3. Non-finite x guard: NaN in x must set meta[1] > CAUCHY_MAX_SURV to trigger full fallback
+        let mut x_nan = vec![1.0f32; hidden];
+        x_nan[777] = f32::NAN;
+        let (_, _, n_surv_nan) = run_case(&x_nan, u32::MAX);
+        assert!(
+            n_surv_nan > CAUCHY_MAX_SURV as u32,
+            "NaN input must trigger fallback sentinel (got n_surv={n_surv_nan})"
+        );
+    }
+
+    #[test]
+    #[ignore = "real Pack-of-Pups Cauchy-Schwarz T=1 GPU A/B + 0-ULP parity across 64 real tokens"]
+    fn bench_cauchy_lm_head_pups_ab() {
+        let home = std::env::var("HOME").unwrap();
+        let pupbin = std::path::PathBuf::from(&home)
+            .join(".cache/pewter/pack-of-pups-q8-df4.pupbin");
+        assert!(pupbin.exists(), "Missing {}", pupbin.display());
+
+        let mut engine = PupEngine::new_full(
+            &pupbin,
+            EngramMode::SsdStream,
+            EmbedMode::SsdStream,
+            None,
+            512,
+            false,
+        )
+        .expect("load pupbin");
+        let mut state = engine.new_state(512).expect("new_state");
+        engine.ensure_cauchy_norms_s16().expect("build norms");
+        assert!(engine.lm_head_norms_s16.is_some());
+
+        let tok_dir = std::path::PathBuf::from(&engine.manifest.engram_dir);
+        let tokenizer = crate::tokenizer::PupTokenizer::from_dir(&tok_dir).expect("tokenizer");
+        let prompts = [
+            "Write a Rust function to compute the shortest path in a weighted graph using Dijkstra's algorithm:\n```rust\n",
+            "In a quiet coastal town where the fog lingered until noon, the old lighthouse keeper noticed that",
+            "Solve step by step: If a train leaves station A at 60 mph and another leaves station B 300 miles away at 90 mph, when do they meet? Let t be",
+            "{\"service\":\"inventory\",\"items\":[{\"sku\":\"A104\",\"qty\":",
+        ];
+
+        let hidden = engine.manifest.hidden_size;
+        let valid_vocab = engine.manifest.valid_vocab;
+        let mut hidden_states: Vec<(Vec<u16>, u32)> = Vec::new();
+        for prompt in &prompts {
+            state.reset();
+            let toks = tokenizer.encode(prompt, false).expect("encode");
+            let out = engine
+                .forward_step(&mut state, &toks, LogitsMode::LastTokenOnly, None, false)
+                .expect("prefill");
+            let mut cur = out.argmax_ids[0];
+            for _ in 0..16 {
+                let out = engine
+                    .forward_step(&mut state, &[cur], LogitsMode::LastTokenOnly, None, false)
+                    .expect("decode");
+                let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(hidden).to_vec();
+                let next_tok = out.argmax_ids[0];
+                hidden_states.push((x_bf16, next_tok));
+                cur = next_tok;
+            }
+        }
+
+        // Verify lazy logits_slice materialization matches eager full logits bit-for-bit!
+        {
+            state.reset();
+            let toks = tokenizer.encode(prompts[0], false).expect("encode");
+            let first = engine
+                .forward_step(&mut state, &toks, LogitsMode::LastTokenOnly, None, false)
+                .expect("prefill");
+            let step_cauchy = engine
+                .forward_step(&mut state, &[first.argmax_ids[0]], LogitsMode::LastTokenOnly, None, false)
+                .expect("decode cauchy");
+            assert!(step_cauchy.lazy_logits.is_some());
+            let lazy_logits = step_cauchy.logits_slice(&state, engine.manifest.vocab_size);
+            let mut best_i = 0u32;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &v) in lazy_logits[..valid_vocab].iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i as u32;
+                }
+            }
+            assert_eq!(best_i, step_cauchy.argmax_ids[0]);
+            assert!(state.scratch.prefer_full_logits.load(Ordering::Relaxed));
+        }
+
+        let x_buf = MtlBuffer::alloc(&engine.ctx.device, hidden * 2).unwrap();
+        let mut t_base = Vec::new();
+        let mut t_cauchy = Vec::new();
+        let mut mismatches = 0usize;
+        let mut sum_segs_pct = 0.0f64;
+        let mut prev_top1 = u32::MAX;
+
+        for (x_bf16, _) in &hidden_states {
+            x_buf.as_mut_slice::<u16>(hidden).copy_from_slice(x_bf16);
+
+            let cb_b = engine.ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb_b);
+            engine
+                .encode_lm_head_full(&enc, &x_buf, 0, &state.scratch.logits_f32, 0, 1)
+                .unwrap();
+            MetalContext::barrier_buffers(&enc, &[state.scratch.logits_f32.raw()]);
+            engine.encode_argmax_2stage(&enc, &state, 1).unwrap();
+            enc.endEncoding();
+            cb_b.commit();
+            cb_b.waitUntilCompleted();
+            let base_us = (cb_b.GPUEndTime() - cb_b.GPUStartTime()) * 1e6;
+            let base_id = state.scratch.out_ids_u32.as_slice::<u32>(1)[0];
+
+            let cb_c = engine.ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb_c);
+            engine
+                .encode_lm_head_cauchy_t1(&enc, &state, &x_buf, 0, prev_top1, false)
+                .unwrap();
+            enc.endEncoding();
+            cb_c.commit();
+            cb_c.waitUntilCompleted();
+            let c_us = (cb_c.GPUEndTime() - cb_c.GPUStartTime()) * 1e6;
+            let c_id = state.scratch.out_ids_u32.as_slice::<u32>(1)[0];
+            if c_id != base_id {
+                mismatches += 1;
+            }
+
+            let cb_cnt = engine.ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb_cnt);
+            engine
+                .encode_lm_head_cauchy_t1(&enc, &state, &x_buf, 0, prev_top1, true)
+                .unwrap();
+            enc.endEncoding();
+            cb_cnt.commit();
+            cb_cnt.waitUntilCompleted();
+            let segs = state.scratch.cauchy_meta_u32.as_slice::<u32>(4)[2];
+            sum_segs_pct += (segs as f64 + 1024.0 * 16.0) * 100.0 / (valid_vocab as f64 * 16.0);
+
+            t_base.push(base_us);
+            t_cauchy.push(c_us);
+            prev_top1 = base_id;
+        }
+        assert_eq!(mismatches, 0, "Expected 0/64 argmax mismatches");
+        t_base.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        t_cauchy.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mb = t_base[t_base.len() / 2];
+        let mc = t_cauchy[t_cauchy.len() / 2];
+        let mean_b: f64 = t_base.iter().sum::<f64>() / t_base.len() as f64;
+        let mean_c: f64 = t_cauchy.iter().sum::<f64>() / t_cauchy.len() as f64;
+        eprintln!(
+            "\n=== Pack-of-Pups T=1 Q8 LM Head A/B (64 Real Tokens, M1 Pro) ===\n  base   (q8_lm_head_t1_shortk+argmax): median={mb:7.1}us | mean={mean_b:7.1}us\n  cauchy (Two-Phase S=16 Progressive) : median={mc:7.1}us | mean={mean_c:7.1}us\n  speedup={:.3}x (-{:.1}us/tok) | Q8 segs read={:.1}% (pruned={:.1}%) | mismatches={mismatches}/64",
+            mb / mc,
+            mb - mc,
+            sum_segs_pct / hidden_states.len() as f64,
+            100.0 - sum_segs_pct / hidden_states.len() as f64,
+        );
     }
 }

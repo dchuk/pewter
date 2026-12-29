@@ -59,7 +59,8 @@ use crate::metal::{MetalContext, MtlBuffer};
 use crate::model::LogitsMode;
 use crate::pack::{bf16_to_f32, f32_to_bf16_rne};
 use crate::prompt_lookup::{
-    MAX_PROMPT_LOOKUP_DRAFT, SuffixAutomatonDrafter, propose_prompt_lookup,
+    ContextCopyWindow, GlobalSamCache, MAX_PROMPT_LOOKUP_DRAFT, SuffixAutomatonDrafter,
+    propose_prompt_lookup,
 };
 use crate::sampling::{
     Rng64, SamplingParams, compute_probs_top_p, sample_categorical, sample_from_logits,
@@ -421,6 +422,18 @@ pub fn glimmer_dynamic_kv_enabled() -> bool {
     parse_env_bool("GLIMMER_DYNAMIC_KV").unwrap_or(true)
 }
 
+/// Resolve `GLIMMER_CONTEXT_COPY_ONLY` environment override (`Some(true)` forces zero-RAM
+/// `ContextCopyOnly` mode without loading DFlash-2; `Some(false)` disables automatic fallback
+/// when no DFlash-2 drafter is loaded; `None` uses `GlimmerConfig` / auto-fallback).
+pub fn glimmer_context_copy_only_env() -> Option<bool> {
+    parse_env_bool("GLIMMER_CONTEXT_COPY_ONLY")
+}
+
+/// Returns `true` when `GLIMMER_CONTEXT_COPY_ONLY=1` is set in the process environment.
+pub fn glimmer_context_copy_only_enabled() -> bool {
+    glimmer_context_copy_only_env().unwrap_or(false)
+}
+
 /// Resolve prefill command-buffer slicing cadence (`GLIMMER_PREFILL_CB_LAYERS`, default `8`,
 /// `0` disables slicing) for long Muse Glimmer prefills (`n_tokens >= 128`).
 pub fn glimmer_prefill_cb_layers() -> usize {
@@ -442,6 +455,9 @@ pub struct GlimmerConfig {
     pub tokenizer_json: Option<PathBuf>,
     pub max_seq: usize,
     pub enable_dflash: bool,
+    /// Force zero-RAM `ContextCopyOnly` speculation (`GLIMMER_CONTEXT_COPY_ONLY=1` / `--context-copy-only`):
+    /// skips loading DFlash-2 (`0 MB` extra GPU RAM) and uses widening `7 -> 15` SAM bursts.
+    pub context_copy_only: bool,
     /// Maximum speculative proposals per verify step (`1..=15`, default `15`).
     pub dflash_k: usize,
     /// Optional confidence truncation threshold (`None` = auto, `Some(0.0)` = disabled).
@@ -457,16 +473,23 @@ pub struct GlimmerConfig {
 }
 
 impl GlimmerConfig {
-    /// Create a sensible default configuration targeting `model_path` with auto-discovered DFlash-2.
+    /// Create a sensible default configuration targeting `model_path` with auto-discovered DFlash-2
+    /// (unless `GLIMMER_CONTEXT_COPY_ONLY=1` is set, which skips DFlash-2 for `0 MB` extra GPU RAM).
     pub fn for_model(model_path: PathBuf) -> Self {
-        let dflash_path = discover_glimmer_dflash_gguf(&model_path);
-        let enable_dflash = dflash_path.is_some();
+        let context_copy_only = glimmer_context_copy_only_enabled();
+        let dflash_path = if context_copy_only {
+            None
+        } else {
+            discover_glimmer_dflash_gguf(&model_path)
+        };
+        let enable_dflash = !context_copy_only && dflash_path.is_some();
         Self {
             model_path,
             dflash_path,
             tokenizer_json: None,
             max_seq: GLIMMER_DEFAULT_MAX_SEQ,
             enable_dflash,
+            context_copy_only,
             dflash_k: GLIMMER_DFLASH_NUM_PROPOSALS,
             dflash_p_min: None,
             layer_cache_mib: None,
@@ -2985,6 +3008,38 @@ pub fn glimmer_verify_speculative_exact(
         return (n_accepted, corrected);
     }
 
+    let bonus_row = &target_logits_all[k * vocab_stride..k * vocab_stride + valid_vocab];
+    let bonus = sample_from_logits(bonus_row, params, rng);
+    (n_accepted, bonus)
+}
+
+/// Mathematically lossless speculative verification for deterministic `ContextCopyOnly`
+/// proposals (`q_j = delta_{drafts[j]}`) supporting up to 15 drafts.
+///
+/// - When `params.is_greedy()`: exact argmax prefix match (100% bit-exact with `T=1`).
+/// - When `params.temperature > 0.0`: exact Leviathan-Chen rejection sampling for one-hot
+///   `q_j = delta_{d_j}` (`P(accept d_j) = p_j(d_j)`, residual `(p_j - delta_{d_j})_+ / (1 - p_j(d_j))`),
+///   which is mathematically identical (`0.000` KLD) to sampling `t_j ~ p_j` and accepting iff
+///   `t_j == d_j` with zero catastrophic cancellation near `p_j(d_j) -> 1`.
+pub fn glimmer_verify_context_copy_exact(
+    drafts: &[u32],
+    target_logits_all: &[f32],
+    vocab_stride: usize,
+    valid_vocab: usize,
+    params: SamplingParams,
+    rng: &mut Rng64,
+) -> (usize, u32) {
+    let k = drafts.len().min(GLIMMER_DFLASH_NUM_PROPOSALS);
+    let mut n_accepted = 0usize;
+    for j in 0..k {
+        let row = &target_logits_all[j * vocab_stride..j * vocab_stride + valid_vocab];
+        let sampled = sample_from_logits(row, params, rng);
+        if sampled == drafts[j] {
+            n_accepted += 1;
+        } else {
+            return (n_accepted, sampled);
+        }
+    }
     let bonus_row = &target_logits_all[k * vocab_stride..k * vocab_stride + valid_vocab];
     let bonus = sample_from_logits(bonus_row, params, rng);
     (n_accepted, bonus)
@@ -9225,9 +9280,11 @@ struct GlimmerRuntime {
     drafter: Option<GlimmerDFlashDrafter>,
     df_ring: Option<GlimmerDFlashRingState>,
     df_shortlist: Option<GlimmerDFlashShortlist>,
+    context_copy_only: bool,
     timing: GlimmerTimingModel,
     dp_budget: GlimmerDpBudgetSelector,
     sam: SuffixAutomatonDrafter,
+    global_sam: Option<Arc<GlobalSamCache>>,
     fed_tokens: Vec<u32>,
     prefill_chunk: usize,
     dflash_k: usize,
@@ -9248,7 +9305,9 @@ impl GlimmerRuntime {
             cfg.tokenizer_json.as_deref(),
         )?);
 
-        let dflash_resolved = if cfg.enable_dflash {
+        let env_copy_only = glimmer_context_copy_only_env();
+        let force_copy_only = cfg.context_copy_only || env_copy_only == Some(true);
+        let dflash_resolved = if cfg.enable_dflash && !force_copy_only {
             cfg.dflash_path
                 .clone()
                 .filter(|p| p.is_file())
@@ -9270,6 +9329,8 @@ impl GlimmerRuntime {
         } else {
             (None, None, None)
         };
+        let context_copy_only =
+            force_copy_only || (drafter.is_none() && env_copy_only != Some(false));
 
         let state = GlimmerState::new(
             &engine.ctx.device,
@@ -9321,9 +9382,11 @@ impl GlimmerRuntime {
             drafter,
             df_ring,
             df_shortlist,
+            context_copy_only,
             timing,
             dp_budget,
             sam,
+            global_sam: None,
             fed_tokens: Vec::new(),
             prefill_chunk,
             dflash_k,
@@ -9377,6 +9440,8 @@ impl GlimmerRuntime {
                         if dr.rope_is_neox { "neox" } else { "norm" },
                         if rt.engine.tap_after { "after" } else { "before" },
                     )
+                } else if rt.context_copy_only {
+                    "context-copy-only(sam 7->15, 0 MB)".to_string()
                 } else {
                     "off".to_string()
                 },
@@ -9407,6 +9472,31 @@ impl GlimmerRuntime {
         if let Some(ref mut sl) = self.df_shortlist {
             sl.reset();
         }
+    }
+
+    fn propose_sam_with_global(&mut self, cur_tok: u32, max_k: usize) -> Option<(Vec<u32>, bool)> {
+        if max_k == 0 {
+            return None;
+        }
+        if let Some(local) = self.sam.propose_after(cur_tok, max_k)
+            && !local.is_empty()
+        {
+            return Some((local, true));
+        }
+        if let Some(ref gsam) = self.global_sam
+            && gsam.is_enabled()
+        {
+            let tail_keep = self.fed_tokens.len().min(63);
+            let mut tail = Vec::with_capacity(tail_keep + 1);
+            tail.extend_from_slice(&self.fed_tokens[self.fed_tokens.len() - tail_keep..]);
+            tail.push(cur_tok);
+            if let Some(global) = gsam.propose_suffix(&tail, max_k)
+                && !global.is_empty()
+            {
+                return Some((global, false));
+            }
+        }
+        None
     }
 
     fn effective_p_min(&self) -> f32 {
@@ -9677,6 +9767,11 @@ impl GlimmerRuntime {
         }
 
         let df_active = use_dflash && self.drafter.is_some() && logprobs_top_k.is_none();
+        let copy_only_active = use_dflash
+            && self.drafter.is_none()
+            && self.context_copy_only
+            && logprobs_top_k.is_none();
+        let mut copy_win = ContextCopyWindow::default();
         let greedy = sampling.is_greedy();
         let use_tree = logprobs_top_k.is_none()
             && std::env::var("GLIMMER_DFLASH_TREE")
@@ -9711,6 +9806,91 @@ impl GlimmerRuntime {
             let remaining = max_tokens - tokens.len();
             let room_kv = self.state.max_seq.saturating_sub(self.state.seq_pos + 1);
             let max_k = self.dflash_k.min(remaining).min(room_kv);
+
+            if copy_only_active && max_k > 0 {
+                // Zero-RAM ContextCopyOnly speculation (`VibeCodyH/glimmer15-16gb-mac`):
+                // widens burst window `7 -> 15` after a full-window hit; proposes 0 drafts on
+                // novel text so the backbone runs pure `T=1` solo with 0 ms miss tax.
+                let win_k = copy_win.current_window(max_k);
+                if let Some((pl_drafts, from_local_sam)) =
+                    self.propose_sam_with_global(cur_tok, win_k)
+                {
+                    let pre_pos = self.state.seq_pos;
+                    let k_draft = pl_drafts.len();
+                    let mut verify_toks = Vec::with_capacity(1 + k_draft);
+                    verify_toks.push(cur_tok);
+                    verify_toks.extend_from_slice(&pl_drafts);
+                    total_drafted += k_draft;
+                    prompt_lookup_hits += 1;
+
+                    let tv0 = Instant::now();
+                    let out = self.engine.forward_step(
+                        &mut self.state,
+                        &verify_toks,
+                        LogitsMode::AllTokens,
+                        None,
+                    )?;
+                    let ver_ms = tv0.elapsed().as_secs_f64() * 1000.0;
+                    self.timing.observe_verify(verify_toks.len(), ver_ms);
+                    self.dp_budget.observe_latency(verify_toks.len(), ver_ms);
+
+                    let (n_acc, next_tok) = if greedy {
+                        glimmer_verify_greedy(&verify_toks[1..], &out.argmax_ids)
+                    } else {
+                        let logits = out.logits_slice(&self.state, vocab);
+                        glimmer_verify_context_copy_exact(
+                            &verify_toks[1..],
+                            logits,
+                            vocab,
+                            vocab,
+                            sampling,
+                            rng,
+                        )
+                    };
+
+                    copy_win.observe(k_draft, n_acc);
+                    if from_local_sam {
+                        self.sam.observe_outcome(k_draft, n_acc);
+                    }
+
+                    let keep = n_acc + 1;
+                    self.state.rollback(pre_pos + keep);
+                    self.fed_tokens.extend_from_slice(&verify_toks[..keep]);
+                    self.sam.feed_slice(&verify_toks[..keep]);
+
+                    cycles += 1;
+                    total_accepted += n_acc;
+
+                    let mut emitted_toks = Vec::with_capacity(keep);
+                    emitted_toks.extend_from_slice(&verify_toks[1..=n_acc]);
+                    emitted_toks.push(next_tok);
+
+                    let mut stopped = false;
+                    for &tok in &emitted_toks {
+                        if tokens.len() >= max_tokens {
+                            stopped = true;
+                            break;
+                        }
+                        tokens.push(tok);
+                        if stop_on_eos && eos_set.contains(&tok) {
+                            hit_eos = true;
+                            stopped = true;
+                            break;
+                        }
+                        if !on_token(tok, None) {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                    cur_tok = next_tok;
+                    continue;
+                } else {
+                    copy_win.observe_miss();
+                }
+            }
 
             if !df_active || max_k == 0 {
                 // Standalone `T = 1` decode (also used on the final token when `max_k == 0`)
@@ -9778,7 +9958,8 @@ impl GlimmerRuntime {
             // 16-node DFlash-2 + Unary Rescue verification tree (lossless for BOTH greedy & sampled!).
             // Outside tree mode (or when DFlash-2 is suppressed), greedy SAM acts as a standalone drafter.
             let sam_hit = if use_tree || greedy {
-                self.sam.propose_after(cur_tok, max_k)
+                self.propose_sam_with_global(cur_tok, max_k)
+                    .map(|(d, _)| d)
             } else {
                 None
             };
@@ -10368,13 +10549,15 @@ impl GlimmerBundle {
             model_id: self.model_id.clone(),
             quant_label: if rt.drafter.is_some() {
                 "Q4_K_XL+DF2".to_string()
+            } else if rt.context_copy_only {
+                "Q4_K_XL+CopyOnly".to_string()
             } else {
                 "Q4_K_XL".to_string()
             },
             embed_mode: "SsdStream".to_string(),
             engram_mode: "none".to_string(),
             experts_mode,
-            dflash_enabled: rt.drafter.is_some(),
+            dflash_enabled: rt.drafter.is_some() || rt.context_copy_only,
             adaptive_draft: rt.dflash_p_min.is_none() || rt.effective_p_min() > 0.0,
             max_seq: rt.state.max_seq,
             kv_cache_mb: rt.state.kv_bytes() as f64 / (1024.0 * 1024.0),
@@ -10411,6 +10594,12 @@ pub fn resolve_glimmer_reasoning_effort(
 impl InferenceBackend for GlimmerBundle {
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn attach_global_sam(&self, sam: Arc<GlobalSamCache>) {
+        if let Ok(mut rt) = self.runtime.lock() {
+            rt.global_sam = Some(sam);
+        }
     }
 
     fn generate_stream(
@@ -10455,7 +10644,7 @@ impl InferenceBackend for GlimmerBundle {
             top_p: req.top_p,
         };
         let mut rng = Rng64::from_entropy();
-        let use_dflash = req.use_dflash && rt.drafter.is_some() && !req.logprobs;
+        let use_dflash = req.use_dflash && (rt.drafter.is_some() || rt.context_copy_only) && !req.logprobs;
 
         if let Some(ref store) = self.telemetry {
             store.begin_prefill(prompt_len, 0);
@@ -10624,6 +10813,14 @@ impl InferenceBackend for GlimmerBundle {
         } else {
             "length"
         };
+        if let Some(ref gsam) = rt.global_sam
+            && gsam.is_enabled()
+        {
+            let mut req_tokens = Vec::with_capacity(prompt_ids.len() + stats.tokens.len());
+            req_tokens.extend_from_slice(&prompt_ids);
+            req_tokens.extend_from_slice(&stats.tokens);
+            gsam.ingest_request(&req_tokens);
+        }
         let tps = stats.decode_tok_per_sec();
 
         if let Some(ref store) = self.telemetry {
@@ -10715,7 +10912,7 @@ pub fn run_generate(
 
     let sampling = SamplingParams { temperature, top_p };
     let mut rng = Rng64::from_entropy();
-    let use_dflash = cfg.enable_dflash && rt.drafter.is_some();
+    let use_dflash = (cfg.enable_dflash && rt.drafter.is_some()) || rt.context_copy_only;
     let (first_tok, pp_sec, _) = rt.prefill(&prompt_ids, use_dflash, false, sampling, &mut rng)?;
 
     let mut eos_set = HashSet::new();
@@ -10776,7 +10973,7 @@ pub fn run_chat(
 
     let sampling = SamplingParams { temperature, top_p };
     let mut rng = Rng64::from_entropy();
-    let mut use_dflash = cfg.enable_dflash && rt.drafter.is_some();
+    let mut use_dflash = (cfg.enable_dflash && rt.drafter.is_some()) || rt.context_copy_only;
 
     println!("Muse Glimmer 1.5-30B (Native Metal 4.0 / 3.1) — Interactive Chat");
     println!("Commands: /reset, /dflash on|off, /stats, /quit\n");
@@ -10805,8 +11002,8 @@ pub fn run_chat(
                 continue;
             }
             "/dflash on" => {
-                use_dflash = rt.drafter.is_some();
-                println!("[DFlash-2: {use_dflash}]\n");
+                use_dflash = rt.drafter.is_some() || rt.context_copy_only;
+                println!("[DFlash-2 / ContextCopyOnly: {use_dflash}]\n");
                 continue;
             }
             "/dflash off" => {
@@ -10892,8 +11089,9 @@ pub fn run_bench(cfg: GlimmerConfig, pp_len: usize, tg_len: usize) -> Result<()>
     // Warmup pipelines
     eprintln!("[Bench] Warming up Muse Glimmer 1.5-30B Metal pipelines...");
     let warm_ids = tokenizer.encode("Hello world, warming up Metal kernels.", true)?;
-    let (w_tok, _, _) = rt.prefill(&warm_ids, rt.drafter.is_some(), false, sampling, &mut rng)?;
-    let _ = rt.decode(w_tok, 8, rt.drafter.is_some(), false, &eos_set, sampling, &mut rng, |_| true)?;
+    let warm_spec = rt.drafter.is_some() || rt.context_copy_only;
+    let (w_tok, _, _) = rt.prefill(&warm_ids, warm_spec, false, sampling, &mut rng)?;
+    let _ = rt.decode(w_tok, 8, warm_spec, false, &eos_set, sampling, &mut rng, |_| true)?;
 
     // 1. Prompt processing benchmark (`pp_len`)
     let base_prompt = "Explain the architecture of dense hybrid sliding-window and global-attention transformers, including QK-RMSNorm, rotary positional embeddings, Q4_K quantization, and block-diffusion speculative decoding on unified-memory Apple Silicon GPUs. ";
@@ -10953,7 +11151,13 @@ pub fn run_bench(cfg: GlimmerConfig, pp_len: usize, tg_len: usize) -> Result<()>
         rt.state.kv_bytes() as f64 / (1024.0 * 1024.0),
         kv_tag,
         rt.state.max_seq,
-        rt.drafter.is_some(),
+        if rt.drafter.is_some() {
+            "dflash2"
+        } else if rt.context_copy_only {
+            "context-copy-only(0 MB)"
+        } else {
+            "off"
+        },
     );
     println!(
         "  Prompt Processing (pp{pp_len})  : {:8.2} tok/s  ({pp_sec:.3}s)",
@@ -11032,6 +11236,44 @@ pub fn run_bench(cfg: GlimmerConfig, pp_len: usize, tg_len: usize) -> Result<()>
         };
         println!(
             "  Speculative 3-Domain Mean  : {:8.2} tok/s  ({speedup:.2}x vs standalone)",
+            spec_mean
+        );
+    } else if rt.context_copy_only {
+        println!(
+            "  --- Speculative (ContextCopyOnly, 0 MB RAM, SAM 7->15) ---"
+        );
+        let mut spec_sum = 0.0f64;
+        for (label, ids) in &domain_ids {
+            let (first_tok, _, _) = rt.prefill(ids, true, false, sampling, &mut rng)?;
+            let st = rt.decode(
+                first_tok,
+                tg_len,
+                true,
+                false,
+                &eos_set,
+                sampling,
+                &mut rng,
+                |_| true,
+            )?;
+            let tps = st.decode_tok_per_sec();
+            spec_sum += tps;
+            println!(
+                "  Decode tg{tg_len} [{label}]       : {:8.2} tok/s  (emit={:.2}/step, acc={:.1}%, cyc={}, pl={})",
+                tps,
+                st.avg_tokens_per_step(),
+                st.acceptance_pct(),
+                st.cycles,
+                st.prompt_lookup_hits,
+            );
+        }
+        let spec_mean = spec_sum / domains.len() as f64;
+        let speedup = if standalone_mean > 0.0 {
+            spec_mean / standalone_mean
+        } else {
+            1.0
+        };
+        println!(
+            "  ContextCopy 3-Domain Mean  : {:8.2} tok/s  ({speedup:.2}x vs standalone)",
             spec_mean
         );
     }
@@ -14380,5 +14622,189 @@ mod tests {
                 quant
             );
         }
+    }
+
+    #[test]
+    fn context_copy_only_widening_7_to_15_reset_and_zero_draft_solo_fallback() {
+        let mut sam = SuffixAutomatonDrafter::new();
+        let mut win = ContextCopyWindow::default();
+
+        // Build a prompt containing a 48-token code block (tokens 1000..1048), followed by
+        // unrelated novel tokens (5000..5010).
+        let code_block: Vec<u32> = (1000..1048).collect();
+        let mut prompt = vec![900, 901, 902, 903];
+        prompt.extend_from_slice(&code_block);
+        prompt.extend(5000..5010);
+        sam.feed_slice(&prompt);
+
+        // Phase 1: Novel prose/math tokens (6000..6005) -> 0 drafts proposed -> pure T=1 solo!
+        let mut solo_steps = 0usize;
+        for tok in 6000..6005u32 {
+            let k = win.current_window(GLIMMER_DFLASH_NUM_PROPOSALS);
+            assert_eq!(k, 7);
+            assert_eq!(sam.propose_after(tok, k), None);
+            win.observe_miss();
+            sam.feed_token(tok);
+            solo_steps += 1;
+        }
+        assert_eq!(solo_steps, 5);
+        assert!(!win.is_wide());
+
+        // Phase 2: Model starts echoing the code block (first 4 tokens 1000..=1003).
+        sam.feed_slice(&[1000, 1001, 1002]);
+        let cur = 1003u32;
+
+        // First burst: base window = 7 -> proposes [1004..1011] (7 tokens).
+        let k1 = win.current_window(GLIMMER_DFLASH_NUM_PROPOSALS);
+        assert_eq!(k1, 7);
+        let d1 = sam
+            .propose_after(cur, k1)
+            .expect("expected initial 7-token suffix burst");
+        assert_eq!(d1, (1004..1011).collect::<Vec<u32>>());
+        // Full-window hit (7/7) -> widens to 15!
+        let target1: Vec<u32> = (1004..1012).collect();
+        let (acc1, next1) = glimmer_verify_greedy(&d1, &target1);
+        assert_eq!(acc1, 7);
+        assert_eq!(next1, 1011);
+        win.observe(d1.len(), acc1);
+        sam.observe_outcome(d1.len(), acc1);
+        assert!(win.is_wide());
+        sam.feed_token(cur);
+        sam.feed_slice(&d1);
+
+        // Second burst: widened window = 15 -> proposes [1012..1027] (15 tokens)!
+        let k2 = win.current_window(GLIMMER_DFLASH_NUM_PROPOSALS);
+        assert_eq!(k2, 15);
+        let d2 = sam
+            .propose_after(next1, k2)
+            .expect("expected widened 15-token suffix burst");
+        assert_eq!(d2, (1012..1027).collect::<Vec<u32>>());
+        // Full 15/15 hit -> stays widened at 15!
+        let target2: Vec<u32> = (1012..1028).collect();
+        let (acc2, next2) = glimmer_verify_greedy(&d2, &target2);
+        assert_eq!(acc2, 15);
+        assert_eq!(next2, 1027);
+        win.observe(d2.len(), acc2);
+        sam.observe_outcome(d2.len(), acc2);
+        assert!(win.is_wide());
+        sam.feed_token(next1);
+        sam.feed_slice(&d2);
+
+        // Third burst: widened window = 15 -> proposes [1028..1043], but target diverges at index 6!
+        let k3 = win.current_window(GLIMMER_DFLASH_NUM_PROPOSALS);
+        assert_eq!(k3, 15);
+        let d3 = sam
+            .propose_after(next2, k3)
+            .expect("expected second widened 15-token burst");
+        assert_eq!(d3.len(), 15);
+        let mut target3: Vec<u32> = (1028..1044).collect();
+        target3[6] = 7777; // Divergence on edited identifier -> partial accept (6/15)!
+        let (acc3, next3) = glimmer_verify_greedy(&d3, &target3);
+        assert_eq!(acc3, 6);
+        assert_eq!(next3, 7777);
+        win.observe(d3.len(), acc3);
+        sam.observe_outcome(d3.len(), acc3);
+        // Partial accept immediately resets window back to 7!
+        assert!(!win.is_wide());
+        assert_eq!(win.current_window(GLIMMER_DFLASH_NUM_PROPOSALS), 7);
+        sam.feed_token(next2);
+        sam.feed_slice(&d3[..acc3]);
+
+        // Phase 3: Novel token `7777` has no suffix match -> 0 drafts proposed (T=1 solo).
+        assert_eq!(sam.propose_after(next3, win.current_window(15)), None);
+    }
+
+    #[test]
+    fn glimmer_verify_context_copy_exact_greedy_and_stochastic_lossless() {
+        let vocab = 16usize;
+        // Construct 6 rows of target logits (for k=5 drafts + 1 bonus slot).
+        let mut logits = vec![-2.0f32; 6 * vocab];
+        let winners = [3u32, 7, 11, 2, 14, 9];
+        for (row, &w) in winners.iter().enumerate() {
+            logits[row * vocab + w as usize] = 4.5;
+            logits[row * vocab + ((w as usize + 1) % vocab)] = 3.8;
+            logits[row * vocab + ((w as usize + 2) % vocab)] = 3.1;
+        }
+
+        // 1. Greedy verification (temp == 0.0): exact match across full accept, partial, and 0-accept.
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+        };
+        let mut rng_g = Rng64::new(1);
+        assert_eq!(
+            glimmer_verify_context_copy_exact(&[3, 7, 11, 2, 14], &logits, vocab, vocab, greedy, &mut rng_g),
+            (5, 9)
+        );
+        assert_eq!(
+            glimmer_verify_context_copy_exact(&[3, 7, 99, 2, 14], &logits, vocab, vocab, greedy, &mut rng_g),
+            (2, 11)
+        );
+        assert_eq!(
+            glimmer_verify_context_copy_exact(&[0, 7, 11, 2, 14], &logits, vocab, vocab, greedy, &mut rng_g),
+            (0, 3)
+        );
+
+        // 2. Stochastic verification (temp > 0): coupled-seed exact bit-equivalence with standalone T=1!
+        let stoch = SamplingParams {
+            temperature: 0.85,
+            top_p: 0.95,
+        };
+        for seed in 1..=25u64 {
+            let mut rng_spec = Rng64::new(seed);
+            let mut rng_solo = Rng64::new(seed);
+            let drafts = [3u32, 7, 11, 2, 14];
+            let (n_acc, next_tok) = glimmer_verify_context_copy_exact(
+                &drafts,
+                &logits,
+                vocab,
+                vocab,
+                stoch,
+                &mut rng_spec,
+            );
+            let mut emitted_spec = drafts[..n_acc].to_vec();
+            emitted_spec.push(next_tok);
+
+            let mut emitted_solo = Vec::with_capacity(emitted_spec.len());
+            for j in 0..emitted_spec.len() {
+                let row = &logits[j * vocab..(j + 1) * vocab];
+                emitted_solo.push(sample_from_logits(row, stoch, &mut rng_solo));
+            }
+            assert_eq!(
+                emitted_spec, emitted_solo,
+                "Stochastic ContextCopyOnly verification must match standalone T=1 identically (seed={seed})"
+            );
+        }
+
+        // 3. Monte Carlo distribution check: verify 0.000-KLD lossless marginal distribution on row 0
+        //    regardless of what deterministic draft token is proposed!
+        let row0 = &logits[..vocab];
+        let expected_p = compute_probs_top_p(row0, stoch);
+        let trials = 40_000usize;
+        let mut counts = vec![0usize; vocab];
+        let mut rng_mc = Rng64::new(1337);
+        for _ in 0..trials {
+            // Propose token 4 (the 2nd-highest probability token, NOT the mode) to stress both accept & reject!
+            let (n_acc, next_tok) = glimmer_verify_context_copy_exact(
+                &[4],
+                &logits[..2 * vocab],
+                vocab,
+                vocab,
+                stoch,
+                &mut rng_mc,
+            );
+            let emitted = if n_acc == 1 { 4 } else { next_tok };
+            counts[emitted as usize] += 1;
+        }
+        let mut l1_err = 0.0f64;
+        for (i, &ep) in expected_p.iter().enumerate() {
+            let emp = counts[i] as f64 / trials as f64;
+            l1_err += (emp - ep as f64).abs();
+        }
+        let tv_dist = 0.5 * l1_err;
+        assert!(
+            tv_dist < 0.015,
+            "Stochastic ContextCopyOnly TV distance too large: {tv_dist:.4}"
+        );
     }
 }
