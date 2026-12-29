@@ -117,18 +117,18 @@ impl FamilyKey {
 
     pub fn ram_range(self) -> &'static str {
         match self {
-            Self::Pups => "2.7 – 12.0 GB Metal",
-            Self::Glimmer => "10.2 – 16.8 GB Metal",
+            Self::Pups => "3.3 – 12.0 GB Metal",
+            Self::Glimmer => "8.5 – 10.2 GB Metal",
             Self::Inkling => "8.5 GB Metal",
-            Self::Neutrino => "5.4 – 5.5 GB Resident",
+            Self::Neutrino => "5.5 GB Resident",
         }
     }
 
     pub fn blurb(self) -> &'static str {
         match self {
-            Self::Pups => "Fastest all-around coding & reasoning MoE with 4 presets from Ultra-Low 2.7 GB to full 12 GB Q8.",
-            Self::Glimmer => "Strong 30B dense model with Spine-First DFlash-2 draft trees (~10.2 GB Ora-2.5bpw resident or 8 GiB NVMe stream).",
-            Self::Inkling => "Open Apache-2.0 looped 26.4B MoE (GSQ-RCO IQ2_S) in pure Rust + Metal + Hybrid GPU||ANE prefill (3× loop reuse).",
+            Self::Pups => "Fastest all-around coding & reasoning MoE with 3 clear tiers for 8 GB, 16 GB, and 24–32+ GB Macs.",
+            Self::Glimmer => "Strong 30B dense model with Hybrid ANE prefill: 10.2 GB w/ DFlash-2 or 8.5 GB ContextCopy (no drafter).",
+            Self::Inkling => "Open Apache-2.0 looped 26.4B MoE (GSQ-RCO IQ2_S) in pure Rust + Metal + Hybrid GPU||ANE prefill.",
             Self::Neutrino => "Compact 32K-context reasoning model with 0.08 s load and EAGLE-3 speculative decoding.",
         }
     }

@@ -80,6 +80,8 @@ pub struct PresetSpec {
     pub hf_repo: &'static str,
     pub download_size_summary: &'static str,
     pub dflash: bool,
+    pub context_copy_only: bool,
+    pub visible: bool,
     pub engram: &'static str,
     pub embed: &'static str,
     pub expert_cache_mib: Option<usize>,
@@ -97,14 +99,16 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         flag: "--pups-fast",
         family: ModelFamily::PackOfPups,
         title: "Pack-of-Pups 35B MoE",
-        mode_tag: "Fast · Resident Q8 + DFlash-2",
+        mode_tag: "Fast · Resident Q8 + DFlash-2 + Hybrid ANE",
         ram_summary: "~12.0 GB Metal / 0.3 GB Phys",
         speed_summary: "71.4 tok/s · 424 pp (ANE)",
-        description: "Lossless Q8 dense + ternary MoE resident in unified memory. Best coding accuracy & top speed on 24–32+ GB Macs.",
+        description: "Lossless Q8 dense + ternary MoE resident in unified memory with Hybrid ANE prefill. Best coding accuracy & top speed on 24–32+ GB Macs.",
         min_system_ram_gb: 24,
         hf_repo: "LoyalAI/Pack-of-Pups",
         download_size_summary: "~16 GB HF + Q8 pack",
         dflash: true,
+        context_copy_only: false,
+        visible: true,
         engram: "ssd",
         embed: "ssd",
         expert_cache_mib: None,
@@ -128,6 +132,8 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         hf_repo: "LoyalAI/Pack-of-Pups",
         download_size_summary: "~16 GB HF + Q4H pack",
         dflash: true,
+        context_copy_only: false,
+        visible: true,
         engram: "ssd",
         embed: "ssd",
         expert_cache_mib: Some(4096),
@@ -143,14 +149,16 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         flag: "--pups-low-ram",
         family: ModelFamily::PackOfPups,
         title: "Pack-of-Pups 35B MoE",
-        mode_tag: "Low RAM · 1.5 GiB SLRU + DFlash-2",
+        mode_tag: "Low RAM · 1.5 GiB SLRU + Split-Pass MoE",
         ram_summary: "~3.3 GB Metal / 1.9 GB Phys",
-        speed_summary: "23.5 tok/s · 377 pp",
-        description: "3.4 GB tier streaming MoE + Engram + embeddings via F_NOCACHE NVMe with Split-Pass MoE overlap. Runs comfortably alongside heavy apps on 8–16 GB Macs.",
+        speed_summary: "23.6 tok/s · 371 pp",
+        description: "Streaming 35B MoE via F_NOCACHE NVMe with Split-Pass MoE overlap. Fits comfortably alongside heavy apps on 8–16 GB Macs.",
         min_system_ram_gb: 8,
         hf_repo: "LoyalAI/Pack-of-Pups",
         download_size_summary: "~16 GB HF + Q4H pack",
         dflash: true,
+        context_copy_only: false,
+        visible: true,
         engram: "ssd",
         embed: "ssd",
         expert_cache_mib: Some(1536),
@@ -166,14 +174,16 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         flag: "--pups-ultra-low",
         family: ModelFamily::PackOfPups,
         title: "Pack-of-Pups 35B MoE",
-        mode_tag: "Ultra-Low RAM · 1 GiB SLRU + DFlash-2",
+        mode_tag: "Ultra-Low RAM · 1 GiB SLRU + DFlash-2 (CLI alias)",
         ram_summary: "~2.7 GB Metal / 1.3 GB Phys",
-        speed_summary: "21.2 tok/s · 353 pp",
-        description: "Minimum-RAM 35B MoE mode with Split-Pass MoE overlap, persistent 40 KB warm-start (~92 ms sync), and hybrid prefill. Ideal for base 8 GB Macs.",
+        speed_summary: "21.2 tok/s · 356 pp",
+        description: "Minimum-RAM 1 GiB SLRU mode (legacy CLI alias; use --pups-low-ram or --expert-cache-mib 1024).",
         min_system_ram_gb: 8,
         hf_repo: "LoyalAI/Pack-of-Pups",
         download_size_summary: "~16 GB HF + Q4H pack",
         dflash: true,
+        context_copy_only: false,
+        visible: false,
         engram: "ssd",
         embed: "ssd",
         expert_cache_mib: Some(1024),
@@ -189,14 +199,16 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         flag: "--glimmer-fast",
         family: ModelFamily::MuseGlimmer,
         title: "Muse Glimmer 1.5-30B",
-        mode_tag: "Fast · Resident Ora-2.5bpw / Q4_K + DFlash-2",
+        mode_tag: "Fast · Resident Ora-2.5bpw + DFlash-2 + Hybrid ANE",
         ram_summary: "~10.2 GB Metal (Ora-2.5bpw)",
-        speed_summary: "13.0 tok/s · 62–87 pp (ANE) · 14.2–14.7 (Q4_K)",
-        description: "All 52 dense layers pinned zero-copy (~10.2 GB Ora-2.5bpw or ~16.8 GB Q4_K) with Spine-First DFlash-2 draft-tree verification. Fits 16–32+ GB Macs.",
+        speed_summary: "13.0 tok/s · 87 pp (ANE)",
+        description: "All 52 dense layers pinned zero-copy (~10.2 GB Ora-2.5bpw or ~16.8 GB Q4_K) with DFlash-2 draft trees and Hybrid ANE prefill. Fits 16–32+ GB Macs.",
         min_system_ram_gb: 16,
         hf_repo: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
         download_size_summary: "~11.5 GB (Ora-2.5bpw + DFlash)",
         dflash: true,
+        context_copy_only: false,
+        visible: true,
         engram: "ssd",
         embed: "ssd",
         expert_cache_mib: None,
@@ -212,18 +224,20 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         flag: "--glimmer-low-ram",
         family: ModelFamily::MuseGlimmer,
         title: "Muse Glimmer 1.5-30B",
-        mode_tag: "Low RAM · 8 GiB NVMe Stream + DFlash-2",
-        ram_summary: "~11.1 GB Metal / 0.9 GB Phys",
-        speed_summary: "6.9 tok/s (11.3 math) · 58 pp",
-        description: "29/52 layers pinned + 519 MiB double-buffered NVMe staging with DFlash-2 (2.71x vs standalone, up to 11.3 tok/s math). Fits 16 GB Macs even with Q4_K.",
+        mode_tag: "Low RAM · Resident Ora-2.5bpw + ContextCopy (No Drafter)",
+        ram_summary: "~8.5 GB Metal (Ora-2.5bpw)",
+        speed_summary: "9.1–13.9 tok/s · 87 pp (ANE)",
+        description: "Skips loading the DFlash-2 drafter (-1.74 GB RAM, 0.6 s load) while keeping zero-RAM ContextCopy suffix speculation (up to 13.9 tok/s on code edits). Ideal for tight 16 GB Macs.",
         min_system_ram_gb: 16,
         hf_repo: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
-        download_size_summary: "~11.5 GB (Ora-2.5bpw + DFlash)",
-        dflash: true,
+        download_size_summary: "~8.88 GB (Ora-2.5bpw)",
+        dflash: false,
+        context_copy_only: true,
+        visible: true,
         engram: "ssd",
         embed: "ssd",
         expert_cache_mib: None,
-        layer_cache_mib: Some(8192),
+        layer_cache_mib: None,
         kv_mode: None,
         kv_blk_skip: false,
         default_max_seq: 4096,
@@ -236,13 +250,15 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         family: ModelFamily::Inkling2,
         title: "Inkling-2-Mini 26.4B",
         mode_tag: "Fast · GSQ-RCO IQ2_S + Hybrid ANE (Apache-2.0)",
-        ram_summary: "~8.5 GB Metal / 0.15 GB Phys",
-        speed_summary: "19.7 tok/s · 164 pp (ANE + BM64 + BF16)",
-        description: "Open Apache-2.0 looped 26.4B MoE (24 phys / 48 logical layers) in pure Rust + Metal + Hybrid GPU||ANE prefill with SSD-streamed BF16 embeddings and zero-RAM ContextCopy speculation.",
+        ram_summary: "~8.5 GB Metal / 0.14 GB Phys",
+        speed_summary: "19.7 tok/s · 164 pp (ANE)",
+        description: "Open Apache-2.0 looped 26.4B MoE (24 phys / 48 logical layers) in pure Rust + Metal + Hybrid GPU||ANE prefill with SSD-streamed BF16 embeddings.",
         min_system_ram_gb: 16,
         hf_repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
         download_size_summary: "~8.98 GB (GSQ-RCO-IQ2_S)",
         dflash: false,
+        context_copy_only: false,
+        visible: true,
         engram: "ssd",
         embed: "ssd",
         expert_cache_mib: None,
@@ -262,10 +278,12 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         ram_summary: "~5.5 GB Resident",
         speed_summary: "26.8–30.0 tok/s · 184–201 pp",
         description: "Compressed looped 26.4B reasoning model with 32K context, ~0.1 s load, and Fermion-KV k4v2. Powered by Neutrino, Fermion Research.",
-        min_system_ram_gb: 16,
+        min_system_ram_gb: 8,
         hf_repo: "FermionResearch/Neutrino-2",
         download_size_summary: "~5.5 GB (Target + Draft)",
         dflash: true,
+        context_copy_only: false,
+        visible: true,
         engram: "ssd",
         embed: "ssd",
         expert_cache_mib: None,
@@ -281,14 +299,16 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         flag: "--neutrino-compact",
         family: ModelFamily::Neutrino2,
         title: "Neutrino-2 26.4B",
-        mode_tag: "Compact KV · k3v2 + Block-Skip (32K)",
+        mode_tag: "Compact KV · k3v2 + Block-Skip (CLI alias)",
         ram_summary: "~5.4 GB Resident (-42 MB KV)",
         speed_summary: "~27–30 tok/s · 184–201 pp",
-        description: "Lowest-RAM 32K Neutrino-2 setup with k3v2 KV compression and Fermion-KV block skipping. Powered by Neutrino, Fermion Research.",
+        description: "Legacy CLI alias for Neutrino-2 with k3v2 KV compression and block skipping. Powered by Neutrino, Fermion Research.",
         min_system_ram_gb: 8,
         hf_repo: "FermionResearch/Neutrino-2",
         download_size_summary: "~5.5 GB (Target + Draft)",
         dflash: true,
+        context_copy_only: false,
+        visible: false,
         engram: "ssd",
         embed: "ssd",
         expert_cache_mib: None,
@@ -299,6 +319,12 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         prefer_q4h: false,
     },
 ];
+
+/// Curated visible presets shown in `pewter presets`, the TUI picker, and `Pewter.app`
+/// (excluding hidden backward-compatible CLI aliases like `--pups-ultra-low` & `--neutrino-compact`).
+pub fn visible_presets() -> impl Iterator<Item = &'static PresetSpec> {
+    ALL_PRESETS.iter().filter(|p| p.visible)
+}
 
 impl PresetId {
     pub fn spec(self) -> &'static PresetSpec {
@@ -329,15 +355,15 @@ pub struct PresetArgs {
     #[arg(long = "pups-low-ram", alias = "pups_low_ram")]
     pub pups_low_ram: bool,
 
-    /// Shorthand for `--preset pups-ultra-low` (Pack-of-Pups 1 GiB SLRU, ~2.7 GB)
-    #[arg(long = "pups-ultra-low", alias = "pups_ultra_low")]
+    /// Hidden legacy alias for `--preset pups-ultra-low` (Pack-of-Pups 1 GiB SLRU, ~2.7 GB)
+    #[arg(long = "pups-ultra-low", alias = "pups_ultra_low", hide = true)]
     pub pups_ultra_low: bool,
 
-    /// Shorthand for `--preset glimmer-fast` (Muse Glimmer 1.5-30B resident, ~10.3 GB Ora-2.5bpw / ~16.8 GB Q4_K)
+    /// Shorthand for `--preset glimmer-fast` (Muse Glimmer 1.5-30B resident + DFlash-2, ~10.2 GB)
     #[arg(long = "glimmer-fast", alias = "glimmer_fast")]
     pub glimmer_fast: bool,
 
-    /// Shorthand for `--preset glimmer-low-ram` (Muse Glimmer 1.5-30B 8 GiB NVMe stream, ~11 GB)
+    /// Shorthand for `--preset glimmer-low-ram` (Muse Glimmer 1.5-30B ContextCopy, no drafter, ~8.5 GB)
     #[arg(long = "glimmer-low-ram", alias = "glimmer_low_ram")]
     pub glimmer_low_ram: bool,
 
@@ -349,8 +375,8 @@ pub struct PresetArgs {
     #[arg(long = "neutrino-fast", alias = "neutrino_fast")]
     pub neutrino_fast: bool,
 
-    /// Shorthand for `--preset neutrino-compact` (Neutrino-2 26.4B k3v2 + block-skip, ~5.4 GB)
-    #[arg(long = "neutrino-compact", alias = "neutrino_compact")]
+    /// Hidden legacy alias for `--preset neutrino-compact` (Neutrino-2 26.4B k3v2 + block-skip, ~5.4 GB)
+    #[arg(long = "neutrino-compact", alias = "neutrino_compact", hide = true)]
     pub neutrino_compact: bool,
 }
 
@@ -490,7 +516,7 @@ fn discover_glimmer_ora_gguf_in_hf_cache() -> Option<PathBuf> {
 /// Format an auto-detected RAM summary for a preset, reflecting the actual installed Glimmer
 /// GGUF size (e.g. `~10.3 GB Metal (Ora-2.5bpw)` vs `~16.8 GB Metal (Q4_K)`) when available.
 pub fn format_preset_ram_summary(spec: &PresetSpec, model_path: &Path, installed: bool) -> String {
-    if spec.id == PresetId::GlimmerFast
+    if matches!(spec.id, PresetId::GlimmerFast | PresetId::GlimmerLowRam)
         && installed
         && let Ok(meta) = std::fs::metadata(model_path)
     {
@@ -510,7 +536,8 @@ pub fn format_preset_ram_summary(spec: &PresetSpec, model_path: &Path, installed
             } else {
                 "GGUF"
             };
-            let est_metal_gb = (file_gb + 1.32).max(1.0);
+            let overhead_gb = if spec.context_copy_only { -0.42 } else { 1.32 };
+            let est_metal_gb = (file_gb + overhead_gb).max(1.0);
             return format!("~{est_metal_gb:.1} GB Metal ({quant_tag})");
         }
     }
@@ -564,6 +591,7 @@ pub struct ResolvedRunConfig {
     pub model_path: PathBuf,
     pub preset: Option<PresetId>,
     pub dflash: bool,
+    pub context_copy_only: bool,
     pub engram: String,
     pub embed: String,
     pub expert_cache_mib: Option<usize>,
@@ -596,6 +624,7 @@ pub fn apply_preset_overrides(
             model_path,
             preset: Some(pid),
             dflash: cli_dflash || spec.dflash,
+            context_copy_only: spec.context_copy_only && !cli_dflash,
             engram: if cli_engram != "ssd" {
                 cli_engram.to_string()
             } else {
@@ -617,6 +646,7 @@ pub fn apply_preset_overrides(
             model_path: explicit_model.unwrap_or_else(|| default_model.to_path_buf()),
             preset: None,
             dflash: cli_dflash,
+            context_copy_only: false,
             engram: cli_engram.to_string(),
             embed: cli_embed.to_string(),
             expert_cache_mib: cli_expert_cache_mib,
@@ -752,10 +782,9 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
             format!("~{:.1} tok/s", base * eff_scale)
         }
         PresetId::GlimmerLowRam => {
-            // 29/52 layers pinned in unified RAM + 23/52 streamed from NVMe (calibrated to 3-domain
-            // `pewter bench` mean on M1 Pro).
-            let t_ms = (72.0 / eff_scale) + 74.0;
-            format!("~{:.1} tok/s", 1000.0 / t_ms)
+            // Resident Ora-2.5bpw without DFlash-2 drafter (~8.5 GB Metal, 9.1 tok/s standalone /
+            // up to 13.9 tok/s on code edits via zero-RAM ContextCopyOnly).
+            format!("~{:.1} tok/s", 9.1 * eff_scale)
         }
         PresetId::InklingFast => {
             format!("~{:.1} tok/s", 19.7 * eff_scale)
@@ -814,8 +843,7 @@ pub fn build_presets_catalog_json() -> PresetsCatalogJson {
     let sys_ram_gb = hw.sys_ram_total_gb.max(8.0);
     let sys_ram_bytes = (sys_ram_gb * (1024.0 * 1024.0 * 1024.0)).round() as u64;
     let bw = estimate_apple_chip_bw_gbs(&chip, hw.gpu_cores);
-    let presets = ALL_PRESETS
-        .iter()
+    let presets = visible_presets()
         .map(|spec| {
             let (path, installed) = resolve_preset_model(spec);
             let family_slug = match spec.family {
@@ -904,7 +932,7 @@ pub fn print_presets_output(as_json: bool) {
         "FLAG", "STATUS", "RAM FOOTPRINT", "THIS MAC EST.", "MODE"
     );
     println!("------------------------------------------------------------------------------------------------------------------------");
-    for spec in ALL_PRESETS {
+    for spec in visible_presets() {
         let (path, installed) = resolve_preset_model(spec);
         let status = if installed { "[READY]" } else { "[MISSING]" };
         let ram = format_preset_ram_summary(spec, &path, installed);
@@ -1049,7 +1077,8 @@ mod tests {
     #[test]
     fn presets_catalog_json_exposes_16k_aligned_kv_and_planned_metal_gb() {
         let cat = build_presets_catalog_json();
-        assert_eq!(cat.presets.len(), ALL_PRESETS.len());
+        assert_eq!(cat.presets.len(), visible_presets().count());
+        assert_eq!(cat.presets.len(), 7);
         for item in &cat.presets {
             assert!(
                 item.kv_bytes_per_4k > 0
@@ -1064,8 +1093,8 @@ mod tests {
                 item.slug
             );
         }
-        let nf = cat.presets.iter().find(|p| p.slug == "neutrino-fast").unwrap();
-        let nc = cat.presets.iter().find(|p| p.slug == "neutrino-compact").unwrap();
-        assert!(nf.kv_bytes_per_4k > nc.kv_bytes_per_4k);
+        let gf = cat.presets.iter().find(|p| p.slug == "glimmer-fast").unwrap();
+        let gl = cat.presets.iter().find(|p| p.slug == "glimmer-low-ram").unwrap();
+        assert!(gf.planned_metal_gb > gl.planned_metal_gb);
     }
 }

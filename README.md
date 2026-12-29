@@ -90,7 +90,7 @@ Run `pewter` with **no arguments** to open the interactive model & mode picker, 
 # Interactive TUI picker (choose model, RAM mode, and chat/serve/bench)
 pewter
 
-# List all 9 presets, local install status, and speed estimates for your exact Mac
+# List all 7 presets, local install status, and speed estimates for your exact Mac
 pewter presets
 
 # Download models into the standard shared ~/.cache/huggingface/hub/ cache
@@ -99,28 +99,28 @@ pewter download glimmer-fast
 pewter download inkling-fast
 
 # Chat, serve, or launch a coding agent with a single preset flag
-pewter chat --pups-fast                                   # 12.0 GB Metal, ~71 tok/s on M1 Pro
-pewter serve --pups-low-ram --tui                         # 3.3 GB Metal, fits 8–16 GB Macs
-PEWTER_ANE_PREFILL=1 pewter chat --glimmer-fast           # 10.2 GB Metal, 87 pp / 13 tok/s
-PEWTER_ANE_PREFILL=1 pewter chat --inkling-fast           # 8.5 GB Metal, 164 pp / 20 tok/s
-pewter launch claude --neutrino-fast                      # 5.5 GB Resident, 32K ctx
+# (Hybrid GPU || ANE prefill is enabled automatically; set PEWTER_ANE_PREFILL=0 to disable)
+pewter chat --pups-fast                     # 12.0 GB Metal, ~71 tok/s on M1 Pro
+pewter serve --pups-low-ram --tui           # 3.3 GB Metal, fits 8–16 GB Macs
+pewter chat --glimmer-fast                  # 10.2 GB Metal, 87 pp / 13 tok/s
+pewter chat --glimmer-low-ram               # 8.5 GB Metal, 87 pp / 9.1–13.9 tok/s (no drafter)
+pewter chat --inkling-fast                  # 8.5 GB Metal, 164 pp / 20 tok/s
+pewter launch claude --neutrino-fast        # 5.5 GB Resident, 32K ctx
 ```
 
 ### Named Presets at a Glance
 
-Both hyphenated (`--pups-low-ram`) and underscored (`--pups_low_ram`) flags work everywhere.
+Seven clear presets aligned to Apple Silicon RAM tiers (both hyphenated `--pups-low-ram` and underscored `--pups_low_ram` work everywhere; legacy `--pups-ultra-low` and `--neutrino-compact` remain supported as hidden CLI aliases). Hybrid `GPU || ANE` prefill is **on by default** (`PEWTER_ANE_PREFILL=0` to disable).
 
 | Preset Flag | RAM Footprint *(Metal / Dirty Phys)* | M1 Pro Speed *(Write · Read)* | Best For |
 | :--- | :---: | :---: | :--- |
-| `--pups-fast` | `~12.0 GB` / `0.3 GB` | `71.4 tok/s` · `399–424 pp` | 24–32+ GB Macs, fastest coding & reasoning |
+| `--pups-fast` | `~12.0 GB` / `0.3 GB` | `71.4 tok/s` · `424 pp` | 24–32+ GB Macs, fastest coding & reasoning |
 | `--pups-balanced` | `~6.0 GB` Metal | `37–45 tok/s` · `381 pp` | 16 GB Macs (4 GiB SLRU expert cache) |
-| `--pups-low-ram` | `~3.3 GB` / `1.9 GB` | `23.6 tok/s` · `371 pp` | 8–16 GB Macs alongside heavy apps |
-| `--pups-ultra-low` | `~2.7 GB` / `1.3 GB` | `20.2–21.2 tok/s` · `356 pp` | Base 8 GB Macs (minimum-RAM 35B MoE) |
-| `--glimmer-fast` | `~10.2 GB` (`Ora-2.5bpw`)<br>`~16.8 GB` (`Q4_K`) | `13.0 tok/s` · `62–87 pp` (`Ora`)<br>`14.2–14.7 tok/s` (`Q4_K`) | 16–32+ GB Macs, dense 30B quality |
-| `--glimmer-low-ram` | `~11.1 GB` / `0.9 GB` | `6.9 tok/s` (`11.3` math) · `58 pp` | Running `Q4_K` 30B on 16 GB Macs via NVMe streaming |
-| `--inkling-fast` | `~8.5 GB` / `0.14 GB` | `19.7 tok/s` · `164 pp` (`ANE=1`) | Open Apache-2.0 looped 26.4B reasoning on 16+ GB Macs |
-| `--neutrino-fast` | `~5.5 GB` Resident | `26.8–30.0 tok/s` · `184–201 pp` | Fast 32K-context reasoning in 5.5 GB RAM |
-| `--neutrino-compact` | `~5.4 GB` (-42 MB KV) | `~27–30 tok/s` · `184–201 pp` | Smallest 32K KV footprint |
+| `--pups-low-ram` | `~3.3 GB` / `1.9 GB` | `23.6 tok/s` · `371 pp` | 8–16 GB Macs alongside heavy apps (`--expert-cache-mib 1024` for `2.7 GB`) |
+| `--glimmer-fast` | `~10.2 GB` (`Ora-2.5bpw`)<br>`~16.8 GB` (`Q4_K`) | `13.0 tok/s` · `87 pp` (`Ora`)<br>`14.2–14.7 tok/s` (`Q4_K`) | 16–32+ GB Macs, dense 30B quality + DFlash-2 |
+| `--glimmer-low-ram` | `~8.5 GB` (`Ora-2.5bpw`) | `9.1–13.9 tok/s` · `87 pp` | Tight 16 GB Macs (skips DFlash-2 drafter, `-1.74 GB` RAM, ContextCopy edits) |
+| `--inkling-fast` | `~8.5 GB` / `0.14 GB` | `19.7 tok/s` · `164 pp` | Open Apache-2.0 looped 26.4B reasoning on 16+ GB Macs |
+| `--neutrino-fast` | `~5.5 GB` Resident | `26.8–30.0 tok/s` · `184–201 pp` | Fast 32K-context reasoning on 8–16+ GB Macs |
 
 ### Desktop App (`Pewter.app`) & Live Dashboard (`--tui`)
 
@@ -154,15 +154,15 @@ pewter serve --pups-low-ram --addr 127.0.0.1:8080 --tui
 #### Meta Muse Glimmer 1.5-30B
 ```bash
 pewter download glimmer-fast
-PEWTER_ANE_PREFILL=1 pewter chat --glimmer-fast
-PEWTER_ANE_PREFILL=1 pewter bench --glimmer-fast --pp-len 512 --tg-len 128
+pewter chat --glimmer-fast         # 10.2 GB Metal (DFlash-2 + Hybrid ANE)
+pewter chat --glimmer-low-ram      # 8.5 GB Metal (ContextCopy, no drafter)
 ```
 
 #### Inkling-2-Mini 26.4B (Apache-2.0)
 ```bash
 pewter download inkling-fast
-PEWTER_ANE_PREFILL=1 pewter chat --inkling-fast
-PEWTER_ANE_PREFILL=1 pewter serve --inkling-fast --addr 127.0.0.1:8080 --tui
+pewter chat --inkling-fast
+pewter serve --inkling-fast --addr 127.0.0.1:8080 --tui
 ```
 
 #### Fermion Research Neutrino-2
@@ -200,9 +200,9 @@ Measured on an **Apple M1 Pro** (14-core G13 GPU, 16-core H13 ANE, 32 GiB Unifie
 > - **`tg128` (Decode):** How fast the Mac *writes* new tokens in its reply.
 > - **Active Metal RAM vs. Dirty Phys RAM:** Metal RAM is everything mapped for the GPU; Dirty Phys RAM is private writable memory that macOS cannot silently discard and re-read from disk. Lower dirty RAM keeps the rest of your Mac snappy.
 
-### 1. Hybrid GPU + Apple Neural Engine Prefill (`PEWTER_ANE_PREFILL=1`)
+### 1. Hybrid GPU + Apple Neural Engine Prefill (On by Default)
 
-Normally, Apple Silicon's 16-core Neural Engine sits completely idle while the GPU reads your prompt. With `PEWTER_ANE_PREFILL=1`, `pewter` runs dense prompt math on both the **GPU and ANE at the same time** and frees all ANE scratch memory the instant reading finishes (**+0.00 GB** decode RAM):
+Normally, Apple Silicon's 16-core Neural Engine sits completely idle while the GPU reads your prompt. By default on Apple Silicon (`PEWTER_ANE_PREFILL=0` to disable), `pewter` runs dense prompt math on both the **GPU and ANE at the same time** and frees all ANE scratch memory the instant reading finishes (**+0.00 GB** decode RAM):
 
 | Model | GPU-Only `pp512` | Hybrid `GPU \|\| ANE` `pp512` | GPU-Only `pp2048` | Hybrid `GPU \|\| ANE` `pp2048` | Parity |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -223,9 +223,10 @@ Normally, Apple Silicon's 16-core Neural Engine sits completely idle while the G
 
 | Preset / Quant | Active Metal RAM | Dirty Phys RAM | Cold Load | `pp512` | Standalone `tg128` | DFlash-2 `tg128` *(Code / Math / Prose → Mean)* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`--glimmer-fast`** (`Ora-2.5bpw`, `52/52`) | **10.20 GB**<br>*(`9.88 GB` 4L / `8.46 GB` copy-only)* | **0.16 → 0.26 GB** | **0.60–0.73 s** | **62.1**<br>*(**87.4** `ANE=1`)* | **9.12 tok/s**<br>*(`10.24` `S3_G128`)* | **13.04** / **15.75** / **10.42** → **13.02 tok/s**<br>*(`12.46` 4L `-320 MB`; `13.9` code edits copy-only)* |
+| **`--glimmer-fast`** (`Ora-2.5bpw`, `52/52`) | **10.20 GB** *(`9.88 GB` 4L)* | **0.16 → 0.26 GB** | **0.60–0.73 s** | **87.4 tok/s** *(`62.1` GPU)* | **9.12 tok/s**<br>*(`10.24` `S3_G128`)* | **13.04** / **15.75** / **10.42** → **13.02 tok/s**<br>*(`12.46` 4L `-320 MB`)* |
+| **`--glimmer-low-ram`** (`Ora-2.5bpw`, `--context-copy-only`) | **8.46 GB** *(-1.74 GB, no drafter)* | **0.16 → 0.24 GB** | **0.60 s** | **87.4 tok/s** | **9.12 tok/s** | **9.1–13.9 tok/s** *(up to `1.90×` on code edits)* |
 | **`--glimmer-fast`** (`UD-Q4_K_XL`, `52/52`) | **16.76 GB** *(16.28 `NVFP-Dual`)* | **0.16 → 0.26 GB** | **0.51–0.67 s** | **57.4** *(63.3 cool)* | **9.52 tok/s** *(10.20 cool)* | **12.98** / **18.55** / 11.18 → **14.24 tok/s** *(14.72 cool)* |
-| **`--glimmer-low-ram`** (`Q4_K`, `8 GiB` stream) | **11.05 GB** | **0.17 → 0.90 GB** | **0.48 s** | **58.3** *(pp256)* | **2.54 tok/s** | 5.35 / **11.33** / 3.92 → **6.87 tok/s** *(2.71× speedup)* |
+| `Q4_K` NVMe stream (`--layer-cache-mib 8192`) | **11.05 GB** | **0.17 → 0.90 GB** | **0.48 s** | **58.3** *(pp256)* | **2.54 tok/s** | 5.35 / **11.33** / 3.92 → **6.87 tok/s** *(2.71× speedup)* |
 
 ### 4. Inkling-2-Mini 26.4B (Apache-2.0) vs. Neutrino-2
 
@@ -260,7 +261,7 @@ Below is how `pewter` tackles each wall — explained in plain English first, wi
 
 - **Putting the Apple Neural Engine to work alongside the GPU (`+44%` Glimmer, `+8%` Pack-of-Pups)**
   Every Apple Silicon Mac has a 16-core Neural Engine that normally sits idle during Metal LLM inference. `pewter` splits large prompt matrix multiplications across **both** the GPU and ANE simultaneously using zero-copy shared memory, then frees the ANE working buffers immediately after reading finishes so decode RAM doesn't increase by a single byte.
-  - *Under the hood:* Zero-Python, zero-SIP Rust FFI to `AppleNeuralEngine.framework` (`_ANEInMemoryModel` compiling textual MIL v1.3 in `22–38 ms`, `16 KiB`-aligned `Metal ↔ IOSurface` tiles kept inside the `~24 MB` ANE SRAM cliff at `3.3–3.6 TFLOPS`, `src/ane.rs` + `shaders/ane_bridge.metal`). On looped Inkling-2-Mini, middle-loop weights are dequantized once and reused 3× across passes. Toggle with `PEWTER_ANE_PREFILL=1`.
+  - *Under the hood:* Zero-Python, zero-SIP Rust FFI to `AppleNeuralEngine.framework` (`_ANEInMemoryModel` compiling textual MIL v1.3 in `22–38 ms`, `16 KiB`-aligned `Metal ↔ IOSurface` tiles kept inside the `~24 MB` ANE SRAM cliff at `3.3–3.6 TFLOPS`, `src/ane.rs` + `shaders/ane_bridge.metal`). On looped Inkling-2-Mini, middle-loop weights are dequantized once and reused 3× across passes. On by default (`PEWTER_ANE_PREFILL=0` to disable).
 
 - **Reusing unpacked weights across twice as many prompt tokens (`+8%` to `+15%` prefill)**
   Compressed weights (`IQ*`, `Q4_K`) have to be unpacked into floating-point numbers before the GPU can multiply them. By tiling prompt math across **64 tokens at a time instead of 32**, the GPU unpacks each weight block half as often — cutting unpacking math in half with zero extra RAM and identical numerical results.
@@ -351,7 +352,7 @@ Below is how `pewter` tackles each wall — explained in plain English first, wi
 | `pewter` *(no args)* | Interactive Ratatui **TUI Model, Mode & Action Picker** |
 | `pewter gui` | Launch the native macOS **GPUI Desktop App** (`pewter-gui`) |
 | `pewter download <TARGET>` | Download a preset (`glimmer-fast`, `inkling-fast`, `pups-low-ram`, `neutrino-fast`, etc.) or `org/repo` into shared `~/.cache/huggingface/hub/` |
-| `pewter presets` | List all 9 named presets, local install status, and live Apple Silicon speed estimates (`--json` supported) |
+| `pewter presets` | List all 7 named presets, local install status, and live Apple Silicon speed estimates (`--json` supported) |
 | `pewter audit` | Built-in Metal 4.0 / 3.1 shader compilation, GPU numerical parity, and macOS QoS/VM/telemetry self-test (`--json` supported) |
 | `pewter pack` / `pewter info` | Repack HuggingFace `LoyalAI/Pack-of-Pups` (+ optional `DFlash2`) to `.pupbin` v2 and inspect load latency |
 | `pewter generate [MODEL]` | Single-shot streaming generation (Pack-of-Pups, `glimmer`, `inkling`, `neutrino`) |
@@ -367,7 +368,7 @@ Below is how `pewter` tackles each wall — explained in plain English first, wi
 <details>
 <summary><strong>Key CLI flags & environment toggles</strong></summary>
 
-- **ANE Prefill:** `PEWTER_ANE_PREFILL=1` enables hybrid concurrent `GPU || ANE` prefill across Muse Glimmer, Pack-of-Pups, and Inkling-2-Mini (`+0.00 GB` decode RAM).
+- **ANE Prefill:** Hybrid concurrent `GPU || ANE` prefill is **enabled by default** across Muse Glimmer, Pack-of-Pups, and Inkling-2-Mini (`+0.00 GB` decode RAM); set `PEWTER_ANE_PREFILL=0` to force GPU-only prefill.
 - **Speculative Decoding:** `--dflash`, `--dflash-p-min <P>`, `--no-adaptive-draft`, `--context-copy-only` (zero-RAM `7→15` suffix speculation; `-1.74 GB` on Glimmer `Ora-2.5bpw`), `GLIMMER_DFLASH_TREE=0|1`, `GLIMMER_SKIP_DRAFT_LAYER=1` (lossless 4-layer DFlash-2, `-320 MB` Metal RAM), `PEWTER_THINK_GEAR=1` (opt-in 4-gear `</think>` burst), `PEWTER_GLOBAL_SAM=1` (64K cross-request Global SAM), `INKLING_SHORT_SPEC=1` (opt-in 4K shortlist self-speculation).
 - **Memory & Streaming:** `--engram <ssd|mmap|metal|auto>`, `--embed <ssd|metal|auto>`, `--expert-cache-mib <768..4096>` (Pack-of-Pups SLRU), `--layer-cache-mib 8192` (Muse Glimmer NVMe streaming), `--max-seq <N>` (supports `32k`/`128k` suffixes), `--kv-gpu-tokens <N>` (HorizonKV `O(1)` GPU KV window), `GLIMMER_KV_QUANT=tq4` (`2×` smaller 4-bit KV), `GLIMMER_S3_PACK=1` (`3.25 bpw` SoA cache), `PEWTER_SLRU_PACER=1` (opt-in 2-zone `HOT+STAGE` / `PACER` eviction hints).
 - **Security, Sessions & Endurance:** `--session-dir <PATH>` (crash-safe `PUPGH001` cold-restart NVMe resume), `--encrypt-cache` / `PEWTER_ENCRYPT_CACHE=1` (per-session AES-256-GCM AEAD + crypto-shredding), `PEWTER_SSD_WRITE_BUDGET_GIB` (default `50 GiB/24h`), `PEWTER_PARK_MIN_PREFILL_MS` (default `500 ms`), `PEWTER_GPU_TIMEOUT_SECS` (default `60 s` Metal 4 timeout → Metal 3 fallback).

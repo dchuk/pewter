@@ -3518,6 +3518,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             };
             let pupbin = rcfg.model_path;
             let dflash = rcfg.dflash;
+            let context_copy_only = context_copy_only || rcfg.context_copy_only;
             let engram = rcfg.engram;
             let embed = rcfg.embed;
             let expert_cache_mib = rcfg.expert_cache_mib;
@@ -3679,6 +3680,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             };
             let pupbin = rcfg.model_path;
             let dflash = rcfg.dflash;
+            let context_copy_only = context_copy_only || rcfg.context_copy_only;
             let engram = rcfg.engram;
             let embed = rcfg.embed;
             let expert_cache_mib = rcfg.expert_cache_mib;
@@ -3861,6 +3863,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             };
             let pupbin = rcfg.model_path;
             let dflash = rcfg.dflash;
+            let context_copy_only = context_copy_only || rcfg.context_copy_only;
             let engram = rcfg.engram;
             let embed = rcfg.embed;
             let expert_cache_mib = rcfg.expert_cache_mib;
@@ -4085,6 +4088,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             };
             let pupbin = rcfg.model_path;
             let dflash = rcfg.dflash;
+            let context_copy_only = context_copy_only || rcfg.context_copy_only;
             let engram = rcfg.engram;
             let embed = rcfg.embed;
             let expert_cache_mib = rcfg.expert_cache_mib;
@@ -4431,6 +4435,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             };
             let pupbin = rcfg.model_path;
             let dflash = !no_dflash && rcfg.dflash;
+            let context_copy_only = context_copy_only || rcfg.context_copy_only;
             let engram = rcfg.engram;
             let embed = rcfg.embed;
             let expert_cache_mib = rcfg.expert_cache_mib;

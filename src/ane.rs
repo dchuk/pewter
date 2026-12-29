@@ -116,11 +116,11 @@ fn parse_ane_split_pct(raw: &str, default_pct: usize) -> usize {
 }
 
 /// Returns whether hybrid GPU || ANE prefill is enabled via `PEWTER_ANE_PREFILL`
-/// (`1|true|on|yes`, case-insensitive; defaults to `false`).
+/// (defaults to `true` on Apple Silicon; set `PEWTER_ANE_PREFILL=0|false|off|no` to disable).
 pub fn ane_prefill_enabled_from_env() -> bool {
     std::env::var("PEWTER_ANE_PREFILL")
         .map(|v| parse_ane_prefill_flag(&v))
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 /// Returns the ANE row-split percentage from `PEWTER_ANE_SPLIT_PCT` (clamped to `10..=75`),

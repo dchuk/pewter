@@ -18,8 +18,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wra
 use ratatui::{Frame, Terminal};
 
 use crate::presets::{
-    ALL_PRESETS, PresetId, PresetSpec, estimate_apple_chip_bw_gbs, estimate_preset_tps,
-    resolve_preset_model,
+    PresetId, PresetSpec, estimate_apple_chip_bw_gbs, estimate_preset_tps,
+    resolve_preset_model, visible_presets,
 };
 use crate::sysmon::SysMonitor;
 
@@ -138,8 +138,7 @@ impl PickerState {
             hw.chip_model
         };
 
-        let entries: Vec<PickerEntry> = ALL_PRESETS
-            .iter()
+        let entries: Vec<PickerEntry> = visible_presets()
             .map(|spec| {
                 let (model_path, installed) = resolve_preset_model(spec);
                 let fits_ram = (sys_ram_gb.round() as u32) >= spec.min_system_ram_gb;
@@ -556,7 +555,7 @@ mod tests {
     #[test]
     fn picker_renders_cleanly_on_headless_test_backend() {
         let state = PickerState::new(None);
-        assert_eq!(state.entries.len(), ALL_PRESETS.len());
+        assert_eq!(state.entries.len(), visible_presets().count());
 
         let backend = TestBackend::new(120, 32);
         let mut terminal = Terminal::new(backend).unwrap();

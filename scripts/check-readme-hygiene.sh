@@ -32,11 +32,19 @@ if m_ver:
             f"Version mismatch: Cargo.toml is v{ver} but README.md does not reference `{expected_zip}`."
         )
 
-# 2. Every named preset flag in src/presets.rs is documented in README.md
-preset_flags = sorted(set(re.findall(r'flag:\s*"(--[a-z0-9-]+)"', presets)))
+# 2. Every visible named preset flag in src/presets.rs is documented in README.md
+preset_blocks = re.findall(r"PresetSpec\s*\{(.*?)\n    \},", presets, re.DOTALL)
+preset_flags = []
+for blk in preset_blocks:
+    if re.search(r"visible:\s*false", blk):
+        continue
+    m_flag = re.search(r'flag:\s*"(--[a-z0-9-]+)"', blk)
+    if m_flag:
+        preset_flags.append(m_flag.group(1))
+preset_flags = sorted(set(preset_flags))
 for flag in preset_flags:
     if flag not in readme:
-        errors.append(f"Missing preset in README.md: `{flag}` exists in src/presets.rs but is not documented.")
+        errors.append(f"Missing visible preset in README.md: `{flag}` exists in src/presets.rs but is not documented.")
 
 # 3. Mandatory Neutrino attribution
 if "Powered by Neutrino, Fermion Research." not in readme:
