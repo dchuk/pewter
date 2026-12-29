@@ -5,123 +5,42 @@
 <h1 align="center">pewter</h1>
 
 <p align="center">
-  <em>Native Rust + direct Apple Metal 4.0 / 3.1 inference engine for Apple Silicon</em>
+  <em>Native Rust + direct Apple Metal 4.0 / 3.1 + Hybrid ANE inference engine for Apple Silicon</em>
 </p>
 
 <p align="center">
   <img src="docs/pewter-banner.png" alt="pewter abstract brushed metal banner" width="100%" />
 </p>
 
+<p align="center">
+  <a href="#supported-models">Models</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#benchmarks-apple-m1-pro">Benchmarks</a> ·
+  <a href="#how-pewter-works-plain-english--technical-deep-dive">How It Works</a> ·
+  <a href="#cli-reference">CLI Reference</a> ·
+  <a href="#acknowledgments--attribution">Attribution</a>
+</p>
+
 *(Formerly `pups-metal` — all existing `github.com/dchuk/pups-metal` links and git remotes redirect here automatically.)*
 
-A standalone, zero-Python, zero-MLX **Rust + direct Apple Metal 4.0** *(auto-fallback to Metal 3.1)* inference engine for Apple Silicon — purpose-built to run frontier **26B–35B local models** fast and in tight unified memory on M1–M5 Macs with a single CLI binary (`pewter`), a native macOS **GPUI** desktop app (`pewter gui`), an interactive TUI model & mode picker, simple named presets (`--pups-low-ram`, `--glimmer-low-ram`, `--neutrino-fast`), triple OpenAI + Anthropic + Ollama HTTP APIs (including `logprobs` / `top_logprobs`), one-command coding-agent launching (`pewter launch`), a built-in Metal self-audit (`pewter audit`), and a zero-`sudo` realtime TUI & GUI dashboard.
+**`pewter`** is a standalone, zero-Python, zero-MLX inference engine written from scratch in **Rust** and **Apple Metal 4.0** *(with automatic Metal 3.1 fallback)* plus **Apple Neural Engine (ANE)** acceleration.
 
-### Supported Models (Auto-Detected in One Binary)
+It is built to run frontier **26B–35B local AI models** fast, privately, and offline on M1–M5 Macs — even in tight unified memory on a 5-year-old MacBook. Everything ships in one binary (`pewter`) alongside a native macOS **GPUI** desktop app (`Pewter.app`), simple one-flag presets (`--pups-fast`, `--pups-low-ram`, `--glimmer-fast`, `--inkling-fast`, `--neutrino-fast`), drop-in **OpenAI + Anthropic + Ollama** HTTP APIs, one-command coding-agent launching (`pewter launch claude|pi|opencode`), and a zero-`sudo` live performance dashboard.
 
-| Model | Architecture & Footprint | Resident M1 Pro Speed *(pp512 / 3-Domain tg128)* | Low-RAM Mode *(Active Metal / Dirty Phys)* | Speculative Decoding & ANE |
+---
+
+## Supported Models
+
+One binary automatically detects and runs all four model families:
+
+| Model | What It's Great For | Resident M1 Pro Speed *(Read / Write)* | RAM Footprint *(Resident / Low-RAM)* | License |
 | :--- | :--- | :---: | :---: | :--- |
-| **[LoyalAI/Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups)** | 40L Qwen4-35B-A3B ternary MoE (`9.31 GB` experts) + 4-stream HC + PLE/Engram + 30L GDN / 10L QSA | **`399 / 424 tok/s`** pp *(GPU / `ANE=1`)* / **`71.44 tok/s`** mean @ 8K (**`93.0`** math, **`72.6`** code) in **`12.00 GB`** (`0.26 GB` Phys) | **`2.73–3.26 GB`** Metal (**`1.09–1.86 GB`** Phys): **`23.6 tok/s`** (`1536 MiB`, **`53.5%`** hit, **`371`** pp), **`20.2–21.2 tok/s`** (`1024 MiB`, **`43.5%`** hit, **`356`** pp, `93 ms` warm-start) | Hybrid Prompt-Lookup + Q4 **DFlash-2** (`L=4..8`, SSD selector) + **Hybrid `GPU \|\| ANE` prefill (`424 pp512`)** |
-| **[Meta Muse Glimmer 1.5-30B](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF)** | 52L dense 30B GGUF (`Ora-2.5bpw` `8.88 GB` `IQ1_M`–`Q5_K` or `UD-Q4_K_XL` `15.5 GB`, Dynamic Q8/TQ4 KV) | **`62.1 / 87.4 tok/s`** pp *(GPU / `ANE=1`, **+52.6% vs v0.3**)* / **`13.02 tok/s`** mean (**`15.75`** math, **`13.04`** code, **`10.42`** prose; **`9.12`** solo) in **`10.20 GB`** (`Ora-2.5bpw`) · **`14.2–14.7 tok/s`** in **`16.76 GB`** (`Q4_K`) | **`8.46 GB`** Metal (`--context-copy-only`, `13.9 tok/s` code edits, `603 ms` load) · **`10.20 GB`** resident w/ DFlash-2 (`Ora-2.5bpw`, fits 16 GB Macs natively) · **`11.05 GB`** (`Q4_K` `8 GiB` NVMe stream) | Unified 16-node **DFlash-2 + Unary Rescue + SAM** tree (`k<=15`, fused draft epilogue) + `BM=64, BN=32` `IQ*`/`Q4_K` MMA + **Hybrid `GPU \|\| ANE` prefill (`87.4 pp512`)** |
-| **[Inkling-2-Mini (GSQ-RCO-IQ2_S)](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)** | Apache-2.0 looped 26.4B MoE (`24` phys / `48` logical slots, 128E top-8 SiTU, `attn_res`, short-conv, NoPE rel-bias GQA, `8.98 GB` GGUF, SSD-streamed BF16 `token_embd`) | **`163.9 tok/s`** pp *(`ANE=1` + `BM64` + BF16 acts)* / **`19.70 tok/s`** standalone (**`20.50`** prose, **`20.15`** math, **`18.43`** code) in **`8.46 GB`** (`0.14 GB` Phys) | **`8.46 GB`** Metal / **`0.14 GB`** Phys (**`0.41 s`** warm load, embedded GGUF BPE tokenizer, `0 B` GPU for `0.93 GB` `token_embd`) | Zero-RAM **`ContextCopyOnly`** (`7→15` SAM, up to `77.8%` accept) + shared-KV Split-K + **Hybrid `GPU \|\| ANE` prefill (3× loop reuse)** |
-| **[Fermion Research Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2)** | 26.4B compressed looped reasoning model (`4.84 GB`, Fermion-KV `k4v2` = `303.3 MB` @ 32K ctx) | **`184–201 tok/s`** pp / **`26.8–30.0 tok/s`** mean (**`27.9–33.3`** code, **`28.3–30.5`** math, **`24.3–26.3`** prose) in **`5.47 GB`** | **`5.47 GB`** Res / **`5.52 GB`** Phys (**`0.08–0.11 s`** cold load, `k3v2` saves `-41.6 MB` KV) | Zero-Python Rust FFI + **EAGLE-3 Tree16** + live M1 Pro calibration + strict suffix lookup |
+| **[LoyalAI/Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups)** *(Qwen4-35B-A3B MoE)* | Fastest all-around coding & reasoning | **`399–424 tok/s`** read<br>**`71.4 tok/s`** write *(93 math / 73 code)* | **`12.0 GB`** resident<br>**`2.7–6.0 GB`** streaming SLRU | Apache-2.0 |
+| **[Meta Muse Glimmer 1.5-30B](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF)** *(Dense 30B GGUF)* | Strong 30B dense writing, math & code | **`62–87 tok/s`** read *(w/ ANE)*<br>**`13.0 tok/s`** write *(`14.2–14.7` Q4_K)* | **`10.2 GB`** (`Ora-2.5bpw`)<br>**`8.5 GB`** (`--context-copy-only`) | Apache-2.0 |
+| **[Inkling-2-Mini 26.4B](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)** *(GSQ-RCO-IQ2_S)* | Open looped 26.4B MoE reasoning | **`164 tok/s`** read *(w/ ANE)*<br>**`19.7 tok/s`** write *(20.5 prose / 20.2 math)* | **`8.5 GB`** Metal<br>(`0.14 GB` dirty Phys RAM) | Apache-2.0 |
+| **[Fermion Research Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2)** *(Looped 26.4B)* | Compact 32K-context reasoning | **`184–201 tok/s`** read<br>**`26.8–30.0 tok/s`** write | **`5.4–5.5 GB`** Resident<br>(`0.08–0.11 s` cold load) | Fermion v1.1 |
 
 > **Powered by Neutrino, Fermion Research.** Neutrino-2 weights and runtime libraries are licensed under the Fermion Community License v1.1 (see [Acknowledgments & Attribution](#acknowledgments--attribution)).
-
----
-
-## Realtime Dashboard TUI (`--tui` / `pewter monitor`)
-
-Launch with `--tui` (alias `--dashboard`) on `pewter serve` or `pewter bench`, or attach to any running server from another terminal with `pewter monitor http://127.0.0.1:8080` (hotkeys: `q` quit, `r` reset stats, `p` pause/resume):
-
-![pewter Realtime Dashboard — Live DFlash2 Decode](docs/tui-serve-live.png)
-
-![pewter Realtime Dashboard — Live 3-Domain Benchmark](docs/tui-bench-live.png)
-
----
-
-## Detailed Benchmarks (Apple M1 Pro, 14-Core G13 GPU, 32 GiB Unified RAM, 200 GB/s DRAM)
-
-Measured via reproducible `pewter bench` runs (`code / math / prose` 3-domain suite, `tg128`, Metal 4.0 + `MTLResidencySet`, Rust `1.101.0`, `malloc_zone_pressure_relief` active).
-
-### 1. Pack-of-Pups (Qwen4-35B-A3B Ternary MoE, `kv=tq4`, `thinking=true`)
-
-All runs use `--engram ssd --embed ssd` (zero-bloat `F_NOCACHE` NVMe streaming), SSD-streamed DFlash-2 selector tables (`-129.1 MB`), ephemeral prefill scratch reclamation (`-83.2 MB`), and immediate `malloc_zone_pressure_relief` host arena trimming.
-
-| Preset / Mode | Active Metal RAM | Dirty Phys RAM *(Load → Post)* | Load / Warm-Start | `pp512` | DFlash2 3-Domain `tg128` *(Code / Math / Prose → Mean)* | Notes |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`--pups-fast`** (`Q8+DF4`, `8K` ctx) | **12.00 GB** | **0.08 → 0.26 GB** | **0.25 s** | **399.4 tok/s** *(**423.9** w/ `ANE=1`)* | **72.6** / **93.0** / **48.8–51.9** → **71.44 tok/s** *(small-N BF16 + H=2048 RMSNorm + Split-KV QSA + 8Q QSA + GDN fusion)* | Recommended default; `0.24 GB` RSS |
-| **`--pups-balanced`** (`Q4H`, `4096 MiB` SLRU) | **5.95 GB** | ~4.5 GB | **0.25 s** | **380.9 tok/s** | 30.1 / **48.9** / 30.7 → **36.57 tok/s** | `72.6%` cold / `45.2` warm |
-| **`--pups-low-ram`** (`Q4H`, `1536 MiB` SLRU) | **3.26 GB** | **1.63 → 1.86 GB** | **202 ms** warm | **370.6 tok/s** | **23.6** / **26.0** / **21.2** → **23.59 tok/s** | Split-Pass MoE + Bypass Absorption (**`53.5%`** SLRU hit, `+1.7 pp`) |
-| **`--pups-ultra-low`** (`Q4H`, `1024 MiB` SLRU) | **2.73 GB** | **1.09 → 1.32 GB** | **93 ms** warm *(387 ms total)* | **355.8 tok/s** | **19.1** / **23.1** / **18.4** → **20.18–21.23 tok/s** | Split-Pass MoE + Bypass Absorption (**`43.5%`** SLRU hit, `+1.6 pp`, `+21.7%` prose) |
-
-- **Peak Metal 4.0 / 3.1 efficiency:** `q8_gemm_prefill` (SWAR `0x64006400u` dequant) hits **3.509 TFLOPS** (81.1% of M1 Pro register-only MMA peak, beating Apple `MPSMatrixMultiplication` FP16 by +2.8% to +8.2% with `0.000e+00` diff); `q8_lm_head_t1_shortk` & `q6_lm_head_t1` hit **190.1 / 190.0 GB/s** (95% of DRAM bus).
-
-### 2. Meta Muse Glimmer 1.5-30B (`Ora-2.5bpw` / `UD-Q4_K_XL` + DFlash-2, `4K` ctx)
-
-Zero-copy GGUF v3 reader with native Metal 4.0 / 3.1 kernels across **`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, and `IQ1_M`**, SSD-streamed `token_embd` (`-756.5 MB`), SSD-streamed DFlash-2 selectors (`-206.9 MB`), Q8 4-group KV (`79.4 MB` @ 4K), ephemeral prefill scratch, startup GPU pre-wiring, and 100% bit-exact greedy parity across Standalone, Linear DFlash-2, Spine-First Draft Tree, and Low-RAM 8192 MiB modes.
-
-| Preset / Mode | Active Metal RAM | Dirty Phys RAM *(Load → Post)* | Cold Load | Prefill (`pp512`) | Standalone `tg128` | DFlash-2 3-Domain `tg128` *(Code / Math / Prose → Mean)* | Speedup |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`--glimmer-fast`** (`Ora-2.5bpw`, `52/52` pinned) | **10.20 GB** *(-6.56 GB vs Q4_K; `8.46 GB` `--context-copy-only`)* | **0.16 → 0.26 GB** | **0.60–0.73 s** | **62.1 tok/s** *(**87.4** w/ `ANE=1`, `BM64`)* | **9.12 tok/s** *(`10.24` w/ `S3_G128`)* | **13.04** / **15.75** / **10.42** → **13.02 tok/s** *(fused DFlash epilogue; `13.9` code edits w/ `--context-copy-only`)* | **1.43×** |
-| **`--glimmer-fast`** (`UD-Q4_K_XL`, `52/52` pinned) | **16.76 GB** *(16.28 w/ NVFP-Dual)* | **0.16 → 0.26 GB** | **0.51–0.67 s** | **57.4 tok/s** *(63.3 cool)* | **9.52 tok/s** *(10.20 cool)* | **12.98** / **18.55** / 11.18 → **14.24 tok/s** *(14.72 cool)* | **1.50×** |
-| **`--glimmer-low-ram`** (`UD-Q4_K_XL`, `--layer-cache-mib 8192`, `29/52` pinned) | **11.05 GB** | **0.17 → 0.90 GB** | **0.48 s** | **58.3 tok/s** *(pp256)* | **2.54 tok/s** | 5.35 / **11.33** / 3.92 → **6.87 tok/s** *(math up to `11.33 tok/s` in `-5.71 GB` less RAM)* | **2.71×** |
-
-- **Custom `IQ*` & `Q4_K` Metal 4.0 / 3.1 kernel insights (`shaders/iq_gemv.metal`, `shaders/q4k_gemv.metal`):**
-  - **`Ora-2.5bpw` (`8.88 GB` file → `10.20 GB` total Metal RAM with DFlash-2 + Q8 KV)** fits all 52 layers completely resident on 16 GB Macs with **39% less RAM** (`-6.56 GB`) than `UD-Q4_K_XL`, reaching **`58.9 tok/s` `pp512`** (`+15.9%`, 128-thread parallel dequant) and **`7.79 tok/s` standalone / `10.68 tok/s` DFlash-2** (`const device IqTables*` L1 cache gather beat `constant IqTables&` by `+20.5%` on Apple7 M1 Pro; zero-barrier `iq_*_gemv_t24`, subnormal FP16 `0x00FF00FFu` + multiply-magic sign-bit scatter). *(On Apple7 M1 Pro, 2.5bpw IQ decode hits the 14-core INT32 bit-unpack ALU ceiling rather than DRAM bandwidth, while M3/M4/M5 chips with higher ALU throughput scale even further.)*
-  - **`Q4_K` kernels (`0` BF16 ULP error):** `q4k_gemv_t24`, fused `q4k_swiglu_pair_t24`, and `q4k_lm_head_t24` smash the `T=2..4` MMA cliff: **`T=2` `225.4 → ~124 ms` (`1.88×`)**, **`T=3` `225.8 → ~158 ms` (`1.45×`)**, **`T=4` `226.5 → ~199 ms` (`1.14×`)**; dedicated 1-SG `B<=8` MMA cuts `T=5..8` by `-8.5 to -9.5 ms/step`, and `glimmer_dflash_bf16_matmul_mma` (`13.5×`) + full-202k `glimmer_dflash_topk16_shortlist` (`31.3×`, `0.105 ms`) keep DFlash-2 drafting ultra-lean.
-
-### 3. Hybrid Concurrent `GPU || ANE` Prefill (`PEWTER_ANE_PREFILL=1`)
-
-On Apple Silicon, the 16-core Apple Neural Engine (`H13` on M1 Pro) sits idle during pure-Metal prompt processing. `pewter` includes a zero-Python, zero-SIP Rust FFI bridge to `AppleNeuralEngine.framework` (`_ANEInMemoryModel` compiling textual MIL v1.3 in `22–38 ms` with zero-copy `16 KiB`-aligned `Metal ↔ IOSurface` buffers, `src/ane.rs` + `shaders/ane_bridge.metal`) that splits dense prefill projections concurrently across the Metal GPU and ANE within the ANE's `~24 MB` SRAM sweet spot (`3.3–3.6 TFLOPS`), then frees all ANE scratch immediately after prefill (`+0.00 GB` decode RAM):
-
-| Model (`PEWTER_ANE_PREFILL`) | GPU-Only `pp512` | Hybrid `GPU \|\| ANE` `pp512` | GPU-Only `pp2048` | Hybrid `GPU \|\| ANE` `pp2048` | Post-Prefill Decode RAM | Parity |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Muse Glimmer 1.5-30B** (`Ora-2.5bpw`) | `62.07 tok/s` *(`57.26` pre-`BM64`)* | **`87.37 tok/s` (`+40.8%` vs GPU, `+52.6%` vs v0.3)** | `56.53 tok/s` | **`80.92+ tok/s` (`+43.1%`, `-10.9 s`)** | `10.20 GB` (`+0.00 GB`) | 64/64 exact greedy match |
-| **Pack-of-Pups 35B MoE** (`--pups-fast`) | `385.96 tok/s` | **`417.28–423.91 tok/s` (`+8.1–9.8%`)** | `386.51 tok/s` | **`417.30 tok/s` (`+8.0%`)** | `12.00 GB` (`+0.00 GB`) | Bit-exact (`30×GDN 1.29×`, `10×QSA 1.30×`) |
-| **Inkling-2-Mini 26.4B** (`GSQ-RCO-IQ2_S`) | `139.86 tok/s` | **`163.92 tok/s` (`ANE=1` + `BM64` + BF16 acts)** | `106.04 tok/s` | **`107.13+ tok/s`** | `8.46 GB` (`+0.00 GB`) | Exact retrieval & math parity |
-
-### 4. Inkling-2-Mini 26.4B (`GSQ-RCO-IQ2_S`, Apache-2.0) vs. Fermion Research Neutrino-2
-
-Both models share the Thinking Machines Lab looped `24 phys / 48 logical` 26.4B MoE architecture: **`--inkling-fast`** runs **100% open Apache-2.0 GGUF weights** natively in Rust + Metal + Hybrid ANE (`src/inkling.rs`, `shaders/inkling.metal`) with embedded GGUF BPE tokenization and SSD-streamed BF16 embeddings (`0 B` GPU for `0.93 GB` `token_embd`), while **`--neutrino-fast`** wraps Fermion Research's closed-source `libfermion_n2.dylib` + Fermion-KV (`k4v2`/`k3v2`) + EAGLE-3 Tree16.
-
-| Preset / Mode | License & Runtime | Active Metal / Phys RAM | Cold Load | `pp512` *(GPU / `ANE=1`)* | Standalone `tg128` | Speculative 3-Domain `tg128` *(Code / Math / Prose → Mean)* |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`--inkling-fast`** (`GSQ-RCO-IQ2_S`, `4K` ctx) | **Apache-2.0** · Native Rust + Metal + ANE | **8.46 GB** / **0.14 GB** | **0.41 s** | **163.9 tok/s** *(`ANE=1` + `BM64` + BF16)* | **19.70 tok/s** *(18.4 / 20.2 / 20.5)* | `19.60 tok/s` zero-RAM `ContextCopyOnly` *(up to `77.8%` accept on code edits)* |
-| **`--neutrino-fast`** (`k4v2` + EAGLE-3 Tree16, `32K` ctx) | Fermion License v1.1 · Rust FFI (`libfermion_n2`) | **5.47 / 5.52 GB** | **0.08–0.11 s** | **183.8–201.4 tok/s** | **23.88 tok/s** *(25.61 cool)* | **27.89** / **28.25** / **24.29** → **26.81 tok/s** *(30.01 cool, `1.12–1.17×`)* |
-
----
-
-## Real-World Agentic Coding Eval (`pi` Harness → `pewter serve`)
-
-Tested end-to-end by hooking the [`pi`](https://github.com/badlogic/pi-mono) coding agent (`read`, `bash`, `edit`, `write` tools over streaming OpenAI `/v1/chat/completions` with `--max-seq 8192`) to `pewter serve` (Pack-of-Pups) on three multi-turn bug-fix / feature / performance refactoring tasks:
-
-| Quantization Pack | Active Metal RAM (`max_seq=8192`) | Tasks Passed | Total Wall Time (3 Tasks) | Prefix-Cached Turn TTFT | Peak Agent Decode |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Q8` target + `Q4` DFlash2** *(Recommended)* | **12.00 GB** | **3 / 3 (100%)** | **79.7 s** *(24.9 / 28.5 / 26.3 s)* | **193–454 ms** *(17/17 hits w/ Session Bank)* | **62.2 tok/s** *(80.6 peak)* |
-| **`Q6_0` dense + `Q6` LM + `Q4` DFlash2** | **11.43 GB** | **2 / 3 (67%)** | 121.7 s | **179–430 ms** | **79.0 tok/s** |
-| **`Hadamard-Q4` + `Q6` LM + `Q4` DFlash2** | **10.99 GB** | **1 / 3 (33%)** | 102.5 s | **172–456 ms** | **57.9 tok/s** |
-
----
-
-## Key Architecture & Optimizations
-
-1. **Pack-of-Pups (Qwen4-35B-A3B Ternary MoE):**
-   - Zero-copy `.pupbin` v2 container (`mmap` + `newBufferWithBytesNoCopy`, `0.25 s` load), **Metal 4.0 + `MTLResidencySet`** (with Apple10 / M5 `MTLGPUFamilyApple10` MPP detection), 9-bit LUT SoA ternary experts (`2.3125 bpw`, `9.31 GB`), activation-side WHT-512, fused `hc_inject_and_prologue_8192`, SWAR `0x64006400u` `q8_gemm_prefill` (`3.509 TFLOPS`), short-`K` zero-barrier `Q8`/`Q6`/`Q4` matvecs (`190 GB/s`), **Two-Phase S=16 Sorted Progressive 0-ULP Cauchy-Schwarz Pruned Q8 `lm_head` (`1.335×` kernel speedup / `245.1 GB/s` effective on 200 GB/s M1 Pro, `+4.0%–8.1%` standalone `T=1`, `0/64` mismatches)**, **quarter-SG cooperative `M=2..3` QMV** (`+7.6%` on Low-RAM `Q4H`, `+13.7%` code, `+9.1%` w/ `[[max_total_threads_per_threadgroup(128)]]`), **super-fused 1-dispatch `gdn_fused_step_1`** (`1.58×` faster, `-28.7%` 30×GDN cold-DRAM latency, 100% bit-exact) + **fused `gdn_step_multi_fused`** (`T=1..8`, `-16.1%` T=8 GDN, cuts 30 dispatches + 30 barriers/round), **Grouped 8-Q-head MMA QSA decode (`qsa_tq4_attn_decode_gqa8`: `2.13×–3.81×` @ `T=1` 1K–8K, `1.91×–5.24×` @ `T=4`)** + **Direct-L1 4-token branchless short-KV QSA decode** (`qsa_tq4_attn_decode`: `0 B` TG SRAM) + **Shared 4-query QSA index scorer (`qsa_indexer_score_t4`: `1.40×–2.43×` @ `T>=2`)**, **lazy GDN state commit for DFlash-2** (eliminates per-round `62.9 MB` `gdn_replay_ssm`, `+2.1%` Resident decode), **typed `threadgroup union` scratch aliasing** (`gdn_recurrence_prefill_4lane` `+6.1%`, 2 → 3 TGs/core), opt-in **Chunk-16 WY `simdgroup_float8x8` GDN prefill** (`PUPS_GDN_WY16=1` with 256-thread parallel 4-step exact Neumann inverse `(I+N)^-1 = (I-N)(I+N^2)(I+N^4)(I+N^8)` and branchless overflow-safe `pups_softplus_f32`), **Apple7 FP16 MMA `1024×` FTZ prescale**, **bitwise `-ffast-math`-safe QSA NaN/Inf guard**, **dynamic decode-time bypass slot absorption (`PEWTER_ABSORB_BYPASS=1`, `+48..+80` extra SLRU slots at `0` extra RAM, `+1.6–1.7 pp` SLRU hit)**, **corroborated copy-only suffix fast-path w/ `2→256` exponential backoff**, opt-in **zero-probe `p_top1` DFlash wakeup (`PEWTER_P_TOP1_WAKEUP=1`) & MoE saturation cost model (`PEWTER_MOE_COST_MODEL=1`)**, and TQ4 Block-H64 Hadamard KV (`26.2 MB` @ 4K).
-   - **3-Tier Low-RAM Streaming (`2.46–5.95 GB`):** Async `F_NOCACHE` Engram (`EpochDedupIndexer`, 1 GiB Darwin `pread` cap, 32 GiB macOS IOGPU working-set reserve), SSD-streamed `embed` (`-516 MB`) & DFlash-2 selectors (`-129.1 MB`), ephemeral prefill scratch (`-83.2 MB`, host `malloc_zone_pressure_relief` gated to `>= 32 MiB` drops), **Split-Pass Resident/Miss MoE Overlap (`PUPS_SPLIT_MOE=1`, `+11.5%` on `1024 MiB`, `0.0` bit-exact GPU parity)** running GPU `shared_expert` + all resident routed experts concurrently behind NVMe cold-miss `pread`s, eager `rollback_async` auto-selected for SLRU (lazy GDN & `MTLResidencySet` auto-gated to Resident weights with periodic `MTLResidencySet` anti-eviction heartbeat), per-layer **dual-decay W-TinyLFU** (`0.95` fast / `0.999` slow EMA + 1-hit wonder guard + explicit stale-victim aging + **`640 B` embedded cold-start prior** + **`40 KB` persistent cross-session expert profile** with split `~92 ms` sync hot-core / async background warm-start + `MADV_FREE_REUSABLE`), **Unified Priority NVMe Scheduler (`HighPrioIoGuard`)** where high-priority Engram/PLE, SSD embed, and HorizonKV cold-KV reads preempt normal-priority MoE background prefetches alongside `HUSH` demand-priority yielding + dedicated P-core `QD=4` foreground `demand_io_pool`, 96-slot ping-pong bypass bank, **`50 µs` hybrid `SpinPool`** all-`T` `QD=4` router lookahead prefetcher + **Online `L→L+1` Expert Co-Activation Table** (`234 KiB` L2-resident, `< 1 µs` lookup, `PUPS_EXPERT_COACT=1`, `+4.5%` on `--pups-ultra-low` & `+1.7%` / `+1.2 pp` SLRU hit on `--pups-low-ram`, recycled scratch buffers — zero per-layer heap/`madvise` churn), **Quest Level-2 Super-Box + Staggered Refresh (`ri=16`) + 32-thread SIMD-group Metal Quest kernel** (`quest_score_boxes_f16`: `256K` `D=256` `961.9 → 23.68 µs`, `40.6×` faster, `99.61%` L1 skip, `1.48 µs/tok` amortized, `0.0%` false-prune violations), and hybrid skip-cached `1024`-token double-buffered async prefill (`>= 1024` slots, `353–372 tok/s` `pp512`).
-   - **Long-Context DFlash-2 Prefill Elision & `128`-Token Ubatch Cap:** Skips target tap blits & drafter K/V projections before the final `2,040`-token sliding ring window and caps DFlash-2 context-injection ubatch scratch to `128` tokens.
-
-2. **Muse Glimmer 1.5-30B (Zero-Copy GGUF v3 + Metal 4.0 / 3.1):**
-   - Pure-Rust GGUF v3 zero-copy loader, **Metal 4.0 + `MTLResidencySet`** (`+5.2%` speculative decode, `+11.3%` code), 52-layer hybrid local-SWA/global-NoPE engine, **Dynamic Growing Global KV (`GLIMMER_DYNAMIC_KV`, `-70.9%` upfront KV RAM at 32K: `272.8 → 79.4 MB` Q8 / `136.4 → 39.7 MB` TQ4, GPU bit-exact growth)** + opt-in **`GLIMMER_KV_QUANT=tq4` Block-H64 FWHT-TurboQuant 4-bit KV**, **8-layer prefill CB slicing (`GLIMMER_PREFILL_CB_LAYERS=8`, 0% regression, smooth desktop preemption)**, SSD-streamed `token_embd` (`-756.5 MB`) & DFlash-2 selector tables (`-206.9 MB`), startup GPU scratch pre-wiring, and O(1) partial-prefix KV + DFlash-2 ring rollback.
-   - **Custom `IQ*`, `Q4_K`, `S3_G128` & `NVFP-Dual` Metal Suite:** Native `IQ1_M`–`IQ4_XS` / `Q5_K` / `Q6_K` (`shaders/iq_gemv.metal`, `Ora-2.5bpw` fits 52/52 layers in `10.20 GB`), opt-in **coalesced split-plane SoA `S3_G128` (`GLIMMER_S3_PACK=1`, `3.25 bpw`, FWHT-128 + 3-step OLS + zero-copy `.pewters3` disk cache: `10.24 tok/s` standalone `+32.6%` over `Ora-2.5bpw` & `59.58 tok/s` `pp512`, plus opt-in `GLIMMER_CASCADE_PCT=30..100` 1-bit `hi_plane` popcount + Moving Markov EMA MLP cascade)**, `q4k_gemv_t1` / `q4k_swiglu_pair_t1` / `q4k_lm_head_t1` (`175–181.5 GB/s`) + zero-barrier `q4k_*_t24` (`T=2..4`, up to `1.88×`) with **subnormal FP16 nibble unpack** (`0x000F000Fu`/`0x00F000F0u`, `0.00e0` parity, zero bias/shifts), 1-SG `B<=8` MMA (`q4k_gemv_smallb_b8`, `q4k_lm_head_batch_b8`), `q4k_gemm_prefill` (`3.27 TFLOPS`), **1-pass `BK=32` (4×8) branchless MMA decode/verify GQA** (`glimmer_gqa_attn_gated_1pass`: `1.15×–1.32×` faster than `BK=16` 1-pass), **typed `threadgroup union` scratch aliasing** (`-27%` TG SRAM on `glimmer_gqa_attn_gated_p1` & `glimmer_dflash_ring_attn_p1`, jumping `2 → 3` TGs/core), **runtime-gated M3+ (`arch_gen >= 15`) direct-L1 zero-K-barrier DFlash-2 BF16 MMA** (`glimmer_dflash_bf16_matmul_mma_direct_l1`), **load-time 100%-target-lossless `NVFP3-DUAL` (3.50 bpw) + `NVFP2.5-DUAL` (2.50 bpw) DFlash-2 drafter compression** (`shaders/nvfp_dual.metal` + fused `nvfp25_dual_swiglu_pair_bf16`, auto-enabled for BF16/F16/Q8_0 drafters or opt-in via `GLIMMER_DFLASH_NVFP_DUAL=1` saving `-486 MB` Metal RAM), **fused `glimmer_post_norm_add_prenorm` + inline BF16 DFlash-2 tap write**, **wave-aligned `BK=16` Split-K GQA**, **single-barrier Top-16 shortlist**, **Apple7 FP16 `1024×` FTZ prescale**, **Unified Adaptive 16-Node DFlash-2 + Unary Rescue + SAM Verification Tree + Online Latency-Calibrated DP Verify Width (`GLIMMER_DP_BUDGET=1`: `+11.3%` math / `+23.5%` on code tree prompts, 100% lossless greedy & sampled)**, and `128`-token DFlash ubatch cap.
-   - **Double-Buffered NVMe Layer Streaming (`--layer-cache-mib 8192`):** Pins `29/52` layers zero-copy in Metal and overlaps `QD=4` `F_NOCACHE` NVMe reads of layer `L+1` behind GPU compute of layer `L`.
-
-3. **Neutrino-2 (Zero-Python Rust FFI):**
-   - Direct `dlopen` into `libfermion_n2.dylib` + Metal 4 `fermion_n2.metallib`, native Rust chat template with per-request `reasoning_effort` (`none|low|medium|high|xhigh`) & `<think>`/`<tool_call>` translator (with EOF/length truncation guard), slot 0/1 prefix KV snapshots isolated from auxiliary side-requests, Fermion-KV dual seal-boundary guard, live M1 Pro `verify_tree` calibration, and strict unanimous suffix lookup.
-
-4. **Shared Server, Agent & Observability Infrastructure:**
-   - **Awake-CPU Metal Command-Buffer Wait (`PEWTER_WAIT_AWAKE`) & Elastic Idle KV Trim:** Auto-enabled on Resident Metal decode (`wait_command_buffer_if(&cb, is_resident)`), replacing kernel thread sleep/wakeup (`~40–80 µs/CB`) with a bounded `400 µs` Apple Silicon `yield`/poll spin before OS fallback — delivering **`+5.8%` bit-exact decode speedup** on `--pups-fast` (`61.75 → 65.35 tok/s` @ 8K) while auto-disabling on SLRU streaming modes to avoid P-core contention with `SpinPool` / `QD=4` NVMe workers. Elastic Idle KV Trim (`MADV_FREE_REUSABLE`) releases unused pre-allocated KV tail pages when idle between server sessions without losing the cached prompt prefix.
-   - **Shared macOS HuggingFace Hub Downloads (`pewter download` + 1-Click GUI):** Downloads any preset or model alias directly into the standard shared HuggingFace Hub cache (`HF_HUB_CACHE` → `$HF_HOME/hub` → `~/.cache/huggingface/hub/`, never `--local-dir`), so weights are shared seamlessly across `pewter`, `mlx-lm`, `omlx`, `llama.cpp`, and other local engines without duplicate downloads.
-   - **Triple OpenAI (`/v1/chat/completions`, `/v1/completions` + FIM `suffix`, `/v1/responses` JSON & SSE) + Anthropic (`/v1/messages`) + Ollama (`/api/chat`, `/api/generate`, `/api/tags`, `/api/version`) Server (`pewter serve`)** across all 3 models: **macOS Mach `TASK_DEFAULT_APPLICATION` + `USER_INTERACTIVE` QoS elevation** (prevents throttling under concurrent builds), **live macOS GCD memory-pressure watcher (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`) + `malloc_zone_pressure_relief` + Critical `503 Retry-After: 5` admission & chunk-boundary guard** (automatically trims idle RAM checkpoints under OS Warn/Critical pressure and refuses new work cleanly instead of OOMing), **exact `16 KiB` page-aligned `plan_memory()` pre-flight RAM estimator** (powering live context-aware `4K/8K/16K/32K` RAM updates in `Pewter.app` and `pewter presets --json`), **`CLAUDE_CODE_MAX_CONTEXT_TOKENS` auto-export in `pewter launch claude`**, **zero-alloc sparse Top-K/nucleus sampling** (`3–5×` faster `temp > 0` CPU sampling), **`O(1)` incremental SAM prompt-lookup drafter**, OpenAI **`logprobs` & `top_logprobs`** (`0..=20`, streaming & non-streaming), opt-in **`--think-leash`** reasoning-spiral early-stop guard, proxy-safe SSE headers + `5 s` keepalive, per-request `reasoning_effort`, truncated tool-call `finish_reason == "length"` guard, structured HTTP `400 context_length_exceeded` for client auto-compaction, `GeneratedTurnsCache` + Claude Code side-request isolation, streamed `.pupcp` v2 SSD hydration + partial-prefill rescue helper, human-readable `--max-seq 32k|128k` suffixes, one-command **`pewter launch <claude|pi|opencode>`**, built-in **`pewter audit`** Metal kernel parity self-test, analytical Apple Silicon DRAM/SLRU speed estimator in `pewter presets` & the TUI picker, crash-atomic shader-hashed `MTLBinaryArchive` cache, `pewter tune` per-chip auto-tuner, and both the Ratatui `--tui` / `pewter monitor` dashboard and native **GPUI 0.3 desktop app (`pewter gui`)** with **sudoless live NVMe MB/s (`proc_pid_rusage`)**, single-key IOKit `IOAccelerator` reads, and `Weights / KV` memory breakdown.
 
 ---
 
@@ -129,10 +48,11 @@ Tested end-to-end by hooking the [`pi`](https://github.com/badlogic/pi-mono) cod
 
 ### Prerequisites
 - macOS on Apple Silicon (M1 / M2 / M3 / M4 / M5)
-- Rust toolchain (`rustup` / `cargo` 1.85+ for CLI; 1.101+ for `pewter-gui` with GPUI 0.3.0)
-- HuggingFace CLI (`hf` / `huggingface-cli`) to download model weights
+- HuggingFace CLI (`hf` or `huggingface-cli`) for downloading model weights
+- Rust toolchain (`cargo` 1.85+ for CLI, 1.101+ for `pewter-gui`) only if building from source
 
-### Install (Homebrew, Cargo, or Prebuilt `Pewter.app`)
+### Install (Homebrew, Cargo, or `Pewter.app`)
+
 ```bash
 # Homebrew (macOS Apple Silicon — prebuilt binary)
 brew install dchuk/tap/pewter
@@ -143,128 +63,282 @@ cargo install pewter-metal
 # Or download `Pewter-v0.5.0-aarch64-apple-darwin.zip` from GitHub Releases for the native macOS app
 ```
 
-### Build from Source
+<details>
+<summary><strong>Build from source (CLI & native macOS GPUI app)</strong></summary>
+
 ```bash
 git clone https://github.com/dchuk/pewter.git
 cd pewter
 cargo build --release
 
-# Optional: build the native macOS GPUI desktop app (`pewter-gui`) or `.app` bundle
+# Optional: build and launch the native macOS GPUI desktop app
 cargo build --release -p pewter-gui
 ./target/release/pewter gui
 
-# Or package a double-clickable `target/release/Pewter.app` with app icon
+# Or build a double-clickable Pewter.app bundle with app icon
 ./scripts/bundle-macos-app.sh
 open target/release/Pewter.app
 ```
 
-### Desktop App (`pewter gui` / `Pewter.app`)
+</details>
 
-`pewter-gui` is a native Apple Silicon desktop app built with Zed's [`gpui`](https://gpui.rs) and [`gpui-kit`](https://gpui-kit.com) (`runtime_shaders`, zero Xcode MetalToolchain download required, native macOS squircle Dock/app icon):
-- **Models & Server:** Pick a **Model Family card** (Pack-of-Pups, Muse Glimmer, Neutrino-2), then pick a **Configuration Preset row card** showing RAM footprint, live `This Mac Est.` speed, and a 1-click **Download to Shared HF Cache** button when weights aren't installed yet (`~/.cache/huggingface/hub/`), choose bind address / context window / `--think-leash`, and click **Start Server**.
-- **Built-In Chat:** Streaming multi-turn chat backed directly by the running `pewter serve` API — with full **Markdown rendering** (`syntect` syntax-highlighted fenced code blocks, tables, lists, selectable text), **collapsible `<think>` reasoning traces** with live shimmer indicators, **tail-following auto-scroll** (`MessageScroller` with a floating *Jump to latest* button when scrolled up), a multi-line `Textarea` composer, 1-click Copy buttons, and a live telemetry sidebar.
-- **Live Dashboard:** Full parity with `pewter --tui` (decode/GPU sparklines, GPU/CPU/ANE power, Metal/Phys/Unified RAM, NVMe MB/s, Context KV, Prefix Cache + Session Bank, DFlash-2, SLRU, Stuck Guard, and Activity feed) — updating live whether requests come from the built-in chat or external API clients.
+### 1-Command Usage (No Flag Memorization Needed)
 
-### Interactive TUI Picker & Simple Named Presets
-
-Don't want to memorize flags? Run `pewter` with **no arguments** (or run `pewter chat` / `pewter serve` / `pewter bench` / `pewter launch claude` without a model) to open the interactive Ratatui model & mode picker — or pass a single named preset flag (both hyphenated and underscored forms work, e.g. `--pups-low-ram` or `--pups_low_ram`):
+Run `pewter` with **no arguments** to open the interactive model & mode picker, use **`pewter gui`** for the native desktop app, or pass a single preset flag:
 
 ```bash
-# Open the interactive TUI model, mode & action picker
-./target/release/pewter
+# Interactive TUI picker (choose model, RAM mode, and chat/serve/bench)
+pewter
 
-# List all named presets and see which models are already downloaded on your Mac
-./target/release/pewter presets
+# List all 9 presets, local install status, and speed estimates for your exact Mac
+pewter presets
 
-# One-flag serving, chat, benchmarking, or agent launching:
-./target/release/pewter serve --pups-low-ram --tui         # ~3.3 GB Metal / 1.9 GB Phys (alias: --pups_low_ram)
-./target/release/pewter chat --pups-fast                   # ~12.0 GB Metal / 0.3 GB Phys, 61–67 tok/s mean
-./target/release/pewter serve --glimmer-low-ram --tui      # ~11.1 GB Metal / 0.9 GB Phys
-./target/release/pewter launch claude --neutrino-fast      # ~5.5 GB Resident, 32K ctx
+# Download models into the standard shared ~/.cache/huggingface/hub/ cache
+# (reused automatically by mlx-lm, omlx, llama.cpp, and transformers — zero duplicates)
+pewter download glimmer-fast
+pewter download inkling-fast
+
+# Chat, serve, or launch a coding agent with a single preset flag
+pewter chat --pups-fast                                   # 12.0 GB Metal, ~71 tok/s on M1 Pro
+pewter serve --pups-low-ram --tui                         # 3.3 GB Metal, fits 8–16 GB Macs
+PEWTER_ANE_PREFILL=1 pewter chat --glimmer-fast           # 10.2 GB Metal, 87 pp / 13 tok/s
+PEWTER_ANE_PREFILL=1 pewter chat --inkling-fast           # 8.5 GB Metal, 164 pp / 20 tok/s
+pewter launch claude --neutrino-fast                      # 5.5 GB Resident, 32K ctx
 ```
 
-| Preset Flag *(or `--preset <name>`)* | RAM Footprint *(Metal / Dirty Phys)* | M1 Pro 3-Domain Speed | Under the Hood |
+### Named Presets at a Glance
+
+Both hyphenated (`--pups-low-ram`) and underscored (`--pups_low_ram`) flags work everywhere.
+
+| Preset Flag | RAM Footprint *(Metal / Dirty Phys)* | M1 Pro Speed *(Write · Read)* | Best For |
 | :--- | :---: | :---: | :--- |
-| `--pups-fast` *(`--pups_fast`)* | `~12.0 GB` Metal / `0.3 GB` Phys | `62.7–65.4 tok/s` · `388–406 pp` | Pack-of-Pups Q8+DF4 resident, `max-seq 8192`, Awake-CPU Metal wait, SSD Engram/embed |
-| `--pups-balanced` *(`--pups_balanced`)* | `~6.0 GB` Metal | `37–45 tok/s` · `381 pp` | Pack-of-Pups Q4H + `4096 MiB` dual-decay SLRU + DFlash-2 |
-| `--pups-low-ram` *(`--pups_low_ram`)* | `~3.3 GB` Metal / `1.9 GB` Phys | `23.5 tok/s` · `377 pp` | Pack-of-Pups Q4H + `1536 MiB` SLRU + Split-Pass MoE + Co-Activation + hybrid prefill |
-| `--pups-ultra-low` *(`--pups_ultra_low`)* | `~2.7 GB` Metal / `1.3 GB` Phys | `21.2 tok/s` · `353 pp` | Pack-of-Pups Q4H + `1024 MiB` SLRU + Split-Pass MoE + hybrid prefill (`92 ms` sync) |
-| `--glimmer-fast` *(`--glimmer_fast`)* | `~10.2 GB` (`Ora-2.5bpw`) / `~16.8 GB` (`Q4_K`) | `10.1–10.7` (`Ora`) · `14.2–14.7` (`Q4_K`) | Muse Glimmer 1.5-30B resident (`IQ1_M`–`Q5_K`/`Q4_K`) + Spine-First DFlash-2 Tree |
-| `--glimmer-low-ram` *(`--glimmer_low_ram`)* | `~11.1 GB` Metal / `0.9 GB` Phys | `6.9 tok/s` mean (`11.3` math) · `58 pp` | Muse Glimmer 1.5-30B `8192 MiB` NVMe stream + DFlash-2 |
-| `--inkling-fast` *(`--inkling_fast`)* | `~8.5 GB` Metal / `0.15 GB` Phys | `18.2 tok/s` · `142 pp` (`ANE=1`) | Inkling-2-Mini 26.4B `GSQ-RCO-IQ2_S` (Apache-2.0) + Hybrid ANE 3× loop reuse |
-| `--neutrino-fast` *(`--neutrino_fast`)* | `~5.5 GB` Resident / `5.5 GB` Phys | `26.8–30.0 tok/s` · `184–201 pp` | Neutrino-2 `k4v2` + EAGLE-3 Tree16, `max-seq 32768` |
-| `--neutrino-compact` *(`--neutrino_compact`)* | `~5.4 GB` Resident (-42 MB KV) | `~27–30 tok/s` · `184–201 pp` | Neutrino-2 `k3v2` + block-skipping, `max-seq 32768` |
+| `--pups-fast` | `~12.0 GB` / `0.3 GB` | `71.4 tok/s` · `399–424 pp` | 24–32+ GB Macs, fastest coding & reasoning |
+| `--pups-balanced` | `~6.0 GB` Metal | `37–45 tok/s` · `381 pp` | 16 GB Macs (4 GiB SLRU expert cache) |
+| `--pups-low-ram` | `~3.3 GB` / `1.9 GB` | `23.6 tok/s` · `371 pp` | 8–16 GB Macs alongside heavy apps |
+| `--pups-ultra-low` | `~2.7 GB` / `1.3 GB` | `20.2–21.2 tok/s` · `356 pp` | Base 8 GB Macs (minimum-RAM 35B MoE) |
+| `--glimmer-fast` | `~10.2 GB` (`Ora-2.5bpw`)<br>`~16.8 GB` (`Q4_K`) | `13.0 tok/s` · `62–87 pp` (`Ora`)<br>`14.2–14.7 tok/s` (`Q4_K`) | 16–32+ GB Macs, dense 30B quality |
+| `--glimmer-low-ram` | `~11.1 GB` / `0.9 GB` | `6.9 tok/s` (`11.3` math) · `58 pp` | Running `Q4_K` 30B on 16 GB Macs via NVMe streaming |
+| `--inkling-fast` | `~8.5 GB` / `0.14 GB` | `19.7 tok/s` · `164 pp` (`ANE=1`) | Open Apache-2.0 looped 26.4B reasoning on 16+ GB Macs |
+| `--neutrino-fast` | `~5.5 GB` Resident | `26.8–30.0 tok/s` · `184–201 pp` | Fast 32K-context reasoning in 5.5 GB RAM |
+| `--neutrino-compact` | `~5.4 GB` (-42 MB KV) | `~27–30 tok/s` · `184–201 pp` | Smallest 32K KV footprint |
 
-### 1. Run Pack-of-Pups (35B MoE)
+### Desktop App (`Pewter.app`) & Live Dashboard (`--tui`)
+
+`pewter gui` launches a native Apple Silicon desktop app built with Zed's [`gpui`](https://gpui.rs) and [`gpui-kit`](https://gpui-kit.com) (zero Xcode MetalToolchain required):
+- **Models & Server:** Pick a model family card (`Pack-of-Pups`, `Muse Glimmer`, `Inkling-2-Mini`, `Neutrino-2`), choose a preset card with live RAM and chip-calibrated speed estimates, download missing weights directly to `~/.cache/huggingface/hub/` in one click, and start the local API server.
+- **Built-In Chat:** Streaming Markdown with syntax-highlighted code blocks, collapsible `<think>` reasoning panels, smooth auto-scroll, and a live telemetry sidebar.
+- **Live Dashboard:** Full parity with `pewter --tui` / `pewter monitor` — live GPU/CPU/ANE power (without `sudo`), Metal/Phys/Unified RAM, NVMe MB/s, KV usage, prefix cache hits, speculative acceptance, and SLRU cache stats.
+
+![pewter Realtime Dashboard — Live DFlash2 Decode](docs/tui-serve-live.png)
+
+![pewter Realtime Dashboard — Live 3-Domain Benchmark](docs/tui-bench-live.png)
+
+<details>
+<summary><strong>Step-by-step setup commands per model & coding-agent launchers</strong></summary>
+
+#### Pack-of-Pups (35B MoE)
 ```bash
-huggingface-cli download LoyalAI/Pack-of-Pups
-huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2
+hf download LoyalAI/Pack-of-Pups
+hf download RadixArk/Qwen4-35B-A3B-Dflash2
 
-# One-time pack: lossless Q8 target + Q4 DFlash2 + SSD-streamable embed (~12.00 GB Metal / 0.28 GB Phys, 61-67 tok/s mean)
-./target/release/pewter pack
+# One-time pack to zero-copy .pupbin (~12.0 GB Metal, ~71 tok/s mean)
+pewter pack
 
-# Optional Hadamard-Q4 pack for ultra-low RAM (2.73-5.95 GB Metal RAM with --expert-cache-mib)
-./target/release/pewter pack --dense-bits 4 --out ~/.cache/pewter/pack-of-pups-q4h.pupbin
+# Optional Hadamard-Q4 pack for 2.7–6.0 GB Low-RAM streaming modes
+pewter pack --dense-bits 4 --out ~/.cache/pewter/pack-of-pups-q4h.pupbin
 
-# Chat, benchmark, or serve (auto-discovers ~/.cache/pewter or legacy ~/.cache/pups-metal)
-./target/release/pewter chat --engram ssd --embed ssd --dflash
-./target/release/pewter bench --engram ssd --embed ssd --dflash --tui
-./target/release/pewter serve --engram ssd --embed ssd --dflash --max-seq 8192 --addr 127.0.0.1:8080 --tui
-
-# Ultra-low RAM (2.73 GB Metal / 1.32 GB Phys, ~21.2 tok/s 3-domain mean, 353 tok/s pp512)
-./target/release/pewter chat ~/.cache/pewter/pack-of-pups-q4h.pupbin \
-  --engram ssd --embed ssd --expert-cache-mib 1024 --dflash
+pewter chat --pups-fast
+pewter serve --pups-low-ram --addr 127.0.0.1:8080 --tui
 ```
 
-### 2. Run Meta Muse Glimmer 1.5-30B (Zero-Copy GGUF — `Ora-2.5bpw` or `UD-Q4_K_XL`)
+#### Meta Muse Glimmer 1.5-30B
 ```bash
-# Recommended 16 GB+ Mac download into shared ~/.cache/huggingface/hub/ (8.88 GB Ora-2.5bpw + 1.88 GB DFlash-2)
-./target/release/pewter download glimmer-fast
-
-# Resident Ora-2.5bpw (10.20 GB Metal / 0.26 GB Phys, 58.9 pp512, 10.1–10.7 tok/s mean / 13.7 math)
-./target/release/pewter chat --glimmer-fast
-./target/release/pewter bench --glimmer-fast --pp-len 512 --tg-len 128
-
-# Optional higher-bit Q4_K (16.76 GB Metal resident, 14.2–14.7 tok/s) or Low-RAM NVMe streaming (11.05 GB Metal)
-./target/release/pewter serve --glimmer-low-ram --addr 127.0.0.1:8080 --tui
+pewter download glimmer-fast
+PEWTER_ANE_PREFILL=1 pewter chat --glimmer-fast
+PEWTER_ANE_PREFILL=1 pewter bench --glimmer-fast --pp-len 512 --tg-len 128
 ```
 
-### 3. Run Inkling-2-Mini 26.4B (Apache-2.0 Native Metal + Hybrid ANE, 8.46 GB RAM)
+#### Inkling-2-Mini 26.4B (Apache-2.0)
 ```bash
-# Download GSQ-RCO-IQ2_S (8.98 GB) into shared ~/.cache/huggingface/hub/
-./target/release/pewter download inkling-fast
-
-# Chat, benchmark, or serve with optional Hybrid GPU||ANE prefill (PEWTER_ANE_PREFILL=1)
-PEWTER_ANE_PREFILL=1 ./target/release/pewter chat --inkling-fast
-PEWTER_ANE_PREFILL=1 ./target/release/pewter bench --inkling-fast --pp-len 512 --tg-len 128
-PEWTER_ANE_PREFILL=1 ./target/release/pewter serve --inkling-fast --addr 127.0.0.1:8080 --tui
+pewter download inkling-fast
+PEWTER_ANE_PREFILL=1 pewter chat --inkling-fast
+PEWTER_ANE_PREFILL=1 pewter serve --inkling-fast --addr 127.0.0.1:8080 --tui
 ```
 
-### 4. Run Fermion Research Neutrino-2 (26.4B, 5.47 GB RAM)
+#### Fermion Research Neutrino-2
 ```bash
-# Auto-discovers Neutrino-2 weights & libfermion_n2.dylib (or pass path / NEUTRINO_LIB_DIR)
-./target/release/pewter chat neutrino --max-seq 32768
-./target/release/pewter bench neutrino --max-seq 32768 --pp-len 512 --tg-len 128
-./target/release/pewter serve neutrino --max-seq 32768 --addr 127.0.0.1:8080 --tui
+pewter chat --neutrino-fast
+pewter serve --neutrino-fast --addr 127.0.0.1:8080 --tui
 ```
 
-### One-Command Agent Launch (`claude`, `pi`, `opencode`) or Connect to `pewter serve`
+#### One-Command Coding Agents (`claude`, `pi`, `opencode`)
 ```bash
-# One-command launch: starts pewter on an ephemeral port, launches the agent, and cleans up on exit
-./target/release/pewter launch claude --max-seq 8192
-./target/release/pewter launch pi glimmer --max-seq 8192
-./target/release/pewter launch opencode neutrino --max-seq 32768
+# Starts pewter on an ephemeral port, launches the agent, and cleans up on exit
+pewter launch claude --pups-fast --max-seq 8192
+pewter launch pi --glimmer-fast --max-seq 8192
+pewter launch opencode --neutrino-fast --max-seq 32768
 
-# Dry-run: print exact environment variables and command without loading the model
-./target/release/pewter launch claude --args
+# Print exact env vars & command without loading the model
+pewter launch claude --args
 
-# Or point any Ollama / OpenAI / Anthropic client at a running `pewter serve` instance:
+# Or point any Ollama / Anthropic / OpenAI client at a running `pewter serve`
 OLLAMA_HOST=http://127.0.0.1:8080 curl -s http://127.0.0.1:8080/api/tags
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local claude --model LoyalAI/Pack-of-Pups
-
-# Attach the realtime TUI to any running pewter server from another terminal
-./target/release/pewter monitor http://127.0.0.1:8080
+pewter monitor http://127.0.0.1:8080
 ```
+
+</details>
+
+---
+
+## Benchmarks (Apple M1 Pro)
+
+Measured on an **Apple M1 Pro** (14-core G13 GPU, 16-core H13 ANE, 32 GiB Unified RAM, 200 GB/s DRAM, macOS 26, Metal 4.0) using reproducible `pewter bench` runs across three domains (**code / math / prose**).
+
+> **Quick glossary for non-specialists:**
+> - **`pp512` / `pp2048` (Prefill):** How fast the Mac *reads* your prompt (512 or 2,048 tokens) before typing starts.
+> - **`tg128` (Decode):** How fast the Mac *writes* new tokens in its reply.
+> - **Active Metal RAM vs. Dirty Phys RAM:** Metal RAM is everything mapped for the GPU; Dirty Phys RAM is private writable memory that macOS cannot silently discard and re-read from disk. Lower dirty RAM keeps the rest of your Mac snappy.
+
+### 1. Hybrid GPU + Apple Neural Engine Prefill (`PEWTER_ANE_PREFILL=1`)
+
+Normally, Apple Silicon's 16-core Neural Engine sits completely idle while the GPU reads your prompt. With `PEWTER_ANE_PREFILL=1`, `pewter` runs dense prompt math on both the **GPU and ANE at the same time** and frees all ANE scratch memory the instant reading finishes (**+0.00 GB** decode RAM):
+
+| Model | GPU-Only `pp512` | Hybrid `GPU \|\| ANE` `pp512` | GPU-Only `pp2048` | Hybrid `GPU \|\| ANE` `pp2048` | Parity |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Muse Glimmer 1.5-30B** (`Ora-2.5bpw`) | `62.07 tok/s` *(`57.26` pre-`BM64`)* | **`87.37 tok/s`** *(+40.8% vs GPU, +52.6% vs v0.3)* | `56.53 tok/s` | **`80.92+ tok/s`** *(+43.1%, -10.9 s)* | 64/64 exact greedy match |
+| **Pack-of-Pups 35B MoE** (`--pups-fast`) | `385.96 tok/s` | **`417.28–423.91 tok/s`** *(+8.1–9.8%)* | `386.51 tok/s` | **`417.30 tok/s`** *(+8.0%)* | Bit-exact |
+| **Inkling-2-Mini 26.4B** (`GSQ-RCO-IQ2_S`) | `139.86 tok/s` | **`163.92 tok/s`** *(ANE + `BM64` + BF16 acts)* | `106.04 tok/s` | **`107.13+ tok/s`** | Exact retrieval & math parity |
+
+### 2. Pack-of-Pups 35B MoE (`Qwen4-35B-A3B`, `kv=tq4`, `thinking=true`)
+
+| Preset | Active Metal RAM | Dirty Phys RAM *(Load → Post)* | Load / Warm-Start | `pp512` | 3-Domain `tg128` *(Code / Math / Prose → Mean)* |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`--pups-fast`** (`Q8+DF4`, `8K`) | **12.00 GB** | **0.08 → 0.26 GB** | **0.25 s** | **399.4** *(**423.9** `ANE=1`)* | **72.6** / **93.0** / **48.8–51.9** → **71.44 tok/s** |
+| **`--pups-balanced`** (`Q4H`, `4096 MiB` SLRU) | **5.95 GB** | ~4.5 GB | **0.25 s** | **380.9 tok/s** | 30.1 / **48.9** / 30.7 → **36.57 tok/s** *(45.2 warm)* |
+| **`--pups-low-ram`** (`Q4H`, `1536 MiB` SLRU) | **3.26 GB** | **1.63 → 1.86 GB** | **202 ms** warm | **370.6 tok/s** | **23.6** / **26.0** / **21.2** → **23.59 tok/s** *(53.5% hit)* |
+| **`--pups-ultra-low`** (`Q4H`, `1024 MiB` SLRU) | **2.73 GB** | **1.09 → 1.32 GB** | **93 ms** warm | **355.8 tok/s** | **19.1** / **23.1** / **18.4** → **20.2–21.2 tok/s** *(43.5% hit)* |
+
+### 3. Meta Muse Glimmer 1.5-30B (`Ora-2.5bpw` / `UD-Q4_K_XL` + DFlash-2, `4K`)
+
+| Preset / Quant | Active Metal RAM | Dirty Phys RAM | Cold Load | `pp512` | Standalone `tg128` | DFlash-2 `tg128` *(Code / Math / Prose → Mean)* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`--glimmer-fast`** (`Ora-2.5bpw`, `52/52`) | **10.20 GB**<br>*(`9.88 GB` 4L / `8.46 GB` copy-only)* | **0.16 → 0.26 GB** | **0.60–0.73 s** | **62.1**<br>*(**87.4** `ANE=1`)* | **9.12 tok/s**<br>*(`10.24` `S3_G128`)* | **13.04** / **15.75** / **10.42** → **13.02 tok/s**<br>*(`12.46` 4L `-320 MB`; `13.9` code edits copy-only)* |
+| **`--glimmer-fast`** (`UD-Q4_K_XL`, `52/52`) | **16.76 GB** *(16.28 `NVFP-Dual`)* | **0.16 → 0.26 GB** | **0.51–0.67 s** | **57.4** *(63.3 cool)* | **9.52 tok/s** *(10.20 cool)* | **12.98** / **18.55** / 11.18 → **14.24 tok/s** *(14.72 cool)* |
+| **`--glimmer-low-ram`** (`Q4_K`, `8 GiB` stream) | **11.05 GB** | **0.17 → 0.90 GB** | **0.48 s** | **58.3** *(pp256)* | **2.54 tok/s** | 5.35 / **11.33** / 3.92 → **6.87 tok/s** *(2.71× speedup)* |
+
+### 4. Inkling-2-Mini 26.4B (Apache-2.0) vs. Neutrino-2
+
+Both models share the Thinking Machines Lab looped `24 physical / 48 logical` 26.4B MoE design: `--inkling-fast` runs **100% open Apache-2.0 GGUF weights** natively in Rust + Metal + ANE, while `--neutrino-fast` wraps Fermion Research's compressed runtime + EAGLE-3 Tree16.
+
+| Preset | License & Runtime | Active Metal / Phys RAM | Cold Load | `pp512` | Standalone `tg128` | Speculative `tg128` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`--inkling-fast`** (`GSQ-RCO-IQ2_S`, `4K`) | **Apache-2.0** · Native Rust + Metal + ANE | **8.46 / 0.14 GB** | **0.41 s** | **163.9 tok/s** *(`ANE=1`)* | **19.70 tok/s** *(18.4 / 20.2 / 20.5)* | `19.60 tok/s` zero-RAM `ContextCopyOnly` *(up to 77.8% accept on edits)* |
+| **`--neutrino-fast`** (`k4v2`, `32K`) | Fermion v1.1 · `libfermion_n2` FFI | **5.47 / 5.52 GB** | **0.08–0.11 s** | **183.8–201.4 tok/s** | **23.88 tok/s** *(25.61 cool)* | **26.81–30.01 tok/s** *(27.9–33.3 code / 28.3–30.5 math)* |
+
+### 5. Real-World Agentic Coding Eval (`pi` Harness → `pewter serve`)
+
+End-to-end multi-turn bug-fix, feature, and refactoring tasks using the [`pi`](https://github.com/badlogic/pi-mono) coding agent (`read`, `bash`, `edit`, `write` tools over `/v1/chat/completions`, `--max-seq 8192`, Pack-of-Pups):
+
+| Quantization Pack | Active Metal RAM | Tasks Passed | Total Wall Time (3 Tasks) | Prefix-Cached Turn TTFT | Peak Agent Decode |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Q8` target + `Q4` DFlash2** *(Recommended)* | **12.00 GB** | **3 / 3 (100%)** | **79.7 s** *(24.9 / 28.5 / 26.3 s)* | **193–454 ms** *(17/17 hits)* | **62.2 tok/s** *(80.6 peak)* |
+| **`Q6_0` dense + `Q6` LM + `Q4` DFlash2** | **11.43 GB** | **2 / 3 (67%)** | 121.7 s | **179–430 ms** | **79.0 tok/s** |
+| **`Hadamard-Q4` + `Q6` LM + `Q4` DFlash2** | **10.99 GB** | **1 / 3 (33%)** | 102.5 s | **172–456 ms** | **57.9 tok/s** |
+
+---
+
+## How Pewter Works (Plain English + Technical Deep Dive)
+
+Running a 30-billion-parameter AI model on a laptop hits three physical walls: **compute speed** while reading long prompts, **memory bandwidth** while generating replies, and **RAM capacity** so macOS doesn't swap to disk.
+
+Below is how `pewter` tackles each wall — explained in plain English first, with the exact Metal/Rust implementation right underneath.
+
+---
+
+### 1. Faster Prompt Reading (Prefill & Apple Neural Engine)
+
+- **Putting the Apple Neural Engine to work alongside the GPU (`+44%` Glimmer, `+8%` Pack-of-Pups)**
+  Every Apple Silicon Mac has a 16-core Neural Engine that normally sits idle during Metal LLM inference. `pewter` splits large prompt matrix multiplications across **both** the GPU and ANE simultaneously using zero-copy shared memory, then frees the ANE working buffers immediately after reading finishes so decode RAM doesn't increase by a single byte.
+  - *Under the hood:* Zero-Python, zero-SIP Rust FFI to `AppleNeuralEngine.framework` (`_ANEInMemoryModel` compiling textual MIL v1.3 in `22–38 ms`, `16 KiB`-aligned `Metal ↔ IOSurface` tiles kept inside the `~24 MB` ANE SRAM cliff at `3.3–3.6 TFLOPS`, `src/ane.rs` + `shaders/ane_bridge.metal`). On looped Inkling-2-Mini, middle-loop weights are dequantized once and reused 3× across passes. Toggle with `PEWTER_ANE_PREFILL=1`.
+
+- **Reusing unpacked weights across twice as many prompt tokens (`+8%` to `+15%` prefill)**
+  Compressed weights (`IQ*`, `Q4_K`) have to be unpacked into floating-point numbers before the GPU can multiply them. By tiling prompt math across **64 tokens at a time instead of 32**, the GPU unpacks each weight block half as often — cutting unpacking math in half with zero extra RAM and identical numerical results.
+  - *Under the hood:* `BM=64, BN=32` prefill MMA tiling (`[[max_total_threads_per_threadgroup(128)]]`, 2D L2 swizzle, `0-ULP` vs `32×64`) in `shaders/iq_gemv.metal`, `shaders/q4k_gemv.metal`, and `shaders/inkling.metal` (`B >= 48` fast path).
+
+- **Lighter 16-bit intermediate states for looped prefill (`+15%` Inkling prefill)**
+  While reading a long prompt through 48 looped layers, shuttling 32-bit intermediate tensors back and forth wastes memory bandwidth. Keeping prefill intermediates in compact 16-bit `bfloat` (while still doing attention and normal decoding in full precision) halves activation memory traffic.
+  - *Under the hood:* BF16 residual stream, `norm_blocks`, loop-control intermediates, and MoE SiTU activations during `t_len > 8` prefill in `src/inkling.rs` / `shaders/inkling.metal` (opt-out: `INKLING_PREFILL_FP32=1`).
+
+- **Eliminating GPU tail stalls & wasted final-layer work**
+  When reading a prompt, later tokens have more history to attend to than earlier tokens. Launching the longest rows *first* prevents a few slow rows from straggling at the end while other GPU cores sit idle, and skipping unused feed-forward work on the final layer of non-final chunks avoids compute that never affects the next token.
+  - *Under the hood:* Reverse causal Q-block launch (`q_idx = T - 1 - q_idx`) in `shaders/glimmer.metal`; `0-ULP` final-untapped-layer post-KV skip on layer 51 (Glimmer) and layer 39 (Pups); 8-layer prefill command-buffer slicing (`GLIMMER_PREFILL_CB_LAYERS=8`) for responsive desktop multitasking; and Split-KV `qsa_tq4_attn_decode_gqa8` routing for short multi-turn follow-ups (`T=2..16 && pos0 >= 256`) so all GPU cores stay saturated.
+
+---
+
+### 2. Faster Reply Generation (Custom Metal Kernels & Speculative Decoding)
+
+- **Guessing multiple words ahead without changing a single output token (`1.4×–2.7×` faster)**
+  Normally an LLM reads its entire 10–16 GB weight file just to produce *one* word. `pewter` pairs the main model with a tiny fast drafter (**DFlash-2**, **EAGLE-3**, or zero-RAM **ContextCopy / SAM** suffix matching) that proposes up to 8–16 candidate words or a branching draft tree at once. The main model verifies all of them in one parallel pass and rejects any mismatch — so the output is **100% mathematically identical** to running without speculation, just much faster.
+  - *Under the hood:* Unified 16-node DFlash-2 + Unary Rescue + `O(1)` Suffix Automaton (SAM) tree (`k <= 15`, full 202k vocab, lossless greedy & exact Leviathan-Chen sampled), FuseSpec online latency-calibrated DP verify-width selector (`GLIMMER_DP_BUDGET=1`), fused DFlash-2 draft epilogue (`glimmer_dflash_conv_res_rmsnorm`, cutting 10 dispatches & 10 barriers/round), zero-RAM `--context-copy-only` widening `7→15` suffix mode (drops Glimmer `Ora-2.5bpw` RAM from `10.20 → 8.46 GB` and hits `13.9 tok/s` on code edits), and opt-in 64K cross-request Global SAM (`PEWTER_GLOBAL_SAM=1`).
+
+- **Doing more work per trip to memory (kernel fusion & single-pass math)**
+  Generating text on a Mac is almost always bottlenecked by how fast data travels between RAM and the GPU, not raw math speed. `pewter` merges back-to-back steps into single GPU dispatches so intermediate results stay inside ultra-fast on-chip registers instead of making round-trips to RAM.
+  - *Under the hood:* Single-pass register-resident RMSNorm (`H=2048` in `shaders/common.metal`, `H=2304` in `shaders/inkling.metal` — eliminates the 2nd memory read across 40–48 layers); super-fused 1-dispatch GDN decode (`gdn_fused_step_1`, `1.58×` faster) + fused multi-token `gdn_step_multi_fused`; concurrent `shared_expert` scheduled alongside MoE router selection in Resident mode; 1-pass `BK=32` MMA GQA attention (`glimmer_gqa_attn_gated_1pass`) & grouped 8-Q-head MMA QSA decode (`qsa_tq4_attn_decode_gqa8`, up to `5.24×` faster); shared-KV Split-K attention on Inkling (`8 KB` TG SRAM); and chip-aware fast paths (Apple9+ `arch_gen >= 15` Direct-L1 SWA ring attention, 1-SG zero-barrier Q8 AMX, 32-row routed MoE, and Apple10 / M5 `MTLGPUFamilyApple10` detection).
+
+- **Skipping math on impossible vocabulary words (`+4%–8%` standalone Pups, `0-ULP` exact)**
+  At the end of every word, the model normally scores all 200,000+ words in its dictionary just to pick the top one. Using an exact mathematical upper bound (Cauchy-Schwarz inequality), `pewter` proves which candidate rows *cannot possibly beat* the current leader and skips reading them from memory altogether — achieving **245 GB/s effective throughput on a 200 GB/s memory bus** with zero accuracy loss.
+  - *Under the hood:* Two-Phase `S=16` sorted progressive 0-ULP Cauchy-Schwarz pruned Q8 `lm_head` (`1.335×` kernel speedup, `0/64` mismatches), paired with `oxil`-style cooperative `tg_lut` / zero-spill `XT_h16` `IQ*` kernels (`+35.9%` on `Ora-2.5bpw`) and dedicated Q8 `M=1..16` kernels (`shaders/iq_gemv.metal`, `shaders/q8_gemv.metal`).
+
+- **Keeping the CPU awake for microseconds between GPU steps (`+5.8%` bit-exact)**
+  When the CPU goes to sleep waiting for a fast Metal GPU command buffer to finish, waking the thread back up through macOS adds `40–80 µs` of dead air — and sleeping CPU caches stall GPU snoop traffic. Spinning briefly with an Apple Silicon `yield` for up to `400 µs` eliminates that jitter in Resident mode (while auto-disabling during SSD streaming so NVMe threads get full CPU priority).
+  - *Under the hood:* `PEWTER_WAIT_AWAKE` in `src/metal.rs` (`wait_command_buffer_if`), paired with macOS Mach `TASK_DEFAULT_APPLICATION` + `USER_INTERACTIVE` QoS elevation so background builds don't throttle inference.
+
+---
+
+### 3. Running 30B–35B Models in Tight RAM (Streaming, Caching & Compression)
+
+- **Keeping only the active experts in RAM (`2.7–6.0 GB` for a 35B model)**
+  Mixture-of-Experts models like Pack-of-Pups have 256 experts per layer, but only use 8 per word — and a small "hot core" of experts handles most tokens. In Low-RAM presets (`--pups-low-ram`, `--pups-ultra-low`), `pewter` keeps the hottest experts pinned in unified memory and streams cold misses directly from your Mac's fast NVMe SSD using `F_NOCACHE` (so macOS never bloats its file cache).
+  - *Under the hood:* Per-layer dual-decay W-TinyLFU SLRU cache (`0.95` fast / `0.999` slow EMA + `640 B` embedded cold-start prior + `40 KB` persistent cross-session warm-start profile loading in `~92 ms`), **Split-Pass Resident/Miss MoE overlap** (`PUPS_SPLIT_MOE=1`, `+11.5%` on 1 GiB SLRU — runs `shared_expert` + resident experts on GPU while NVMe reads cold misses), `50 µs` hybrid `SpinPool` router lookahead + `L→L+1` online expert co-activation table (`PUPS_EXPERT_COACT=1`), dynamic decode-time bypass slot absorption (`PEWTER_ABSORB_BYPASS=1`), and a **Unified Priority NVMe Scheduler (`HighPrioIoGuard` + `HUSH`)** so foreground demand reads always preempt background prefetches.
+
+- **Streaming cold lookup tables from SSD (`-516 MB` to `-963 MB` saved per model)**
+  Token embedding tables and speculative selector codebooks are huge (`500 MB–930 MB`), yet only a few rows are touched per word. Reading just the needed rows straight from SSD with a tiny CPU hot cache cuts nearly a gigabyte of GPU RAM with essentially zero speed cost.
+  - *Under the hood:* Zero-bloat `F_NOCACHE` `pread` streaming (1 GiB Darwin cap) for Pack-of-Pups Engram + embeddings + DFlash selectors (`-645 MB`), Muse Glimmer `token_embd` + selectors (`-963 MB`), and Inkling-2-Mini BF16 `token_embd` (`-926 MB` → `0 B` GPU RAM).
+
+- **Shrinking conversation memory (KV cache) without losing long context**
+  Long chats normally eat gigabytes of KV cache RAM. `pewter` compresses KV caches to 4-bit (**TurboQuant TQ4** / **Fermion-KV**), grows global KV buffers dynamically on demand instead of pre-allocating everything up front (`-70.9%` upfront KV RAM at 32K), trims idle KV tail pages back to macOS between sessions, and supports **HorizonKV (`--kv-gpu-tokens`)** to cap active GPU KV memory to constant `O(1)` size even at 128K–1M context while spilling cold blocks to encrypted NVMe with zero-drop moment residuals.
+  - *Under the hood:* Block-H64 FWHT-TurboQuant 4-bit KV (`26.2 MB` @ 4K Pups; opt-in `GLIMMER_KV_QUANT=tq4` = `39.7 MB` @ 4K Glimmer), `GLIMMER_DYNAMIC_KV=1`, Elastic Idle KV Trim (`MADV_FREE_REUSABLE`), **Quest Level-2 Super-Box** 32-thread Metal selector (`quest_score_boxes_f16`, `40.6×` faster @ 256K), one-pass sampled-floor Top-512 QSA selector (`>= 64K`), and **HorizonKV** (`src/hkv.rs`: dual `O_RDONLY`/`O_RDWR` `F_NOCACHE` FDs, coalesced `pwrite`, thread-local 4 KiB direct-I/O pool, disk-backed `.mbox` spilling, `WHT-4`/`WHT-3` cold codecs, and `--encrypt-cache` AES-256-GCM AEAD with crypto-shredding on exit).
+
+- **Lossless drafter compression & optional 4-layer drafter (`-320 MB` to `-486 MB` saved)**
+  Because the main target model verifies every draft token, compressing or trimming the small draft model never degrades final answer quality.
+  - *Under the hood:* Load-time `NVFP3-DUAL` / `NVFP2.5-DUAL` DFlash-2 compression (`shaders/nvfp_dual.metal`, `-486 MB` on BF16/Q8 drafters) and opt-in lossless 4-layer DFlash-2 (`GLIMMER_SKIP_DRAFT_LAYER=1`, skips quiet `D1` for `-320 MB` Metal RAM: `10.20 → 9.88 GB` at `12.46 tok/s`), plus opt-in coalesced `S3_G128` (`GLIMMER_S3_PACK=1`, `3.25 bpw`, `10.24 tok/s` solo) and `GLIMMER_CASCADE_PCT` activation cascade.
+
+---
+
+### 4. Built for All-Day Coding Agents & Mac Reliability
+
+- **Crash-proof Metal 4 memory residency & automatic fallback**
+  Long-running local servers shouldn't hang when KV caches grow or macOS gets busy. `pewter` separates static model weights from dynamic scratch buffers so growing caches never stall static weights, refreshes residency cleanly, and automatically falls back to Metal 3 if a Metal 4 submission ever times out.
+  - *Under the hood:* Partitioned `MTLResidencySet` pool (static `> 1 MiB` sealed at `1 GiB`, dynamic KV/scratch, and small `<= 1 MiB`) + bounded GPU-wait timeout (`PEWTER_GPU_TIMEOUT_SECS`) with handle quarantine and automatic Metal 3 queue demotion (`src/metal.rs`), plus `malloc_zone_pressure_relief` and a live macOS GCD memory-pressure watcher (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`) that trims idle checkpoints or returns `503 Retry-After: 5` instead of OOMing.
+
+- **Protecting soldered Mac SSDs & thermal headroom**
+  When disk caching is enabled for long coding sessions, uncontrolled checkpoint writes can wear out internal Mac SSDs or overheat fanless laptops. `pewter` enforces a rolling 24-hour SSD write budget, pauses disk spills automatically if free disk space drops below 8 GiB, and dials down NVMe queue depth automatically if macOS reports elevated thermals.
+  - *Under the hood:* `RollingWriteBudget` (`PEWTER_SSD_WRITE_BUDGET_GIB`, default `50 GiB/24h`), `statvfs` `< 8 GiB` free-space guard, RAM-first selective persistence, time-thresholded short-chat parking skip (`PEWTER_PARK_MIN_PREFILL_MS=500`), and 2 s TTL-cached `NSProcessInfo.thermalState` NVMe QD scaling (`src/checkpoint.rs`, `src/expert_cache.rs`).
+
+- **Drop-in coding-agent server (`OpenAI` + `Anthropic` + `Ollama`)**
+  Point Claude Code, `pi`, OpenCode, or any Ollama/OpenAI client at one local port — with instant prefix reuse across multi-turn edits, exact token counting, instant cancellation when you press Ctrl-C, and guardrails that stop models from getting stuck in `<think>` loops.
+  - *Under the hood:* `/v1/chat/completions`, `/v1/completions` (FIM `suffix`), `/v1/responses` (JSON + SSE), `/v1/messages`, lock-free `/v1/messages/count_tokens`, `/v1/sessions/fork` (instant APFS `clonefile()` copy-on-write fork), `/api/{chat,generate,tags,version}`, `/v1/metrics`, OpenAI `logprobs`/`top_logprobs`, `frequency_penalty`/`presence_penalty`/`repetition_penalty`/`logit_bias`, RFC 3629 UTF-8 stream delta buffering, JSON-Schema grammar + tool-call interop across all native backends (including Glimmer `response_format` template injection & dotted tool-name normalization), client-disconnect prefill/decode cancellation (`tx.is_closed()`), `--think-leash`, `--thinking-answer-room <N>`, `--stuck-detector`, SSE prefill progress comments, crash-safe `--session-dir` cold-restart resume (`PUPGH001`), and `16 KiB` page-aligned `plan_memory()` RAM planning.
+
+<details>
+<summary><strong>Model-by-model technical architecture summary (for LLM & Metal engineers)</strong></summary>
+
+- **Pack-of-Pups (`src/model.rs`, `shaders/pups.metal`, `shaders/pup_moe.metal`, `shaders/gdn_qsa.metal`, `shaders/q8_gemv.metal`):** Zero-copy `.pupbin` v2 container (`0.25 s` load), 9-bit LUT SoA ternary experts (`2.3125 bpw`, `9.31 GB`), activation-side WHT-512, 4-stream HyperConnections (`hc_inject_and_prologue_8192`), 30L Gated DeltaNet (`gdn_fused_step_1`, `gdn_step_multi_fused`, lazy GDN state commit for DFlash-2, opt-in Chunk-16 WY `PUPS_GDN_WY16=1` with 256-thread 4-step exact Neumann inverse), 10L QSA (`qsa_tq4_attn_decode_gqa8`, `qsa_indexer_score_t4`, `qsa_indexer_score_topk_sampled_floor`), SWAR `0x64006400u` `q8_gemm_prefill` (`3.509 TFLOPS`), short-`K` `190 GB/s` matvecs, quarter-SG `M=2..3` QMV, and in-CB GPU grammar bitmask + argmax.
+- **Muse Glimmer 1.5-30B (`src/glimmer.rs`, `src/gguf.rs`, `shaders/glimmer.metal`, `shaders/iq_gemv.metal`, `shaders/q4k_gemv.metal`, `shaders/nvfp_dual.metal`, `shaders/s3_gemv.metal`):** Pure-Rust GGUF v3 zero-copy loader supporting `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`; 52L hybrid local-SWA / global-NoPE; subnormal FP16 `Q4_K` nibble unpack (`0x000F000Fu`/`0x00F000F0u`); `BM=64, BN=32` prefill MMA; zero-barrier `T=2..4` & `B<=8` 1-SG MMA; fused `glimmer_post_norm_add_prenorm` + inline BF16 DFlash-2 tap write; `glimmer_dflash_conv_res_rmsnorm` fused epilogue; double-buffered NVMe layer streaming (`--layer-cache-mib 8192`, 29/52 layers pinned).
+- **Inkling-2-Mini 26.4B (`src/inkling.rs`, `shaders/inkling.metal`):** Native `inkling2_loop` GGUF backend (`Q2_0` type 42, `IQ1_S`, `IQ4_NL`, `Q8_0`, `IQ*`, `Q4_K`–`Q6_K`), embedded GGUF `o200k` BPE tokenizer + chat template + `<think>`/`<tool>` decoder, 24 physical / 48 logical looped layers (`6` prelude + `3 × 12` core passes + `6` tail), `attn_res`, rank-64 loop control gates, 4-stream short-conv (`l_cache=4`), NoPE `24Q/8KV` relative-bias GQA with sink & gate, 128-expert top-8 SiTU MoE (`beta=4.0, lb=25.0`), SSD-streamed BF16 `token_embd`, dual `64×32` / `32×32` grouped MoE MMA, BF16 prefill activations, shared-KV Split-K attention, and 3× middle-loop ANE weight reuse.
+- **Neutrino-2 26.4B (`src/neutrino.rs`):** Zero-Python Rust `dlopen` FFI bridge into `libfermion_n2.dylib` + Metal 4 `fermion_n2.metallib`, native chat template with per-request `reasoning_effort`, `<think>`/`<tool_call>` translator, slot 0/1 prefix KV snapshots isolated from side-requests, Fermion-KV (`k4v2`/`k3v2`) dual seal-boundary guard, live M1 Pro `verify_tree` calibration, and strict suffix lookup.
+
+</details>
 
 ---
 
@@ -272,36 +346,32 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local claude --mod
 
 | Command | Description |
 | :--- | :--- |
-| `pewter` *(no args)* | Launch the interactive Ratatui **TUI Model, Mode & Action Picker** |
-| `pewter gui` | Launch the native macOS **GPUI Desktop App** (`pewter-gui`: model/preset cards, server launcher, chat, and live dashboard) |
-| `pewter download <TARGET>` | Download a preset (`glimmer-fast`, `pups-low-ram`, `neutrino-fast`, etc.) or `org/repo` into the standard shared `~/.cache/huggingface/hub/` cache |
-| `pewter presets` | List all 9 named presets (`--pups-low-ram`, `--glimmer-low-ram`, `--inkling-fast`, `--neutrino-fast`, etc.), local install status, and live Apple Silicon speed estimates (`--json` for scripting) |
-| `pewter audit` | Run built-in Metal 4.0 / 3.1 shader compilation, `Q8`/`Q6`/`Q4`/`Q4_K` GPU numerical parity, and macOS QoS/VM/telemetry self-checks (`--json` supported) |
-| `pewter pack` | One-time repack from HuggingFace `LoyalAI/Pack-of-Pups` (+ optional `DFlash2`) to `.pupbin` v2 |
-| `pewter info` | Verify `.pupbin` manifest and measure zero-copy Metal `mmap` load latency |
-| `pewter generate [MODEL]` | Single-shot streaming generation for Pack-of-Pups, `glimmer` (`.gguf`), or `neutrino` (`.weights`) |
-| `pewter chat [MODEL]` | Interactive multi-turn streaming chat CLI with exact prefix reuse |
-| `pewter serve [MODEL]` | Triple OpenAI + Anthropic + Ollama server (`/v1/chat/completions`, `/v1/messages`, `/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/v1/models`, `/v1/metrics`, JSON-Schema grammar, `--tui`, `--stuck-detector`, `--think-leash`, Session Bank, `--result-cache`) |
-| `pewter launch <claude\|pi\|opencode> [MODEL]` | Start an in-process `pewter` server on an ephemeral port and launch a coding agent harness (`--args` prints env/command without running) |
-| `pewter monitor [URL]` | Attach the realtime Ratatui dashboard TUI to a running `pewter serve` instance |
-| `pewter tune` | Auto-tune prefill chunking & DFlash2 profile for this Apple Silicon chip (`~/.cache/pewter/tune_<chip>.json`) |
-| `pewter bench [MODEL]` | Benchmark prompt processing (`--pp-len`) and 3-domain decode (`--tg-len`) + RAM (supports `--tui`, `--kv-gpu-tokens`, `--encrypt-cache`) |
-| `pewter bench-hkv` | Benchmark HorizonKV (`HKV`): bounded `O(1)` GPU KV scaling (`4K`–`1M`), Zero-Drop Moment Residuals, `WHT-4`/`WHT-3` cold codecs, and optional `--encrypt-cache` AES-256-GCM NVMe L4 |
-| `pewter profile [MODEL]` | Cold-DRAM GPU component breakdown across `T=1..512` + DFlash2 diagnostics |
-| `pewter parity` | Compare prefill top-5 logits & greedy tokens against a reference JSON dump |
+| `pewter` *(no args)* | Interactive Ratatui **TUI Model, Mode & Action Picker** |
+| `pewter gui` | Launch the native macOS **GPUI Desktop App** (`pewter-gui`) |
+| `pewter download <TARGET>` | Download a preset (`glimmer-fast`, `inkling-fast`, `pups-low-ram`, `neutrino-fast`, etc.) or `org/repo` into shared `~/.cache/huggingface/hub/` |
+| `pewter presets` | List all 9 named presets, local install status, and live Apple Silicon speed estimates (`--json` supported) |
+| `pewter audit` | Built-in Metal 4.0 / 3.1 shader compilation, GPU numerical parity, and macOS QoS/VM/telemetry self-test (`--json` supported) |
+| `pewter pack` / `pewter info` | Repack HuggingFace `LoyalAI/Pack-of-Pups` (+ optional `DFlash2`) to `.pupbin` v2 and inspect load latency |
+| `pewter generate [MODEL]` | Single-shot streaming generation (Pack-of-Pups, `glimmer`, `inkling`, `neutrino`) |
+| `pewter chat [MODEL]` | Interactive multi-turn terminal chat with exact prefix reuse |
+| `pewter serve [MODEL]` | OpenAI + Anthropic + Ollama HTTP server (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/sessions/fork`, `/api/*`, `/v1/metrics`) |
+| `pewter launch <claude\|pi\|opencode> [MODEL]` | Start an ephemeral `pewter` server and launch a coding agent (`--args` dry-run supported) |
+| `pewter monitor [URL]` | Attach the realtime Ratatui dashboard to a running `pewter serve` instance |
+| `pewter tune` | Auto-tune prefill chunking, ANE probe baseline, and DFlash2 profile for your chip (`~/.cache/pewter/tune_<chip>.json`) |
+| `pewter bench [MODEL]` | Benchmark prompt processing (`--pp-len`), 3-domain decode (`--tg-len`), and RAM |
+| `pewter bench-hkv` | Benchmark HorizonKV (`HKV`): bounded `O(1)` GPU KV scaling (`4K`–`1M`), Moment Residuals, `WHT-4`/`WHT-3`, and `--encrypt-cache` |
+| `pewter profile [MODEL]` / `pewter parity` | Cold-DRAM component profiler and reference logit parity checker |
 
-Key flags:
-- `PEWTER_ANE_PREFILL=1` — Enable Hybrid Concurrent `GPU || ANE` Prefill (`AppleNeuralEngine.framework` `_ANEInMemoryModel` + zero-copy `Metal ↔ IOSurface`) on Muse Glimmer (`+44.2%` `pp512`, `+43.1%` `pp2048`), Pack-of-Pups (`+8.1%` `pp512`), and Inkling-2-Mini (`+1.7%` with 3× middle-loop weight reuse); `+0.00 GB` post-prefill decode RAM
-- `--engram <ssd|mmap|metal|auto>` / `--embed <ssd|metal|auto>` — Zero-bloat `F_NOCACHE` NVMe streaming for Pack-of-Pups Layer-2 Engram & token embeddings (`ssd` default)
-- `--dflash` / `--dflash-p-min <P>` / `--no-adaptive-draft` / `--context-copy-only` — Speculative decoding controls (Pack-of-Pups & Muse Glimmer; `GLIMMER_DFLASH_TREE=0|1` toggles Unified Tree; `GLIMMER_SKIP_DRAFT_LAYER=1` enables lossless 4-layer DFlash-2 skipping `D1` for `-320 MB` Metal RAM (`10.20 → 9.88 GB`); `PEWTER_THINK_GEAR=1` enables opt-in 4-gear `</think>` burst sizing; `--context-copy-only` / `GLIMMER_CONTEXT_COPY_ONLY=1` runs zero-RAM `7→15` widening suffix speculation without loading DFlash-2, saving `-1.74 GB` Metal RAM on `Ora-2.5bpw`; `PEWTER_GLOBAL_SAM=1` enables opt-in 64K cross-request Global SAM in `pewter serve`)
-- `--expert-cache-mib <MiB>` — Bounded per-layer dual-decay W-TinyLFU MoE expert cache for Pack-of-Pups (`768..4096 MiB`) with `HUSH` demand-priority NVMe yielding, `50 µs` hybrid `SpinPool` router lookahead, embedded `640 B` cold-start prior, and `40 KB` persistent warm-start profile (`~/.cache/pewter/expert_freq_*.bin`, disable with `PEWTER_EXPERT_PROFILE=0`)
-- `--layer-cache-mib <MiB>` — Bounded double-buffered NVMe layer streaming for Muse Glimmer (`8192 MiB`; set `GLIMMER_KV_QUANT=tq4` for 2× smaller 4-bit FWHT-TurboQuant KV cache, default `q8`)
-- `--max-seq <N>` — Pre-allocated KV cache capacity in tokens (`4096` default; `32768` recommended for Neutrino-2; supports `32k` / `128k` suffixes)
-- `--kv-gpu-tokens <N>` — HorizonKV bounded `O(1)` active GPU KV token window for Pack-of-Pups QSA (e.g. `--max-seq 128k --kv-gpu-tokens 4096` keeps `128K` Metal RAM at `2.81 GB` on `--pups-ultra-low` at `21.0 tok/s` / `353 pp512`)
-- `--encrypt-cache` *(or `PEWTER_ENCRYPT_CACHE=1`)* — Per-session **AES-256-GCM AEAD** encryption + volatile crypto-shredding on exit for NVMe-parked `.pupcp` session checkpoints (`PUPCP003`) and HorizonKV L4 cold KV blocks
-- `--session-dir <PATH>` — Crash-safe persistent NVMe session directory for cold-restart prefix resume (`PUPGH001` 4 KiB generation headers, atomic `session_index.json` replacement, model-fingerprint isolation, and automatic `.corrupt` quarantine)
-- `--tui` *(alias `--dashboard`)* — Realtime Ratatui performance, GPU, and Unified Memory dashboard
-- `--stuck-detector <enforce|observe|off>` / `--think-leash` / `--thinking-answer-room <N>` / `--result-cache` / `--prefix-cache-slots <N>` — Server-side & CLI agent guardrails (`--think-leash` / `PEWTER_THINK_LEASH=1` cleanly closes runaway `<think>` spirals; `--thinking-answer-room <N>` reserves the last `N` tokens of `max_tokens` for the final answer; `POST /v1/messages/count_tokens`, `POST /v1/sessions/fork` via APFS `clonefile()`, OpenAI `frequency_penalty`/`presence_penalty`/`repetition_penalty`/`logit_bias`, client-disconnect cancellation, and rolling 24h SSD TBW / APFS free-space endurance guards are built in)
+<details>
+<summary><strong>Key CLI flags & environment toggles</strong></summary>
+
+- **ANE Prefill:** `PEWTER_ANE_PREFILL=1` enables hybrid concurrent `GPU || ANE` prefill across Muse Glimmer, Pack-of-Pups, and Inkling-2-Mini (`+0.00 GB` decode RAM).
+- **Speculative Decoding:** `--dflash`, `--dflash-p-min <P>`, `--no-adaptive-draft`, `--context-copy-only` (zero-RAM `7→15` suffix speculation; `-1.74 GB` on Glimmer `Ora-2.5bpw`), `GLIMMER_DFLASH_TREE=0|1`, `GLIMMER_SKIP_DRAFT_LAYER=1` (lossless 4-layer DFlash-2, `-320 MB` Metal RAM), `PEWTER_THINK_GEAR=1` (opt-in 4-gear `</think>` burst), `PEWTER_GLOBAL_SAM=1` (64K cross-request Global SAM), `INKLING_SHORT_SPEC=1` (opt-in 4K shortlist self-speculation).
+- **Memory & Streaming:** `--engram <ssd|mmap|metal|auto>`, `--embed <ssd|metal|auto>`, `--expert-cache-mib <768..4096>` (Pack-of-Pups SLRU), `--layer-cache-mib 8192` (Muse Glimmer NVMe streaming), `--max-seq <N>` (supports `32k`/`128k` suffixes), `--kv-gpu-tokens <N>` (HorizonKV `O(1)` GPU KV window), `GLIMMER_KV_QUANT=tq4` (`2×` smaller 4-bit KV), `GLIMMER_S3_PACK=1` (`3.25 bpw` SoA cache), `PEWTER_SLRU_PACER=1` (opt-in 2-zone `HOT+STAGE` / `PACER` eviction hints).
+- **Security, Sessions & Endurance:** `--session-dir <PATH>` (crash-safe `PUPGH001` cold-restart NVMe resume), `--encrypt-cache` / `PEWTER_ENCRYPT_CACHE=1` (per-session AES-256-GCM AEAD + crypto-shredding), `PEWTER_SSD_WRITE_BUDGET_GIB` (default `50 GiB/24h`), `PEWTER_PARK_MIN_PREFILL_MS` (default `500 ms`), `PEWTER_GPU_TIMEOUT_SECS` (default `60 s` Metal 4 timeout → Metal 3 fallback).
+- **Agent Guardrails & UI:** `--tui` (alias `--dashboard`), `--stuck-detector <enforce|observe|off>`, `--think-leash`, `--thinking-answer-room <N>`, `--result-cache`, `--prefix-cache-slots <N>`.
+
+</details>
 
 ---
 
@@ -312,10 +382,10 @@ Key flags:
 | Skill | Path | What It Does |
 | :--- | :--- | :--- |
 | **`pewter-upstream-radar`** | [`.agents/skills/pewter-upstream-radar/SKILL.md`](.agents/skills/pewter-upstream-radar/SKILL.md) | Scans every upstream GitHub project referenced in this README since the last run, filters out ideas already in `pewter`, and outputs a ranked optimization backlog *(great on a weekly `/schedule`)* |
-| **`pewter-profile-mac`** | [`.agents/skills/pewter-profile-mac/SKILL.md`](.agents/skills/pewter-profile-mac/SKILL.md) | Profiles your exact Apple Silicon Mac (chip, GPU cores, unified RAM, macOS, installed models), runs RAM-safe benchmarks, recommends the best named presets, and builds a zero-PII community benchmark row |
-| **`pewter-optimize-for-chip`** | [`.agents/skills/pewter-optimize-for-chip/SKILL.md`](.agents/skills/pewter-optimize-for-chip/SKILL.md) | Profiles chip-specific bottlenecks (M1–M5 / Base–Ultra), validates runtime-gated non-regressing optimizations with A/B + bit-exact parity checks, and prepares a clean upstream PR + benchmark entry |
+| **`pewter-profile-mac`** | [`.agents/skills/pewter-profile-mac/SKILL.md`](.agents/skills/pewter-profile-mac/SKILL.md) | Profiles your exact Apple Silicon Mac (chip, GPU cores, unified RAM, macOS, installed models), runs RAM-safe benchmarks, recommends presets, and formats a zero-PII benchmark row |
+| **`pewter-optimize-for-chip`** | [`.agents/skills/pewter-optimize-for-chip/SKILL.md`](.agents/skills/pewter-optimize-for-chip/SKILL.md) | Profiles chip-specific bottlenecks (M1–M5 / Base–Ultra), validates runtime-gated non-regressing optimizations with A/B + bit-exact parity checks, and prepares a clean upstream PR |
 
-- **Community Benchmarks Registry:** Compare and submit verified Apple Silicon numbers across M1/M2/M3/M4/M5 Macs in **[`docs/COMMUNITY_BENCHMARKS.md`](docs/COMMUNITY_BENCHMARKS.md)** (or via the [Benchmark Report issue template](.github/ISSUE_TEMPLATE/benchmark_report.md)).
+- **Community Benchmarks Registry:** Compare and submit verified Apple Silicon numbers across M1–M5 Macs in **[`docs/COMMUNITY_BENCHMARKS.md`](docs/COMMUNITY_BENCHMARKS.md)** (or via the [Benchmark Report issue template](.github/ISSUE_TEMPLATE/benchmark_report.md)).
 
 ---
 
@@ -340,51 +410,51 @@ Key flags:
 
 | Project | License | Techniques / Inspiration Adopted (Clean-Room in Rust / Metal) |
 | :--- | :--- | :--- |
-| **[jundot/omlx](https://github.com/jundot/omlx)** | Apache-2.0 | Split-Pass Resident/Miss MoE overlap (`#7076`, `+11.5%` on `1024 MiB` SLRU), exact lossless sampled (`temp > 0`) Muse Glimmer draft-tree verification (`#7062`/`#7020`), `<think>...</think>` + JSON grammar reasoning support (`#7043`), `<= 32` consecutive JSON whitespace cap (`#7057`), and whole-number integer preservation in numeric tool arguments (`#7093`) |
-| **[ouroborosofficial/muse-glimmer-30b-16gb-recipe](https://github.com/ouroborosofficial/muse-glimmer-30b-16gb-recipe)** & **[basalt](https://github.com/ouroborosofficial/basalt)** | MIT | 100%-target-lossless load-time **NVFP-Dual** (`NVFP3-DUAL` 3.50 bpw & `NVFP2.5-DUAL` 2.50 bpw) DFlash-2 drafter compression (`-486 MB` Metal RAM, fused `nvfp25_dual_swiglu_pair_bf16`, branchless UE4M3 micro-scales) and Q8 KV validation on Muse Glimmer 1.5 |
-| **[paperniuk/splash](https://github.com/paperniuk/splash)** | Apache-2.0 | Apple7/8 M1/M2 zero-bias subnormal FP16 `Q4_K` nibble unpack (`#201`, `0x000F000Fu`/`0x00F000F0u`, `0.00e0` parity) and continuous `MTLResidencySet::requestResidency()` anti-eviction heartbeat (`#202`) |
-| **[enigma-labz](https://github.com/jarojarojaro-jaro/enigma-labz/tree/main/muse-glimmer-1.5-30b)** & **[Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx)** | MIT | Likeliest-first greedy-reach DFlash-2 draft-tree ordering, calibrated temperature / lazy depth-7+8 scoring, and active-prompt-bounded attention split insights |
-| **[LocalMaxxer/LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer)** | MIT | `HUSH` demand-priority NVMe yielding for background warm-start & speculative prefetchers, `50 µs` hybrid spin-wait worker pool (`SpinPool`) for router lookahead, opt-in `--think-leash` thinking-spiral detector, embedded `640 B` cold-start hot-expert prior, and analytical chip-bandwidth / Zipfian SLRU speed estimator in `pewter presets` & TUI picker |
-| **[haseebeqx/mist](https://github.com/haseebeqx/mist)** | MIT | Immediate macOS `malloc_zone_pressure_relief` post-load/reclaim arena trimming, live GCD `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` watcher with automatic Session Bank checkpoint trimming, 16 KiB compressor-aware available-RAM accounting, Apple Silicon P-core `SpinPool` sizing (`hw.perflevel0.physicalcpu`), and OpenAI `POST /v1/completions` Fill-In-The-Middle (`suffix`) endpoint |
-| **[llama.cpp / ggml-metal](https://github.com/ggml-org/llama.cpp)** | MIT | GGUF v3 format, `Q4_K`/`Q6_0`/`Q8_0`/`Q4_0` block math, Apple Silicon `simdgroup_matrix` MMA tiling, GDN single-reduction fusion, MoE shared-expert/cache-fill overlap, and zero-alloc sparse Top-K sampling |
-| **[Apple MLX / mlx-lm](https://github.com/ml-explore/mlx)** | MIT | Apple Silicon Metal shader conventions, balanced `BK=16` Split-K tile distribution, and zero-copy unified memory buffer patterns |
-| **[KarpelesLab/oxinfer](https://github.com/KarpelesLab/oxinfer)** | MIT | Pure-Rust Muse Glimmer 1.5-30B & DFlash-2 math reference, fused `post_norm_add_prenorm`, 3-stage MoE overlap, long-context Split-K scaling, and DFlash-2 no-win probe suppression |
-| **[justrach/nanoattention](https://github.com/justrach/nanoattention)** | MIT | Muse Glimmer Spine-First DFlash-2 draft-tree verification, fused post-norm+tap+pre-norm, single-barrier Top-16 shortlist, long-context DFlash-2 prefill elision, and Apple7 M1 kernel insights |
-| **[cglab-public/warpgrid](https://github.com/cglab-public/warpgrid)** | Apache-2.0 | Startup GPU scratch pre-wiring, tight-cache stale-victim SLRU aging, partial-prefill rescue helper, and proxy-safe SSE headers |
-| **[Kryzern/ember-engine](https://github.com/Kryzern/ember-engine)** | Open Source | Lazy GDN state commit for DFlash-2 (eliminates per-round 62.9 MB `gdn_replay_ssm`), host/SSD-mapped selector codebooks, and 1024-token prefill chunking |
-| **[KyaniteLabs/SandRunes](https://github.com/KyaniteLabs/SandRunes)** | MIT | Chunk-16 WY `simdgroup_float8x8` GDN prefill (`PUPS_GDN_WY16=1`), per-token `p_min` truncation, short-`K` zero-barrier `Q8`/`Q6`/`Q4` matvecs, crash-atomic `MTLBinaryArchive`, `EpochDedupIndexer`, and opt-in `SV-10` result cache |
-| **[kvmem/kvmem](https://github.com/kvmem/kvmem)** | Apache-2.0 | `two_scratch_` ephemeral prefill scratch reclamation, `128`-token DFlash-2 draft ubatch cap, and DFlash-2 split-reserve sizing |
-| **[RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata)** *(AnviLLM)* | Open Source | Dual-decay (`0.95` fast / `0.999` slow EMA) MoE expert scoring, `40 KB` persistent warm-start profiles, and split sync-core / async-background pre-warming |
-| **[recursive-oss/rec](https://github.com/recursive-oss/rec)** *(Flint)* | MIT | One-command coding-agent launcher ergonomics (`pewter launch pi\|opencode` with `--args` dry-run mode) |
-| **[rayanht/alloy](https://github.com/rayanht/alloy)** | Open Source | Ollama-compatible `/api/chat`, `/api/generate`, `/api/tags`, `/api/version` endpoints and `pewter launch claude` integration ergonomics |
-| **[Niko1221/Strata](https://github.com/Niko1221/Strata)** | MIT | 3-tier memory principle, per-layer W-TinyLFU MoE caching, router-guided lookahead prefetching, 32 GiB macOS IOGPU working-set reserve + `MADV_FREE_REUSABLE`, and NVMe `.pupcp` parking |
-| **[incoai/splash](https://github.com/incoai/splash)** | Apache-2.0 | `GeneratedTurnsCache` BPE-safe multi-turn reply token cache, 1 GiB Darwin `pread` chunk cap, `pewter tune` per-chip auto-tuning, and JSON-Schema constrained decoding |
-| **[youssofal/MTPLX](https://github.com/youssofal/MTPLX)** | Apache-2.0 | macOS Mach `TASK_DEFAULT_APPLICATION` + `USER_INTERACTIVE` QoS elevation, Claude Code side-request isolation, hybrid Session Bank checkpointing, dual OpenAI + Anthropic `/v1/messages`, and exact Leviathan-Chen rejection sampling |
-| **[fermionresearch/collider](https://github.com/fermionresearch/collider)** | Apache-2.0 | Server-side agent stuck-loop detection, truncated tool-call `finish_reason == "length"` guard, per-request `reasoning_effort`, HTTP `400 context_length_exceeded`, and `--max-seq 32k\|128k` suffixes |
-| **[ashhart/TensorFold](https://github.com/ashhart/TensorFold)** & **[mrv777/TensorFold](https://github.com/mrv777/TensorFold)** | Apache-2.0 | Super-fused 1-dispatch GDN decode (`gdn_fused_step_1`: `1.58×`, `-28.7%` 30×GDN, 100% bit-exact) + fused `gdn_step_multi_fused` (`-16.1%` T=8 GDN), **1-pass GQA decode/verify attention** (`glimmer_gqa_attn_gated_1pass`: `+10.9%` standalone / `+13.0%` speculative vs 2-pass Split-K, eliminates 52 merge dispatches/barriers per step), **0-ULP final-untapped-layer post-KV prefill skip** (layer 51 Glimmer / layer 39 Pups + SLRU prefetch skip), **prefill-chunk `MTLResidencySet` keep-warm**, **0-ULP in-CB Metal GPU grammar bitmask + argmax** (`pups_grammar_mask_argmax_f32`), `max_tokens <= 1` DFlash-2 skip, corroborated copy-only long-suffix fast-path + `2→256` exponential backoff, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` auto-export in `pewter launch claude`, OpenAI `POST /v1/responses` (JSON + SSE), and Critical memory-pressure `503 Retry-After: 5` admission & chunk-boundary guard |
-| **[Neroued/ninfer](https://github.com/Neroued/ninfer)** | Apache-2.0 | Dynamic decode-time absorption of prefill bypass slots (`PEWTER_ABSORB_BYPASS=1`: `+48..+80` SLRU slots at `0` extra RAM, `+1.6–1.7 pp` SLRU hit, `--pups-low-ram` `23.59 tok/s` & `--pups-ultra-low` `+3.2%`), zero-probe `p_top1` adaptive speculative wakeup (`PEWTER_P_TOP1_WAKEUP=1`), and MoE unique-expert saturation cost model with EWMA latency calibration (`PEWTER_MOE_COST_MODEL=1`) |
-| **[a2o-labs/zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx)** | Apache-2.0 | Surgical `[[max_total_threads_per_threadgroup]]` Metal occupancy tuning (`q8_gemv_m23` `+9.1%`, `gdn_recurrence_prefill_4lane` `+6.1%`, `glimmer_dflash_bf16_matmul_mma` `+2.5%`), typed `threadgroup union` scratch aliasing (`-27%` TG SRAM on Glimmer GQA/DFlash attention → `2 → 3` TGs/core), runtime-gated M3+ (`arch_gen >= 15`) direct-L1 zero-K-barrier DFlash-2 MMA, and exact `16 KiB` page-aligned `plan_memory()` pre-flight RAM estimator |
-| **[maderix/ANE](https://github.com/maderix/ANE)** & **[Anemll/anemll-forge](https://github.com/Anemll/anemll-forge)** | MIT | Pure-Rust `AppleNeuralEngine.framework` `_ANEInMemoryModel` FFI + textual MIL v1.3 + zero-copy `16 KiB`-aligned `Metal ↔ IOSurface` hybrid concurrent `GPU \|\| ANE` prefill (`PEWTER_ANE_PREFILL=1`: `+44.2%` Glimmer `pp512`, `+8.1%` Pack-of-Pups `pp512`, 3× middle-loop weight reuse on Inkling-2-Mini), plus 256-thread parallel closed-form 4-step Neumann WY inverse `(I+N)^-1 = (I-N)(I+N^2)(I+N^4)(I+N^8)` in `gdn_recurrence_prefill_wy16` and branchless overflow-safe GDN softplus |
-| **[Kith-Precision-Services/annul](https://github.com/Kith-Precision-Services/annul)** | Apache-2.0 | Direct-L1 4-token unrolled branchless QSA decode (`qsa_tq4_attn_decode`: `0 B` TG SRAM, `+13.7%..+42.0%` @ `T=1`, `+46.3%..+64.8%` @ `T=4`), `BK=32` (4×8) branchless MMA 1-pass Glimmer GQA (`glimmer_gqa_attn_gated_1pass`: `1.15×–1.32×` faster), opt-in 4-bit FWHT-TurboQuant KV on Muse Glimmer (`GLIMMER_KV_QUANT=tq4`: `2×` smaller KV, `39.7 MB` @ 4K / `136.4 MB` @ 32K, `11.01 tok/s` spec on `Ora-2.5bpw`), and `MTLGPUFamilyApple10` (`1010`) M5 Neural Accelerator / Metal 4.1 MPP probe |
-| **[1picassoai/orochi](https://github.com/1picassoai/orochi)** | Apache-2.0 | Unified adaptive 16-node DFlash-2 + CandidateSelector unary rescue + SAM merged verification tree (100% lossless greedy & sampled), dynamic growing global KV (`GLIMMER_DYNAMIC_KV`: `-70.9%` upfront KV RAM at 32K, GPU bit-exact growth across `q8` & `tq4`), 8-layer prefill command-buffer slicing (`GLIMMER_PREFILL_CB_LAYERS=8`), and opt-in coalesced split-plane SoA `S3_G128` (`GLIMMER_S3_PACK=1`, `3.25 bpw`, FWHT-128 + 3-step OLS + `.pewters3` zero-copy cache: `10.24 tok/s` standalone `+32.6%` over `Ora-2.5bpw`, `59.58 tok/s` `pp512`) + 1-bit `hi_plane` popcount/EMA MLP activation cascade (`GLIMMER_CASCADE_PCT`) |
-| **[AtomicBot-ai/atomic-engine](https://github.com/AtomicBot-ai/atomic-engine)** | MIT | Grouped 8-Q-head MMA QSA decode (`qsa_tq4_attn_decode_gqa8`: `2.13×–3.81×` faster @ `T=1` 1K–8K, `1.91×–5.24×` @ `T=4`, `+7.0%` end-to-end `--pups-fast` / `+23.8%` code), shared 4-query QSA index scorer (`qsa_indexer_score_t4`: `1.40×–2.43×` @ `T>=2`), zero-alloc rolling Engram rollback, and memory-pressure-gated Session Bank saves (`PEWTER_PREFIX_PRESSURE_GUARD`) + recent-turn LRU eviction protection (`PEWTER_PROTECT_RECENT_TURNS`) |
-| **[FuseSpec](https://arxiv.org/html/2612.37709v1)** *(NVIDIA + Cornell Tech)* | CC BY 4.0 | Training-free online latency-calibrated Dynamic Programming verify-width selector (`GLIMMER_DP_BUDGET=1`: `+11.3%` math / `+3.8%` 3-domain mean / `+23.5%` on code tree prompts, 100% bit-exact parity) |
-| **[andginja/spark.cu](https://github.com/andginja/spark.cu)** | MIT | Two-Phase S=16 Sorted Progressive 0-ULP Cauchy-Schwarz pruned Q8 `lm_head` (`1.335×` kernel speedup / `245.1 GB/s` effective on 200 GB/s M1 Pro, `+4.0%–8.1%` standalone Pack-of-Pups, `0/64` mismatches) and opt-in bounded 64K cross-request Global SAM with sentinel isolation (`PEWTER_GLOBAL_SAM=1`) |
-| **[VibeCodyH/glimmer15-16gb-mac](https://github.com/VibeCodyH/glimmer15-16gb-mac)** | MIT | Zero-RAM `ContextCopyOnly` widening `7→15` suffix speculation (`--context-copy-only` / `GLIMMER_CONTEXT_COPY_ONLY=1`, automatic fallback when DFlash-2 is absent — drops `Ora-2.5bpw` Metal RAM `10.20 → 8.46 GB` `-1.74 GB` & `603 ms` load while hitting `13.9 tok/s` / `1.90×` on code edits with 100% bit-exact greedy & exact Leviathan-Chen stochastic parity) |
-| **[koshibatRL/dram-per-token](https://github.com/koshibatRL/dram-per-token)** | MIT | Awake-CPU Metal command-buffer wait (`PEWTER_WAIT_AWAKE`: bounded `400 µs` spin/yield avoiding macOS kernel sleep/wakeup jitter — `+5.8%` bit-exact on `--pups-fast` `61.75 → 65.35 tok/s`, auto-gated to Resident mode) and Apple Silicon DRAM-per-token roofline analysis |
-| **[magnitudedev/magnitude](https://github.com/magnitudedev/magnitude)** | Apache-2.0 | Elastic Idle KV Trim (`MADV_FREE_REUSABLE` reclamation of unused pre-allocated KV tail pages between idle sessions without dropping cached prefixes) |
-| **[NakliTechie/mlx-nvme](https://github.com/NakliTechie/mlx-nvme)** | Apache-2.0 | Training-free **Quest Level-2 Super-Box** + staggered refresh (`ri=16`) + 32-thread SIMD-group Metal Quest kernel (`quest_score_boxes_f16`: `40.6×` faster @ 256K, `99.61%` L1 skip, `1.48 µs/tok` amortized, `0.0%` admissibility violations), crash-safe `--session-dir` cold-restart NVMe resume (`PUPGH001` 4 KiB generation headers + atomic index + `.corrupt` quarantine), Unified Priority NVMe Scheduler (`HighPrioIoGuard`), and Online `L→L+1` Expert Co-Activation Table (`+4.5%` Ultra-Low / `+1.7%` Low-RAM) |
-| **[ashhart/HKV](https://github.com/ashhart/HKV)** *(HorizonKV v0.7.0)* | MIT | Bounded `O(1)` active GPU KV (`--kv-gpu-tokens`, `21.2 MiB` @ `128K–1M` on Pack-of-Pups QSA), Zero-Drop Cold-Tail Value Moment Residuals (`qsa_tq4_attn_decode_p2_hkv`, `79×` lower L2 / `0.0%` Theorem 1 & 2b violations), mean-centered `WHT-4` (`3.71×`) & `WHT-3` (`4.83×`) cold-KV codecs, 4 KiB-aligned `F_NOCACHE` NVMe L4 with 1-step-ahead async prefetch (`69.0 µs/blk` encrypted), and per-session AES-256-GCM AEAD encryption + crypto-shredding (`--encrypt-cache`, `PUPCP003`) |
-| **[zach0028/oxil](https://github.com/zach0028/oxil)** | Apache-2.0 | Apple7 FP16 MMA `1024×` FTZ prescale, bitwise `-ffast-math`-safe QSA NaN/Inf guard, quarter-SG `M=2..3` QMV, `O(1)` incremental SAM prompt-lookup drafter, streamed `.pupcp` SSD hydration, `v0.3.8/v0.3.9` `ggml_fast16` + zero-spill `XT_h16` `B=2..4` `IQ*` kernels (`+40–179%` @ `T=4`, lifting `Ora-2.5bpw` `9.16 → 12.45 tok/s` `+35.9%` spec / `8.66 tok/s` solo), and dedicated Q8 `M=1..16` kernels + Apple9 FP16-pipe Q8 unpack (`1.10×–3.36×` @ `T=2..4`, `1.20×` LM head `B=2..4`, lifting `--pups-fast` `64.28 → 66.52 tok/s`) |
-| **[macmon](https://github.com/vladkens/macmon)**, **[llm-visuals](https://github.com/DingoOz/llm-visuals)**, **[llamamon](https://llamamon.com)** | MIT / MIT / Apache-2.0 | Zero-`sudo` Apple Silicon GPU/CPU/ANE power telemetry (`IOKit` + `libIOReport.dylib`), live `proc_pid_rusage` NVMe MB/s, single-key `IOAccelerator` reads, `Weights / KV` breakdown, and Ratatui dashboard layout |
-| **[pratikgx/local-ai-field-notes](https://github.com/pratikgx/local-ai-field-notes)** | Community Notes | Apple Silicon GPU vs. ANE analysis and `F_NOCACHE` NVMe streaming hygiene for cold tables |
-| **[longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)** & **[labcoder/gpui-ai](https://github.com/labcoder/gpui-ai)** | Apache-2.0 / MIT | Native macOS desktop UI component library (`gpui-kit`: `TextView::markdown` with `syntect` highlighting, tail-following `MessageScroller`, `Bubble`, `Textarea`, `Collapsible`, `ShimmerText`, `Clipboard`, `TabBar`, `Progress`, `Switch`, Lucide icons) and AI chat UX patterns (collapsible reasoning trace, streaming shimmer, quick prompt cards) |
+| **[jundot/omlx](https://github.com/jundot/omlx)** | Apache-2.0 | Split-Pass Resident/Miss MoE overlap, lossless sampled Glimmer draft-tree verification, short follow-up Split-KV QSA routing, one-pass sampled-floor Top-512 QSA selector (`>= 64K`), `<think>` + JSON grammar + tools interop, and integer tool-arg preservation |
+| **[ouroborosofficial/muse-glimmer-30b-16gb-recipe](https://github.com/ouroborosofficial/muse-glimmer-30b-16gb-recipe)** & **[basalt](https://github.com/ouroborosofficial/basalt)** | MIT | Load-time 100%-target-lossless `NVFP-Dual` (`NVFP3-DUAL` / `NVFP2.5-DUAL`) DFlash-2 drafter compression (`-486 MB` Metal RAM, fused `nvfp25_dual_swiglu_pair_bf16`) and Q8 KV validation |
+| **[paperniuk/splash](https://github.com/paperniuk/splash)** | Apache-2.0 | Apple7/8 zero-bias subnormal FP16 `Q4_K` nibble unpack (`0x000F000Fu`/`0x00F000F0u`) and continuous `MTLResidencySet::requestResidency()` anti-eviction heartbeat |
+| **[enigma-labz](https://github.com/jarojarojaro-jaro/enigma-labz/tree/main/muse-glimmer-1.5-30b)** & **[Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx)** | MIT | Likeliest-first greedy-reach DFlash-2 draft-tree ordering, lazy depth-7+8 scoring, client-disconnect cancellation, and time-thresholded short-chat parking skip |
+| **[LocalMaxxer/LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer)** | MIT | `HUSH` demand-priority NVMe yielding, `50 µs` hybrid `SpinPool` router lookahead, `--think-leash` spiral detector, `640 B` cold-start hot-expert prior, and analytical chip-bandwidth / Zipfian SLRU estimator |
+| **[haseebeqx/mist](https://github.com/haseebeqx/mist)** | MIT | `malloc_zone_pressure_relief` arena trimming, live GCD memory-pressure watcher, P-core `SpinPool` sizing, OpenAI `/v1/completions` FIM `suffix`, Anthropic `/v1/messages/count_tokens`, and rolling 24h SSD TBW / `statvfs` endurance guards |
+| **[llama.cpp / ggml-metal](https://github.com/ggml-org/llama.cpp)** | MIT | GGUF v3 format, `Q2_0`/`Q4_K`/`Q6_0`/`Q8_0`/`IQ*` block math, `simdgroup_matrix` MMA tiling, Inkling-2-Mini BF16 prefill activations, Glimmer `response_format` template schema injection, and sparse Top-K sampling |
+| **[Apple MLX / mlx-lm](https://github.com/ml-explore/mlx)** | MIT | Apple Silicon Metal shader conventions, `BM=64, BN=32` quantized prefill MMA tiling (`PR #5249`), balanced `BK=16` Split-K distribution, and zero-copy unified memory patterns |
+| **[KarpelesLab/oxinfer](https://github.com/KarpelesLab/oxinfer)** | MIT | Pure-Rust Muse Glimmer 1.5-30B & DFlash-2 math reference, fused `post_norm_add_prenorm`, 3-stage MoE overlap, and DFlash-2 no-win probe suppression |
+| **[justrach/nanoattention](https://github.com/justrach/nanoattention)** | MIT | Spine-First DFlash-2 draft-tree verification, fused DFlash-2 draft epilogue (`conv + residual + rmsnorm`, `-10` dispatches/round), opt-in lossless 4-layer DFlash-2 (`GLIMMER_SKIP_DRAFT_LAYER=1`, `-320 MB`), single-barrier Top-16 shortlist, and long-context DFlash prefill elision |
+| **[cglab-public/warpgrid](https://github.com/cglab-public/warpgrid)** | Apache-2.0 | GQA + multi-query shared-KV Split-K attention, startup GPU scratch pre-wiring, tight-cache stale-victim SLRU aging, OpenAI sampling penalties / `logit_bias`, RFC 3629 UTF-8 stream buffering, and proxy-safe SSE headers |
+| **[Kryzern/ember-engine](https://github.com/Kryzern/ember-engine)** | Open Source | Lazy GDN state commit for DFlash-2 (`-62.9 MB` replay/round), SSD-mapped selector codebooks, client-disconnect cancellation, and 1024-token prefill chunking |
+| **[KyaniteLabs/SandRunes](https://github.com/KyaniteLabs/SandRunes)** | MIT | Chunk-16 WY `simdgroup_float8x8` GDN prefill, per-token `p_min` truncation, short-`K` zero-barrier `Q8`/`Q6`/`Q4` matvecs, crash-atomic `MTLBinaryArchive`, `EpochDedupIndexer`, and opt-in `SV-10` result cache |
+| **[kvmem/kvmem](https://github.com/kvmem/kvmem)** | Apache-2.0 | Ephemeral prefill scratch reclamation (`-83.2 MB`) and `128`-token DFlash-2 draft ubatch cap |
+| **[RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata)** *(AnviLLM)* | Open Source | Dual-decay (`0.95`/`0.999` EMA) MoE scoring, `40 KB` persistent warm-start profiles, split sync/async pre-warming, and single-pass register-resident RMSNorm (`H=2048`/`2304`) |
+| **[recursive-oss/rec](https://github.com/recursive-oss/rec)** *(Flint)* | MIT | One-command coding-agent launcher ergonomics (`pewter launch pi\|opencode --args`) |
+| **[rayanht/alloy](https://github.com/rayanht/alloy)** | Open Source | Ollama-compatible `/api/{chat,generate,tags,version}` endpoints and `pewter launch claude` ergonomics |
+| **[Niko1221/Strata](https://github.com/Niko1221/Strata)** | MIT | 3-tier memory architecture, per-layer W-TinyLFU MoE caching, router-guided lookahead, 32 GiB macOS IOGPU working-set reserve, and NVMe `.pupcp` parking |
+| **[incoai/splash](https://github.com/incoai/splash)** | Apache-2.0 | `GeneratedTurnsCache`, 1 GiB Darwin `pread` cap, `pewter tune`, JSON-Schema constrained decoding, O(1) `tool_call_id` map + dotted tool-name normalization, medium-prompt frequency-ordered expert prefetch, and busy-Mac ANE calibration re-validation guard |
+| **[youssofal/MTPLX](https://github.com/youssofal/MTPLX)** | Apache-2.0 | macOS Mach QoS elevation, Claude Code side-request isolation, hybrid Session Bank checkpointing, dual OpenAI + Anthropic `/v1/messages`, and exact Leviathan-Chen rejection sampling |
+| **[fermionresearch/collider](https://github.com/fermionresearch/collider)** | Apache-2.0 | Server-side stuck-loop detection, truncated tool-call `finish_reason == "length"` guard, per-request `reasoning_effort`, HTTP `400 context_length_exceeded`, and `--max-seq 32k\|128k` suffixes |
+| **[ashhart/TensorFold](https://github.com/ashhart/TensorFold)** & **[mrv777/TensorFold](https://github.com/mrv777/TensorFold)** | Apache-2.0 | Super-fused GDN decode, 1-pass GQA decode/verify, final-untapped-layer prefill skip, partitioned Metal 4 `MTLResidencySet` pool, reverse causal Q-block launch, concurrent `shared_expert` beside MoE router + Apple9+ 32-row MoE decode, in-CB GPU grammar mask + argmax, OpenAI `/v1/responses`, and Critical `503 Retry-After: 5` pressure guard |
+| **[Neroued/ninfer](https://github.com/Neroued/ninfer)** | Apache-2.0 | Dynamic decode-time bypass slot absorption (`PEWTER_ABSORB_BYPASS=1`), zero-probe `p_top1` speculative wakeup, and MoE saturation cost model |
+| **[a2o-labs/zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx)** | Apache-2.0 | Surgical `[[max_total_threads_per_threadgroup]]` occupancy tuning, typed `threadgroup union` scratch aliasing, Apple9+ direct-L1 DFlash-2 MMA, and `16 KiB` page-aligned `plan_memory()` estimator |
+| **[maderix/ANE](https://github.com/maderix/ANE)** & **[Anemll/anemll-forge](https://github.com/Anemll/anemll-forge)** | MIT | Pure-Rust `AppleNeuralEngine.framework` `_ANEInMemoryModel` FFI + textual MIL v1.3 + zero-copy `Metal ↔ IOSurface` hybrid `GPU \|\| ANE` prefill (`PEWTER_ANE_PREFILL=1`), plus 256-thread closed-form 4-step Neumann WY inverse and branchless GDN softplus |
+| **[Kith-Precision-Services/annul](https://github.com/Kith-Precision-Services/annul)** | Apache-2.0 | Direct-L1 4-token QSA decode, `BK=32` MMA 1-pass Glimmer GQA, opt-in `GLIMMER_KV_QUANT=tq4`, Apple10 M5 probe, Apple9+ 1-SG zero-barrier Q8 AMX + small-N router BF16 GEMV, opt-in 4-gear `</think>` burst (`PEWTER_THINK_GEAR=1`), `--thinking-answer-room <N>`, and SSE prefill progress comments |
+| **[1picassoai/orochi](https://github.com/1picassoai/orochi)** | Apache-2.0 | Unified 16-node DFlash-2 + Unary Rescue + SAM verification tree, dynamic growing global KV (`-70.9%` upfront @ 32K), 8-layer prefill CB slicing, opt-in `S3_G128` + `hi_plane` cascade, and opt-in INT8 `CandidateSelector` hot-row cache (`GLIMMER_SELECTOR_INT8=1`) |
+| **[AtomicBot-ai/atomic-engine](https://github.com/AtomicBot-ai/atomic-engine)** | MIT | Grouped 8-Q-head MMA QSA decode (`2.13×–5.24×`), shared 4-query QSA index scorer, Apple9+ Direct-L1 4-Q-head SWA ring attention, zero-alloc Engram rollback, and pressure-gated Session Bank safeguards |
+| **[FuseSpec](https://arxiv.org/html/2612.37709v1)** *(NVIDIA + Cornell Tech)* | CC BY 4.0 | Training-free online latency-calibrated Dynamic Programming verify-width selector (`GLIMMER_DP_BUDGET=1`, 100% bit-exact) |
+| **[andginja/spark.cu](https://github.com/andginja/spark.cu)** | MIT | Two-Phase `S=16` 0-ULP Cauchy-Schwarz pruned Q8 `lm_head` (`245 GB/s` effective on 200 GB/s M1 Pro), opt-in 64K Global SAM (`PEWTER_GLOBAL_SAM=1`), `--think-leash` unfed trigger-token sync fix, and disconnect cancellation |
+| **[VibeCodyH/glimmer15-16gb-mac](https://github.com/VibeCodyH/glimmer15-16gb-mac)** | MIT | Zero-RAM `ContextCopyOnly` widening `7→15` suffix speculation (`--context-copy-only`, `8.46 GB` Metal RAM on `Ora-2.5bpw`, `13.9 tok/s` on code edits) |
+| **[koshibatRL/dram-per-token](https://github.com/koshibatRL/dram-per-token)** | MIT | Awake-CPU Metal wait (`PEWTER_WAIT_AWAKE`, `+5.8%` bit-exact), opt-in 4K-shortlist self-speculative `lm_head` amortization (`INKLING_SHORT_SPEC=1`), and DRAM-per-token roofline analysis |
+| **[magnitudedev/magnitude](https://github.com/magnitudedev/magnitude)** | Apache-2.0 | Elastic Idle KV Trim (`MADV_FREE_REUSABLE` reclamation of unused KV tail pages between idle sessions) |
+| **[NakliTechie/mlx-nvme](https://github.com/NakliTechie/mlx-nvme)** | Apache-2.0 | Quest Level-2 Super-Box Metal kernel (`40.6×` @ 256K), crash-safe `--session-dir` (`PUPGH001`), Unified Priority NVMe Scheduler, Online `L→L+1` Expert Co-Activation Table, coalesced `pwrite` + dedicated `O_RDONLY` FD + thermal QD backoff, and APFS `clonefile()` O(1) session forking |
+| **[ashhart/HKV](https://github.com/ashhart/HKV)** *(HorizonKV v0.7–0.8)* | MIT | Bounded `O(1)` active GPU KV (`--kv-gpu-tokens`), Zero-Drop Moment Residuals, `WHT-4`/`WHT-3` cold codecs, disk-backed `.mbox` spilling, thread-local 4 KiB direct-I/O pool, and per-session AES-256-GCM AEAD encryption (`--encrypt-cache`) |
+| **[zach0028/oxil](https://github.com/zach0028/oxil)** | Apache-2.0 | Apple7 FP16 MMA `1024×` FTZ prescale, bitwise `-ffast-math`-safe QSA guard, quarter-SG `M=2..3` QMV, `O(1)` SAM drafter, `ggml_fast16` / `XT_h16` `IQ*` kernels (`+35.9%` `Ora-2.5bpw`), dedicated Q8 `M=1..16` kernels, Metal 4 timeout/quarantine → Metal 3 fallback, and opt-in 2-zone `HOT+STAGE` / `PACER` eviction hints |
+| **[macmon](https://github.com/vladkens/macmon)**, **[llm-visuals](https://github.com/DingoOz/llm-visuals)**, **[llamamon](https://llamamon.com)** | MIT / MIT / Apache-2.0 | Zero-`sudo` Apple Silicon GPU/CPU/ANE power telemetry (`IOKit` + `libIOReport.dylib`), live `proc_pid_rusage` NVMe MB/s, single-key `IOAccelerator` reads, and Ratatui dashboard layout |
+| **[pratikgx/local-ai-field-notes](https://github.com/pratikgx/local-ai-field-notes)** | Community Notes | Apple Silicon GPU vs. ANE analysis and `F_NOCACHE` NVMe streaming hygiene |
+| **[longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)** & **[labcoder/gpui-ai](https://github.com/labcoder/gpui-ai)** | Apache-2.0 / MIT | Native macOS desktop UI component library (`TextView::markdown`, `MessageScroller`, `Bubble`, `Textarea`, `Collapsible`, `ShimmerText`, `TabBar`, `Progress`, `Switch`) and AI chat UX patterns |
 | **[pi-mono](https://github.com/badlogic/pi-mono)** | MIT | End-to-end agentic coding evaluation harness |
 
 ### Core Algorithms & Rust Crates
 
-- **Research Foundations:** **QuIP#** (Tseng et al.) & **SpinQuant** (Liu et al.) for Hadamard-rotated 4-bit quantization; **TurboQuant (TQ4)** for Hadamard-rotated 4-bit KV compression; **Leviathan et al. / Chen et al.** for lossless speculative rejection sampling; **DFlash / DFlash-2** (z-lab / RadixArk) for block-diffusion speculative decoding; **EAGLE-3** (Li et al.) for tree speculative decoding; **W-TinyLFU** (Einziger et al.) for frequency-admitted expert caching; **Gated DeltaNet** (Yang et al.) for linear-time recurrent layers.
-- **Rust Ecosystem:** [`objc2-metal`](https://crates.io/crates/objc2-metal), [`gpui`](https://gpui.rs) (Apache-2.0), [`ratatui`](https://crates.io/crates/ratatui), [`crossterm`](https://crates.io/crates/crossterm), [`rayon`](https://crates.io/crates/rayon), [`memmap2`](https://crates.io/crates/memmap2), [`safetensors`](https://crates.io/crates/safetensors), [`tokenizers`](https://crates.io/crates/tokenizers), [`minijinja`](https://crates.io/crates/minijinja), [`axum`](https://crates.io/crates/axum), [`tokio`](https://crates.io/crates/tokio), [`half`](https://crates.io/crates/half), [`bytemuck`](https://crates.io/crates/bytemuck), and [`aes-gcm`](https://crates.io/crates/aes-gcm).
+- **Research Foundations:** **QuIP#** & **SpinQuant** (Hadamard-rotated 4-bit quantization); **TurboQuant (TQ4)** (Hadamard-rotated 4-bit KV compression); **Leviathan et al. / Chen et al.** (lossless speculative rejection sampling); **DFlash / DFlash-2** (block-diffusion speculative decoding); **EAGLE-3** (tree speculative decoding); **W-TinyLFU** (frequency-admitted expert caching); **Gated DeltaNet** (linear-time recurrent layers).
+- **Rust Ecosystem:** [`objc2-metal`](https://crates.io/crates/objc2-metal), [`gpui`](https://gpui.rs), [`ratatui`](https://crates.io/crates/ratatui), [`crossterm`](https://crates.io/crates/crossterm), [`rayon`](https://crates.io/crates/rayon), [`memmap2`](https://crates.io/crates/memmap2), [`safetensors`](https://crates.io/crates/safetensors), [`tokenizers`](https://crates.io/crates/tokenizers), [`minijinja`](https://crates.io/crates/minijinja), [`axum`](https://crates.io/crates/axum), [`tokio`](https://crates.io/crates/tokio), [`half`](https://crates.io/crates/half), [`bytemuck`](https://crates.io/crates/bytemuck), and [`aes-gcm`](https://crates.io/crates/aes-gcm).
 
 ---
 
