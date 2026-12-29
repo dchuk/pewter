@@ -142,6 +142,9 @@ pub const GLIMMER_HIGH_CONF_MARGIN: f32 = 4.0;
 pub const GLIMMER_DYNAMIC_KV_INITIAL_CTX: usize = 4096;
 /// Default number of transformer layers per Metal command buffer during long prefills (`t_len >= 128`).
 pub const GLIMMER_DEFAULT_PREFILL_CB_LAYERS: usize = 8;
+/// Default percentage of MLP output rows offloaded to ANE when `PEWTER_ANE_PREFILL=1` (`PEWTER_ANE_SPLIT_PCT`).
+/// Tuned on Apple M1 Pro (`Muse-Glimmer-1.5-30B-Ora-2.5bpw`): 42% (`5 × 3328` `up_proj` + `1 × 2816` `down_proj`).
+pub const GLIMMER_DEFAULT_ANE_SPLIT_PCT: usize = 42;
 /// Greedy argmax-match inverse-temperature multiplier relative to `target.hp.logit_scale`.
 /// Under greedy decoding, `P(argmax(target) == argmax(draft))` is sharper than temperature-1.0
 /// softmax (`logit_scale / sigma_noise` with `sigma_noise ~= 0.36` -> `~2.8x logit_scale ~= 0.55`).
@@ -160,6 +163,7 @@ const GLIMMER_SHADER_SOURCES: &[(&str, &str)] = &[
     ("glimmer", include_str!("../shaders/glimmer.metal")),
     ("nvfp_dual", include_str!("../shaders/nvfp_dual.metal")),
     ("s3_gemv", crate::s3_pack::S3_SHADER_SOURCE),
+    ("ane_bridge", crate::ane::ANE_BRIDGE_SHADER_SOURCE),
 ];
 
 /// Returns `true` if `path` refers to a target GGUF model file (verifies `"GGUF"` magic
@@ -4126,6 +4130,135 @@ impl GlimmerForwardOutput {
     }
 }
 
+/// Per-shape tiling plan for hybrid concurrent `GPU || ANE` MLP prefill in Muse Glimmer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GlimmerAneMlpPlan {
+    // Gate + Up plan (K = hidden, N_each = inter, total rows = 2 * inter)
+    k_t_gu: usize,
+    n_k_gu: usize,
+    n_t_gu: usize,
+    n_n_up: usize,
+    n_n_gate: usize,
+    gpu_up_rows: usize,
+    gpu_gate_rows: usize,
+    // Down plan (K = inter, N = hidden)
+    k_t_dn: usize,
+    n_k_dn: usize,
+    n_t_dn: usize,
+    n_n_dn: usize,
+    gpu_down_rows: usize,
+}
+
+#[inline]
+fn is_ane_prefill_bucket(t_len: usize) -> bool {
+    matches!(t_len, 128 | 256 | 512)
+}
+
+#[inline]
+fn plan_ane_k_tiles(k_full: usize) -> (usize, usize) {
+    let n_k = if k_full <= 2048 {
+        1
+    } else if k_full <= 4096 {
+        2
+    } else if k_full <= 8192 {
+        4
+    } else {
+        6
+    };
+    let k_t = k_full.div_ceil(n_k).div_ceil(256) * 256;
+    (n_k, k_t)
+}
+
+fn plan_glimmer_ane_mlp(hidden: usize, inter: usize, split_pct: usize) -> Option<GlimmerAneMlpPlan> {
+    if hidden < 256 || inter < 256 || !hidden.is_multiple_of(256) || !inter.is_multiple_of(256) {
+        return None;
+    }
+
+    let (n_k_gu, k_t_gu) = plan_ane_k_tiles(hidden);
+    let (n_k_dn, k_t_dn) = plan_ane_k_tiles(inter);
+
+    // Choose an exact multiple-of-64 divisor of `inter` whose FP16 weight tile fits squarely
+    // inside M1 Pro's 32 MB ANE SRAM (<= 16 MiB weight tile).
+    // For Muse Glimmer `inter = 19968, k_t_gu = 1792`:
+    //   `3328` (`19968 / 6`, W = 11.93 MB) maximizes ANE utilization (~3.36 TFLOPS) with the
+    //   fewest `_ANERequest` dispatches per layer.
+    let max_gu_w_bytes = 16 * 1024 * 1024usize;
+    let n_t_gu = if inter.is_multiple_of(3328) && 3328 * k_t_gu * 2 <= max_gu_w_bytes {
+        3328
+    } else if inter.is_multiple_of(2496) && 2496 * k_t_gu * 2 <= max_gu_w_bytes {
+        2496
+    } else {
+        let max_nt = (max_gu_w_bytes / (k_t_gu * 2)).min(3328);
+        let mut chosen = 0usize;
+        let mut cand = (max_nt / 64) * 64;
+        while cand >= 64 {
+            if inter.is_multiple_of(cand) && (inter / cand >= 2 || inter < 128) {
+                chosen = cand;
+                break;
+            }
+            cand -= 64;
+        }
+        if chosen == 0 {
+            return None;
+        }
+        chosen
+    };
+
+    let tiles_per_mat = inter / n_t_gu;
+    let total_gu_tiles = 2 * tiles_per_mat;
+    if total_gu_tiles < 2 {
+        return None;
+    }
+    let ane_gu_tiles = ((total_gu_tiles * split_pct + 50) / 100).clamp(1, total_gu_tiles - 1);
+    let n_n_up = ane_gu_tiles.min(tiles_per_mat);
+    let n_n_gate = ane_gu_tiles.saturating_sub(tiles_per_mat);
+    let gpu_up_rows = inter - n_n_up * n_t_gu;
+    let gpu_gate_rows = inter - n_n_gate * n_t_gu;
+
+    // Down projection (K = inter, N = hidden): keep each weight tile <= 20 MiB inside ANE SRAM
+    // (1 N-tile x 6 K-tiles = only 6 ANE evals for split_pct <= 45%, 2 N-tiles for >= 48%).
+    let max_dn_w_bytes = 20 * 1024 * 1024usize;
+    let max_n_t_dn = ((max_dn_w_bytes / (k_t_dn * 2)) / 64 * 64).max(64);
+    let raw_dn = (hidden * split_pct + 50) / 100;
+    let target_ane_dn = (((raw_dn + 32) / 64) * 64).clamp(64, hidden.saturating_sub(64));
+    let n_n_dn = target_ane_dn.div_ceil(max_n_t_dn).max(1);
+    let mut n_t_dn = ((((target_ane_dn / n_n_dn) + 32) / 64) * 64).clamp(64, max_n_t_dn);
+    while n_n_dn * n_t_dn >= hidden && n_t_dn > 64 {
+        n_t_dn -= 64;
+    }
+    let ane_dn_rows = n_n_dn * n_t_dn;
+    if ane_dn_rows == 0 || ane_dn_rows >= hidden {
+        return None;
+    }
+    let gpu_down_rows = hidden - ane_dn_rows;
+
+    Some(GlimmerAneMlpPlan {
+        k_t_gu,
+        n_k_gu,
+        n_t_gu,
+        n_n_up,
+        n_n_gate,
+        gpu_up_rows,
+        gpu_gate_rows,
+        k_t_dn,
+        n_k_dn,
+        n_t_dn,
+        n_n_dn,
+        gpu_down_rows,
+    })
+}
+
+struct GlimmerAnePools {
+    gate_up: crate::ane::AneTilePool,
+    down: crate::ane::AneTilePool,
+}
+
+struct GlimmerAneRuntime {
+    bridge: crate::ane::AneBridgePipelines,
+    pools: Mutex<GlimmerAnePools>,
+    split_pct: usize,
+}
+
 /// Native Rust + Metal 3.1/4.0 Muse Glimmer 1.5-30B inference engine.
 pub struct GlimmerEngine {
     pub ctx: MetalContext,
@@ -4142,6 +4275,7 @@ pub struct GlimmerEngine {
     s3_pack: Option<crate::s3_pack::S3ModelPack>,
     s3_pipes: Option<crate::s3_pack::S3Pipelines>,
     s3_cascade: crate::s3_pack::CascadeConfig,
+    ane: Option<GlimmerAneRuntime>,
     tap_layers: [usize; 5],
     tap_after: bool,
 }
@@ -4342,6 +4476,56 @@ impl GlimmerEngine {
 
         let tap_after = parse_env_bool("GLIMMER_DFLASH_TAP_AFTER").unwrap_or(false);
 
+        // Optional hybrid concurrent GPU || ANE prefill (`PEWTER_ANE_PREFILL=1`):
+        // Resident mode only (and when S3-Pack is not active), falling back silently to 100% Metal.
+        let ane = if !weights.is_streamed()
+            && s3_pack.is_none()
+            && crate::ane::ane_prefill_enabled_from_env()
+        {
+            match (
+                crate::ane::AneRuntime::new(),
+                crate::ane::AneBridgePipelines::from_context(&ctx),
+            ) {
+                (Ok(rt), Ok(bridge)) => {
+                    let split_pct =
+                        crate::ane::ane_split_pct_from_env(GLIMMER_DEFAULT_ANE_SPLIT_PCT);
+                    let mut gate_up = crate::ane::AneTilePool::new(rt);
+                    let mut down = crate::ane::AneTilePool::new(rt);
+                    // Pre-compile the primary B=512 MIL programs once at load (0 IOSurface RAM)
+                    // so the very first 512-token prefill chunk incurs zero cold ANE compile latency.
+                    if let Some(plan) = plan_glimmer_ane_mlp(hp.hidden, hp.inter, split_pct) {
+                        if let Err(e) =
+                            gate_up.get_or_compile_program(GLIMMER_MAX_PREFILL_CHUNK, plan.k_t_gu, plan.n_t_gu)
+                                .and_then(|_| {
+                                    down.get_or_compile_program(
+                                        GLIMMER_MAX_PREFILL_CHUNK,
+                                        plan.k_t_dn,
+                                        plan.n_t_dn,
+                                    )
+                                })
+                        {
+                            eprintln!(
+                                "[glimmer-ane] ANE B=512 pre-compile failed ({e}); will retry lazily or fall back to Metal GPU"
+                            );
+                        }
+                    }
+                    Some(GlimmerAneRuntime {
+                        bridge,
+                        pools: Mutex::new(GlimmerAnePools { gate_up, down }),
+                        split_pct,
+                    })
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    eprintln!(
+                        "[glimmer-ane] ANE prefill unavailable ({e}); falling back to 100% Metal GPU"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok((
             Self {
                 ctx,
@@ -4358,6 +4542,7 @@ impl GlimmerEngine {
                 s3_pack,
                 s3_pipes,
                 s3_cascade,
+                ane,
                 tap_layers: tap_layers.unwrap_or(GLIMMER_DEFAULT_TAP_LAYERS),
                 tap_after,
             },
@@ -4417,6 +4602,40 @@ impl GlimmerEngine {
         cache.gather_bf16(&self.ssd, tokens, dst)
     }
 
+    /// Returns `true` when hybrid concurrent GPU || ANE prefill is initialized and active.
+    #[inline]
+    pub fn ane_prefill_active(&self) -> bool {
+        self.ane.is_some()
+    }
+
+    /// Configured ANE row-split percentage (`PEWTER_ANE_SPLIT_PCT`) when ANE prefill is active.
+    #[inline]
+    pub fn ane_split_pct(&self) -> Option<usize> {
+        self.ane.as_ref().map(|a| a.split_pct)
+    }
+
+    /// Active ephemeral ANE `IOSurface` scratch bytes (drops to `0` after `release_ane_scratch()`).
+    pub fn ane_scratch_bytes(&self) -> usize {
+        let Some(ref ane) = self.ane else {
+            return 0;
+        };
+        ane.pools
+            .lock()
+            .map(|p| p.gate_up.scratch_bytes() + p.down.scratch_bytes())
+            .unwrap_or(0)
+    }
+
+    /// Reclaim all ephemeral ANE `IOSurface` scratch buffers while keeping compiled ANE programs
+    /// cached for instant reuse on subsequent prefills (0 extra decode RAM).
+    pub fn release_ane_scratch(&self) {
+        if let Some(ref ane) = self.ane
+            && let Ok(mut pools) = ane.pools.lock()
+        {
+            pools.gate_up.release_scratch();
+            pools.down.release_scratch();
+        }
+    }
+
     pub fn active_ram_bytes(&self, state: &GlimmerState) -> usize {
         let embed_bytes = self
             .embed_cache
@@ -4434,6 +4653,7 @@ impl GlimmerEngine {
             + layer_w_bytes
             + state.resident_bytes()
             + embed_bytes
+            + self.ane_scratch_bytes()
     }
 
     fn encode_iq_transpose_x(
@@ -4480,6 +4700,29 @@ impl GlimmerEngine {
         n: usize,
         b: usize,
     ) -> Result<()> {
+        self.encode_quant_proj_strided(
+            enc, x_buf, x_off, xt_buf, w_buf, w_off, w_dtype, y_buf, y_off, m, n, b, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_quant_proj_strided(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &ProtocolObject<dyn MTLBuffer>,
+        x_off: usize,
+        xt_buf: Option<&ProtocolObject<dyn MTLBuffer>>,
+        w_buf: &ProtocolObject<dyn MTLBuffer>,
+        w_off: usize,
+        w_dtype: GgmlType,
+        y_buf: &ProtocolObject<dyn MTLBuffer>,
+        y_off: usize,
+        m: usize,
+        n: usize,
+        b: usize,
+        y_stride: usize,
+    ) -> Result<()> {
+        debug_assert!(y_stride == 0 || b > 16);
         let p = Q4kGemvParams {
             m: m as u32,
             n: n as u32,
@@ -4487,7 +4730,7 @@ impl GlimmerEngine {
             out_f32: 0,
             logit_scale: 0.0,
             softcap: 0.0,
-            pad0: 0,
+            pad0: y_stride as u32,
             pad1: 0,
         };
         if w_dtype == GgmlType::Q4_K {
@@ -4648,8 +4891,10 @@ impl GlimmerEngine {
         blit.endEncoding();
     }
 
+    /// Encode steps 1..6 of layer `layer_idx` up to FFN-normalized `sc.x_norm` ready.
+    /// Returns `Ok(true)` when `skip_post_kv` terminated the layer early after KV write.
     #[allow(clippy::too_many_arguments)]
-    fn encode_layer(
+    fn encode_layer_pre_mlp(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         enc: &mut Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
@@ -4662,9 +4907,8 @@ impl GlimmerEngine {
         tap_out: Option<(&MtlBuffer, usize)>,
         tree: Option<&GlimmerTreeSpec>,
         prenorm_ready: bool,
-        next_norm: Option<(&ProtocolObject<dyn MTLBuffer>, usize, u32)>,
         skip_post_kv: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let offs = &self.layer_layouts[layer_idx].offsets;
         let dtypes = &self.layer_layouts[layer_idx].dtypes;
         let kv = &state.kv_layers[layer_idx];
@@ -4700,7 +4944,6 @@ impl GlimmerEngine {
             ),
         };
         let pso_attn_p2 = self.ctx.pipeline("glimmer_gqa_attn_gated_p2")?;
-        let pso_swiglu = self.ctx.pipeline("glimmer_swiglu")?;
 
         // 1. attn_norm: h -> x_norm (skipped when fused into previous layer's post_ffw_norm!)
         if !prenorm_ready {
@@ -4921,7 +5164,7 @@ impl GlimmerEngine {
         // `#11820`: On non-final prefill chunks, the final untapped layer only needs its KV
         // cache populated — skip Attention, O_proj, post-norms, and the entire dense MLP!
         if skip_post_kv {
-            return Ok(());
+            return Ok(true);
         }
 
         // 4. Hardware MMA GQA 32Q/2KV FlashAttention over Q8_0 KV + fused sigmoid(gate) * attn_out
@@ -5094,6 +5337,123 @@ impl GlimmerEngine {
             (256, 1, 1),
         );
         MetalContext::barrier_all(enc);
+        Ok(false)
+    }
+
+    /// Encode step 8b: fused `post_ffw_norm` + residual add into `h` + optional inline DFlash-2 tap
+    /// write + optional next-layer `attn_norm` (or `output_norm`) into `x_norm`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_layer_post_ffw(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &GlimmerState,
+        layer_idx: usize,
+        w_buf: &ProtocolObject<dyn MTLBuffer>,
+        w_base: usize,
+        t_len: usize,
+        tap_out: Option<(&MtlBuffer, usize)>,
+        next_norm: Option<(&ProtocolObject<dyn MTLBuffer>, usize, u32)>,
+    ) -> Result<()> {
+        let offs = &self.layer_layouts[layer_idx].offsets;
+        let sc = &state.scratch;
+        let hp = &self.hp;
+        let pso_post_pre = self.ctx.pipeline("glimmer_post_norm_add_prenorm")?;
+
+        let inline_tap_slot = tap_out.and_then(|_| {
+            let match_layer = if self.tap_after {
+                layer_idx
+            } else {
+                layer_idx + 1
+            };
+            self.tap_layers.iter().position(|&l| l == match_layer)
+        });
+        let (tap_raw, tap_off, write_tap, tap_row_stride, tap_slot_offset) =
+            match (tap_out, inline_tap_slot) {
+                (Some((taps_buf, base_off)), Some(slot)) => (
+                    taps_buf.raw(),
+                    base_off,
+                    1u32,
+                    (5 * hp.hidden) as u32,
+                    (slot * hp.hidden) as u32,
+                ),
+                _ => (sc.h.raw(), 0usize, 0u32, 0u32, 0u32),
+            };
+        let (next_w_raw, next_w_off, next_norm_mode) = match next_norm {
+            Some((nw_buf, nw_off, mode)) => (nw_buf, nw_off, mode),
+            None => (w_buf, w_base + offs.post_ffw_norm, 0u32),
+        };
+        let post_ffw_pre_next_p = GlimmerPostNormAddPreNormParams {
+            t: t_len as u32,
+            d: hp.hidden as u32,
+            eps_post: hp.post_norm_eps,
+            eps_next: hp.rms_eps,
+            next_norm_mode,
+            write_tap,
+            tap_row_stride,
+            tap_slot_offset,
+        };
+        MetalContext::dispatch_1d(
+            enc,
+            pso_post_pre,
+            &[
+                (sc.h.raw(), 0),
+                (sc.down_out.raw(), 0),
+                (w_buf, w_base + offs.post_ffw_norm),
+                (next_w_raw, next_w_off),
+                (sc.x_norm.raw(), 0),
+                (tap_raw, tap_off),
+            ],
+            &[(6, bytemuck::bytes_of(&post_ffw_pre_next_p))],
+            (t_len, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(enc);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_layer(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        enc: &mut Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+        state: &GlimmerState,
+        layer_idx: usize,
+        w_buf: &ProtocolObject<dyn MTLBuffer>,
+        w_base: usize,
+        t_len: usize,
+        pos0: usize,
+        tap_out: Option<(&MtlBuffer, usize)>,
+        tree: Option<&GlimmerTreeSpec>,
+        prenorm_ready: bool,
+        next_norm: Option<(&ProtocolObject<dyn MTLBuffer>, usize, u32)>,
+        skip_post_kv: bool,
+    ) -> Result<()> {
+        if self.encode_layer_pre_mlp(
+            cb,
+            enc,
+            state,
+            layer_idx,
+            w_buf,
+            w_base,
+            t_len,
+            pos0,
+            tap_out,
+            tree,
+            prenorm_ready,
+            skip_post_kv,
+        )? {
+            return Ok(());
+        }
+
+        let offs = &self.layer_layouts[layer_idx].offsets;
+        let dtypes = &self.layer_layouts[layer_idx].dtypes;
+        let sc = &state.scratch;
+        let hp = &self.hp;
+        let pso_swiglu = self.ctx.pipeline("glimmer_swiglu")?;
+        let s3_ctx = match (&self.s3_pack, &self.s3_pipes, state.s3_scratch.as_ref()) {
+            (Some(pack), Some(pipes), Some(s3_sc)) => Some((&pack.layers[layer_idx], pipes, s3_sc)),
+            _ => None,
+        };
 
         // 7 & 8. FFN SwiGLU + ffn_down -> post_ffw_norm + residual add into h
         if let Some((s3_lay, s3_pipes, s3_sc)) = s3_ctx {
@@ -5335,59 +5695,521 @@ impl GlimmerEngine {
             MetalContext::barrier_all(enc);
         }
 
-        // 8b. Fused post_ffw_norm + residual add into h + optional inline DFlash-2 tap write +
-        //     optional next-layer attn_norm (or output_norm at layer 51) into x_norm — ONE dispatch!
-        let inline_tap_slot = tap_out.and_then(|_| {
-            let match_layer = if self.tap_after {
-                layer_idx
-            } else {
-                layer_idx + 1
-            };
-            self.tap_layers.iter().position(|&l| l == match_layer)
-        });
-        let (tap_raw, tap_off, write_tap, tap_row_stride, tap_slot_offset) =
-            match (tap_out, inline_tap_slot) {
-                (Some((taps_buf, base_off)), Some(slot)) => (
-                    taps_buf.raw(),
-                    base_off,
-                    1u32,
-                    (5 * hp.hidden) as u32,
-                    (slot * hp.hidden) as u32,
-                ),
-                _ => (sc.h.raw(), 0usize, 0u32, 0u32, 0u32),
-            };
-        let (next_w_raw, next_w_off, next_norm_mode) = match next_norm {
-            Some((nw_buf, nw_off, mode)) => (nw_buf, nw_off, mode),
-            None => (w_buf, w_base + offs.post_ffw_norm, 0u32),
+        self.encode_layer_post_ffw(
+            enc, state, layer_idx, w_buf, w_base, t_len, tap_out, next_norm,
+        )
+    }
+
+    /// Execute a full Resident prefill bucket (`t_len in {128, 256, 512}`) using zero-handshake
+    /// concurrent `GPU || ANE` execution for MLP `gate+up` and `down_proj`, merging
+    /// `down_accum -> post_ffw -> next_layer_attn -> next_layer_gu_prep` into a single CB so
+    /// only 2 Metal syncs occur per layer.
+    ///
+    /// Returns `Ok(Some(logit_rows))` on success, or `Ok(None)` if ANE tile preparation fails
+    /// (allowing the caller to fall back cleanly to 100% Metal GPU).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_resident_ane_hybrid(
+        &self,
+        layers: &[MappedMetalSlice],
+        ane: &GlimmerAneRuntime,
+        state: &GlimmerState,
+        t_len: usize,
+        pos0: usize,
+        logits_mode: LogitsMode,
+        tap_out: Option<(&MtlBuffer, usize)>,
+        final_norm_opt: Option<(&ProtocolObject<dyn MTLBuffer>, usize, u32)>,
+    ) -> Result<Option<usize>> {
+        let hp = &self.hp;
+        let sc = &state.scratch;
+        let Some(plan) = plan_glimmer_ane_mlp(hp.hidden, hp.inter, ane.split_pct) else {
+            return Ok(None);
         };
-        let post_ffw_pre_next_p = GlimmerPostNormAddPreNormParams {
+        let n_n_gu_total = plan.n_n_up + plan.n_n_gate;
+        let n_tiles_gu = n_n_gu_total * plan.n_k_gu;
+        let n_tiles_dn = plan.n_n_dn * plan.n_k_dn;
+
+        let mut pools = ane
+            .pools
+            .lock()
+            .map_err(|_| anyhow!("GlimmerAnePools mutex poisoned"))?;
+        if let Err(e) = pools.gate_up.prepare(
+            &self.ctx.device,
+            t_len,
+            plan.k_t_gu,
+            plan.n_t_gu,
+            plan.n_k_gu,
+            n_tiles_gu,
+        ) {
+            pools.gate_up.release_scratch();
+            pools.down.release_scratch();
+            eprintln!(
+                "[glimmer-ane] ANE gate+up prepare failed ({e}); falling back to 100% Metal GPU"
+            );
+            return Ok(None);
+        }
+        if let Err(e) = pools.down.prepare(
+            &self.ctx.device,
+            t_len,
+            plan.k_t_dn,
+            plan.n_t_dn,
+            plan.n_k_dn,
+            n_tiles_dn,
+        ) {
+            pools.gate_up.release_scratch();
+            pools.down.release_scratch();
+            eprintln!(
+                "[glimmer-ane] ANE down prepare failed ({e}); falling back to 100% Metal GPU"
+            );
+            return Ok(None);
+        }
+
+        let bridge = &ane.bridge;
+        let pso_rms = self.ctx.pipeline("glimmer_rmsnorm")?;
+        let pso_swiglu = self.ctx.pipeline("glimmer_swiglu")?;
+        let n_layers = layers.len();
+
+        let embd_norm_p = GlimmerRmsNormParams {
             t: t_len as u32,
             d: hp.hidden as u32,
-            eps_post: hp.post_norm_eps,
-            eps_next: hp.rms_eps,
-            next_norm_mode,
-            write_tap,
-            tap_row_stride,
-            tap_slot_offset,
+            has_weight: 0,
+            eps: hp.rms_eps,
         };
+
+        let mut cb = self.ctx.new_command_buffer();
+        let mut enc = MetalContext::new_concurrent_encoder(&cb);
+
+        // Weightless `embd_norm` in-place on `h`.
         MetalContext::dispatch_1d(
-            enc,
-            pso_post_pre,
+            &enc,
+            pso_rms,
             &[
                 (sc.h.raw(), 0),
-                (sc.down_out.raw(), 0),
-                (w_buf, w_base + offs.post_ffw_norm),
-                (next_w_raw, next_w_off),
-                (sc.x_norm.raw(), 0),
-                (tap_raw, tap_off),
+                (self.output_norm.buf.raw(), self.output_norm.inner_offset),
+                (sc.h.raw(), 0),
             ],
-            &[(6, bytemuck::bytes_of(&post_ffw_pre_next_p))],
+            &[(3, bytemuck::bytes_of(&embd_norm_p))],
             (t_len, 1, 1),
             (256, 1, 1),
         );
-        MetalContext::barrier_all(enc);
+        MetalContext::barrier_all(&enc);
 
-        Ok(())
+        let mut y_tile_refs: Vec<&MtlBuffer> = Vec::with_capacity(plan.n_k_gu.max(plan.n_k_dn));
+
+        for (l, slice) in layers.iter().enumerate() {
+            let next_norm = if l + 1 < n_layers {
+                let next_slice = &layers[l + 1];
+                Some((
+                    next_slice.buf.raw(),
+                    next_slice.inner_offset + self.layer_layouts[l + 1].offsets.attn_norm,
+                    1u32,
+                ))
+            } else {
+                final_norm_opt
+            };
+            let skip_post_kv = can_skip_final_layer_post_kv(
+                l,
+                n_layers,
+                logits_mode,
+                tap_out.is_some(),
+                &self.tap_layers,
+                self.tap_after,
+            );
+
+            // 1..6: attn_norm -> QKVG -> QK-rope+KV -> FlashAttn -> o_proj -> post_attn+ffn_norm
+            if self.encode_layer_pre_mlp(
+                &cb,
+                &mut enc,
+                state,
+                l,
+                slice.buf.raw(),
+                slice.inner_offset,
+                t_len,
+                pos0,
+                tap_out,
+                None,
+                l > 0,
+                skip_post_kv,
+            )? {
+                continue;
+            }
+
+            let offs = &self.layer_layouts[l].offsets;
+            let dtypes = &self.layer_layouts[l].dtypes;
+            let w_base = slice.inner_offset;
+            let w_raw = slice.buf.raw();
+
+            // 7. Hybrid Concurrent GPU || ANE for MLP gate_proj + up_proj -> glimmer_swiglu
+            let can_ane_gu = crate::ane::AneBridgePipelines::supports_ggml_type(dtypes.ffn_up)
+                && (plan.n_n_gate == 0
+                    || crate::ane::AneBridgePipelines::supports_ggml_type(dtypes.ffn_gate));
+
+            if can_ane_gu {
+                // Stage 7a (still in `cb`): slice X_norm & dequantize all ANE weight tiles in parallel.
+                for ki in 0..plan.n_k_gu {
+                    bridge.encode_bf16_to_fp16_tile(
+                        &enc,
+                        &sc.x_norm,
+                        0,
+                        pools.gate_up.x_surfs()[ki].mtl_buf(),
+                        t_len,
+                        hp.hidden,
+                        ki * plan.k_t_gu,
+                        plan.k_t_gu,
+                    );
+                }
+                for ni in 0..plan.n_n_up {
+                    let row0 = plan.gpu_up_rows + ni * plan.n_t_gu;
+                    for ki in 0..plan.n_k_gu {
+                        let t_idx = ni * plan.n_k_gu + ki;
+                        bridge.encode_dequant_ggml_tile(
+                            &enc,
+                            dtypes.ffn_up,
+                            &slice.buf,
+                            w_base + offs.ffn_up,
+                            Some(&self.iq_tables),
+                            pools.gate_up.w_surfs()[t_idx].mtl_buf(),
+                            hp.inter,
+                            hp.hidden,
+                            row0,
+                            ki * plan.k_t_gu,
+                            plan.n_t_gu,
+                            plan.k_t_gu,
+                        )?;
+                    }
+                }
+                for gi in 0..plan.n_n_gate {
+                    let row0 = plan.gpu_gate_rows + gi * plan.n_t_gu;
+                    for ki in 0..plan.n_k_gu {
+                        let t_idx = (plan.n_n_up + gi) * plan.n_k_gu + ki;
+                        bridge.encode_dequant_ggml_tile(
+                            &enc,
+                            dtypes.ffn_gate,
+                            &slice.buf,
+                            w_base + offs.ffn_gate,
+                            Some(&self.iq_tables),
+                            pools.gate_up.w_surfs()[t_idx].mtl_buf(),
+                            hp.inter,
+                            hp.hidden,
+                            row0,
+                            ki * plan.k_t_gu,
+                            plan.n_t_gu,
+                            plan.k_t_gu,
+                        )?;
+                    }
+                }
+                enc.endEncoding();
+                cb.commit();
+                crate::metal::wait_command_buffer(&cb);
+                if let Some(err) = cb.error() {
+                    bail!(
+                        "Metal command buffer failed in Glimmer ANE gate+up prep (layer {l}): {}",
+                        err.localizedDescription()
+                    );
+                }
+
+                // Stage 7b: CONCURRENT PHASE — ANE evaluates all offloaded tiles while Metal GPU
+                // executes the remaining rows of gate_proj + up_proj with strided output!
+                let gu_pool_ref = &pools.gate_up;
+                std::thread::scope(|s| -> Result<()> {
+                    let ane_handle = s.spawn(|| gu_pool_ref.eval_tiles(n_tiles_gu));
+
+                    if plan.gpu_gate_rows > 0 || plan.gpu_up_rows > 0 {
+                        let cb_gpu = self.ctx.new_command_buffer();
+                        let enc_gpu = MetalContext::new_concurrent_encoder(&cb_gpu);
+                        if plan.gpu_gate_rows > 0 {
+                            self.encode_quant_proj_strided(
+                                &enc_gpu,
+                                sc.x_norm.raw(),
+                                0,
+                                None,
+                                w_raw,
+                                w_base + offs.ffn_gate,
+                                dtypes.ffn_gate,
+                                sc.ffn_gate.raw(),
+                                0,
+                                plan.gpu_gate_rows,
+                                hp.hidden,
+                                t_len,
+                                hp.inter,
+                            )?;
+                        }
+                        if plan.gpu_up_rows > 0 {
+                            self.encode_quant_proj_strided(
+                                &enc_gpu,
+                                sc.x_norm.raw(),
+                                0,
+                                None,
+                                w_raw,
+                                w_base + offs.ffn_up,
+                                dtypes.ffn_up,
+                                sc.ffn_up.raw(),
+                                0,
+                                plan.gpu_up_rows,
+                                hp.hidden,
+                                t_len,
+                                hp.inter,
+                            )?;
+                        }
+                        enc_gpu.endEncoding();
+                        cb_gpu.commit();
+                        crate::metal::wait_command_buffer(&cb_gpu);
+                        if let Some(err) = cb_gpu.error() {
+                            bail!(
+                                "Metal command buffer failed in Glimmer ANE gate+up GPU split (layer {l}): {}",
+                                err.localizedDescription()
+                            );
+                        }
+                    }
+
+                    ane_handle
+                        .join()
+                        .map_err(|_| anyhow!("ANE gate+up worker thread panicked (layer {l})"))?
+                        .with_context(|| format!("ANE gate+up eval failed (layer {l})"))
+                })?;
+
+                // Stage 7c: Fresh CB for FP32 K-reduction -> SwiGLU -> down_proj ANE prep!
+                cb = self.ctx.new_command_buffer();
+                enc = MetalContext::new_concurrent_encoder(&cb);
+                for ni in 0..plan.n_n_up {
+                    let base = ni * plan.n_k_gu;
+                    y_tile_refs.clear();
+                    for ki in 0..plan.n_k_gu {
+                        y_tile_refs.push(pools.gate_up.y_surfs()[base + ki].mtl_buf());
+                    }
+                    bridge.encode_accum_fp16_k_tiles_to_bf16(
+                        &enc,
+                        &y_tile_refs,
+                        None,
+                        &sc.ffn_up,
+                        0,
+                        t_len,
+                        hp.inter,
+                        plan.gpu_up_rows + ni * plan.n_t_gu,
+                        plan.n_t_gu,
+                        plan.n_t_gu,
+                        false,
+                    )?;
+                }
+                for gi in 0..plan.n_n_gate {
+                    let base = (plan.n_n_up + gi) * plan.n_k_gu;
+                    y_tile_refs.clear();
+                    for ki in 0..plan.n_k_gu {
+                        y_tile_refs.push(pools.gate_up.y_surfs()[base + ki].mtl_buf());
+                    }
+                    bridge.encode_accum_fp16_k_tiles_to_bf16(
+                        &enc,
+                        &y_tile_refs,
+                        None,
+                        &sc.ffn_gate,
+                        0,
+                        t_len,
+                        hp.inter,
+                        plan.gpu_gate_rows + gi * plan.n_t_gu,
+                        plan.n_t_gu,
+                        plan.n_t_gu,
+                        false,
+                    )?;
+                }
+                MetalContext::barrier_all(&enc);
+            } else {
+                self.encode_quant_proj(
+                    &enc,
+                    sc.x_norm.raw(),
+                    0,
+                    None,
+                    w_raw,
+                    w_base + offs.ffn_gate,
+                    dtypes.ffn_gate,
+                    sc.ffn_gate.raw(),
+                    0,
+                    hp.inter,
+                    hp.hidden,
+                    t_len,
+                )?;
+                self.encode_quant_proj(
+                    &enc,
+                    sc.x_norm.raw(),
+                    0,
+                    None,
+                    w_raw,
+                    w_base + offs.ffn_up,
+                    dtypes.ffn_up,
+                    sc.ffn_up.raw(),
+                    0,
+                    hp.inter,
+                    hp.hidden,
+                    t_len,
+                )?;
+                MetalContext::barrier_all(&enc);
+            }
+
+            let sw_p = GlimmerSwiGluParams {
+                t: t_len as u32,
+                inter: hp.inter as u32,
+                gate_stride: hp.inter as u32,
+                up_stride: hp.inter as u32,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_swiglu,
+                &[
+                    (sc.ffn_gate.raw(), 0),
+                    (sc.ffn_up.raw(), 0),
+                    (sc.mlp_mid.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&sw_p))],
+                (hp.inter.div_ceil(256), t_len, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            // 8. Hybrid Concurrent GPU || ANE for MLP down_proj
+            let can_ane_dn = crate::ane::AneBridgePipelines::supports_ggml_type(dtypes.ffn_down);
+            if can_ane_dn {
+                // Stage 8a (still in `cb`, right after SwiGLU!): prep down_proj ANE inputs & weights.
+                for ki in 0..plan.n_k_dn {
+                    bridge.encode_bf16_to_fp16_tile(
+                        &enc,
+                        &sc.mlp_mid,
+                        0,
+                        pools.down.x_surfs()[ki].mtl_buf(),
+                        t_len,
+                        hp.inter,
+                        ki * plan.k_t_dn,
+                        plan.k_t_dn,
+                    );
+                }
+                for ni in 0..plan.n_n_dn {
+                    let row0 = plan.gpu_down_rows + ni * plan.n_t_dn;
+                    for ki in 0..plan.n_k_dn {
+                        let t_idx = ni * plan.n_k_dn + ki;
+                        bridge.encode_dequant_ggml_tile(
+                            &enc,
+                            dtypes.ffn_down,
+                            &slice.buf,
+                            w_base + offs.ffn_down,
+                            Some(&self.iq_tables),
+                            pools.down.w_surfs()[t_idx].mtl_buf(),
+                            hp.hidden,
+                            hp.inter,
+                            row0,
+                            ki * plan.k_t_dn,
+                            plan.n_t_dn,
+                            plan.k_t_dn,
+                        )?;
+                    }
+                }
+                enc.endEncoding();
+                cb.commit();
+                crate::metal::wait_command_buffer(&cb);
+                if let Some(err) = cb.error() {
+                    bail!(
+                        "Metal command buffer failed in Glimmer ANE down prep (layer {l}): {}",
+                        err.localizedDescription()
+                    );
+                }
+
+                // Stage 8b: CONCURRENT PHASE — ANE evaluates down_proj offloaded rows while Metal
+                // GPU runs rows `0..gpu_down_rows` with `y_stride = hp.hidden`!
+                let dn_pool_ref = &pools.down;
+                std::thread::scope(|s| -> Result<()> {
+                    let ane_handle = s.spawn(|| dn_pool_ref.eval_tiles(n_tiles_dn));
+
+                    if plan.gpu_down_rows > 0 {
+                        let cb_gpu = self.ctx.new_command_buffer();
+                        let enc_gpu = MetalContext::new_concurrent_encoder(&cb_gpu);
+                        self.encode_quant_proj_strided(
+                            &enc_gpu,
+                            sc.mlp_mid.raw(),
+                            0,
+                            None,
+                            w_raw,
+                            w_base + offs.ffn_down,
+                            dtypes.ffn_down,
+                            sc.down_out.raw(),
+                            0,
+                            plan.gpu_down_rows,
+                            hp.inter,
+                            t_len,
+                            hp.hidden,
+                        )?;
+                        enc_gpu.endEncoding();
+                        cb_gpu.commit();
+                        crate::metal::wait_command_buffer(&cb_gpu);
+                        if let Some(err) = cb_gpu.error() {
+                            bail!(
+                                "Metal command buffer failed in Glimmer ANE down GPU split (layer {l}): {}",
+                                err.localizedDescription()
+                            );
+                        }
+                    }
+
+                    ane_handle
+                        .join()
+                        .map_err(|_| anyhow!("ANE down worker thread panicked (layer {l})"))?
+                        .with_context(|| format!("ANE down eval failed (layer {l})"))
+                })?;
+
+                // Stage 8c: Fresh CB for FP32 K-reduction -> post_ffw_norm -> NEXT layer attn + prep!
+                cb = self.ctx.new_command_buffer();
+                enc = MetalContext::new_concurrent_encoder(&cb);
+                for ni in 0..plan.n_n_dn {
+                    let base = ni * plan.n_k_dn;
+                    y_tile_refs.clear();
+                    for ki in 0..plan.n_k_dn {
+                        y_tile_refs.push(pools.down.y_surfs()[base + ki].mtl_buf());
+                    }
+                    bridge.encode_accum_fp16_k_tiles_to_bf16(
+                        &enc,
+                        &y_tile_refs,
+                        None,
+                        &sc.down_out,
+                        0,
+                        t_len,
+                        hp.hidden,
+                        plan.gpu_down_rows + ni * plan.n_t_dn,
+                        plan.n_t_dn,
+                        plan.n_t_dn,
+                        false,
+                    )?;
+                }
+                MetalContext::barrier_all(&enc);
+            } else {
+                self.encode_quant_proj(
+                    &enc,
+                    sc.mlp_mid.raw(),
+                    0,
+                    None,
+                    w_raw,
+                    w_base + offs.ffn_down,
+                    dtypes.ffn_down,
+                    sc.down_out.raw(),
+                    0,
+                    hp.hidden,
+                    hp.inter,
+                    t_len,
+                )?;
+                MetalContext::barrier_all(&enc);
+            }
+
+            // 8b. Fused post_ffw_norm + residual + optional tap + next-layer attn_norm
+            self.encode_layer_post_ffw(
+                &enc, state, l, w_raw, w_base, t_len, tap_out, next_norm,
+            )?;
+        }
+
+        let logit_rows = self.encode_final_lm_head(&enc, state, t_len, logits_mode, true)?;
+        enc.endEncoding();
+        cb.commit();
+        crate::metal::wait_command_buffer(&cb);
+        if let Some(err) = cb.error() {
+            bail!(
+                "Metal command buffer failed in Glimmer ANE hybrid final CB: {}",
+                err.localizedDescription()
+            );
+        }
+
+        Ok(Some(logit_rows))
     }
 
     fn encode_final_lm_head(
@@ -5683,115 +6505,143 @@ impl GlimmerEngine {
             )),
         };
 
+        if t_len < 128 {
+            self.release_ane_scratch();
+        }
+
         let logit_rows: usize;
 
         match &self.weights {
             GlimmerWeightStore::Resident { layers } => {
-                let n_layers = layers.len();
-                let cb_slice_layers = glimmer_prefill_cb_layers();
-                let slice_prefill =
-                    t_len >= 128 && cb_slice_layers > 0 && cb_slice_layers < n_layers;
-
-                let mut cb = self.ctx.new_command_buffer();
-                let mut enc = MetalContext::new_concurrent_encoder(&cb);
-                let mut prev_cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = None;
-
-                // Weightless `embd_norm` in-place on `h`.
-                MetalContext::dispatch_1d(
-                    &enc,
-                    pso_rms,
-                    &[
-                        (state.scratch.h.raw(), 0),
-                        (self.output_norm.buf.raw(), self.output_norm.inner_offset),
-                        (state.scratch.h.raw(), 0),
-                    ],
-                    &[(3, bytemuck::bytes_of(&embd_norm_p))],
-                    (t_len, 1, 1),
-                    (256, 1, 1),
-                );
-                MetalContext::barrier_all(&enc);
-
-                for (l, slice) in layers.iter().enumerate() {
-                    let next_norm = if l + 1 < n_layers {
-                        let next_slice = &layers[l + 1];
-                        Some((
-                            next_slice.buf.raw(),
-                            next_slice.inner_offset + self.layer_layouts[l + 1].offsets.attn_norm,
-                            1u32,
-                        ))
-                    } else {
-                        final_norm_opt
-                    };
-                    let skip_post_kv = can_skip_final_layer_post_kv(
-                        l,
-                        n_layers,
-                        logits_mode,
-                        tap_out.is_some(),
-                        &self.tap_layers,
-                        self.tap_after,
-                    );
-                    self.encode_layer(
-                        &cb,
-                        &mut enc,
+                let ane_done = if tree.is_none()
+                    && self.s3_pack.is_none()
+                    && is_ane_prefill_bucket(t_len)
+                    && let Some(ref ane_rt) = self.ane
+                {
+                    self.forward_resident_ane_hybrid(
+                        layers,
+                        ane_rt,
                         state,
-                        l,
-                        slice.buf.raw(),
-                        slice.inner_offset,
                         t_len,
                         pos0,
+                        logits_mode,
                         tap_out,
-                        tree,
-                        l > 0,
-                        next_norm,
-                        skip_post_kv,
-                    )?;
+                        final_norm_opt,
+                    )?
+                } else {
+                    None
+                };
 
-                    // 8-Layer Prefill Command-Buffer Slicing (`orochi` #3):
-                    // During long prefills (`t_len >= 128`), commit every `GLIMMER_PREFILL_CB_LAYERS`
-                    // layers with depth-2 pipelining so macOS WindowServer gets preemption boundaries
-                    // without starving the GPU!
-                    if slice_prefill
-                        && (l + 1) < n_layers
-                        && (l + 1).is_multiple_of(cb_slice_layers)
-                    {
-                        enc.endEncoding();
-                        cb.commit();
-                        if let Some(pcb) = prev_cb.replace(cb) {
-                            crate::metal::wait_command_buffer(&pcb);
-                            if let Some(err) = pcb.error() {
-                                bail!(
-                                    "Metal command buffer failed in GlimmerEngine::forward_step prefill slice: {}",
-                                    err.localizedDescription()
-                                );
+                if let Some(rows) = ane_done {
+                    logit_rows = rows;
+                } else {
+                    let n_layers = layers.len();
+                    let cb_slice_layers = glimmer_prefill_cb_layers();
+                    let slice_prefill =
+                        t_len >= 128 && cb_slice_layers > 0 && cb_slice_layers < n_layers;
+
+                    let mut cb = self.ctx.new_command_buffer();
+                    let mut enc = MetalContext::new_concurrent_encoder(&cb);
+                    let mut prev_cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = None;
+
+                    // Weightless `embd_norm` in-place on `h`.
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        pso_rms,
+                        &[
+                            (state.scratch.h.raw(), 0),
+                            (self.output_norm.buf.raw(), self.output_norm.inner_offset),
+                            (state.scratch.h.raw(), 0),
+                        ],
+                        &[(3, bytemuck::bytes_of(&embd_norm_p))],
+                        (t_len, 1, 1),
+                        (256, 1, 1),
+                    );
+                    MetalContext::barrier_all(&enc);
+
+                    for (l, slice) in layers.iter().enumerate() {
+                        let next_norm = if l + 1 < n_layers {
+                            let next_slice = &layers[l + 1];
+                            Some((
+                                next_slice.buf.raw(),
+                                next_slice.inner_offset
+                                    + self.layer_layouts[l + 1].offsets.attn_norm,
+                                1u32,
+                            ))
+                        } else {
+                            final_norm_opt
+                        };
+                        let skip_post_kv = can_skip_final_layer_post_kv(
+                            l,
+                            n_layers,
+                            logits_mode,
+                            tap_out.is_some(),
+                            &self.tap_layers,
+                            self.tap_after,
+                        );
+                        self.encode_layer(
+                            &cb,
+                            &mut enc,
+                            state,
+                            l,
+                            slice.buf.raw(),
+                            slice.inner_offset,
+                            t_len,
+                            pos0,
+                            tap_out,
+                            tree,
+                            l > 0,
+                            next_norm,
+                            skip_post_kv,
+                        )?;
+
+                        // 8-Layer Prefill Command-Buffer Slicing (`orochi` #3):
+                        // During long prefills (`t_len >= 128`), commit every `GLIMMER_PREFILL_CB_LAYERS`
+                        // layers with depth-2 pipelining so macOS WindowServer gets preemption boundaries
+                        // without starving the GPU!
+                        if slice_prefill
+                            && (l + 1) < n_layers
+                            && (l + 1).is_multiple_of(cb_slice_layers)
+                        {
+                            enc.endEncoding();
+                            cb.commit();
+                            if let Some(pcb) = prev_cb.replace(cb) {
+                                crate::metal::wait_command_buffer(&pcb);
+                                if let Some(err) = pcb.error() {
+                                    bail!(
+                                        "Metal command buffer failed in GlimmerEngine::forward_step prefill slice: {}",
+                                        err.localizedDescription()
+                                    );
+                                }
                             }
+                            cb = self.ctx.new_command_buffer();
+                            enc = MetalContext::new_concurrent_encoder(&cb);
                         }
-                        cb = self.ctx.new_command_buffer();
-                        enc = MetalContext::new_concurrent_encoder(&cb);
                     }
-                }
 
-                logit_rows = self.encode_final_lm_head(&enc, state, t_len, logits_mode, true)?;
-                enc.endEncoding();
-                cb.commit();
-                if let Some(pcb) = prev_cb {
-                    crate::metal::wait_command_buffer(&pcb);
-                    if let Some(err) = pcb.error() {
+                    logit_rows = self.encode_final_lm_head(&enc, state, t_len, logits_mode, true)?;
+                    enc.endEncoding();
+                    cb.commit();
+                    if let Some(pcb) = prev_cb {
+                        crate::metal::wait_command_buffer(&pcb);
+                        if let Some(err) = pcb.error() {
+                            bail!(
+                                "Metal command buffer failed in GlimmerEngine::forward_step prefill slice: {}",
+                                err.localizedDescription()
+                            );
+                        }
+                    }
+                    crate::metal::wait_command_buffer(&cb);
+                    if let Some(err) = cb.error() {
                         bail!(
-                            "Metal command buffer failed in GlimmerEngine::forward_step prefill slice: {}",
+                            "Metal command buffer failed in GlimmerEngine::forward_step: {}",
                             err.localizedDescription()
                         );
                     }
-                }
-                crate::metal::wait_command_buffer(&cb);
-                if let Some(err) = cb.error() {
-                    bail!(
-                        "Metal command buffer failed in GlimmerEngine::forward_step: {}",
-                        err.localizedDescription()
-                    );
-                }
-                if t_len == 1 && self.s3_pack.is_some() && self.s3_cascade.is_active() {
-                    if let Some(s3_sc) = state.s3_scratch.as_mut() {
-                        s3_sc.advance_step();
+                    if t_len == 1 && self.s3_pack.is_some() && self.s3_cascade.is_active() {
+                        if let Some(s3_sc) = state.s3_scratch.as_mut() {
+                            s3_sc.advance_step();
+                        }
                     }
                 }
             }
@@ -6071,6 +6921,7 @@ impl GlimmerEngine {
         state.rollback(saved_pos);
         if t_len > GLIMMER_MAX_VERIFY_T {
             state.scratch.reclaim_prefill_scratch(&self.ctx.device, &self.hp)?;
+            self.release_ane_scratch();
         }
         Ok(ms)
     }
@@ -9605,8 +10456,12 @@ impl GlimmerRuntime {
                     )
                 }
             };
+            let ane_tag = match rt.engine.ane_split_pct() {
+                Some(pct) => format!(" | ane_prefill=on(split={pct}%)"),
+                None => String::new(),
+            };
             eprintln!(
-                "[glimmer-metal] Loaded in {:.1} ms | layers={}/{} pinned{} | kv={:.1} MB{} | dflash={} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
+                "[glimmer-metal] Loaded in {:.1} ms | layers={}/{} pinned{} | kv={:.1} MB{} | dflash={}{} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
                 load_ms,
                 rt.engine.num_pinned_layers(),
                 rt.engine.hp.num_layers,
@@ -9627,6 +10482,7 @@ impl GlimmerRuntime {
                 } else {
                     "off".to_string()
                 },
+                ane_tag,
                 cfg.max_seq,
                 active_gb,
                 phys_gb,
@@ -9836,10 +10692,11 @@ impl GlimmerRuntime {
             pos = end;
         }
 
-        // Immediately reclaim ephemeral prefill activation buffers back to T=16!
+        // Immediately reclaim ephemeral prefill activation buffers back to T=16 + release ANE scratch!
         self.state
             .scratch
             .reclaim_prefill_scratch(&self.engine.ctx.device, &self.engine.hp)?;
+        self.engine.release_ane_scratch();
 
         Ok((first_tok, t0.elapsed().as_secs_f64(), cached))
     }
@@ -15073,5 +15930,432 @@ mod tests {
             tv_dist < 0.015,
             "Stochastic ContextCopyOnly TV distance too large: {tv_dist:.4}"
         );
+    }
+
+    #[test]
+    fn glimmer_ane_plan_and_bucket_gating() {
+        for &b in &[128usize, 256, 512] {
+            assert!(is_ane_prefill_bucket(b), "bucket {b} should enable ANE");
+        }
+        for &b in &[0usize, 1, 16, 64, 127, 173, 255, 384, 511, 513] {
+            assert!(!is_ane_prefill_bucket(b), "non-bucket {b} must skip ANE");
+        }
+
+        // Real Muse Glimmer 1.5-30B dimensions: H = 6656, I = 19968
+        for &pct in &[15usize, 30, 37, 42, 50, 60] {
+            let p = plan_glimmer_ane_mlp(6656, 19968, pct)
+                .unwrap_or_else(|| panic!("expected valid ANE plan for split_pct={pct}"));
+            assert_eq!(p.n_k_gu, 4);
+            assert_eq!(p.k_t_gu, 1792);
+            assert_eq!(p.n_k_dn, 6);
+            assert_eq!(p.k_t_dn, 3328);
+            assert_eq!(p.gpu_up_rows + p.n_n_up * p.n_t_gu, 19968);
+            assert_eq!(p.gpu_gate_rows + p.n_n_gate * p.n_t_gu, 19968);
+            assert_eq!(p.gpu_down_rows + p.n_n_dn * p.n_t_dn, 6656);
+            assert_eq!(p.gpu_up_rows % 64, 0);
+            assert_eq!(p.gpu_gate_rows % 64, 0);
+            assert_eq!(p.gpu_down_rows % 64, 0);
+            assert!(p.n_t_gu * p.k_t_gu * 2 <= 16 * 1024 * 1024);
+            assert!(p.n_t_dn * p.k_t_dn * 2 <= 20 * 1024 * 1024);
+        }
+    }
+
+    #[test]
+    fn glimmer_ane_hybrid_mlp_prefill_parity() {
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        let Ok(rt) = crate::ane::AneRuntime::new() else {
+            return;
+        };
+        ctx.compile_library(GLIMMER_SHADER_SOURCES, None)
+            .expect("compile GLIMMER_SHADER_SOURCES including ane_bridge");
+        let bridge = crate::ane::AneBridgePipelines::from_context(&ctx)
+            .expect("resolve AneBridgePipelines from Glimmer shader library");
+        let iq_tables = MtlBuffer::from_slice(&ctx.device, &build_iq_tables_gpu_bytes()).unwrap();
+
+        let b = 128usize;
+        let hidden = 512usize;
+        let inter = 1024usize;
+        let plan = plan_glimmer_ane_mlp(hidden, inter, 37).expect("plan for 512x1024");
+        assert_eq!(plan.gpu_up_rows + plan.n_n_up * plan.n_t_gu, inter);
+        assert_eq!(plan.gpu_down_rows + plan.n_n_dn * plan.n_t_dn, hidden);
+        assert!(plan.gpu_up_rows > 0 && plan.n_n_up > 0 && plan.gpu_down_rows > 0);
+
+        let mut seed = 0x5EED_A11E_u64;
+        let mut next_u32 = || -> u32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        let x_bf16: Vec<u16> = (0..b * hidden)
+            .map(|_| {
+                let u = (next_u32() >> 8) as f32 / ((1u32 << 24) as f32);
+                f32_to_bf16_rne((u * 2.0 - 1.0) * 0.5)
+            })
+            .collect();
+        let mut make_ggml_matrix = |dtype: GgmlType, rows: usize, cols: usize| -> Vec<u8> {
+            let bb = dtype.block_bytes();
+            let n_sb = cols / 256;
+            let mut raw = vec![0u8; rows * n_sb * bb];
+            for bi in 0..(rows * n_sb) {
+                let blk = &mut raw[bi * bb..(bi + 1) * bb];
+                for byte in blk.iter_mut() {
+                    *byte = (next_u32() & 0xFF) as u8;
+                }
+                let d_bits = f16::from_f32(0.001 * (1.0 + (next_u32() % 4) as f32 * 0.25))
+                    .to_bits();
+                let dmin_bits = f16::from_f32(0.0005 * (1.0 + (next_u32() % 3) as f32 * 0.25))
+                    .to_bits();
+                match dtype {
+                    GgmlType::Q4_K => {
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                        blk[2..4].copy_from_slice(&dmin_bits.to_le_bytes());
+                    }
+                    GgmlType::IQ2_S => {
+                        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                    }
+                    other => panic!("unexpected dtype {other:?}"),
+                }
+            }
+            raw
+        };
+        let x_buf = MtlBuffer::from_slice(&ctx.device, &x_bf16).unwrap();
+
+        let pso_swiglu = ctx.pipeline("glimmer_swiglu").unwrap();
+        let mut gu_pool = crate::ane::AneTilePool::new(rt);
+        let mut dn_pool = crate::ane::AneTilePool::new(rt);
+        let n_tiles_gu = (plan.n_n_up + plan.n_n_gate) * plan.n_k_gu;
+        let n_tiles_dn = plan.n_n_dn * plan.n_k_dn;
+        gu_pool
+            .prepare(&ctx.device, b, plan.k_t_gu, plan.n_t_gu, plan.n_k_gu, n_tiles_gu)
+            .unwrap();
+        dn_pool
+            .prepare(&ctx.device, b, plan.k_t_dn, plan.n_t_dn, plan.n_k_dn, n_tiles_dn)
+            .unwrap();
+
+        for dtype in [GgmlType::Q4_K, GgmlType::IQ2_S] {
+            let w_gate = MtlBuffer::from_slice(
+                &ctx.device,
+                &make_ggml_matrix(dtype, inter, hidden),
+            )
+            .unwrap();
+            let w_up = MtlBuffer::from_slice(
+                &ctx.device,
+                &make_ggml_matrix(dtype, inter, hidden),
+            )
+            .unwrap();
+            let w_down = MtlBuffer::from_slice(
+                &ctx.device,
+                &make_ggml_matrix(dtype, hidden, inter),
+            )
+            .unwrap();
+
+            let gate_ref = MtlBuffer::alloc(&ctx.device, b * inter * 2).unwrap();
+            let up_ref = MtlBuffer::alloc(&ctx.device, b * inter * 2).unwrap();
+            let mid_ref = MtlBuffer::alloc(&ctx.device, b * inter * 2).unwrap();
+            let down_ref = MtlBuffer::alloc(&ctx.device, b * hidden * 2).unwrap();
+
+            let gate_hyb = MtlBuffer::alloc(&ctx.device, b * inter * 2).unwrap();
+            let up_hyb = MtlBuffer::alloc(&ctx.device, b * inter * 2).unwrap();
+            let mid_hyb = MtlBuffer::alloc(&ctx.device, b * inter * 2).unwrap();
+            let down_hyb = MtlBuffer::alloc(&ctx.device, b * hidden * 2).unwrap();
+
+            let pso_gemm = if dtype == GgmlType::Q4_K {
+                ctx.pipeline("q4k_gemm_prefill").unwrap()
+            } else {
+                ctx.pipeline("iq_iq2s_gemm_prefill").unwrap()
+            };
+            let dispatch_gemm = |enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+                                 x_b: &MtlBuffer,
+                                 w_b: &MtlBuffer,
+                                 y_b: &MtlBuffer,
+                                 m: usize,
+                                 n: usize,
+                                 y_stride: usize| {
+                let p = Q4kGemvParams {
+                    m: m as u32,
+                    n: n as u32,
+                    b: b as u32,
+                    out_f32: 0,
+                    logit_scale: 0.0,
+                    softcap: 0.0,
+                    pad0: y_stride as u32,
+                    pad1: 0,
+                };
+                if dtype == GgmlType::Q4_K {
+                    MetalContext::dispatch_2d(
+                        enc,
+                        &pso_gemm,
+                        &[(x_b.raw(), 0), (w_b.raw(), 0), (y_b.raw(), 0)],
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(64), b.div_ceil(32), 1),
+                        (128, 1, 1),
+                    );
+                } else {
+                    MetalContext::dispatch_2d(
+                        enc,
+                        &pso_gemm,
+                        &[
+                            (x_b.raw(), 0),
+                            (w_b.raw(), 0),
+                            (y_b.raw(), 0),
+                            (iq_tables.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(64), b.div_ceil(32), 1),
+                        (128, 1, 1),
+                    );
+                }
+            };
+
+            let sw_p = GlimmerSwiGluParams {
+                t: b as u32,
+                inter: inter as u32,
+                gate_stride: inter as u32,
+                up_stride: inter as u32,
+            };
+
+            // 1. Pure Metal GPU reference MLP
+            {
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_concurrent_encoder(&cb);
+                dispatch_gemm(&enc, &x_buf, &w_gate, &gate_ref, inter, hidden, 0);
+                dispatch_gemm(&enc, &x_buf, &w_up, &up_ref, inter, hidden, 0);
+                MetalContext::barrier_all(&enc);
+                MetalContext::dispatch_2d(
+                    &enc,
+                    &pso_swiglu,
+                    &[(gate_ref.raw(), 0), (up_ref.raw(), 0), (mid_ref.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&sw_p))],
+                    (inter.div_ceil(256), b, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_all(&enc);
+                dispatch_gemm(&enc, &mid_ref, &w_down, &down_ref, hidden, inter, 0);
+                enc.endEncoding();
+                cb.commit();
+                ctx.wait_cb(&cb);
+            }
+
+            // 2. Hybrid Concurrent GPU || ANE MLP (exact Glimmer flow with strided GPU + ANE!)
+            {
+                // Stage 1: prep gate+up ANE inputs/weights
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_concurrent_encoder(&cb);
+                for ki in 0..plan.n_k_gu {
+                    bridge.encode_bf16_to_fp16_tile(
+                        &enc,
+                        &x_buf,
+                        0,
+                        gu_pool.x_surfs()[ki].mtl_buf(),
+                        b,
+                        hidden,
+                        ki * plan.k_t_gu,
+                        plan.k_t_gu,
+                    );
+                }
+                for ni in 0..plan.n_n_up {
+                    for ki in 0..plan.n_k_gu {
+                        bridge
+                            .encode_dequant_ggml_tile(
+                                &enc,
+                                dtype,
+                                &w_up,
+                                0,
+                                Some(&iq_tables),
+                                gu_pool.w_surfs()[ni * plan.n_k_gu + ki].mtl_buf(),
+                                inter,
+                                hidden,
+                                plan.gpu_up_rows + ni * plan.n_t_gu,
+                                ki * plan.k_t_gu,
+                                plan.n_t_gu,
+                                plan.k_t_gu,
+                            )
+                            .unwrap();
+                    }
+                }
+                enc.endEncoding();
+                cb.commit();
+                ctx.wait_cb(&cb);
+
+                // Stage 2: concurrent gate+up GPU || ANE
+                std::thread::scope(|s| {
+                    let h = s.spawn(|| gu_pool.eval_tiles(n_tiles_gu));
+                    let cb_g = ctx.new_command_buffer();
+                    let enc_g = MetalContext::new_concurrent_encoder(&cb_g);
+                    dispatch_gemm(
+                        &enc_g,
+                        &x_buf,
+                        &w_gate,
+                        &gate_hyb,
+                        plan.gpu_gate_rows,
+                        hidden,
+                        inter,
+                    );
+                    dispatch_gemm(
+                        &enc_g,
+                        &x_buf,
+                        &w_up,
+                        &up_hyb,
+                        plan.gpu_up_rows,
+                        hidden,
+                        inter,
+                    );
+                    enc_g.endEncoding();
+                    cb_g.commit();
+                    ctx.wait_cb(&cb_g);
+                    h.join().unwrap().unwrap();
+                });
+
+                // Stage 3: accum gate+up -> SwiGLU -> prep down ANE inputs/weights (1 CB!)
+                let cb2 = ctx.new_command_buffer();
+                let enc2 = MetalContext::new_concurrent_encoder(&cb2);
+                for ni in 0..plan.n_n_up {
+                    let base = ni * plan.n_k_gu;
+                    let refs: Vec<&MtlBuffer> = (0..plan.n_k_gu)
+                        .map(|ki| gu_pool.y_surfs()[base + ki].mtl_buf())
+                        .collect();
+                    bridge
+                        .encode_accum_fp16_k_tiles_to_bf16(
+                            &enc2,
+                            &refs,
+                            None,
+                            &up_hyb,
+                            0,
+                            b,
+                            inter,
+                            plan.gpu_up_rows + ni * plan.n_t_gu,
+                            plan.n_t_gu,
+                            plan.n_t_gu,
+                            false,
+                        )
+                        .unwrap();
+                }
+                MetalContext::barrier_all(&enc2);
+                MetalContext::dispatch_2d(
+                    &enc2,
+                    &pso_swiglu,
+                    &[(gate_hyb.raw(), 0), (up_hyb.raw(), 0), (mid_hyb.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&sw_p))],
+                    (inter.div_ceil(256), b, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_all(&enc2);
+                for ki in 0..plan.n_k_dn {
+                    bridge.encode_bf16_to_fp16_tile(
+                        &enc2,
+                        &mid_hyb,
+                        0,
+                        dn_pool.x_surfs()[ki].mtl_buf(),
+                        b,
+                        inter,
+                        ki * plan.k_t_dn,
+                        plan.k_t_dn,
+                    );
+                }
+                for ni in 0..plan.n_n_dn {
+                    for ki in 0..plan.n_k_dn {
+                        bridge
+                            .encode_dequant_ggml_tile(
+                                &enc2,
+                                dtype,
+                                &w_down,
+                                0,
+                                Some(&iq_tables),
+                                dn_pool.w_surfs()[ni * plan.n_k_dn + ki].mtl_buf(),
+                                hidden,
+                                inter,
+                                plan.gpu_down_rows + ni * plan.n_t_dn,
+                                ki * plan.k_t_dn,
+                                plan.n_t_dn,
+                                plan.k_t_dn,
+                            )
+                            .unwrap();
+                    }
+                }
+                enc2.endEncoding();
+                cb2.commit();
+                ctx.wait_cb(&cb2);
+
+                // Stage 4: concurrent down GPU || ANE
+                std::thread::scope(|s| {
+                    let h = s.spawn(|| dn_pool.eval_tiles(n_tiles_dn));
+                    let cb_g = ctx.new_command_buffer();
+                    let enc_g = MetalContext::new_concurrent_encoder(&cb_g);
+                    dispatch_gemm(
+                        &enc_g,
+                        &mid_hyb,
+                        &w_down,
+                        &down_hyb,
+                        plan.gpu_down_rows,
+                        inter,
+                        hidden,
+                    );
+                    enc_g.endEncoding();
+                    cb_g.commit();
+                    ctx.wait_cb(&cb_g);
+                    h.join().unwrap().unwrap();
+                });
+
+                // Stage 5: accum down
+                let cb3 = ctx.new_command_buffer();
+                let enc3 = MetalContext::new_concurrent_encoder(&cb3);
+                for ni in 0..plan.n_n_dn {
+                    let base = ni * plan.n_k_dn;
+                    let refs: Vec<&MtlBuffer> = (0..plan.n_k_dn)
+                        .map(|ki| dn_pool.y_surfs()[base + ki].mtl_buf())
+                        .collect();
+                    bridge
+                        .encode_accum_fp16_k_tiles_to_bf16(
+                            &enc3,
+                            &refs,
+                            None,
+                            &down_hyb,
+                            0,
+                            b,
+                            hidden,
+                            plan.gpu_down_rows + ni * plan.n_t_dn,
+                            plan.n_t_dn,
+                            plan.n_t_dn,
+                            false,
+                        )
+                        .unwrap();
+                }
+                enc3.endEncoding();
+                cb3.commit();
+                ctx.wait_cb(&cb3);
+            }
+
+            let got = down_hyb.as_slice::<u16>(b * hidden);
+            let exp = down_ref.as_slice::<u16>(b * hidden);
+            let mut sum_sq_err = 0.0f64;
+            let mut sum_sq_ref = 0.0f64;
+            for (idx, (&g_u16, &e_u16)) in got.iter().zip(exp.iter()).enumerate() {
+                let g = bf16_to_f32(g_u16);
+                let e = bf16_to_f32(e_u16);
+                assert!(
+                    g.is_finite() && e.is_finite(),
+                    "non-finite output for {dtype:?} at idx={idx}: got={g} exp={e}"
+                );
+                let d = (g - e) as f64;
+                sum_sq_err += d * d;
+                sum_sq_ref += (e as f64) * (e as f64);
+            }
+            let rel_rmse = (sum_sq_err / sum_sq_ref.max(1e-12)).sqrt();
+            eprintln!(
+                "[test glimmer_ane_hybrid_mlp_prefill_parity] {dtype:?}: rel_rmse={rel_rmse:.6}"
+            );
+            assert!(
+                rel_rmse < 5e-3,
+                "Hybrid GPU || ANE MLP parity failed for {dtype:?}: rel_rmse={rel_rmse:.6}"
+            );
+        }
+
+        gu_pool.release_scratch();
+        dn_pool.release_scratch();
+        assert_eq!(gu_pool.scratch_bytes(), 0);
+        assert_eq!(dn_pool.scratch_bytes(), 0);
     }
 }

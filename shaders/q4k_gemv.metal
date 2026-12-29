@@ -771,6 +771,7 @@ kernel void q4k_gemm_prefill(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    const uint y_stride = (p.pad0 != 0u) ? p.pad0 : p.M;
     threadgroup float* myC = smem.c_out + sg * 128u;
     const uint cb = r0 + sg * 16u;
     for (uint bi = 0u; bi < 4u; ++bi) {
@@ -782,7 +783,7 @@ kernel void q4k_gemm_prefill(
             const uint lr = r + (lane >> 4);
             const uint lc = lane & 15u;
             if ((t_base + lr) < p.B && (cb + lc) < p.M) {
-                y[ulong(t_base + lr) * ulong(p.M) + ulong(cb + lc)] = bfloat(myC[lr * 16u + lc]);
+                y[ulong(t_base + lr) * ulong(y_stride) + ulong(cb + lc)] = bfloat(myC[lr * 16u + lc]);
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);

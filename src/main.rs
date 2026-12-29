@@ -1,4 +1,6 @@
 #[allow(dead_code)]
+mod ane;
+#[allow(dead_code)]
 mod audit;
 #[allow(dead_code)]
 mod checkpoint;

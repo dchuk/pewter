@@ -62,7 +62,7 @@ struct Q8GemvParams {
     uint M; // output rows
     uint N; // input cols (must be divisible by 128)
     uint B; // batch / tokens (1..8 for smallb, arbitrary T for prefill)
-    uint out_f32; // optional flag (ignored by typed kernels)
+    uint out_f32; // optional flag (ignored by typed kernels; in q8_gemm_prefill, optional y_stride if != 0)
 };
 
 struct Q8ShortlistParams {
@@ -803,6 +803,7 @@ kernel void q8_gemm_prefill(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    const uint y_stride = (p.out_f32 != 0u) ? p.out_f32 : p.M;
     threadgroup float* myC = smem.c_out + sg * 128u;
     const uint cb = r0 + sg * 16u;
     for (uint bi = 0u; bi < 4u; ++bi) {
@@ -814,7 +815,7 @@ kernel void q8_gemm_prefill(
             const uint lr = r + (lane >> 4);
             const uint lc = lane & 15u;
             if ((t_base + lr) < p.B && (cb + lc) < p.M) {
-                y[ulong(t_base + lr) * ulong(p.M) + ulong(cb + lc)] = bfloat(myC[lr * 16u + lc]);
+                y[ulong(t_base + lr) * ulong(y_stride) + ulong(cb + lc)] = bfloat(myC[lr * 16u + lc]);
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
