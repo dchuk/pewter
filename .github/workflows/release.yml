@@ -45,8 +45,8 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Run CLI unit tests
-        run: cargo test --bin pewter -- --skip ssd_selector_matches_gpu_lattice_walk
+      - name: Run CLI unit tests (skip hardware-ANE tests on virtualized macOS runners)
+        run: cargo test --bin pewter -- --skip ssd_selector_matches_gpu_lattice_walk --skip ane_ --skip _ane_
 
       - name: Build release CLI (`pewter`)
         run: cargo build --release --bin pewter
