@@ -193,6 +193,11 @@ Present a concise, actionable report grouped into three tiers:
 
 - Update `~/.cache/pewter/upstream_radar_state.json` with the new UTC timestamp
   and short slugs of newly surfaced ideas.
+- Whenever surfaced ideas are later implemented in `pewter`, update `README.md`
+  in the **two-layer plain-English + `*Under the hood:*` format** (never dense
+  jargon walls — see `.agents/rules/docs-freshness.md`), keep *Acknowledgments &
+  Attribution* synced with every upstream repo URL, and run
+  `./scripts/check-readme-hygiene.sh` before committing.
 - Never write scratch files to `/tmp` or `/private/tmp`; keep any temporary
   files inside `target/scratch/` and delete them before finishing.
 - Never commit personal paths, tokens, or usernames.

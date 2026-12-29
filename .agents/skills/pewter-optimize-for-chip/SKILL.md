@@ -112,7 +112,12 @@ Apple Silicon generation:
 
 1. Append the verified zero-PII benchmark row(s) to
    `docs/COMMUNITY_BENCHMARKS.md`.
-2. Draft a concise PR description containing:
+2. Update `README.md` (and `src/presets.rs` if preset stats changed) following
+   `.agents/rules/docs-freshness.md`: keep the **two-layer plain-English +
+   `*Under the hood:*` format** (no jargon walls), keep numbers synced across
+   *Supported Models*, *Named Presets*, and *Benchmarks*, and verify with
+   `./scripts/check-readme-hygiene.sh`.
+3. Draft a concise PR description containing:
    - Hardware spec (chip, GPU cores, unified RAM, macOS, AC power)
    - Root cause / bottleneck shown by `pewter profile`
    - Exact change + how non-regression is guaranteed on other Apple Silicon chips
