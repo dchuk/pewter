@@ -3387,6 +3387,38 @@ fn iq_kernel_prefix(dtype: GgmlType) -> Result<&'static str> {
     }
 }
 
+/// Returns `(rows_per_tg, threads_per_tg)` for `iq_*_gemv_t1` / `iq_*_lm_head_t1`.
+#[inline]
+fn iq_t1_rows_tgs(dtype: GgmlType) -> (usize, usize) {
+    match dtype {
+        GgmlType::Q5_K | GgmlType::IQ4_XS | GgmlType::IQ2_XXS | GgmlType::Q6_K => (16, 64),
+        GgmlType::IQ1_M => (32, 128),
+        GgmlType::IQ2_S => (32, 256),
+        _ => (16, 128), // IQ3_S, IQ3_XXS, IQ2_XS
+    }
+}
+
+/// Returns `(rows_per_tg, threads_per_tg)` for `iq_*_gemv_t{2,3,4}[_xt]` / `iq_*_lm_head_t{2,3,4}[_xt]`.
+#[inline]
+fn iq_t24_rows_tgs(dtype: GgmlType) -> (usize, usize) {
+    match dtype {
+        GgmlType::Q5_K | GgmlType::IQ4_XS | GgmlType::Q6_K => (8, 64),
+        GgmlType::IQ2_S => (32, 256),
+        _ => (16, 128), // IQ3_S, IQ3_XXS, IQ2_XS, IQ2_XXS, IQ1_M
+    }
+}
+
+/// Returns `(rows_per_tg, threads_per_tg)` for `iq_*_gemv_smallb` / `iq_*_lm_head_batch`.
+/// L1-hot 2–4 KB grid types (`IQ2_XXS`, `IQ2_XS`, `IQ1_M`) use 1-SG zero-TG-barrier MMA (`TG=32`, 32 rows/TG);
+/// all other formats use 4-SG TG-LUT MMA (`TG=128`, 64 rows/TG).
+#[inline]
+fn iq_smallb_rows_tgs(dtype: GgmlType) -> (usize, usize) {
+    match dtype {
+        GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ1_M => (32, 32),
+        _ => (64, 128),
+    }
+}
+
 enum GlimmerWeightStore {
     Resident {
         layers: Vec<MappedMetalSlice>,
@@ -3641,6 +3673,8 @@ pub struct GlimmerScratch {
     pub argmax_val: MtlBuffer,
     pub argmax_idx: MtlBuffer,
     pub argmax_out: MtlBuffer,
+    /// Pre-transposed `XT_h16` activation scratch (`[max_K, 4]` `half4` = ~156 KB) for zero-spill `B=2..4` IQ GEMV.
+    pub xt_buf: MtlBuffer,
     pub taps_verify: Option<MtlBuffer>,
 }
 
@@ -3728,6 +3762,7 @@ impl GlimmerScratch {
             argmax_val: MtlBuffer::alloc(device, GLIMMER_MAX_VERIFY_T * argmax_parts * 4)?,
             argmax_idx: MtlBuffer::alloc(device, GLIMMER_MAX_VERIFY_T * argmax_parts * 4)?,
             argmax_out: MtlBuffer::alloc(device, GLIMMER_MAX_VERIFY_T * 4)?,
+            xt_buf: MtlBuffer::alloc(device, hp.inter.max(hp.hidden).max(hp.q_dim) * 8)?,
             taps_verify,
         })
     }
@@ -3812,6 +3847,7 @@ impl GlimmerScratch {
             + self.argmax_val.len()
             + self.argmax_idx.len()
             + self.argmax_out.len()
+            + self.xt_buf.len()
             + self.taps_verify.as_ref().map_or(0, |b| b.len())
     }
 }
@@ -4400,12 +4436,41 @@ impl GlimmerEngine {
             + embed_bytes
     }
 
+    fn encode_iq_transpose_x(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &ProtocolObject<dyn MTLBuffer>,
+        x_off: usize,
+        xt_buf: &ProtocolObject<dyn MTLBuffer>,
+        k: usize,
+        b: usize,
+    ) -> Result<()> {
+        let name = match b {
+            2 => "iq_transpose_x2",
+            3 => "iq_transpose_x3",
+            4 => "iq_transpose_x4",
+            _ => return Ok(()),
+        };
+        let pso = self.ctx.pipeline(name)?;
+        let k_u32 = k as u32;
+        MetalContext::dispatch_1d(
+            enc,
+            pso,
+            &[(x_buf, x_off), (xt_buf, 0)],
+            &[(2, bytemuck::bytes_of(&k_u32))],
+            (k.div_ceil(256), 1, 1),
+            (256, 1, 1),
+        );
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_quant_proj(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         x_buf: &ProtocolObject<dyn MTLBuffer>,
         x_off: usize,
+        xt_buf: Option<&ProtocolObject<dyn MTLBuffer>>,
         w_buf: &ProtocolObject<dyn MTLBuffer>,
         w_off: usize,
         w_dtype: GgmlType,
@@ -4489,34 +4554,55 @@ impl GlimmerEngine {
             (self.iq_tables.raw(), 0),
         ];
         if b == 1 {
+            let (rows_tg, tgs) = iq_t1_rows_tgs(w_dtype);
             let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemv_t1"))?;
             MetalContext::dispatch_1d(
                 enc,
                 pso,
                 &bufs,
                 &[(4, bytemuck::bytes_of(&p))],
-                (m.div_ceil(16), 1, 1),
-                (64, 1, 1),
+                (m.div_ceil(rows_tg), 1, 1),
+                (tgs, 1, 1),
             );
-        } else if b <= 4 {
-            let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemv_t24"))?;
-            MetalContext::dispatch_1d(
-                enc,
-                pso,
-                &bufs,
-                &[(4, bytemuck::bytes_of(&p))],
-                (m.div_ceil(8), 1, 1),
-                (64, 1, 1),
-            );
+        } else if (2..=4).contains(&b) {
+            let (rows_tg, tgs) = iq_t24_rows_tgs(w_dtype);
+            if let Some(xt) = xt_buf {
+                let xt_bufs = [
+                    (xt, 0),
+                    (w_buf, w_off),
+                    (y_buf, y_off),
+                    (self.iq_tables.raw(), 0),
+                ];
+                let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemv_t{b}_xt"))?;
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso,
+                    &xt_bufs,
+                    &[(4, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(rows_tg), 1, 1),
+                    (tgs, 1, 1),
+                );
+            } else {
+                let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemv_t{b}"))?;
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso,
+                    &bufs,
+                    &[(4, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(rows_tg), 1, 1),
+                    (tgs, 1, 1),
+                );
+            }
         } else if b <= 16 {
+            let (sb_rows, sb_tgs) = iq_smallb_rows_tgs(w_dtype);
             let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemv_smallb"))?;
             MetalContext::dispatch_1d(
                 enc,
                 pso,
                 &bufs,
                 &[(4, bytemuck::bytes_of(&p))],
-                (m.div_ceil(32), 1, 1),
-                (32, 1, 1),
+                (m.div_ceil(sb_rows), 1, 1),
+                (sb_tgs, 1, 1),
             );
         } else {
             let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemm_prefill"))?;
@@ -4704,11 +4790,31 @@ impl GlimmerEngine {
             }
             MetalContext::barrier_all(enc);
         } else {
+            let qkvg_xt = if (2..=4).contains(&t_len)
+                && ((!skip_post_kv
+                    && (dtypes.attn_q != GgmlType::Q4_K || dtypes.attn_gate != GgmlType::Q4_K))
+                    || dtypes.attn_k != GgmlType::Q4_K
+                    || dtypes.attn_v != GgmlType::Q4_K)
+            {
+                self.encode_iq_transpose_x(
+                    enc,
+                    sc.x_norm.raw(),
+                    0,
+                    sc.xt_buf.raw(),
+                    hp.hidden,
+                    t_len,
+                )?;
+                MetalContext::barrier_all(enc);
+                Some(sc.xt_buf.raw())
+            } else {
+                None
+            };
             if !skip_post_kv {
                 self.encode_quant_proj(
                     enc,
                     sc.x_norm.raw(),
                     0,
+                    qkvg_xt,
                     w_buf,
                     w_base + offs.attn_q,
                     dtypes.attn_q,
@@ -4723,6 +4829,7 @@ impl GlimmerEngine {
                 enc,
                 sc.x_norm.raw(),
                 0,
+                qkvg_xt,
                 w_buf,
                 w_base + offs.attn_k,
                 dtypes.attn_k,
@@ -4736,6 +4843,7 @@ impl GlimmerEngine {
                 enc,
                 sc.x_norm.raw(),
                 0,
+                qkvg_xt,
                 w_buf,
                 w_base + offs.attn_v,
                 dtypes.attn_v,
@@ -4750,6 +4858,7 @@ impl GlimmerEngine {
                     enc,
                     sc.x_norm.raw(),
                     0,
+                    qkvg_xt,
                     w_buf,
                     w_base + offs.attn_gate,
                     dtypes.attn_gate,
@@ -4927,10 +5036,25 @@ impl GlimmerEngine {
                 false,
             );
         } else {
+            let o_xt = if (2..=4).contains(&t_len) && dtypes.attn_output != GgmlType::Q4_K {
+                self.encode_iq_transpose_x(
+                    enc,
+                    sc.attn_out.raw(),
+                    0,
+                    sc.xt_buf.raw(),
+                    hp.q_dim,
+                    t_len,
+                )?;
+                MetalContext::barrier_all(enc);
+                Some(sc.xt_buf.raw())
+            } else {
+                None
+            };
             self.encode_quant_proj(
                 enc,
                 sc.attn_out.raw(),
                 0,
+                o_xt,
                 w_buf,
                 w_base + offs.attn_output,
                 dtypes.attn_output,
@@ -5112,10 +5236,27 @@ impl GlimmerEngine {
                 );
                 MetalContext::barrier_all(enc);
             } else {
+                let gu_xt = if (2..=4).contains(&t_len)
+                    && (dtypes.ffn_gate != GgmlType::Q4_K || dtypes.ffn_up != GgmlType::Q4_K)
+                {
+                    self.encode_iq_transpose_x(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        sc.xt_buf.raw(),
+                        hp.hidden,
+                        t_len,
+                    )?;
+                    MetalContext::barrier_all(enc);
+                    Some(sc.xt_buf.raw())
+                } else {
+                    None
+                };
                 self.encode_quant_proj(
                     enc,
                     sc.x_norm.raw(),
                     0,
+                    gu_xt,
                     w_buf,
                     w_base + offs.ffn_gate,
                     dtypes.ffn_gate,
@@ -5129,6 +5270,7 @@ impl GlimmerEngine {
                     enc,
                     sc.x_norm.raw(),
                     0,
+                    gu_xt,
                     w_buf,
                     w_base + offs.ffn_up,
                     dtypes.ffn_up,
@@ -5162,10 +5304,25 @@ impl GlimmerEngine {
             }
 
             // 8. ffn_down -> post_ffw_norm + residual add into h
+            let dn_xt = if (2..=4).contains(&t_len) && dtypes.ffn_down != GgmlType::Q4_K {
+                self.encode_iq_transpose_x(
+                    enc,
+                    sc.mlp_mid.raw(),
+                    0,
+                    sc.xt_buf.raw(),
+                    hp.inter,
+                    t_len,
+                )?;
+                MetalContext::barrier_all(enc);
+                Some(sc.xt_buf.raw())
+            } else {
+                None
+            };
             self.encode_quant_proj(
                 enc,
                 sc.mlp_mid.raw(),
                 0,
+                dn_xt,
                 w_buf,
                 w_base + offs.ffn_down,
                 dtypes.ffn_down,
@@ -5351,34 +5508,57 @@ impl GlimmerEngine {
                 (self.iq_tables.raw(), 0),
             ];
             if logit_rows == 1 {
+                let (rows_tg, tgs) = iq_t1_rows_tgs(self.output_weight_dtype);
                 let pso_lm = self.ctx.pipeline(&format!("iq_{prefix}_lm_head_t1"))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso_lm,
                     &lm_bufs,
                     &[(4, bytemuck::bytes_of(&lm_p))],
-                    (hp.vocab_size.div_ceil(16), 1, 1),
-                    (64, 1, 1),
+                    (hp.vocab_size.div_ceil(rows_tg), 1, 1),
+                    (tgs, 1, 1),
                 );
-            } else if logit_rows <= 4 {
-                let pso_lm = self.ctx.pipeline(&format!("iq_{prefix}_lm_head_t24"))?;
+            } else if (2..=4).contains(&logit_rows) {
+                let (rows_tg, tgs) = iq_t24_rows_tgs(self.output_weight_dtype);
+                self.encode_iq_transpose_x(
+                    enc,
+                    sc.x_norm.raw(),
+                    0,
+                    sc.xt_buf.raw(),
+                    hp.hidden,
+                    logit_rows,
+                )?;
+                MetalContext::barrier_all(enc);
+                let xt_lm_bufs = [
+                    (sc.xt_buf.raw(), 0),
+                    (
+                        self.output_weight.buf.raw(),
+                        self.output_weight.inner_offset,
+                    ),
+                    (sc.logits.raw(), 0),
+                    (self.iq_tables.raw(), 0),
+                ];
+                let pso_lm = self
+                    .ctx
+                    .pipeline(&format!("iq_{prefix}_lm_head_t{logit_rows}_xt"))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso_lm,
-                    &lm_bufs,
+                    &xt_lm_bufs,
                     &[(4, bytemuck::bytes_of(&lm_p))],
-                    (hp.vocab_size.div_ceil(8), 1, 1),
-                    (64, 1, 1),
+                    (hp.vocab_size.div_ceil(rows_tg), 1, 1),
+                    (tgs, 1, 1),
                 );
             } else {
+                let (sb_rows, sb_tgs) = iq_smallb_rows_tgs(self.output_weight_dtype);
                 let pso_lm = self.ctx.pipeline(&format!("iq_{prefix}_lm_head_batch"))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso_lm,
                     &lm_bufs,
                     &[(4, bytemuck::bytes_of(&lm_p))],
-                    (hp.vocab_size.div_ceil(32), 1, 1),
-                    (32, 1, 1),
+                    (hp.vocab_size.div_ceil(sb_rows), 1, 1),
+                    (sb_tgs, 1, 1),
                 );
             }
         }
@@ -8768,8 +8948,8 @@ impl GlimmerDFlashDrafter {
                         (target.iq_tables_buf().raw(), 0),
                     ],
                     &[(5, bytemuck::bytes_of(&sl_p))],
-                    ((m_active * 16).div_ceil(32), 1, 1),
-                    (32, 1, 1),
+                    ((m_active * 16).div_ceil(64), 1, 1),
+                    (128, 1, 1),
                 );
             }
         } else {
@@ -8804,7 +8984,8 @@ impl GlimmerDFlashDrafter {
             } else {
                 let prefix = iq_kernel_prefix(out_dtype)?;
                 if (2..=4).contains(&n_slots) {
-                    let pso_lm = ctx.pipeline(&format!("iq_{prefix}_lm_head_t24"))?;
+                    let (rows_tg, tgs) = iq_t24_rows_tgs(out_dtype);
+                    let pso_lm = ctx.pipeline(&format!("iq_{prefix}_lm_head_t{n_slots}"))?;
                     MetalContext::dispatch_1d(
                         enc,
                         pso_lm,
@@ -8815,10 +8996,11 @@ impl GlimmerDFlashDrafter {
                             (target.iq_tables_buf().raw(), 0),
                         ],
                         &[(4, bytemuck::bytes_of(&lm_p))],
-                        (self.vocab_size.div_ceil(8), 1, 1),
-                        (64, 1, 1),
+                        (self.vocab_size.div_ceil(rows_tg), 1, 1),
+                        (tgs, 1, 1),
                     );
                 } else {
+                    let (sb_rows, sb_tgs) = iq_smallb_rows_tgs(out_dtype);
                     let pso_lm = ctx.pipeline(&format!("iq_{prefix}_lm_head_batch"))?;
                     MetalContext::dispatch_1d(
                         enc,
@@ -8830,8 +9012,8 @@ impl GlimmerDFlashDrafter {
                             (target.iq_tables_buf().raw(), 0),
                         ],
                         &[(4, bytemuck::bytes_of(&lm_p))],
-                        (self.vocab_size.div_ceil(32), 1, 1),
-                        (32, 1, 1),
+                        (self.vocab_size.div_ceil(sb_rows), 1, 1),
+                        (sb_tgs, 1, 1),
                     );
                 }
             }
@@ -12748,8 +12930,13 @@ mod tests {
             GgmlType::Q6_K,
         ];
 
+        let xt_buf = MtlBuffer::alloc(&ctx.device, n * 8).unwrap();
+
         for &dtype in &all_types {
             let prefix = iq_kernel_prefix(dtype).unwrap();
+            let (t1_rows, t1_tgs) = iq_t1_rows_tgs(dtype);
+            let (t24_rows, t24_tgs) = iq_t24_rows_tgs(dtype);
+            let (sb_rows, sb_tgs) = iq_smallb_rows_tgs(dtype);
             let raw = build_valid_blocks(&mut rng, dtype);
             let row_b = dtype.row_bytes(n);
             let mut w_f32 = vec![0.0f32; m * n];
@@ -12763,7 +12950,7 @@ mod tests {
             }
             let w_buf = MtlBuffer::from_slice(&ctx.device, &raw).unwrap();
 
-            for &batch in &[1usize, 4usize, 17usize] {
+            for &batch in &[1usize, 2usize, 3usize, 4usize, 8usize, 16usize, 64usize] {
                 let x_bf16 = gen_x_bf16(&mut rng, batch, n);
                 let x_buf = MtlBuffer::from_slice(&ctx.device, &x_bf16).unwrap();
                 let y_buf = MtlBuffer::alloc(&ctx.device, batch * m * 2).unwrap();
@@ -12786,7 +12973,7 @@ mod tests {
                     (iq_tables.raw(), 0),
                 ];
 
-                // 1. T=1 zero-barrier GEMV
+                // 1. T=1 fast16 TG-LUT GEMV
                 if batch == 1 {
                     let cb = ctx.new_command_buffer();
                     let enc = MetalContext::new_concurrent_encoder(&cb);
@@ -12796,8 +12983,8 @@ mod tests {
                         pso,
                         &bufs,
                         &[(4, bytemuck::bytes_of(&p))],
-                        (m.div_ceil(16), 1, 1),
-                        (64, 1, 1),
+                        (m.div_ceil(t1_rows), 1, 1),
+                        (t1_tgs, 1, 1),
                     );
                     enc.endEncoding();
                     cb.commit();
@@ -12810,32 +12997,76 @@ mod tests {
                     );
                 }
 
-                // 1b. T=2..4 zero-barrier register GEMV
+                // 1b. T=2..4 compile-time specialized direct AND XT_h16 GEMV
                 if (2..=4).contains(&batch) {
-                    let cb = ctx.new_command_buffer();
-                    let enc = MetalContext::new_concurrent_encoder(&cb);
-                    let pso = ctx.pipeline(&format!("iq_{prefix}_gemv_t24")).unwrap();
-                    MetalContext::dispatch_1d(
-                        &enc,
-                        pso,
-                        &bufs,
-                        &[(4, bytemuck::bytes_of(&p))],
-                        (m.div_ceil(8), 1, 1),
-                        (64, 1, 1),
-                    );
-                    enc.endEncoding();
-                    cb.commit();
-                    cb.waitUntilCompleted();
-                    assert!(cb.error().is_none());
-                    let (rl2_b, rl2_f) = bf16_parity(y_buf.as_slice::<u16>(batch * m), &ref_y);
-                    assert!(
-                        rl2_b < 2e-3 && rl2_f < 3e-3,
-                        "iq_{prefix}_gemv_t24 B={batch} rel_l2_bf16={rl2_b:.6} rel_l2_f32={rl2_f:.6}"
-                    );
+                    // Direct `t{batch}`
+                    {
+                        let cb = ctx.new_command_buffer();
+                        let enc = MetalContext::new_concurrent_encoder(&cb);
+                        let pso = ctx.pipeline(&format!("iq_{prefix}_gemv_t{batch}")).unwrap();
+                        MetalContext::dispatch_1d(
+                            &enc,
+                            pso,
+                            &bufs,
+                            &[(4, bytemuck::bytes_of(&p))],
+                            (m.div_ceil(t24_rows), 1, 1),
+                            (t24_tgs, 1, 1),
+                        );
+                        enc.endEncoding();
+                        cb.commit();
+                        cb.waitUntilCompleted();
+                        assert!(cb.error().is_none());
+                        let (rl2_b, rl2_f) = bf16_parity(y_buf.as_slice::<u16>(batch * m), &ref_y);
+                        assert!(
+                            rl2_b < 1e-3 && rl2_f < 3e-3,
+                            "iq_{prefix}_gemv_t{batch} rel_l2_bf16={rl2_b:.6} rel_l2_f32={rl2_f:.6}"
+                        );
+                    }
+                    // Pre-transposed `XT_h16` `t{batch}_xt`
+                    {
+                        let cb = ctx.new_command_buffer();
+                        let enc = MetalContext::new_concurrent_encoder(&cb);
+                        let pso_xt = ctx.pipeline(&format!("iq_transpose_x{batch}")).unwrap();
+                        let k_u32 = n as u32;
+                        MetalContext::dispatch_1d(
+                            &enc,
+                            pso_xt,
+                            &[(x_buf.raw(), 0), (xt_buf.raw(), 0)],
+                            &[(2, bytemuck::bytes_of(&k_u32))],
+                            (n.div_ceil(256), 1, 1),
+                            (256, 1, 1),
+                        );
+                        MetalContext::barrier_all(&enc);
+                        let pso = ctx
+                            .pipeline(&format!("iq_{prefix}_gemv_t{batch}_xt"))
+                            .unwrap();
+                        MetalContext::dispatch_1d(
+                            &enc,
+                            pso,
+                            &[
+                                (xt_buf.raw(), 0),
+                                (w_buf.raw(), 0),
+                                (y_buf.raw(), 0),
+                                (iq_tables.raw(), 0),
+                            ],
+                            &[(4, bytemuck::bytes_of(&p))],
+                            (m.div_ceil(t24_rows), 1, 1),
+                            (t24_tgs, 1, 1),
+                        );
+                        enc.endEncoding();
+                        cb.commit();
+                        cb.waitUntilCompleted();
+                        assert!(cb.error().is_none());
+                        let (rl2_b, rl2_f) = bf16_parity(y_buf.as_slice::<u16>(batch * m), &ref_y);
+                        assert!(
+                            rl2_b < 1e-3 && rl2_f < 3e-3,
+                            "iq_{prefix}_gemv_t{batch}_xt rel_l2_bf16={rl2_b:.6} rel_l2_f32={rl2_f:.6}"
+                        );
+                    }
                 }
 
-                // 2. Small-batch 1-SG MMA GEMV (tested for T=1, 4, 17)
-                {
+                // 2. Small-batch hybrid 1-SG/4-SG MMA GEMV (tested for B=1, 4, 8, 16)
+                if matches!(batch, 1 | 4 | 8 | 16) {
                     let cb = ctx.new_command_buffer();
                     let enc = MetalContext::new_concurrent_encoder(&cb);
                     let pso = ctx.pipeline(&format!("iq_{prefix}_gemv_smallb")).unwrap();
@@ -12844,8 +13075,8 @@ mod tests {
                         pso,
                         &bufs,
                         &[(4, bytemuck::bytes_of(&p))],
-                        (m.div_ceil(32), 1, 1),
-                        (32, 1, 1),
+                        (m.div_ceil(sb_rows), 1, 1),
+                        (sb_tgs, 1, 1),
                     );
                     enc.endEncoding();
                     cb.commit();
@@ -12858,8 +13089,8 @@ mod tests {
                     );
                 }
 
-                // 3. Prefill MMA GEMM (tested for T=17)
-                if batch == 17 {
+                // 3. Prefill MMA GEMM (tested for B=64)
+                if batch == 64 {
                     let cb = ctx.new_command_buffer();
                     let enc = MetalContext::new_concurrent_encoder(&cb);
                     let pso = ctx.pipeline(&format!("iq_{prefix}_gemm_prefill")).unwrap();
@@ -12882,8 +13113,8 @@ mod tests {
                     );
                 }
 
-                // 4. LM Head (pure FP32 + fused logit_scale & softcap) for T=1, T=4, and T=17
-                {
+                // 4. LM Head (pure FP32 + fused logit_scale & softcap) for B=1, 2, 3, 4, 8, 16
+                if batch <= 16 {
                     let l_scale = 0.196_116_135f32;
                     let softcap = 20.0f32;
                     let logits_buf = MtlBuffer::alloc(&ctx.device, batch * m * 4).unwrap();
@@ -12903,94 +13134,130 @@ mod tests {
                         (logits_buf.raw(), 0),
                         (iq_tables.raw(), 0),
                     ];
-                    let cb = ctx.new_command_buffer();
-                    let enc = MetalContext::new_concurrent_encoder(&cb);
+                    let check_logits = |label: &str, got: &[f32], tol: f64| {
+                        let mut num = 0.0f64;
+                        let mut den = 0.0f64;
+                        for (&g, &r_raw) in got.iter().zip(ref_y.iter()) {
+                            let r = apply_post(r_raw, l_scale, softcap);
+                            let d = (g as f64) - (r as f64);
+                            num += d * d;
+                            den += (r as f64) * (r as f64);
+                        }
+                        let rl2 = (num / den.max(1e-12)).sqrt();
+                        assert!(rl2 < tol, "{label} B={batch} rel_l2={rl2:.6} >= {tol}");
+                    };
+
                     if batch == 1 {
+                        let cb = ctx.new_command_buffer();
+                        let enc = MetalContext::new_concurrent_encoder(&cb);
                         let pso = ctx.pipeline(&format!("iq_{prefix}_lm_head_t1")).unwrap();
                         MetalContext::dispatch_1d(
                             &enc,
                             pso,
                             &lbufs,
                             &[(4, bytemuck::bytes_of(&lp))],
-                            (m.div_ceil(16), 1, 1),
-                            (64, 1, 1),
+                            (m.div_ceil(t1_rows), 1, 1),
+                            (t1_tgs, 1, 1),
+                        );
+                        enc.endEncoding();
+                        cb.commit();
+                        cb.waitUntilCompleted();
+                        assert!(cb.error().is_none());
+                        check_logits(
+                            &format!("iq_{prefix}_lm_head_t1"),
+                            logits_buf.as_slice::<f32>(m),
+                            1e-4,
                         );
                     } else if (2..=4).contains(&batch) {
-                        let pso = ctx.pipeline(&format!("iq_{prefix}_lm_head_t24")).unwrap();
+                        // Direct `lm_head_t{batch}`
+                        let cb = ctx.new_command_buffer();
+                        let enc = MetalContext::new_concurrent_encoder(&cb);
+                        let pso = ctx
+                            .pipeline(&format!("iq_{prefix}_lm_head_t{batch}"))
+                            .unwrap();
                         MetalContext::dispatch_1d(
                             &enc,
                             pso,
                             &lbufs,
                             &[(4, bytemuck::bytes_of(&lp))],
-                            (m.div_ceil(8), 1, 1),
-                            (64, 1, 1),
+                            (m.div_ceil(t24_rows), 1, 1),
+                            (t24_tgs, 1, 1),
+                        );
+                        enc.endEncoding();
+                        cb.commit();
+                        cb.waitUntilCompleted();
+                        assert!(cb.error().is_none());
+                        check_logits(
+                            &format!("iq_{prefix}_lm_head_t{batch}"),
+                            logits_buf.as_slice::<f32>(batch * m),
+                            1e-4,
+                        );
+
+                        // Pre-transposed `lm_head_t{batch}_xt`
+                        let cb_xt = ctx.new_command_buffer();
+                        let enc_xt = MetalContext::new_concurrent_encoder(&cb_xt);
+                        let pso_xt = ctx.pipeline(&format!("iq_transpose_x{batch}")).unwrap();
+                        let k_u32 = n as u32;
+                        MetalContext::dispatch_1d(
+                            &enc_xt,
+                            pso_xt,
+                            &[(x_buf.raw(), 0), (xt_buf.raw(), 0)],
+                            &[(2, bytemuck::bytes_of(&k_u32))],
+                            (n.div_ceil(256), 1, 1),
+                            (256, 1, 1),
+                        );
+                        MetalContext::barrier_all(&enc_xt);
+                        let pso_lm = ctx
+                            .pipeline(&format!("iq_{prefix}_lm_head_t{batch}_xt"))
+                            .unwrap();
+                        MetalContext::dispatch_1d(
+                            &enc_xt,
+                            pso_lm,
+                            &[
+                                (xt_buf.raw(), 0),
+                                (w_buf.raw(), 0),
+                                (logits_buf.raw(), 0),
+                                (iq_tables.raw(), 0),
+                            ],
+                            &[(4, bytemuck::bytes_of(&lp))],
+                            (m.div_ceil(t24_rows), 1, 1),
+                            (t24_tgs, 1, 1),
+                        );
+                        enc_xt.endEncoding();
+                        cb_xt.commit();
+                        cb_xt.waitUntilCompleted();
+                        assert!(cb_xt.error().is_none());
+                        check_logits(
+                            &format!("iq_{prefix}_lm_head_t{batch}_xt"),
+                            logits_buf.as_slice::<f32>(batch * m),
+                            5e-4,
                         );
                     } else {
+                        let cb = ctx.new_command_buffer();
+                        let enc = MetalContext::new_concurrent_encoder(&cb);
                         let pso = ctx.pipeline(&format!("iq_{prefix}_lm_head_batch")).unwrap();
                         MetalContext::dispatch_1d(
                             &enc,
                             pso,
                             &lbufs,
                             &[(4, bytemuck::bytes_of(&lp))],
-                            (m.div_ceil(32), 1, 1),
-                            (32, 1, 1),
+                            (m.div_ceil(sb_rows), 1, 1),
+                            (sb_tgs, 1, 1),
                         );
-                    }
-                    enc.endEncoding();
-                    cb.commit();
-                    cb.waitUntilCompleted();
-                    assert!(cb.error().is_none());
-
-                    let got = logits_buf.as_slice::<f32>(batch * m);
-                    let mut num = 0.0f64;
-                    let mut den = 0.0f64;
-                    for (&g, &r_raw) in got.iter().zip(ref_y.iter()) {
-                        let r = apply_post(r_raw, l_scale, softcap);
-                        let d = (g as f64) - (r as f64);
-                        num += d * d;
-                        den += (r as f64) * (r as f64);
-                    }
-                    let rl2 = (num / den.max(1e-12)).sqrt();
-                    assert!(
-                        rl2 < 1e-3,
-                        "iq_{prefix}_lm_head B={batch} rel_l2={rl2:.6} >= 1e-3"
-                    );
-                    if (2..=4).contains(&batch) {
-                        // Also verify 1-SG `lm_head_batch` at B=4
-                        let cb2 = ctx.new_command_buffer();
-                        let enc2 = MetalContext::new_concurrent_encoder(&cb2);
-                        let pso2 = ctx.pipeline(&format!("iq_{prefix}_lm_head_batch")).unwrap();
-                        MetalContext::dispatch_1d(
-                            &enc2,
-                            pso2,
-                            &lbufs,
-                            &[(4, bytemuck::bytes_of(&lp))],
-                            (m.div_ceil(32), 1, 1),
-                            (32, 1, 1),
-                        );
-                        enc2.endEncoding();
-                        cb2.commit();
-                        cb2.waitUntilCompleted();
-                        assert!(cb2.error().is_none());
-                        let got2 = logits_buf.as_slice::<f32>(batch * m);
-                        let mut num2 = 0.0f64;
-                        let mut den2 = 0.0f64;
-                        for (&g, &r_raw) in got2.iter().zip(ref_y.iter()) {
-                            let r = apply_post(r_raw, l_scale, softcap);
-                            let d = (g as f64) - (r as f64);
-                            num2 += d * d;
-                            den2 += (r as f64) * (r as f64);
-                        }
-                        let rl2_b = (num2 / den2.max(1e-12)).sqrt();
-                        assert!(
-                            rl2_b < 2e-3,
-                            "iq_{prefix}_lm_head_batch B={batch} rel_l2={rl2_b:.6} >= 2e-3"
+                        enc.endEncoding();
+                        cb.commit();
+                        cb.waitUntilCompleted();
+                        assert!(cb.error().is_none());
+                        check_logits(
+                            &format!("iq_{prefix}_lm_head_batch"),
+                            logits_buf.as_slice::<f32>(batch * m),
+                            1e-3,
                         );
                     }
                 }
 
                 // 5. LM Head Shortlist (16-row tiles including partial tail tile 5 -> rows 80..83 valid, 83..96 -INF)
-                if batch == 4 {
+                if batch == 4 || batch == 16 {
                     let tile_ids: [u32; 3] = [0, 3, 5];
                     let out_rows = tile_ids.len() * 16;
                     let tids_buf = MtlBuffer::from_slice(&ctx.device, &tile_ids).unwrap();
@@ -13021,8 +13288,8 @@ mod tests {
                             (iq_tables.raw(), 0),
                         ],
                         &[(5, bytemuck::bytes_of(&sl_p))],
-                        (out_rows.div_ceil(32), 1, 1),
-                        (32, 1, 1),
+                        (out_rows.div_ceil(64), 1, 1),
+                        (128, 1, 1),
                     );
                     enc.endEncoding();
                     cb.commit();
@@ -13059,7 +13326,7 @@ mod tests {
                     let rl2 = (num / den.max(1e-12)).sqrt();
                     assert!(
                         rl2 < 1e-3,
-                        "iq_{prefix}_lm_head_shortlist B=4 rel_l2={rl2:.6} >= 1e-3"
+                        "iq_{prefix}_lm_head_shortlist B={batch} rel_l2={rl2:.6} >= 1e-3"
                     );
                 }
             }

@@ -1065,6 +1065,21 @@ impl PupEngine {
                 (m.div_ceil(8), 1, 1),
                 (32, 1, 1),
             );
+        } else if (2..=4).contains(&batch) && (n & 255) == 0 {
+            let pso = self.ctx.pipeline("q8_lm_head_skinny_m4_r1")?;
+            MetalContext::dispatch_1d(
+                encoder,
+                pso,
+                &[
+                    (x_buf.raw(), x_byte_off),
+                    (self.shared_buf.raw(), self.shared.lm_head.q),
+                    (self.shared_buf.raw(), self.shared.lm_head.s),
+                    (out_logits_buf.raw(), out_byte_off),
+                ],
+                &[(4, bytemuck::bytes_of(&params))],
+                (m.div_ceil(16), 1, 1),
+                (128, 1, 1),
+            );
         } else {
             let pso = self.ctx.pipeline("q8_lm_head_batch")?;
             MetalContext::dispatch_1d(
@@ -2432,12 +2447,44 @@ impl PupEngine {
             }
             _ => {
                 if t_len == 1 {
-                    let (kname, tg_x) = if n <= 2048 {
-                        ("q8_gemv_t1_shortk", 32)
+                    if m <= 512 && n >= 2048 {
+                        let pso = self.ctx.pipeline("q8_gemv_t1_32l1r")?;
+                        MetalContext::dispatch_1d(
+                            enc,
+                            pso,
+                            &[
+                                (x_buf.raw(), x_off),
+                                (self.shared_buf.raw(), w.q),
+                                (self.shared_buf.raw(), w.s),
+                                (y_buf.raw(), y_off),
+                            ],
+                            &[(4, bytemuck::bytes_of(&params))],
+                            (m.div_ceil(4), 1, 1),
+                            (128, 1, 1),
+                        );
                     } else {
-                        ("q8_gemv_t1", 128)
-                    };
-                    let pso = self.ctx.pipeline(kname)?;
+                        let (kname, tg_x) = if n <= 2048 {
+                            ("q8_gemv_t1_shortk", 32)
+                        } else {
+                            ("q8_gemv_t1", 128)
+                        };
+                        let pso = self.ctx.pipeline(kname)?;
+                        MetalContext::dispatch_1d(
+                            enc,
+                            pso,
+                            &[
+                                (x_buf.raw(), x_off),
+                                (self.shared_buf.raw(), w.q),
+                                (self.shared_buf.raw(), w.s),
+                                (y_buf.raw(), y_off),
+                            ],
+                            &[(4, bytemuck::bytes_of(&params))],
+                            (m.div_ceil(8), 1, 1),
+                            (tg_x, 1, 1),
+                        );
+                    }
+                } else if (2..=4).contains(&t_len) && m <= 512 && n >= 2048 {
+                    let pso = self.ctx.pipeline("q8_gemv_m4_32l1r")?;
                     MetalContext::dispatch_1d(
                         enc,
                         pso,
@@ -2448,8 +2495,38 @@ impl PupEngine {
                             (y_buf.raw(), y_off),
                         ],
                         &[(4, bytemuck::bytes_of(&params))],
-                        (m.div_ceil(8), 1, 1),
-                        (tg_x, 1, 1),
+                        (m.div_ceil(4), 1, 1),
+                        (128, 1, 1),
+                    );
+                } else if t_len == 2 && (n & 255) == 0 {
+                    let pso = self.ctx.pipeline("q8_gemv_m2_1rq")?;
+                    MetalContext::dispatch_1d(
+                        enc,
+                        pso,
+                        &[
+                            (x_buf.raw(), x_off),
+                            (self.shared_buf.raw(), w.q),
+                            (self.shared_buf.raw(), w.s),
+                            (y_buf.raw(), y_off),
+                        ],
+                        &[(4, bytemuck::bytes_of(&params))],
+                        (m.div_ceil(16), 1, 1),
+                        (128, 1, 1),
+                    );
+                } else if (3..=4).contains(&t_len) && (n & 255) == 0 {
+                    let pso = self.ctx.pipeline("q8_gemv_skinny_m4_r1")?;
+                    MetalContext::dispatch_1d(
+                        enc,
+                        pso,
+                        &[
+                            (x_buf.raw(), x_off),
+                            (self.shared_buf.raw(), w.q),
+                            (self.shared_buf.raw(), w.s),
+                            (y_buf.raw(), y_off),
+                        ],
+                        &[(4, bytemuck::bytes_of(&params))],
+                        (m.div_ceil(16), 1, 1),
+                        (128, 1, 1),
                     );
                 } else if (2..=3).contains(&t_len) && self.use_qmv_m23 {
                     let pso = self.ctx.pipeline("q8_gemv_m23")?;
@@ -2467,8 +2544,63 @@ impl PupEngine {
                         (128, 1, 1),
                     );
                 } else if t_len <= MAX_VERIFY_LEN {
-                    let pso = self.ctx.pipeline("q8_gemv_smallb_16")?;
-                    MetalContext::dispatch_1d(
+                    if m <= 512 && n >= 2048 {
+                        let pso = self.ctx.pipeline("q8_gemm_yt_m8_n8_wk4")?;
+                        MetalContext::dispatch_2d(
+                            enc,
+                            pso,
+                            &[
+                                (x_buf.raw(), x_off),
+                                (self.shared_buf.raw(), w.q),
+                                (self.shared_buf.raw(), w.s),
+                                (y_buf.raw(), y_off),
+                            ],
+                            &[(4, bytemuck::bytes_of(&params))],
+                            (m.div_ceil(8), t_len.div_ceil(8), 1),
+                            (128, 1, 1),
+                        );
+                    } else if self.ctx.metal_arch_gen() >= 16
+                        && m >= 4096
+                        && let Ok(pso) = self.ctx.pipeline("q8_gemm_yt_m8_n64_bf16")
+                    {
+                        MetalContext::dispatch_2d(
+                            enc,
+                            pso,
+                            &[
+                                (x_buf.raw(), x_off),
+                                (self.shared_buf.raw(), w.q),
+                                (self.shared_buf.raw(), w.s),
+                                (y_buf.raw(), y_off),
+                            ],
+                            &[(4, bytemuck::bytes_of(&params))],
+                            (m.div_ceil(64), t_len.div_ceil(8), 1),
+                            (128, 1, 1),
+                        );
+                    } else {
+                        let pso = self.ctx.pipeline("q8_gemv_smallb_16")?;
+                        MetalContext::dispatch_1d(
+                            enc,
+                            pso,
+                            &[
+                                (x_buf.raw(), x_off),
+                                (self.shared_buf.raw(), w.q),
+                                (self.shared_buf.raw(), w.s),
+                                (y_buf.raw(), y_off),
+                            ],
+                            &[(4, bytemuck::bytes_of(&params))],
+                            (m.div_ceil(16), 1, 1),
+                            (64, 1, 1),
+                        );
+                    }
+                } else if t_len <= 16 {
+                    let pso = if self.ctx.metal_arch_gen() >= 16
+                        && let Ok(p_bf16) = self.ctx.pipeline("q8_gemm_yt_m16_n64_bf16")
+                    {
+                        p_bf16
+                    } else {
+                        self.ctx.pipeline("q8_gemm_yt_m16_n64")?
+                    };
+                    MetalContext::dispatch_2d(
                         enc,
                         pso,
                         &[
@@ -2478,8 +2610,8 @@ impl PupEngine {
                             (y_buf.raw(), y_off),
                         ],
                         &[(4, bytemuck::bytes_of(&params))],
-                        (m.div_ceil(16), 1, 1),
-                        (64, 1, 1),
+                        (m.div_ceil(64), t_len.div_ceil(16), 1),
+                        (128, 1, 1),
                     );
                 } else {
                     let pso = self.ctx.pipeline("q8_gemm_prefill")?;
@@ -9092,5 +9224,331 @@ mod tests {
             sum_segs_pct / hidden_states.len() as f64,
             100.0 - sum_segs_pct / hidden_states.len() as f64,
         );
+    }
+
+    #[test]
+    fn q8_oxil_kernels_parity_m1_to_m16() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_t1 = ctx.pipeline("q8_gemv_t1").unwrap();
+        let pso_t1_32l1r = ctx.pipeline("q8_gemv_t1_32l1r").unwrap();
+        let pso_m4_32l1r = ctx.pipeline("q8_gemv_m4_32l1r").unwrap();
+        let pso_m2_1rq = ctx.pipeline("q8_gemv_m2_1rq").unwrap();
+        let pso_sk4_r1 = ctx.pipeline("q8_gemv_skinny_m4_r1").unwrap();
+        let pso_yt8_wk4 = ctx.pipeline("q8_gemm_yt_m8_n8_wk4").unwrap();
+        let pso_yt16_n64 = ctx.pipeline("q8_gemm_yt_m16_n64").unwrap();
+        let pso_lm_ref = ctx.pipeline("q8_lm_head_t1_shortk").unwrap();
+        let pso_lm_sk4 = ctx.pipeline("q8_lm_head_skinny_m4_r1").unwrap();
+
+        let mut seed = 0xD00D_F00D_9876_5432u64;
+        for &(m, n) in &[(73usize, 256usize), (135, 512), (256, 2048)] {
+            let max_b = 16usize;
+            let n_groups = n / 128;
+            let mut x_host = vec![0u16; max_b * n];
+            for x in &mut x_host {
+                *x = f32_to_bf16_rne(lcg_next(&mut seed) * 0.25);
+            }
+            let mut s_host = vec![0u16; m * n_groups];
+            for sc in &mut s_host {
+                *sc = f16::from_f32(0.002 + 0.008 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+            }
+            let mut q_host = vec![0u8; m * n];
+            for q in &mut q_host {
+                *q = ((lcg_next(&mut seed) * 0.5 + 0.5) * 254.0) as u8;
+            }
+
+            let x_buf = MtlBuffer::from_slice(&ctx.device, &x_host).unwrap();
+            let s_buf = MtlBuffer::from_slice(&ctx.device, &s_host).unwrap();
+            let q_buf = MtlBuffer::from_slice(&ctx.device, &q_host).unwrap();
+            let y_ref = MtlBuffer::alloc(&ctx.device, max_b * m * 2).unwrap();
+            let y_out = MtlBuffer::alloc(&ctx.device, max_b * m * 2).unwrap();
+            let l_ref = MtlBuffer::alloc(&ctx.device, 4 * m * 4).unwrap();
+            let l_out = MtlBuffer::alloc(&ctx.device, 4 * m * 4).unwrap();
+
+            // Reference: run q8_gemv_t1 per token for all 16 tokens (and q8_lm_head_t1_shortk for 4 tokens)
+            {
+                let p1 = Q8GemvParams { m: m as u32, n: n as u32, b: 1, out_f32: 0 };
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                for bi in 0..max_b {
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        pso_t1,
+                        &[(x_buf.raw(), bi * n * 2), (q_buf.raw(), 0), (s_buf.raw(), 0), (y_ref.raw(), bi * m * 2)],
+                        &[(4, bytemuck::bytes_of(&p1))],
+                        (m.div_ceil(8), 1, 1),
+                        (128, 1, 1),
+                    );
+                }
+                for bi in 0..4 {
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        pso_lm_ref,
+                        &[(x_buf.raw(), bi * n * 2), (q_buf.raw(), 0), (s_buf.raw(), 0), (l_ref.raw(), bi * m * 4)],
+                        &[(4, bytemuck::bytes_of(&p1))],
+                        (m.div_ceil(8), 1, 1),
+                        (32, 1, 1),
+                    );
+                }
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+            }
+
+            let check_bf16 = |label: &str,
+                              pso: &ProtocolObject<dyn MTLComputePipelineState>,
+                              b_cnt: usize,
+                              grid: (usize, usize, usize),
+                              tol_rel: f32| {
+                let pm = Q8GemvParams { m: m as u32, n: n as u32, b: b_cnt as u32, out_f32: 0 };
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso,
+                    &[(x_buf.raw(), 0), (q_buf.raw(), 0), (s_buf.raw(), 0), (y_out.raw(), 0)],
+                    &[(4, bytemuck::bytes_of(&pm))],
+                    grid,
+                    (128, 1, 1),
+                );
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+
+                let ref_s = y_ref.as_slice::<u16>(b_cnt * m);
+                let out_s = y_out.as_slice::<u16>(b_cnt * m);
+                let mut max_abs = 0.0f32;
+                let mut max_rel = 0.0f32;
+                let mut sum_diff_sq = 0.0f64;
+                let mut sum_ref_sq = 0.0f64;
+                for (&a, &b) in ref_s.iter().zip(out_s.iter()) {
+                    let fa = bf16_to_f32(a);
+                    let fb = bf16_to_f32(b);
+                    let d = (fa - fb).abs();
+                    max_abs = max_abs.max(d);
+                    max_rel = max_rel.max(d / fa.abs().max(1.0));
+                    sum_diff_sq += (d as f64) * (d as f64);
+                    sum_ref_sq += (fa as f64) * (fa as f64);
+                }
+                let rms_rel = (sum_diff_sq.sqrt() / (sum_ref_sq.sqrt() + 1e-12)) as f32;
+                assert!(
+                    max_rel < tol_rel && rms_rel < 2e-3,
+                    "{label} (M={m}, N={n}, B={b_cnt}) max_rel={max_rel:.3e} rms_rel={rms_rel:.3e} max_abs={max_abs:.3e} (tol_rel={tol_rel:.3e})"
+                );
+            };
+
+            check_bf16("q8_gemv_t1_32l1r", pso_t1_32l1r, 1, (m.div_ceil(4), 1, 1), 1e-3);
+            check_bf16("q8_gemv_m2_1rq", pso_m2_1rq, 2, (m.div_ceil(16), 1, 1), 1e-3);
+            for b_cnt in [2usize, 3, 4] {
+                check_bf16("q8_gemv_m4_32l1r", pso_m4_32l1r, b_cnt, (m.div_ceil(4), 1, 1), 1e-3);
+                check_bf16("q8_gemv_skinny_m4_r1", pso_sk4_r1, b_cnt, (m.div_ceil(16), 1, 1), 1e-2);
+            }
+            for b_cnt in [5usize, 6, 8] {
+                check_bf16("q8_gemm_yt_m8_n8_wk4", pso_yt8_wk4, b_cnt, (m.div_ceil(8), b_cnt.div_ceil(8), 1), 1e-2);
+            }
+            for b_cnt in [9usize, 12, 16] {
+                check_bf16("q8_gemm_yt_m16_n64", pso_yt16_n64, b_cnt, (m.div_ceil(64), b_cnt.div_ceil(16), 1), 1e-2);
+            }
+
+            // FP32 LM head skinny_m4_r1 parity for B=2..4
+            for b_cnt in [2usize, 3, 4] {
+                let pm = Q8GemvParams { m: m as u32, n: n as u32, b: b_cnt as u32, out_f32: 1 };
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_lm_sk4,
+                    &[(x_buf.raw(), 0), (q_buf.raw(), 0), (s_buf.raw(), 0), (l_out.raw(), 0)],
+                    &[(4, bytemuck::bytes_of(&pm))],
+                    (m.div_ceil(16), 1, 1),
+                    (128, 1, 1),
+                );
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                let r = l_ref.as_slice::<f32>(b_cnt * m);
+                let o = l_out.as_slice::<f32>(b_cnt * m);
+                let mut max_rel = 0.0f32;
+                for (&a, &c) in r.iter().zip(o.iter()) {
+                    max_rel = max_rel.max((a - c).abs() / a.abs().max(1.0));
+                }
+                assert!(
+                    max_rel < 5e-3,
+                    "q8_lm_head_skinny_m4_r1 (M={m}, N={n}, B={b_cnt}) max_rel={max_rel:.3e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_q8_oxil_m1_to_m16_ab() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_t1 = ctx.pipeline("q8_gemv_t1").unwrap();
+        let pso_t1_sk = ctx.pipeline("q8_gemv_t1_shortk").unwrap();
+        let pso_t1_32l1r = ctx.pipeline("q8_gemv_t1_32l1r").unwrap();
+        let pso_m4_32l1r = ctx.pipeline("q8_gemv_m4_32l1r").unwrap();
+        let pso_m2_1rq = ctx.pipeline("q8_gemv_m2_1rq").unwrap();
+        let pso_sk4_r1 = ctx.pipeline("q8_gemv_skinny_m4_r1").unwrap();
+        let pso_sb16 = ctx.pipeline("q8_gemv_smallb_16").unwrap();
+        let pso_yt8_wk4 = ctx.pipeline("q8_gemm_yt_m8_n8_wk4").unwrap();
+        let pso_yt16_n64 = ctx.pipeline("q8_gemm_yt_m16_n64").unwrap();
+        let pso_prefill = ctx.pipeline("q8_gemm_prefill").unwrap();
+        let pso_lm_batch = ctx.pipeline("q8_lm_head_batch").unwrap();
+        let pso_lm_sk4 = ctx.pipeline("q8_lm_head_skinny_m4_r1").unwrap();
+
+        let max_m = 12288usize;
+        let max_n = 8192usize;
+        let max_b = 16usize;
+        let x_buf = MtlBuffer::from_slice(&ctx.device, &vec![0x3C00u16; max_b * max_n]).unwrap();
+        let q_buf = MtlBuffer::from_slice(&ctx.device, &vec![130u8; max_m * max_n]).unwrap();
+        let s_buf = MtlBuffer::from_slice(&ctx.device, &vec![0x2E66u16; max_m * (max_n / 128)]).unwrap();
+        let y_buf = MtlBuffer::alloc(&ctx.device, max_b * max_m * 2).unwrap();
+
+        let measure = |pso: &ProtocolObject<dyn MTLComputePipelineState>,
+                       m: usize,
+                       n: usize,
+                       b: usize,
+                       grid: (usize, usize, usize),
+                       tg: (usize, usize, usize),
+                       reps: usize| -> f64 {
+            let p = Q8GemvParams { m: m as u32, n: n as u32, b: b as u32, out_f32: 0 };
+            let mut samples = Vec::with_capacity(11);
+            {
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                for _ in 0..4 {
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso,
+                        &[(x_buf.raw(), 0), (q_buf.raw(), 0), (s_buf.raw(), 0), (y_buf.raw(), 0)],
+                        &[(4, bytemuck::bytes_of(&p))],
+                        grid,
+                        tg,
+                    );
+                }
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+            }
+            for _ in 0..11 {
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                for _ in 0..reps {
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso,
+                        &[(x_buf.raw(), 0), (q_buf.raw(), 0), (s_buf.raw(), 0), (y_buf.raw(), 0)],
+                        &[(4, bytemuck::bytes_of(&p))],
+                        grid,
+                        tg,
+                    );
+                }
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                samples.push((cb.GPUEndTime() - cb.GPUStartTime()) * 1e6 / (reps as f64));
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            samples[samples.len() / 2]
+        };
+
+        let shapes: &[(usize, usize, &str)] = &[
+            (256, 8192, "hc.down"),
+            (8192, 256, "hc.up"),
+            (1024, 2048, "sh_gu"),
+            (2048, 512, "sh_dn"),
+            (2048, 2048, "2048x2048"),
+            (4096, 2048, "4096x2048"),
+            (6144, 2048, "6144x2048"),
+            (8192, 2048, "8192x2048"),
+            (9216, 2048, "qsa.qkv"),
+            (12288, 2048, "gdn.qkvz"),
+            (2048, 4096, "attn.o"),
+            (2048, 6144, "2048x6144"),
+        ];
+
+        for &b in &[1usize, 2, 3, 4, 6, 8, 12, 16] {
+            eprintln!("\n=== SHIPPED Q8 A/B T={b} (M1 Pro GPU timestamps, us/dispatch) ===");
+            eprintln!("{:<11} {:>10} | {:>9} {:>9} | {:>12} {:>7}", "Shape", "Name", "Old_us", "New_us", "New_Kernel", "Speedup");
+            for &(m, n, name) in shapes {
+                let reps = if m * n <= 4_194_304 { 24 } else { 10 };
+                let old_us = if b == 1 {
+                    if n <= 2048 {
+                        measure(pso_t1_sk, m, n, 1, (m.div_ceil(8), 1, 1), (32, 1, 1), reps)
+                    } else {
+                        measure(pso_t1, m, n, 1, (m.div_ceil(8), 1, 1), (128, 1, 1), reps)
+                    }
+                } else if b <= MAX_VERIFY_LEN {
+                    measure(pso_sb16, m, n, b, (m.div_ceil(16), 1, 1), (64, 1, 1), reps)
+                } else {
+                    measure(pso_prefill, m, n, b, (m.div_ceil(64), b.div_ceil(32), 1), (128, 1, 1), reps)
+                };
+                let (new_name, new_us) = if b == 1 {
+                    if m <= 512 && n >= 2048 {
+                        ("t1_32l1r", measure(pso_t1_32l1r, m, n, 1, (m.div_ceil(4), 1, 1), (128, 1, 1), reps))
+                    } else {
+                        ("unchanged", old_us)
+                    }
+                } else if (2..=4).contains(&b) && m <= 512 && n >= 2048 {
+                    ("m4_32l1r", measure(pso_m4_32l1r, m, n, b, (m.div_ceil(4), 1, 1), (128, 1, 1), reps))
+                } else if b == 2 && (n & 255) == 0 {
+                    ("m2_1rq", measure(pso_m2_1rq, m, n, b, (m.div_ceil(16), 1, 1), (128, 1, 1), reps))
+                } else if (3..=4).contains(&b) && (n & 255) == 0 {
+                    ("sk4_r1", measure(pso_sk4_r1, m, n, b, (m.div_ceil(16), 1, 1), (128, 1, 1), reps))
+                } else if b <= MAX_VERIFY_LEN && m <= 512 && n >= 2048 {
+                    ("yt8_wk4", measure(pso_yt8_wk4, m, n, b, (m.div_ceil(8), b.div_ceil(8), 1), (128, 1, 1), reps))
+                } else if b <= MAX_VERIFY_LEN {
+                    ("unchanged", old_us)
+                } else {
+                    ("yt16_n64", measure(pso_yt16_n64, m, n, b, (m.div_ceil(64), b.div_ceil(16), 1), (128, 1, 1), reps))
+                };
+                eprintln!(
+                    "{:>5}x{:<5} {:>10} | {:>8.1}u {:>8.1}u | {:>12} {:>6.2}x",
+                    m, n, name, old_us, new_us, new_name, old_us / new_us
+                );
+            }
+        }
+
+        // LM Head [248320, 2048] B=2,3,4
+        let lm_m = 248320usize;
+        let lm_n = 2048usize;
+        let lm_x = MtlBuffer::from_slice(&ctx.device, &vec![0x3C00u16; 4 * lm_n]).unwrap();
+        let lm_q = MtlBuffer::alloc(&ctx.device, lm_m * lm_n).unwrap();
+        let lm_s = MtlBuffer::alloc(&ctx.device, lm_m * (lm_n / 128) * 2).unwrap();
+        let lm_y = MtlBuffer::alloc(&ctx.device, 4 * lm_m * 4).unwrap();
+        eprintln!("\n=== SHIPPED LM Head [248320, 2048] Q8 B=2..4 A/B ===");
+        for &b in &[2usize, 3, 4] {
+            let p = Q8GemvParams { m: lm_m as u32, n: lm_n as u32, b: b as u32, out_f32: 1 };
+            let run_lm = |pso: &ProtocolObject<dyn MTLComputePipelineState>, gx: usize| -> f64 {
+                let mut ts = Vec::with_capacity(9);
+                for it in 0..11 {
+                    let cb = ctx.new_command_buffer();
+                    let enc = MetalContext::new_serial_encoder(&cb);
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        pso,
+                        &[(lm_x.raw(), 0), (lm_q.raw(), 0), (lm_s.raw(), 0), (lm_y.raw(), 0)],
+                        &[(4, bytemuck::bytes_of(&p))],
+                        (gx, 1, 1),
+                        (128, 1, 1),
+                    );
+                    enc.endEncoding();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    if it >= 2 {
+                        ts.push((cb.GPUEndTime() - cb.GPUStartTime()) * 1e6);
+                    }
+                }
+                ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                ts[ts.len() / 2]
+            };
+            let t_old = run_lm(pso_lm_batch, lm_m.div_ceil(32));
+            let t_new = run_lm(pso_lm_sk4, lm_m.div_ceil(16));
+            eprintln!("B={b} | old={t_old:7.1}u  new(lm_sk4_r1)={t_new:7.1}u  speedup={:.2}x", t_old / t_new);
+        }
     }
 }
