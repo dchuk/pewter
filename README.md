@@ -140,7 +140,7 @@ brew install dchuk/tap/pewter
 # Cargo (crates.io — installs the `pewter` CLI binary)
 cargo install pewter-metal
 
-# Or download `Pewter-v0.3.0-aarch64-apple-darwin.zip` from GitHub Releases for the native macOS app
+# Or download `Pewter-v0.4.0-aarch64-apple-darwin.zip` from GitHub Releases for the native macOS app
 ```
 
 ### Build from Source
