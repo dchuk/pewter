@@ -288,24 +288,36 @@ pub fn resolve_download_plan(target: &str) -> Result<DownloadPlan> {
     match normalized.as_str() {
         "glimmer" | "glimmer-fast" | "glimmer-low-ram" | "glimmer-ora-2.5" => Ok(DownloadPlan {
             target_label: normalized,
-            items: vec![HfDownloadItem {
-                repo_id: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF".to_string(),
-                files: vec![
-                    "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf".to_string(),
-                    "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf".to_string(),
-                ],
-            }],
+            items: vec![
+                HfDownloadItem {
+                    repo_id: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF".to_string(),
+                    files: vec![
+                        "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf".to_string(),
+                        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf".to_string(),
+                    ],
+                },
+                HfDownloadItem {
+                    repo_id: "AtomicChat/Muse-Glimmer-1.5-30B-GGUF".to_string(),
+                    files: vec!["muse-assets/vocab.bin".to_string()],
+                },
+            ],
             pack: None,
         }),
         "glimmer-3.1" | "glimmer-ora-3.1" => Ok(DownloadPlan {
             target_label: normalized,
-            items: vec![HfDownloadItem {
-                repo_id: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF".to_string(),
-                files: vec![
-                    "Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf".to_string(),
-                    "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf".to_string(),
-                ],
-            }],
+            items: vec![
+                HfDownloadItem {
+                    repo_id: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF".to_string(),
+                    files: vec![
+                        "Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf".to_string(),
+                        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf".to_string(),
+                    ],
+                },
+                HfDownloadItem {
+                    repo_id: "AtomicChat/Muse-Glimmer-1.5-30B-GGUF".to_string(),
+                    files: vec!["muse-assets/vocab.bin".to_string()],
+                },
+            ],
             pack: None,
         }),
         "pups" | "pups-fast" => Ok(DownloadPlan {
@@ -407,6 +419,55 @@ fn default_pewter_cache_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .ok_or_else(|| anyhow!("HOME environment variable is not set"))?;
     Ok(PathBuf::from(home).join(".cache").join("pewter"))
+}
+
+/// Ensure AtomicChat's 282 KB pruned draft vocabulary (`muse-assets/vocab.bin`) is cached
+/// in the shared HuggingFace Hub cache, returning its local path if available.
+///
+/// - Fast path: immediately returns the cached path if already present on disk (zero network).
+/// - Online auto-cache: if missing and `hf`/`huggingface-cli` is installed (and neither
+///   `HF_HUB_OFFLINE=1` nor `PEWTER_OFFLINE=1` is set), performs a best-effort `hf download`
+///   into the shared `~/.cache/huggingface/hub/` cache without `--local-dir`.
+/// - Offline / airgapped safe: silently returns `None` on failure so inference falls back
+///   gracefully to the full 202,048-row draft vocabulary.
+pub fn ensure_glimmer_draft_vocab_cached() -> Option<PathBuf> {
+    if let Some(cached) = crate::muse_selector::resolve_default_draft_vocab_path() {
+        return Some(cached);
+    }
+    #[cfg(test)]
+    {
+        return None;
+    }
+    #[cfg(not(test))]
+    {
+        let offline = std::env::var("HF_HUB_OFFLINE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            || std::env::var("PEWTER_OFFLINE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+        if offline {
+            return None;
+        }
+        let hf_cli = find_hf_cli()?;
+        let item = HfDownloadItem {
+            repo_id: "AtomicChat/Muse-Glimmer-1.5-30B-GGUF".to_string(),
+            files: vec!["muse-assets/vocab.bin".to_string()],
+        };
+        let args = build_hf_download_args(&item);
+        let status = Command::new(&hf_cli)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()?;
+        if status.success() {
+            crate::muse_selector::resolve_default_draft_vocab_path()
+        } else {
+            None
+        }
+    }
 }
 
 /// Download the requested model or preset into the standard shared HuggingFace Hub cache
@@ -634,7 +695,7 @@ mod tests {
     fn resolve_download_plan_maps_all_targets_without_local_dir() {
         for alias in ["glimmer", "glimmer-fast", "glimmer-low-ram", "glimmer-ora-2.5", "--glimmer_fast"] {
             let plan = resolve_download_plan(alias).unwrap();
-            assert_eq!(plan.items.len(), 1);
+            assert_eq!(plan.items.len(), 2);
             assert_eq!(plan.items[0].repo_id, "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF");
             assert_eq!(
                 plan.items[0].files,
@@ -643,12 +704,17 @@ mod tests {
                     "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf".to_string(),
                 ]
             );
+            assert_eq!(plan.items[1].repo_id, "AtomicChat/Muse-Glimmer-1.5-30B-GGUF");
+            assert_eq!(plan.items[1].files, vec!["muse-assets/vocab.bin".to_string()]);
             assert_eq!(plan.pack, None);
-            let args = build_hf_download_args(&plan.items[0]);
-            assert!(!args.iter().any(|a| a.contains("local-dir")));
+            for item in &plan.items {
+                let args = build_hf_download_args(item);
+                assert!(!args.iter().any(|a| a.contains("local-dir")));
+            }
         }
 
         let g31 = resolve_download_plan("glimmer-3.1").unwrap();
+        assert_eq!(g31.items.len(), 2);
         assert_eq!(
             g31.items[0].files,
             vec![
@@ -656,6 +722,8 @@ mod tests {
                 "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf".to_string(),
             ]
         );
+        assert_eq!(g31.items[1].repo_id, "AtomicChat/Muse-Glimmer-1.5-30B-GGUF");
+        assert_eq!(g31.items[1].files, vec!["muse-assets/vocab.bin".to_string()]);
 
         for fast in ["pups", "pups-fast"] {
             let plan = resolve_download_plan(fast).unwrap();

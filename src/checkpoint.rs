@@ -44,6 +44,16 @@ pub const MIN_APFS_FREE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// conversation checkpoint (`PEWTER_PARK_MIN_PREFILL_MS`, `enigma-labz` `2559716590`).
 pub const DEFAULT_PARK_MIN_PREFILL_MS: f64 = 500.0;
 
+/// Default shallow prefix checkpoint boundary in tokens (`PEWTER_SHALLOW_PREFIX_TOKENS`).
+/// Captures the shared system prompt + tool schema boundary on long prompts (`>= 2 * boundary`)
+/// so sibling coding/agent sessions warm-start at 2,048 tokens instead of cold-prefilling from 0
+/// (inspired by `DeeStiz/quench` two-point shallow + deep prefix checkpointing).
+pub const DEFAULT_SHALLOW_PREFIX_TOKENS: usize = 2048;
+
+/// Minimum prompt length multiplier relative to the shallow boundary before capturing a shallow
+/// checkpoint alongside the deep end-of-prompt checkpoint (`prompt_len >= shallow_boundary * 2`).
+pub const SHALLOW_PREFIX_MIN_PROMPT_MULT: usize = 2;
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
@@ -82,6 +92,117 @@ pub fn parse_park_min_prefill_ms(raw: Option<&str>) -> f64 {
 pub fn park_min_prefill_ms_from_env() -> f64 {
     let raw = std::env::var("PEWTER_PARK_MIN_PREFILL_MS").ok();
     parse_park_min_prefill_ms(raw.as_deref())
+}
+
+/// Parse `PEWTER_SHALLOW_PREFIX_TOKENS` (`0` disables; default `2048`).
+pub fn parse_shallow_prefix_tokens(raw: Option<&str>) -> usize {
+    match raw {
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(DEFAULT_SHALLOW_PREFIX_TOKENS),
+        None => DEFAULT_SHALLOW_PREFIX_TOKENS,
+    }
+}
+
+/// Read `PEWTER_SHALLOW_PREFIX_TOKENS` from environment (default `2048`; `0` disables).
+pub fn shallow_prefix_tokens_from_env() -> usize {
+    let raw = std::env::var("PEWTER_SHALLOW_PREFIX_TOKENS").ok();
+    parse_shallow_prefix_tokens(raw.as_deref())
+}
+
+/// Configuration for Two-Point Shallow + Deep Prefix Cache Checkpointing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TwoPointCheckpointConfig {
+    /// Token boundary for the shallow prefix checkpoint (`0` disables; default `2048`).
+    pub shallow_tokens: usize,
+    /// Minimum prompt-length multiple of `shallow_tokens` required to capture a shallow
+    /// checkpoint alongside the deep checkpoint (default `2`, i.e., `>= 4096` tokens).
+    pub min_prompt_mult: usize,
+}
+
+impl Default for TwoPointCheckpointConfig {
+    fn default() -> Self {
+        Self {
+            shallow_tokens: DEFAULT_SHALLOW_PREFIX_TOKENS,
+            min_prompt_mult: SHALLOW_PREFIX_MIN_PROMPT_MULT,
+        }
+    }
+}
+
+impl TwoPointCheckpointConfig {
+    /// Construct from `PEWTER_SHALLOW_PREFIX_TOKENS` (default `2048`, `0` disables).
+    pub fn from_env() -> Self {
+        Self {
+            shallow_tokens: shallow_prefix_tokens_from_env(),
+            min_prompt_mult: SHALLOW_PREFIX_MIN_PROMPT_MULT,
+        }
+    }
+
+    #[inline]
+    pub const fn is_enabled(&self) -> bool {
+        self.shallow_tokens > 0
+    }
+
+    /// Return `Some(shallow_tokens)` when a prompt of `prompt_len` tokens starting from
+    /// `reused_tokens` should capture an intermediate shallow checkpoint at `shallow_tokens`.
+    #[inline]
+    pub const fn shallow_split_point(
+        &self,
+        prompt_len: usize,
+        reused_tokens: usize,
+    ) -> Option<usize> {
+        let boundary = self.shallow_tokens;
+        if boundary == 0 || reused_tokens >= boundary {
+            return None;
+        }
+        let mult = if self.min_prompt_mult < 2 {
+            2
+        } else {
+            self.min_prompt_mult
+        };
+        let min_len = boundary.saturating_mul(mult);
+        if prompt_len >= min_len && boundary < prompt_len {
+            Some(boundary)
+        } else {
+            None
+        }
+    }
+}
+
+/// Pure decision helper returning `Some(shallow_boundary)` when Two-Point Shallow + Deep
+/// prefix checkpointing should capture a shallow checkpoint at `shallow_boundary` during prefill.
+#[inline]
+pub const fn plan_shallow_checkpoint_boundary(
+    prompt_len: usize,
+    reused_tokens: usize,
+    shallow_boundary: usize,
+) -> Option<usize> {
+    TwoPointCheckpointConfig {
+        shallow_tokens: shallow_boundary,
+        min_prompt_mult: SHALLOW_PREFIX_MIN_PROMPT_MULT,
+    }
+    .shallow_split_point(prompt_len, reused_tokens)
+}
+
+/// Planned prefill split boundaries for Two-Point Shallow + Deep Prefix Checkpointing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TwoPointPrefillPlan {
+    /// Starting token offset already restored from Session Bank or live state.
+    pub start_pos: usize,
+    /// Optional intermediate shallow checkpoint token offset (e.g. `Some(2048)`).
+    /// When `Some(b)`, backend prefill processes `start_pos..b`, flushes recurrent/KV state,
+    /// calls [`PrefixCheckpointBank::capture_shallow_checkpoint`] on `&prompt_ids[..b]`,
+    /// and then prefills `b..total_len`.
+    pub shallow_boundary: Option<usize>,
+    /// Total prompt token count.
+    pub total_len: usize,
+}
+
+/// Deterministic 64-bit FNV-1a hash of a token prefix slice (used for fast shallow/deep lookup).
+#[inline]
+pub fn hash_token_prefix(tokens: &[u32]) -> u64 {
+    fnv1a_tokens(tokens)
 }
 
 /// Pure decision helper for time-thresholded short-chat checkpoint parking skip:
@@ -410,6 +531,8 @@ struct SessionIndexEntry {
     payload_len: u64,
     payload_checksum: u64,
     last_used_unix: u64,
+    #[serde(default)]
+    is_shallow: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -688,8 +811,10 @@ struct DFlashSnap {
 
 struct PrefixCheckpoint {
     tokens: Vec<u32>,
+    tokens_hash: u64,
     pinned: bool,
     completed_turn: bool,
+    is_shallow: bool,
     last_used_tick: u64,
     hits: u64,
     byte_size: usize,
@@ -1785,6 +1910,8 @@ fn restore_from_reader_after_magic(
 
 struct DiskEntry {
     tokens: Vec<u32>,
+    tokens_hash: u64,
+    is_shallow: bool,
     path: PathBuf,
     filename: String,
     file_bytes: usize,
@@ -1848,6 +1975,12 @@ pub struct PrefixCheckpointBank {
     short_chat_park_skips: u64,
     /// Optional explicit override for `PEWTER_PARK_MIN_PREFILL_MS`.
     park_min_prefill_ms_override: Option<f64>,
+    /// Optional explicit override for `PEWTER_SHALLOW_PREFIX_TOKENS` (`Some(0)` disables).
+    shallow_prefix_tokens_override: Option<usize>,
+    /// Total shallow checkpoints captured via Two-Point Shallow + Deep prefix checkpointing.
+    shallow_captures: u64,
+    /// Total restores served from a shallow (`is_shallow == true`) checkpoint.
+    shallow_hits: u64,
 }
 
 impl Drop for PrefixCheckpointBank {
@@ -1948,8 +2081,11 @@ impl PrefixCheckpointBank {
                                 .unwrap_or_default()
                                 .to_string();
                             tick += 1;
+                            let tokens_hash = fnv1a_tokens(&tokens);
                             disk_entries.push(DiskEntry {
                                 tokens,
+                                tokens_hash,
+                                is_shallow: false,
                                 path: p,
                                 filename,
                                 file_bytes,
@@ -2000,6 +2136,9 @@ impl PrefixCheckpointBank {
             ssd_spills_skipped_cold: 0,
             short_chat_park_skips: 0,
             park_min_prefill_ms_override: None,
+            shallow_prefix_tokens_override: None,
+            shallow_captures: 0,
+            shallow_hits: 0,
         }
     }
 
@@ -2098,8 +2237,11 @@ impl PrefixCheckpointBank {
                         .position(|e| e.tokens.as_slice() == tokens.as_slice())
                     {
                         if header.generation > restored_entries[pos].generation {
+                            let tokens_hash = fnv1a_tokens(&tokens);
                             restored_entries[pos] = DiskEntry {
                                 tokens,
+                                tokens_hash,
+                                is_shallow: entry.is_shallow,
                                 path,
                                 filename: entry.filename,
                                 file_bytes,
@@ -2112,8 +2254,11 @@ impl PrefixCheckpointBank {
                         }
                         index_dirty = true;
                     } else {
+                        let tokens_hash = fnv1a_tokens(&tokens);
                         restored_entries.push(DiskEntry {
                             tokens,
+                            tokens_hash,
+                            is_shallow: entry.is_shallow,
                             path,
                             filename: entry.filename,
                             file_bytes,
@@ -2200,11 +2345,12 @@ impl PrefixCheckpointBank {
                 model_fingerprint: self.model_fingerprint.clone(),
                 model_fingerprint_hash: self.model_fingerprint_hash,
                 token_count: ent.tokens.len(),
-                tokens_hash: fnv1a_tokens(&ent.tokens),
+                tokens_hash: ent.tokens_hash,
                 file_bytes: ent.file_bytes,
                 payload_len: ent.payload_len,
                 payload_checksum: ent.payload_checksum,
                 last_used_unix: ent.last_used_unix,
+                is_shallow: ent.is_shallow,
             });
         }
         let idx = SessionIndex {
@@ -2263,6 +2409,8 @@ impl PrefixCheckpointBank {
             self.tick += 1;
             self.disk_entries.push(DiskEntry {
                 tokens: self.slots[idx].tokens.clone(),
+                tokens_hash: self.slots[idx].tokens_hash,
+                is_shallow: self.slots[idx].is_shallow,
                 path,
                 filename: fname,
                 file_bytes,
@@ -2333,7 +2481,98 @@ impl PrefixCheckpointBank {
     }
 
     pub fn has_exact(&self, tokens: &[u32]) -> bool {
-        self.slots.iter().any(|s| s.tokens.as_slice() == tokens)
+        let h = fnv1a_tokens(tokens);
+        self.slots
+            .iter()
+            .any(|s| s.tokens.len() == tokens.len() && s.tokens_hash == h && s.tokens.as_slice() == tokens)
+    }
+
+    /// Returns `true` when an exact checkpoint for `prefix_tokens` (verified by both FNV-1a hash
+    /// and token sequence equality) already exists in either RAM slots or NVMe-parked disk entries.
+    pub fn has_prefix_hash(&self, prefix_tokens: &[u32]) -> bool {
+        let h = fnv1a_tokens(prefix_tokens);
+        self.slots.iter().any(|s| {
+            s.tokens.len() == prefix_tokens.len()
+                && s.tokens_hash == h
+                && s.tokens.as_slice() == prefix_tokens
+        }) || self.disk_entries.iter().any(|e| {
+            e.tokens.len() == prefix_tokens.len()
+                && e.tokens_hash == h
+                && e.tokens.as_slice() == prefix_tokens
+        })
+    }
+
+    /// Active shallow prefix checkpoint boundary in tokens (`PEWTER_SHALLOW_PREFIX_TOKENS`,
+    /// default `2048`, `0` disables).
+    pub fn shallow_prefix_tokens(&self) -> usize {
+        self.shallow_prefix_tokens_override
+            .unwrap_or_else(shallow_prefix_tokens_from_env)
+    }
+
+    /// Override `PEWTER_SHALLOW_PREFIX_TOKENS` for this bank instance (`0` disables).
+    pub fn set_shallow_prefix_tokens(&mut self, tokens: usize) {
+        self.shallow_prefix_tokens_override = Some(tokens);
+    }
+
+    /// Number of in-RAM checkpoint slots marked `is_shallow == true`.
+    pub fn shallow_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_shallow).count()
+    }
+
+    /// Returns `true` if `tokens` is currently resident in RAM and tagged `is_shallow == true`.
+    pub fn is_shallow_slot(&self, tokens: &[u32]) -> bool {
+        let h = fnv1a_tokens(tokens);
+        self.slots.iter().any(|s| {
+            s.is_shallow
+                && s.tokens.len() == tokens.len()
+                && s.tokens_hash == h
+                && s.tokens.as_slice() == tokens
+        })
+    }
+
+    /// Total number of shallow prefix checkpoints captured in this bank.
+    pub fn shallow_captures(&self) -> u64 {
+        self.shallow_captures
+    }
+
+    /// Total number of prefix restores served from a shallow checkpoint.
+    pub fn shallow_hits(&self) -> u64 {
+        self.shallow_hits
+    }
+
+    /// Determine whether prefilling `prompt_ids` from `reused_tokens` should split at a shallow
+    /// prefix checkpoint boundary (default `2048` when `prompt_ids.len() >= 4096` and no exact
+    /// checkpoint for `&prompt_ids[..boundary]` already exists in RAM or disk).
+    pub fn shallow_checkpoint_target(
+        &self,
+        prompt_ids: &[u32],
+        reused_tokens: usize,
+    ) -> Option<usize> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let boundary = plan_shallow_checkpoint_boundary(
+            prompt_ids.len(),
+            reused_tokens,
+            self.shallow_prefix_tokens(),
+        )?;
+        if self.has_prefix_hash(&prompt_ids[..boundary]) {
+            return None;
+        }
+        Some(boundary)
+    }
+
+    /// Compute the [`TwoPointPrefillPlan`] for prefilling `prompt_ids` starting at `reused_tokens`.
+    pub fn plan_two_point_prefill(
+        &self,
+        prompt_ids: &[u32],
+        reused_tokens: usize,
+    ) -> TwoPointPrefillPlan {
+        TwoPointPrefillPlan {
+            start_pos: reused_tokens,
+            shallow_boundary: self.shallow_checkpoint_target(prompt_ids, reused_tokens),
+            total_len: prompt_ids.len(),
+        }
     }
 
     /// Number of optional prefix checkpoint saves skipped under Warn/Critical memory pressure.
@@ -2555,6 +2794,8 @@ impl PrefixCheckpointBank {
         let token_count = tokens.len();
 
         let new_entry = DiskEntry {
+            tokens_hash: fnv1a_tokens(&tokens),
+            is_shallow: false,
             tokens,
             path: dst_path.clone(),
             filename: dst_fname.clone(),
@@ -2671,7 +2912,10 @@ impl PrefixCheckpointBank {
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| {
-                        !s.pinned && !s.completed_turn && s.tokens.len() < max_completed_len
+                        !s.pinned
+                            && !s.completed_turn
+                            && !(s.is_shallow && s.hits > 0)
+                            && s.tokens.len() < max_completed_len
                     })
                     .min_by_key(|(_, s)| (s.last_used_tick, s.tokens.len()))
                 {
@@ -2791,6 +3035,8 @@ impl PrefixCheckpointBank {
                 self.tick += 1;
                 self.disk_entries.push(DiskEntry {
                     tokens: cp.tokens.clone(),
+                    tokens_hash: cp.tokens_hash,
+                    is_shallow: cp.is_shallow,
                     path,
                     filename: fname,
                     file_bytes,
@@ -2832,6 +3078,8 @@ impl PrefixCheckpointBank {
             self.tick += 1;
             self.disk_entries.push(DiskEntry {
                 tokens: cp.tokens.clone(),
+                tokens_hash: cp.tokens_hash,
+                is_shallow: cp.is_shallow,
                 path,
                 filename: fname,
                 file_bytes,
@@ -2896,6 +3144,9 @@ impl PrefixCheckpointBank {
                     self.disk_entries[di].last_used_tick = tick;
                     if self.session_dir.is_some() {
                         self.disk_entries[di].last_used_unix = unix_timestamp_secs();
+                    }
+                    if self.disk_entries[di].is_shallow {
+                        self.shallow_hits += 1;
                     }
                     self.total_restores += 1;
                     self.disk_restores += 1;
@@ -2972,12 +3223,16 @@ impl PrefixCheckpointBank {
         let cp = &mut self.slots[idx];
         cp.last_used_tick = self.tick;
         cp.hits += 1;
+        let was_shallow = cp.is_shallow;
         cp.model.restore(state);
         if let (Some(snap_df), Some(ring), Some(sl)) = (cp.dflash.as_ref(), df_ring, df_shortlist) {
             snap_df.restore(ring, sl);
         }
         let toks = cp.tokens.clone();
         self.total_restores += 1;
+        if was_shallow {
+            self.shallow_hits += 1;
+        }
         self.total_saved_tokens += toks.len() as u64;
         toks
     }
@@ -3027,6 +3282,66 @@ impl PrefixCheckpointBank {
         )
     }
 
+    /// Capture and store a lightweight **shallow** prefix checkpoint (e.g. at token `2048`
+    /// covering the shared system prompt + tool schema) marked `is_shallow = true`.
+    ///
+    /// Shallow checkpoints are unpinned so LRU eviction and memory-pressure trimming treat
+    /// them fairly alongside deep checkpoints while respecting RAM/disk budgets.
+    /// Returns `true` if a new shallow checkpoint was captured (or refreshed), `false` if skipped.
+    pub fn capture_shallow_checkpoint(
+        &mut self,
+        prefix_tokens: &[u32],
+        state: &ModelState,
+        df_ring: Option<&DFlashRingState>,
+        df_shortlist: Option<&DFlashShortlist>,
+    ) -> bool {
+        let pressure_level = crate::sysmon::macos_memory_pressure_level();
+        self.capture_shallow_checkpoint_with_pressure_level(
+            prefix_tokens,
+            state,
+            df_ring,
+            df_shortlist,
+            pressure_level,
+        )
+    }
+
+    /// Deterministic testable entry point for shallow prefix checkpoint capture.
+    pub fn capture_shallow_checkpoint_with_pressure_level(
+        &mut self,
+        prefix_tokens: &[u32],
+        state: &ModelState,
+        df_ring: Option<&DFlashRingState>,
+        df_shortlist: Option<&DFlashShortlist>,
+        pressure_level: u32,
+    ) -> bool {
+        if self.max_slots == 0 || prefix_tokens.is_empty() {
+            return false;
+        }
+        if self.has_prefix_hash(prefix_tokens) {
+            // Touch existing RAM slot if present without reallocating.
+            let h = fnv1a_tokens(prefix_tokens);
+            self.tick += 1;
+            if let Some(existing) = self.slots.iter_mut().find(|s| {
+                s.tokens.len() == prefix_tokens.len()
+                    && s.tokens_hash == h
+                    && s.tokens.as_slice() == prefix_tokens
+            }) {
+                existing.last_used_tick = self.tick;
+            }
+            return false;
+        }
+        self.capture_and_store_internal(
+            prefix_tokens,
+            false,
+            false,
+            true,
+            state,
+            df_ring,
+            df_shortlist,
+            pressure_level,
+        )
+    }
+
     /// Deterministic testable entry point for pressure-gated, turn-aware checkpoint capture.
     #[allow(clippy::too_many_arguments)]
     pub fn capture_and_store_with_pressure_level(
@@ -3039,17 +3354,49 @@ impl PrefixCheckpointBank {
         df_shortlist: Option<&DFlashShortlist>,
         pressure_level: u32,
     ) -> bool {
+        self.capture_and_store_internal(
+            tokens,
+            pinned,
+            completed_turn,
+            false,
+            state,
+            df_ring,
+            df_shortlist,
+            pressure_level,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_and_store_internal(
+        &mut self,
+        tokens: &[u32],
+        pinned: bool,
+        completed_turn: bool,
+        is_shallow: bool,
+        state: &ModelState,
+        df_ring: Option<&DFlashRingState>,
+        df_shortlist: Option<&DFlashShortlist>,
+        pressure_level: u32,
+    ) -> bool {
         if self.max_slots == 0 || tokens.is_empty() {
             return false;
         }
+        let tokens_hash = fnv1a_tokens(tokens);
         self.tick += 1;
-        if let Some(existing) = self.slots.iter_mut().find(|s| s.tokens.as_slice() == tokens) {
+        if let Some(existing) = self.slots.iter_mut().find(|s| {
+            s.tokens.len() == tokens.len()
+                && s.tokens_hash == tokens_hash
+                && s.tokens.as_slice() == tokens
+        }) {
             existing.last_used_tick = self.tick;
             if pinned {
                 existing.pinned = true;
             }
             if completed_turn {
                 existing.completed_turn = true;
+            }
+            if !is_shallow {
+                existing.is_shallow = false;
             }
             return true;
         }
@@ -3081,14 +3428,19 @@ impl PrefixCheckpointBank {
 
         let cp = PrefixCheckpoint {
             tokens: tokens.to_vec(),
+            tokens_hash,
             pinned,
             completed_turn,
+            is_shallow,
             last_used_tick: self.tick,
             hits: 0,
             byte_size,
             model: model_snap,
             dflash: dflash_snap,
         };
+        if is_shallow {
+            self.shallow_captures += 1;
+        }
         if pinned || self.session_dir.is_some() {
             self.park_to_disk(&cp);
         }
@@ -4385,5 +4737,171 @@ mod tests {
         long_chat.extend(20_000..20_800);
         assert!(!bank.should_skip_park_for_short_tail(&long_chat, 1000.0));
         assert_eq!(bank.short_chat_park_skips(), 1);
+    }
+
+    #[test]
+    fn two_point_shallow_and_deep_prefix_checkpointing_sessions_a_b_c_and_eviction() {
+        // 1. Config & env parsing tests.
+        assert_eq!(parse_shallow_prefix_tokens(None), DEFAULT_SHALLOW_PREFIX_TOKENS);
+        assert_eq!(parse_shallow_prefix_tokens(Some("0")), 0);
+        assert_eq!(parse_shallow_prefix_tokens(Some("2048")), 2048);
+        assert_eq!(parse_shallow_prefix_tokens(Some("1024")), 1024);
+        assert_eq!(
+            parse_shallow_prefix_tokens(Some("bad")),
+            DEFAULT_SHALLOW_PREFIX_TOKENS
+        );
+
+        // Prompt < 2 * shallow_boundary (4096) does NOT trigger shallow split.
+        assert_eq!(plan_shallow_checkpoint_boundary(3000, 0, 2048), None);
+        assert_eq!(plan_shallow_checkpoint_boundary(4095, 0, 2048), None);
+        // Prompt >= 4096 starting below 2048 triggers shallow split at 2048.
+        assert_eq!(plan_shallow_checkpoint_boundary(4096, 0, 2048), Some(2048));
+        assert_eq!(plan_shallow_checkpoint_boundary(6000, 512, 2048), Some(2048));
+        // Already restored >= 2048 -> no shallow split needed.
+        assert_eq!(plan_shallow_checkpoint_boundary(6000, 2048, 2048), None);
+        assert_eq!(plan_shallow_checkpoint_boundary(6000, 3200, 2048), None);
+        // Disabled (0) -> never splits.
+        assert_eq!(plan_shallow_checkpoint_boundary(6000, 0, 0), None);
+
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+
+        let mut bank = PrefixCheckpointBank::new(4);
+        bank.set_prefix_pressure_guard(false);
+        bank.set_shallow_prefix_tokens(2048);
+
+        // Build Session A (6,000 tokens): shared system+tools (0..2048), shared mid (2048..3200), A-tail (3200..6000).
+        let session_a: Vec<u32> = (0u32..6000).collect();
+
+        // Step 1: Session A plans a shallow checkpoint at 2,048 tokens and saves BOTH shallow (2,048) & deep (6,000).
+        let plan_a = bank.plan_two_point_prefill(&session_a, 0);
+        assert_eq!(plan_a.start_pos, 0);
+        assert_eq!(plan_a.shallow_boundary, Some(2048));
+        assert_eq!(plan_a.total_len, 6000);
+
+        // Simulate state after prefilling 2,048 tokens.
+        state.seq_pos = 12; // distinct marker for shallow checkpoint state
+        state.gdn[0].ssm_state.as_mut_slice::<f32>(16)[0] = 2.048;
+        assert!(bank.capture_shallow_checkpoint_with_pressure_level(
+            &session_a[..2048],
+            &state,
+            None,
+            None,
+            0
+        ));
+        assert_eq!(bank.shallow_captures(), 1);
+        assert_eq!(bank.shallow_count(), 1);
+        assert!(bank.is_shallow_slot(&session_a[..2048]));
+        assert!(bank.has_prefix_hash(&session_a[..2048]));
+
+        // Simulate state after finishing all 6,000 tokens of Session A -> store deep checkpoint.
+        state.seq_pos = 24; // distinct marker for deep Session A state
+        state.gdn[0].ssm_state.as_mut_slice::<f32>(16)[0] = 6.0;
+        assert!(bank.capture_and_store_with_pressure_level(
+            &session_a,
+            false,
+            true,
+            &state,
+            None,
+            None,
+            0
+        ));
+        assert_eq!(bank.len(), 2);
+        assert!(bank.has_exact(&session_a[..2048]));
+        assert!(bank.has_exact(&session_a));
+        assert!(!bank.is_shallow_slot(&session_a));
+
+        // Step 2: Session B (5,000 tokens, sharing the first 3,200 tokens with Session A, diverging at 3,200)
+        // MUST hit the 2,048-token shallow checkpoint instead of cold-prefilling from 0!
+        let mut session_b: Vec<u32> = (0u32..3200).collect();
+        session_b.extend(100_000u32..101_800);
+        assert_eq!(session_b.len(), 5000);
+
+        state.reset();
+        let (restored_b, from_disk_b) = bank
+            .restore_longest_prefix(&session_b, &mut state, None, None)
+            .expect("Session B must hit the 2,048-token shallow checkpoint");
+        assert!(!from_disk_b);
+        assert_eq!(restored_b.len(), 2048);
+        assert_eq!(restored_b, session_a[..2048]);
+        assert_eq!(state.seq_pos, 12);
+        assert!((state.gdn[0].ssm_state.as_slice::<f32>(16)[0] - 2.048).abs() < 0.02);
+        assert_eq!(bank.shallow_hits(), 1);
+        // Since Session B restored 2,048 tokens, it does NOT re-capture shallow at 2,048.
+        assert_eq!(
+            bank.plan_two_point_prefill(&session_b, restored_b.len())
+                .shallow_boundary,
+            None
+        );
+
+        // Step 3: Session C (extending Session A's full 6,000-token prefix) MUST still hit the 6,000-token deep checkpoint!
+        let mut session_c = session_a.clone();
+        session_c.extend(200_000u32..200_256);
+
+        state.reset();
+        let (restored_c, from_disk_c) = bank
+            .restore_longest_prefix(&session_c, &mut state, None, None)
+            .expect("Session C must hit the 6,000-token deep checkpoint");
+        assert!(!from_disk_c);
+        assert_eq!(restored_c.len(), 6000);
+        assert_eq!(restored_c, session_a);
+        assert_eq!(state.seq_pos, 24);
+        assert_eq!(state.gdn[0].ssm_state.as_slice::<f32>(16)[0], 6.0);
+        // Shallow hit counter did not increment for deep restore.
+        assert_eq!(bank.shallow_hits(), 1);
+
+        // Step 4: Memory budget / LRU eviction evicts shallow checkpoints cleanly under pressure!
+        // 4a. Slot-budget LRU eviction: in a 2-slot bank, filling newer sessions evicts the oldest unpinned shallow slot.
+        let mut tight_bank = PrefixCheckpointBank::new(2);
+        tight_bank.set_prefix_pressure_guard(false);
+        tight_bank.set_shallow_prefix_tokens(2048);
+        assert!(tight_bank.capture_shallow_checkpoint_with_pressure_level(
+            &session_a[..2048],
+            &state,
+            None,
+            None,
+            0
+        ));
+        assert!(tight_bank.capture_and_store_with_pressure_level(
+            &session_a,
+            false,
+            true,
+            &state,
+            None,
+            None,
+            0
+        ));
+        assert_eq!(tight_bank.len(), 2);
+        assert_eq!(tight_bank.shallow_count(), 1);
+
+        // Adding Session B (deep) into the full 2-slot bank evicts the unhit oldest shallow slot cleanly.
+        assert!(tight_bank.capture_and_store_with_pressure_level(
+            &session_b,
+            false,
+            true,
+            &state,
+            None,
+            None,
+            0
+        ));
+        assert_eq!(tight_bank.len(), 2);
+        assert_eq!(tight_bank.shallow_count(), 0);
+        assert!(!tight_bank.has_exact(&session_a[..2048]));
+        assert!(tight_bank.has_exact(&session_a));
+        assert!(tight_bank.has_exact(&session_b));
+
+        // 4b. OS memory pressure trim (Warn & Critical) evicts shallow checkpoints cleanly.
+        let (evicted_warn, freed_warn) = bank.trim_for_memory_pressure(false);
+        assert_eq!(evicted_warn, 1);
+        assert!(freed_warn > 0);
+        assert_eq!(bank.len(), 1);
+
+        let (evicted_crit, freed_crit) = bank.trim_for_memory_pressure(true);
+        assert_eq!(evicted_crit, 1);
+        assert!(freed_crit > 0);
+        assert_eq!(bank.len(), 0);
+        assert_eq!(bank.shallow_count(), 0);
     }
 }

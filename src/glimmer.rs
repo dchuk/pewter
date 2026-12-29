@@ -31,18 +31,17 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytemuck::{Pod, Zeroable};
-#[cfg(test)]
 use half::f16;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
-    MTLComputeCommandEncoder, MTLDevice,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice,
 };
 use rayon::prelude::*;
 use serde_json::{Value as JsonValue, json};
@@ -57,6 +56,10 @@ use crate::gguf::{
 };
 use crate::metal::{MetalContext, MtlBuffer};
 use crate::model::LogitsMode;
+use crate::muse_selector::{
+    MUSE_TREE_DEPTHS, MUSE_TREE_MAX_NODES, MuseNeuralTreeSelector, PrunedDraftVocab,
+    resolve_draft_vocab_default_on, resolve_muse_env_asset,
+};
 use crate::pack::{bf16_to_f32, f32_to_bf16_rne};
 use crate::prompt_lookup::{
     ContextCopyWindow, GlobalSamCache, MAX_PROMPT_LOOKUP_DRAFT, SuffixAutomatonDrafter,
@@ -368,12 +371,17 @@ fn parse_env_f32(key: &str) -> Option<f32> {
     raw.trim().parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
-/// KV cache quantization format for Muse Glimmer 1.5-30B (`GLIMMER_KV_QUANT=q8|tq4`, default `q8`).
+/// KV cache quantization format for Muse Glimmer 1.5-30B (`GLIMMER_KV_QUANT` / `PEWTER_KV_QUANT`:
+/// `q8|k8v4|tq4`, default `q8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlimmerKvQuant {
-    /// Default 4-group Q8_0 KV (`128 B` codes + `8 B` scales per head/token -> `79.4 MB` @ 4K).
+    /// Default 4-group Q8_0 KV (`128 B` codes + `8 B` scales per head/token -> `272 B/head/tok`, `79.4 MB` @ 4K).
     Q8,
-    /// Opt-in Block-H64 4-bit FWHT-TurboQuant KV (`64 B` codes + `4 B` scales -> `39.7 MB` @ 4K, exact 2.0x smaller).
+    /// Mixed `K8V4` KV: `Q8_0` Keys (`136 B/head/tok`) + group-32 symmetric signed 4-bit Values
+    /// (`64 B` nibbles + `8 B` scales = `72 B/head/tok`) -> `208 B/head/tok` (`2.46x` smaller than BF16,
+    /// `23.5%` smaller than `Q8` while keeping full 8-bit attention dot-product precision).
+    K8V4,
+    /// Opt-in Block-H64 4-bit FWHT-TurboQuant KV (`64 B` codes + `4 B` scales -> `136 B/head/tok`, `39.7 MB` @ 4K).
     Tq4,
 }
 
@@ -382,21 +390,76 @@ impl GlimmerKvQuant {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Q8 => "q8",
+            Self::K8V4 => "k8v4",
             Self::Tq4 => "tq4",
+        }
+    }
+
+    /// Parse a CLI or environment KV quantization string (`"q8"`, `"k8v4"`, `"k8_v4"`, `"tq4"`).
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "q8" | "q8_0" | "8" => Some(Self::Q8),
+            "k8v4" | "k8_v4" => Some(Self::K8V4),
+            "tq4" | "4" | "turboquant" => Some(Self::Tq4),
+            _ => None,
         }
     }
 }
 
-/// Parse `GLIMMER_KV_QUANT=tq4|q8` (default `q8` so existing 0-ULP behavior is 100% preserved).
-pub fn glimmer_kv_quant() -> GlimmerKvQuant {
-    match std::env::var("GLIMMER_KV_QUANT")
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .as_deref()
+/// Resolve KV quantization from optional `GLIMMER_KV_QUANT` and `PEWTER_KV_QUANT` env values
+/// (`GLIMMER_KV_QUANT` takes precedence over `PEWTER_KV_QUANT`, defaulting to `Q8`).
+pub fn parse_glimmer_kv_quant_env(
+    glimmer_env: Option<&str>,
+    pewter_env: Option<&str>,
+) -> GlimmerKvQuant {
+    if let Some(raw) = glimmer_env
+        && let Some(q) = GlimmerKvQuant::from_str(raw)
     {
-        Some("tq4" | "4" | "turboquant") => GlimmerKvQuant::Tq4,
-        _ => GlimmerKvQuant::Q8,
+        return q;
     }
+    if let Some(raw) = pewter_env
+        && let Some(q) = GlimmerKvQuant::from_str(raw)
+    {
+        return q;
+    }
+    GlimmerKvQuant::Q8
+}
+
+/// Parse `GLIMMER_KV_QUANT` / `PEWTER_KV_QUANT` (`q8|k8v4|tq4`, default `q8` so existing
+/// 0-ULP behavior is 100% preserved).
+pub fn glimmer_kv_quant() -> GlimmerKvQuant {
+    let g = std::env::var("GLIMMER_KV_QUANT").ok();
+    let p = std::env::var("PEWTER_KV_QUANT").ok();
+    parse_glimmer_kv_quant_env(g.as_deref(), p.as_deref())
+}
+
+/// Parse `PEWTER_BULK_COPY` / `GLIMMER_BULK_COPY` env values (opt-in, default `false`).
+pub fn parse_glimmer_bulk_copy_env(
+    glimmer_env: Option<&str>,
+    pewter_env: Option<&str>,
+) -> bool {
+    let parse_one = |raw: &str| -> Option<bool> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        }
+    };
+    if let Some(v) = glimmer_env.and_then(parse_one) {
+        return v;
+    }
+    if let Some(v) = pewter_env.and_then(parse_one) {
+        return v;
+    }
+    false
+}
+
+/// Returns `true` when opt-in `--bulk-copy` 64–128-row prefill verification is enabled via
+/// `GLIMMER_BULK_COPY=1` or `PEWTER_BULK_COPY=1` (default `false`).
+pub fn glimmer_bulk_copy_enabled() -> bool {
+    let g = std::env::var("GLIMMER_BULK_COPY").ok();
+    let p = std::env::var("PEWTER_BULK_COPY").ok();
+    parse_glimmer_bulk_copy_env(g.as_deref(), p.as_deref())
 }
 
 /// Resolve draft-tree temperature calibration (`GLIMMER_TREE_TEMP`, default `1.5`).
@@ -485,6 +548,21 @@ pub fn resolve_dflash_active_layers(total_layers: usize, skip_layer: Option<usiz
     (0..total_layers).filter(|&l| Some(l) != skip).collect()
 }
 
+/// Resolve opt-in AtomicBot Muse neural tree selector (`GLIMMER_NEURAL_SELECTOR`, default `None`).
+/// Set `GLIMMER_NEURAL_SELECTOR=1` to auto-discover `selector.bin` in the HF Hub cache, or pass
+/// an explicit file/directory path (`GLIMMER_NEURAL_SELECTOR=/path/to/selector.bin`).
+pub fn glimmer_neural_selector_path_from_env() -> Option<PathBuf> {
+    resolve_muse_env_asset("GLIMMER_NEURAL_SELECTOR", "selector.bin")
+}
+
+/// Resolve AtomicBot Muse pruned draft vocabulary (`GLIMMER_DRAFT_VOCAB`, **auto-enabled by default**).
+/// Auto-discovers (and best-effort caches into shared `~/.cache/huggingface/hub/`) the 282 KB
+/// `vocab.bin` for +5.2% lossless DFlash-2 decode speed. Set `GLIMMER_DRAFT_VOCAB=0` to disable,
+/// or pass an explicit file/directory path (`GLIMMER_DRAFT_VOCAB=/path/to/vocab.bin`).
+pub fn glimmer_draft_vocab_path_from_env() -> Option<PathBuf> {
+    resolve_draft_vocab_default_on("GLIMMER_DRAFT_VOCAB")
+}
+
 // =============================================================================
 // Public Configuration
 // =============================================================================
@@ -500,6 +578,9 @@ pub struct GlimmerConfig {
     /// Force zero-RAM `ContextCopyOnly` speculation (`GLIMMER_CONTEXT_COPY_ONLY=1` / `--context-copy-only`):
     /// skips loading DFlash-2 (`0 MB` extra GPU RAM) and uses widening `7 -> 15` SAM bursts.
     pub context_copy_only: bool,
+    /// Opt-in `--bulk-copy` 64–128-row prefill verification for long repeated spans
+    /// (`PEWTER_BULK_COPY=1` / `GLIMMER_BULK_COPY=1`, default `false`).
+    pub bulk_copy: bool,
     /// Maximum speculative proposals per verify step (`1..=15`, default `15`).
     pub dflash_k: usize,
     /// Optional confidence truncation threshold (`None` = auto, `Some(0.0)` = disabled).
@@ -511,6 +592,12 @@ pub struct GlimmerConfig {
     pub prefill_chunk: Option<usize>,
     /// Default Jinja2 `reasoning_effort` (`""` auto-selects `"low"` / `"medium"` from `thinking`).
     pub reasoning_effort: String,
+    /// Opt-in AtomicBot Muse neural tree selector (`MUSETR01`, `selector.bin`, 1,634 params).
+    /// Off (`None`) by default unless `GLIMMER_NEURAL_SELECTOR=1|<path>` is set.
+    pub neural_selector_path: Option<PathBuf>,
+    /// Opt-in AtomicBot Muse pruned draft vocabulary (`vocab.bin`, 70,659 base IDs + dynamic history).
+    /// Off (`None`) by default unless `GLIMMER_DRAFT_VOCAB=1|<path>` is set.
+    pub draft_vocab_path: Option<PathBuf>,
     pub quiet: bool,
 }
 
@@ -532,11 +619,14 @@ impl GlimmerConfig {
             max_seq: GLIMMER_DEFAULT_MAX_SEQ,
             enable_dflash,
             context_copy_only,
+            bulk_copy: glimmer_bulk_copy_enabled(),
             dflash_k: GLIMMER_DFLASH_NUM_PROPOSALS,
             dflash_p_min: None,
             layer_cache_mib: None,
             prefill_chunk: None,
             reasoning_effort: String::new(),
+            neural_selector_path: glimmer_neural_selector_path_from_env(),
+            draft_vocab_path: glimmer_draft_vocab_path_from_env(),
             quiet: false,
         }
     }
@@ -565,6 +655,19 @@ struct Q4kShortlistParams {
     b: u32,
     n: u32,
     m_active: u32,
+    valid_vocab: u32,
+    logit_scale: f32,
+    softcap: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GlimmerIndexedLmHeadParams {
+    b: u32,
+    n: u32,
+    n_active: u32,
     valid_vocab: u32,
     logit_scale: f32,
     softcap: f32,
@@ -922,13 +1025,346 @@ pub fn use_quant_prefill_bm64(b: usize) -> bool {
     b >= GLIMMER_QUANT_PREFILL_BM64_MIN_T
 }
 
-/// Returns `true` when Apple9+ (M3/M4/M5, `arch_gen >= 15`) Q8_0 SWA decode/verify should
-/// dispatch the Direct-L1 4-Q-Head ring attention kernel (`glimmer_gqa_swa_ring4_direct_l1`)
-/// instead of TG-staged `BK=32` MMA (`glimmer_gqa_attn_gated_1pass`) (`AtomicBot-ai/atomic-engine` PR #27).
-/// Strictly gated to `arch_gen >= 15` so Apple7/8 (M1/M2) stay on `glimmer_gqa_attn_gated_1pass`.
+/// Explicit `GLIMMER_SWA_RING4=0|1` override (takes highest priority over runtime probe).
+pub fn glimmer_swa_ring4_env_override() -> Option<bool> {
+    parse_env_bool("GLIMMER_SWA_RING4")
+}
+
+/// Process-cached outcome of the runtime parity + 4-pair alternating GPU-timing probe
+/// comparing `glimmer_gqa_swa_ring4_direct_l1` vs `glimmer_gqa_attn_gated_1pass`
+/// (`AtomicBot-ai/atomic-engine` PR #34).
+#[derive(Debug, Clone, Copy)]
+pub struct SwaRing4ProbeResult {
+    pub selected: bool,
+    pub parity_passed: bool,
+    pub rel_l2: f32,
+    pub max_diff: f32,
+    pub ring4_median_us: f64,
+    pub onepass_median_us: f64,
+    pub wins: usize,
+    pub total_pairs: usize,
+    pub failed_reason: Option<&'static str>,
+}
+
+/// Pure selection rule for the 4-pair alternating SWA ring4 probe:
+/// selects `ring4_direct_l1` ONLY if `parity_passed` is `true` AND `ring4` is at least 5% faster
+/// than `1pass` (`ring4_us <= onepass_us * 0.95`) in at least 3 of 4 alternating pairs.
+/// Returns `(selected, wins, onepass_median_us, ring4_median_us)`.
+pub fn should_select_swa_ring4_from_pairs(
+    parity_passed: bool,
+    pairs_us: &[(f64, f64)],
+) -> (bool, usize, f64, f64) {
+    if pairs_us.is_empty() {
+        return (false, 0, 0.0, 0.0);
+    }
+    let mut a_vals: Vec<f64> = Vec::with_capacity(pairs_us.len());
+    let mut b_vals: Vec<f64> = Vec::with_capacity(pairs_us.len());
+    let mut wins = 0usize;
+    for &(onepass_us, ring4_us) in pairs_us {
+        if onepass_us.is_finite() && onepass_us > 0.0 {
+            a_vals.push(onepass_us);
+        }
+        if ring4_us.is_finite() && ring4_us > 0.0 {
+            b_vals.push(ring4_us);
+        }
+        if onepass_us.is_finite()
+            && ring4_us.is_finite()
+            && onepass_us > 0.0
+            && ring4_us > 0.0
+            && ring4_us <= onepass_us * 0.95
+        {
+            wins += 1;
+        }
+    }
+    let median = |vals: &mut Vec<f64>| -> f64 {
+        if vals.is_empty() {
+            return 0.0;
+        }
+        vals.sort_by(|x, y| x.total_cmp(y));
+        let mid = vals.len() / 2;
+        if vals.len().is_multiple_of(2) {
+            0.5 * (vals[mid - 1] + vals[mid])
+        } else {
+            vals[mid]
+        }
+    };
+    let onepass_med = median(&mut a_vals);
+    let ring4_med = median(&mut b_vals);
+    let required_wins = (pairs_us.len() * 3).div_ceil(4).max(3).min(pairs_us.len());
+    let selected = parity_passed && pairs_us.len() >= 4 && wins >= required_wins;
+    (selected, wins, onepass_med, ring4_med)
+}
+
+/// Execute the runtime numerical parity + 4-pair alternating GPU-timing probe for wrapped
+/// Muse SWA ring attention (`glimmer_gqa_swa_ring4_direct_l1` vs `glimmer_gqa_attn_gated_1pass`).
+pub fn probe_glimmer_swa_ring4_direct_l1(ctx: &MetalContext) -> SwaRing4ProbeResult {
+    let fail = |reason: &'static str, rel_l2: f32, max_diff: f32| SwaRing4ProbeResult {
+        selected: false,
+        parity_passed: false,
+        rel_l2,
+        max_diff,
+        ring4_median_us: 0.0,
+        onepass_median_us: 0.0,
+        wins: 0,
+        total_pairs: 4,
+        failed_reason: Some(reason),
+    };
+
+    let Ok(pso_1pass) = ctx.pipeline("glimmer_gqa_attn_gated_1pass") else {
+        return fail("missing_1pass_pipeline", f32::NAN, f32::NAN);
+    };
+    let Ok(pso_ring4) = ctx.pipeline("glimmer_gqa_swa_ring4_direct_l1") else {
+        return fail("missing_ring4_pipeline", f32::NAN, f32::NAN);
+    };
+
+    // Both kernels dispatch threadgroup `(32, 4, 1) = 128` threads.
+    let tg_threads = 128usize;
+    if pso_1pass.maxTotalThreadsPerThreadgroup() < tg_threads
+        || pso_ring4.maxTotalThreadsPerThreadgroup() < tg_threads
+    {
+        return fail("threadgroup_limit", f32::NAN, f32::NAN);
+    }
+
+    // Small synthetic wrapped SWA workload (~1.4 MiB total << 6.4 MiB):
+    // `slots = 2048 + 7 = 2055`, `T = 8`, `heads = 32`, `kv = 2`, `dim = 128`,
+    // `window = 2048`, `pos0 = slots + 4` so all 8 query positions wrap across `2054 -> 0`.
+    let slots = 2048usize + 7;
+    let t_len = 8usize;
+    let n_q = 32usize;
+    let n_kv = 2usize;
+    let d = 128usize;
+    let window = 2048u32;
+    let pos0 = slots + 4;
+    let scale = 1.0f32 / (d as f32).sqrt();
+
+    let mut rng = Rng64::new(0x50A4_0034_D1EC_7101);
+    // Unit-RMS Q/K (matching post-QK-RMSNorm Muse Glimmer attention) + per-channel structured V
+    // so softmax exercises realistic peaked + tail weights without 1/sqrt(2048) zero-mean cancellation.
+    let q_bf16: Vec<u16> = (0..t_len * n_q * d)
+        .map(|i| {
+            let dim = i % d;
+            let trend = ((dim as f32) * 0.17).sin() * 0.65;
+            f32_to_bf16_rne(trend + (rng.next_f32() * 2.0 - 1.0) * 0.9)
+        })
+        .collect();
+    let g_bf16: Vec<u16> = (0..t_len * n_q * d)
+        .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 1.4))
+        .collect();
+    let k_q: Vec<i8> = (0..n_kv * slots * d)
+        .map(|i| {
+            let dim = i % d;
+            let trend = ((dim as f32) * 0.17).sin() * 42.0;
+            let raw = (trend + (rng.next_f32() * 2.0 - 1.0) * 75.0).round();
+            raw.clamp(-125.0, 125.0) as i8
+        })
+        .collect();
+    let v_q: Vec<i8> = (0..n_kv * slots * d)
+        .map(|i| {
+            let dim = i % d;
+            let trend = ((dim as f32) * 0.13).cos() * 55.0;
+            let raw = (trend + (rng.next_f32() * 2.0 - 1.0) * 65.0).round();
+            raw.clamp(-125.0, 125.0) as i8
+        })
+        .collect();
+    let k_s: Vec<u16> = (0..n_kv * slots * 4)
+        .map(|_| f16::from_f32(0.010 + rng.next_f32() * 0.010).to_bits())
+        .collect();
+    let v_s: Vec<u16> = (0..n_kv * slots * 4)
+        .map(|_| f16::from_f32(0.004 + rng.next_f32() * 0.006).to_bits())
+        .collect();
+
+    let Ok(q_buf) = MtlBuffer::from_slice(&ctx.device, &q_bf16) else {
+        return fail("alloc_failed", f32::NAN, f32::NAN);
+    };
+    let Ok(g_buf) = MtlBuffer::from_slice(&ctx.device, &g_bf16) else {
+        return fail("alloc_failed", f32::NAN, f32::NAN);
+    };
+    let Ok(kq_buf) = MtlBuffer::from_slice(&ctx.device, &k_q) else {
+        return fail("alloc_failed", f32::NAN, f32::NAN);
+    };
+    let Ok(ks_buf) = MtlBuffer::from_slice(&ctx.device, &k_s) else {
+        return fail("alloc_failed", f32::NAN, f32::NAN);
+    };
+    let Ok(vq_buf) = MtlBuffer::from_slice(&ctx.device, &v_q) else {
+        return fail("alloc_failed", f32::NAN, f32::NAN);
+    };
+    let Ok(vs_buf) = MtlBuffer::from_slice(&ctx.device, &v_s) else {
+        return fail("alloc_failed", f32::NAN, f32::NAN);
+    };
+    let Ok(out_1pass) = MtlBuffer::alloc(&ctx.device, t_len * n_q * d * 2) else {
+        return fail("alloc_failed", f32::NAN, f32::NAN);
+    };
+    let Ok(out_ring4) = MtlBuffer::alloc(&ctx.device, t_len * n_q * d * 2) else {
+        return fail("alloc_failed", f32::NAN, f32::NAN);
+    };
+
+    let params = GlimmerGqaAttnParams {
+        t: t_len as u32,
+        pos0: pos0 as u32,
+        k_cap: slots as u32,
+        window,
+        num_q_heads: n_q as u32,
+        num_kv_heads: n_kv as u32,
+        splits: 1,
+        has_gate: 1,
+        scale,
+        is_tree: 0,
+        pad1: 0,
+        pad2: 0,
+        tree_depths: [0; 4],
+        tree_anc_mask: [0; 8],
+    };
+    let param_bytes = bytemuck::bytes_of(&params);
+
+    let run_leg = |use_ring4: bool, reps: usize| -> Result<f64, &'static str> {
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        let (pso, out_buf, grid_x) = if use_ring4 {
+            (pso_ring4, &out_ring4, 4usize)
+        } else {
+            (pso_1pass, &out_1pass, 1usize)
+        };
+        for _ in 0..reps {
+            MetalContext::dispatch_3d(
+                &enc,
+                pso,
+                &[
+                    (q_buf.raw(), 0),
+                    (kq_buf.raw(), 0),
+                    (ks_buf.raw(), 0),
+                    (vq_buf.raw(), 0),
+                    (vs_buf.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_buf.raw(), 0),
+                ],
+                &[(7, param_bytes)],
+                (grid_x, n_kv, t_len),
+                (32, 4, 1),
+            );
+        }
+        enc.endEncoding();
+        let host_t0 = Instant::now();
+        cb.commit();
+        crate::metal::wait_command_buffer(&cb);
+        let host_us = host_t0.elapsed().as_secs_f64() * 1e6;
+        if cb.error().is_some() {
+            return Err("metal_cb_error");
+        }
+        let gpu_start = cb.GPUStartTime();
+        let gpu_end = cb.GPUEndTime();
+        let total_us = if gpu_start > 0.0 && gpu_end > gpu_start {
+            (gpu_end - gpu_start) * 1e6
+        } else {
+            host_us
+        };
+        Ok(total_us / (reps as f64))
+    };
+
+    // 1. Warmup + strict numerical parity check (`rel_l2 < 1e-3`, `max_diff < 5e-3`, all finite, non-zero).
+    if let Err(reason) = run_leg(false, 1) {
+        return fail(reason, f32::NAN, f32::NAN);
+    }
+    if let Err(reason) = run_leg(true, 1) {
+        return fail(reason, f32::NAN, f32::NAN);
+    }
+    let n_elem = t_len * n_q * d;
+    let ref_slice = out_1pass.as_slice::<u16>(n_elem);
+    let cand_slice = out_ring4.as_slice::<u16>(n_elem);
+    let mut sum_sq_err = 0.0f64;
+    let mut sum_sq_ref = 0.0f64;
+    let mut max_diff = 0.0f32;
+    let mut max_abs_cand = 0.0f32;
+    for i in 0..n_elem {
+        let a = bf16_to_f32(ref_slice[i]);
+        let b = bf16_to_f32(cand_slice[i]);
+        if !a.is_finite() || !b.is_finite() {
+            return fail("non_finite_output", f32::INFINITY, f32::INFINITY);
+        }
+        let diff = (a - b).abs();
+        if diff > max_diff {
+            max_diff = diff;
+        }
+        if b.abs() > max_abs_cand {
+            max_abs_cand = b.abs();
+        }
+        sum_sq_err += (diff as f64) * (diff as f64);
+        sum_sq_ref += (a as f64) * (a as f64);
+    }
+    if sum_sq_ref <= 1e-12 || max_abs_cand <= 1e-6 {
+        return fail("zero_output", f32::INFINITY, max_diff);
+    }
+    let rel_l2 = (sum_sq_err / sum_sq_ref).sqrt() as f32;
+    let parity_passed = rel_l2 < 1e-3 && max_diff < 5e-3;
+    if !parity_passed {
+        return fail("parity_mismatch", rel_l2, max_diff);
+    }
+
+    // 2. 4 alternating pairs: (A,B), (B,A), (A,B), (B,A) with 4 back-to-back dispatches/leg
+    //    to damp single-dispatch clock jitter while keeping total probe time < 5 ms.
+    let mut pairs_us = [(0.0f64, 0.0f64); 4];
+    for (pair_idx, pair) in pairs_us.iter_mut().enumerate() {
+        let res = if pair_idx.is_multiple_of(2) {
+            let a = run_leg(false, 4);
+            let b = run_leg(true, 4);
+            a.and_then(|va| b.map(|vb| (va, vb)))
+        } else {
+            let b = run_leg(true, 4);
+            let a = run_leg(false, 4);
+            a.and_then(|va| b.map(|vb| (va, vb)))
+        };
+        match res {
+            Ok((a_us, b_us)) => *pair = (a_us, b_us),
+            Err(reason) => return fail(reason, rel_l2, max_diff),
+        }
+    }
+
+    let (selected, wins, onepass_median_us, ring4_median_us) =
+        should_select_swa_ring4_from_pairs(parity_passed, &pairs_us);
+    SwaRing4ProbeResult {
+        selected,
+        parity_passed,
+        rel_l2,
+        max_diff,
+        ring4_median_us,
+        onepass_median_us,
+        wins,
+        total_pairs: pairs_us.len(),
+        failed_reason: None,
+    }
+}
+
+/// Process-cached SWA ring4 probe (`OnceLock`). Logs a crisp 1-line summary once on first probe.
+pub fn cached_glimmer_swa_ring4_probe(ctx: &MetalContext) -> SwaRing4ProbeResult {
+    static PROBE: OnceLock<SwaRing4ProbeResult> = OnceLock::new();
+    *PROBE.get_or_init(|| {
+        let res = probe_glimmer_swa_ring4_direct_l1(ctx);
+        if let Some(reason) = res.failed_reason {
+            eprintln!(
+                "[glimmer] SWA ring4 probe: selected=false (reason={}, rel_l2={:.2e}, max_diff={:.2e})",
+                reason, res.rel_l2, res.max_diff
+            );
+        } else {
+            eprintln!(
+                "[glimmer] SWA ring4 probe: selected={} (ring4={:.1}us vs 1pass={:.1}us, wins={}/{}, rel_l2={:.2e}, max_diff={:.2e})",
+                res.selected,
+                res.ring4_median_us,
+                res.onepass_median_us,
+                res.wins,
+                res.total_pairs,
+                res.rel_l2,
+                res.max_diff
+            );
+        }
+        res
+    })
+}
+
+/// Pure unit-testable decision helper for `glimmer_gqa_swa_ring4_direct_l1` dispatch:
+/// `env_override` (`GLIMMER_SWA_RING4=0/1`) takes highest priority over `probe_selected`.
 #[inline]
-pub fn use_glimmer_swa_ring4_direct_l1(
-    arch_gen: u32,
+pub fn use_glimmer_swa_ring4_direct_l1_with(
+    env_override: Option<bool>,
+    probe_selected: bool,
     kv_quant: GlimmerKvQuant,
     window: u32,
     num_q_heads: usize,
@@ -936,12 +1372,163 @@ pub fn use_glimmer_swa_ring4_direct_l1(
     t_len: usize,
     eff_keys: usize,
 ) -> bool {
-    arch_gen >= 15
+    env_override.unwrap_or(probe_selected)
         && kv_quant == GlimmerKvQuant::Q8
         && window > 0
         && num_kv_heads > 0
         && num_q_heads == num_kv_heads * 16
         && use_glimmer_attn_1pass(t_len, eff_keys)
+}
+
+/// Returns `true` when Q8_0 SWA decode/verify should dispatch `glimmer_gqa_swa_ring4_direct_l1`
+/// instead of TG-staged `BK=32` MMA (`glimmer_gqa_attn_gated_1pass`) (`AtomicBot-ai/atomic-engine`
+/// PR #27 & PR #34). Respects explicit `GLIMMER_SWA_RING4=0/1` overrides first, otherwise runs a
+/// one-time process-cached parity + 4-pair alternating GPU-timing probe.
+#[inline]
+pub fn use_glimmer_swa_ring4_direct_l1(
+    ctx: &MetalContext,
+    kv_quant: GlimmerKvQuant,
+    window: u32,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    t_len: usize,
+    eff_keys: usize,
+) -> bool {
+    if kv_quant != GlimmerKvQuant::Q8
+        || window == 0
+        || num_kv_heads == 0
+        || num_q_heads != num_kv_heads * 16
+        || !use_glimmer_attn_1pass(t_len, eff_keys)
+    {
+        return false;
+    }
+    let env_override = glimmer_swa_ring4_env_override();
+    let probe_selected = match env_override {
+        Some(v) => v,
+        None => cached_glimmer_swa_ring4_probe(ctx).selected,
+    };
+    use_glimmer_swa_ring4_direct_l1_with(
+        env_override,
+        probe_selected,
+        kv_quant,
+        window,
+        num_q_heads,
+        num_kv_heads,
+        t_len,
+        eff_keys,
+    )
+}
+
+/// Consecutive full copy blocks required before `--bulk-copy` upgrades to 64–128-row prefill verify.
+pub const GLIMMER_BULK_COPY_TRIGGER_BLOCKS: usize = 3;
+
+/// Default minimum sequence position before `--bulk-copy` triggers (`2051`, safely past first SWA window).
+pub const GLIMMER_BULK_COPY_MIN_POS: usize = 2051;
+
+/// Minimum copied continuation length for `--bulk-copy` multi-row verify.
+pub const GLIMMER_BULK_COPY_MIN_SPAN: usize = 16;
+
+/// Maximum copied continuation length for `--bulk-copy` multi-row verify.
+pub const GLIMMER_BULK_COPY_MAX_SPAN: usize = 128;
+
+/// Choose the `--bulk-copy` verification chunk size (`64` / `128` / 8-aligned `16..=56`),
+/// or `None` if `--bulk-copy` is disabled or trigger criteria are not met.
+#[inline]
+pub fn choose_glimmer_bulk_copy_chunk(
+    enabled: bool,
+    consecutive_full_copy_blocks: usize,
+    seq_pos: usize,
+    min_pos: usize,
+    available_span: usize,
+    remaining_budget: usize,
+) -> Option<usize> {
+    if !enabled
+        || consecutive_full_copy_blocks < GLIMMER_BULK_COPY_TRIGGER_BLOCKS
+        || seq_pos < min_pos
+    {
+        return None;
+    }
+    let avail = available_span
+        .min(remaining_budget)
+        .min(GLIMMER_BULK_COPY_MAX_SPAN);
+    if avail < GLIMMER_BULK_COPY_MIN_SPAN {
+        return None;
+    }
+    if avail >= 128 {
+        Some(128)
+    } else if avail >= 64 {
+        Some(64)
+    } else {
+        Some((avail / 8) * 8)
+    }
+}
+
+/// Result of verifying one 8-row LM-head batch during `--bulk-copy` multi-row verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkCopyBatchVerdict {
+    /// All rows in this batch matched their draft tokens; continue with the next batch.
+    Continue,
+    /// Verification terminated (either first mismatch or bonus token after all drafts matched).
+    Done { n_accepted: usize, next_tok: u32 },
+}
+
+/// Verify one contiguous LM-head batch starting at `row_start` against `drafts` (`len = k_bulk`)
+/// in greedy mode using precomputed GPU `argmax_batch`.
+pub fn verify_bulk_copy_batch_greedy(
+    drafts: &[u32],
+    row_start: usize,
+    argmax_batch: &[u32],
+) -> BulkCopyBatchVerdict {
+    for (r, &pred) in argmax_batch.iter().enumerate() {
+        let global_row = row_start + r;
+        if global_row < drafts.len() {
+            if pred != drafts[global_row] {
+                return BulkCopyBatchVerdict::Done {
+                    n_accepted: global_row,
+                    next_tok: pred,
+                };
+            }
+        } else {
+            return BulkCopyBatchVerdict::Done {
+                n_accepted: drafts.len(),
+                next_tok: pred,
+            };
+        }
+    }
+    BulkCopyBatchVerdict::Continue
+}
+
+/// Verify one contiguous LM-head batch starting at `row_start` against `drafts` (`len = k_bulk`)
+/// using exact sampling (`params.is_greedy()` or lossless Leviathan-Chen rejection for one-hot copy).
+pub fn verify_bulk_copy_batch_exact(
+    drafts: &[u32],
+    row_start: usize,
+    batch_rows: usize,
+    logits_batch: &[f32],
+    vocab_stride: usize,
+    valid_vocab: usize,
+    params: SamplingParams,
+    rng: &mut Rng64,
+) -> BulkCopyBatchVerdict {
+    for r in 0..batch_rows {
+        let global_row = row_start + r;
+        let row = &logits_batch[r * vocab_stride..r * vocab_stride + valid_vocab];
+        let pred = sample_from_logits(row, params, rng);
+        if global_row < drafts.len() {
+            if pred != drafts[global_row] {
+                return BulkCopyBatchVerdict::Done {
+                    n_accepted: global_row,
+                    next_tok: pred,
+                };
+            }
+        } else {
+            return BulkCopyBatchVerdict::Done {
+                n_accepted: drafts.len(),
+                next_tok: pred,
+            };
+        }
+    }
+    BulkCopyBatchVerdict::Continue
 }
 
 /// Returns `true` when the final transformer layer (`layer_idx == num_layers - 1`) on a
@@ -2407,6 +2994,41 @@ where
     Ok((tree, ran_stage2))
 }
 
+/// Build an 8-node (`1` anchor + up to `7` drafted nodes) speculative verification tree using
+/// AtomicBot's `MUSETR01` neural tree selector on DFlash-2 unary logits alone (when no pairwise
+/// `CandidateSelector` is present), reordered likeliest-first for zero-copy KV compaction.
+pub fn build_neural_draft_tree_unary(
+    neural: &MuseNeuralTreeSelector,
+    cand_ids: &[u32],
+    cand_logits: &[f32],
+    anchor_id: u32,
+    history: &[u32],
+    max_depth: usize,
+    max_nodes: usize,
+) -> Result<GlimmerDraftTree> {
+    let selected = neural.select_tree(
+        anchor_id,
+        cand_ids,
+        cand_logits,
+        history,
+        max_depth,
+        max_nodes,
+        |_depth, _parent_tok, _cids, edge_out| {
+            edge_out.fill(0.0);
+            Ok(())
+        },
+    )?;
+    let mut tree = GlimmerDraftTree {
+        tokens: selected.tokens,
+        parents: selected.parents,
+        depths: selected.depths,
+        cum_probs: selected.cum_probs,
+        step_probs: selected.step_probs,
+    };
+    tree.reorder_likeliest_first();
+    Ok(tree)
+}
+
 /// Exact lossless greedy verification over an arbitrary topologically-ordered draft tree (`parents[i] < i`).
 ///
 /// Returns `(emitted_tokens, win_path_nodes)` where `win_path_nodes` lists the accepted path
@@ -3719,8 +4341,9 @@ impl GlimmerWeightStore {
     }
 }
 
-/// Per-layer KV cache supporting Q8_0 (`[n_kv_heads, k_cap, 128]` int8 + `[n_kv_heads, k_cap, 4]` fp16)
-/// and opt-in Block-H64 4-bit FWHT-TurboQuant (`[n_kv_heads, k_cap, 64]` uchar + `[n_kv_heads, k_cap, 2]` fp16).
+/// Per-layer KV cache supporting Q8_0 (`[n_kv_heads, k_cap, 128]` int8 + `[n_kv_heads, k_cap, 4]` fp16),
+/// mixed K8V4 (`Q8_0` K `136 B` + group-32 4-bit V `72 B` = `208 B/head/tok`), and opt-in
+/// Block-H64 4-bit FWHT-TurboQuant (`[n_kv_heads, k_cap, 64]` uchar + `[n_kv_heads, k_cap, 2]` fp16).
 pub struct GlimmerKvLayer {
     pub is_local: bool,
     pub k_cap: usize,
@@ -3747,22 +4370,16 @@ impl GlimmerKvLayer {
         } else {
             (max_seq, 0)
         };
-        let (q_bytes, s_bytes) = match quant {
-            GlimmerKvQuant::Q8 => (n_kv_heads * k_cap * head_dim, n_kv_heads * k_cap * 4 * 2),
-            GlimmerKvQuant::Tq4 => (
-                n_kv_heads * k_cap * (head_dim / 2),
-                n_kv_heads * k_cap * (head_dim / 64) * 2,
-            ),
-        };
+        let (k_q_row, k_s_row, v_q_row, v_s_row) = Self::row_byte_strides(head_dim, quant);
         Ok(Self {
             is_local,
             k_cap,
             window,
             quant,
-            k_q: MtlBuffer::alloc(device, q_bytes)?,
-            k_s: MtlBuffer::alloc(device, s_bytes)?,
-            v_q: MtlBuffer::alloc(device, q_bytes)?,
-            v_s: MtlBuffer::alloc(device, s_bytes)?,
+            k_q: MtlBuffer::alloc(device, n_kv_heads * k_cap * k_q_row)?,
+            k_s: MtlBuffer::alloc(device, n_kv_heads * k_cap * k_s_row)?,
+            v_q: MtlBuffer::alloc(device, n_kv_heads * k_cap * v_q_row)?,
+            v_s: MtlBuffer::alloc(device, n_kv_heads * k_cap * v_s_row)?,
         })
     }
 
@@ -3770,11 +4387,18 @@ impl GlimmerKvLayer {
         self.k_q.len() + self.k_s.len() + self.v_q.len() + self.v_s.len()
     }
 
+    /// Returns `(k_q_row, k_s_row, v_q_row, v_s_row)` byte strides per `(kv_head, token)`.
     #[inline]
-    fn row_byte_strides(head_dim: usize, quant: GlimmerKvQuant) -> (usize, usize) {
+    fn row_byte_strides(head_dim: usize, quant: GlimmerKvQuant) -> (usize, usize, usize, usize) {
         match quant {
-            GlimmerKvQuant::Q8 => (head_dim, 4 * 2),
-            GlimmerKvQuant::Tq4 => (head_dim / 2, (head_dim / 64) * 2),
+            GlimmerKvQuant::Q8 => (head_dim, 4 * 2, head_dim, 4 * 2),
+            GlimmerKvQuant::K8V4 => (head_dim, 4 * 2, head_dim / 2, 4 * 2),
+            GlimmerKvQuant::Tq4 => (
+                head_dim / 2,
+                (head_dim / 64) * 2,
+                head_dim / 2,
+                (head_dim / 64) * 2,
+            ),
         }
     }
 
@@ -3791,51 +4415,57 @@ impl GlimmerKvLayer {
     ) -> Result<(MtlBuffer, MtlBuffer, MtlBuffer, MtlBuffer)> {
         debug_assert!(!self.is_local);
         debug_assert!(new_k_cap > self.k_cap);
-        let (q_row, s_row) = Self::row_byte_strides(head_dim, self.quant);
-        let new_k_q = MtlBuffer::alloc(device, n_kv_heads * new_k_cap * q_row)?;
-        let new_k_s = MtlBuffer::alloc(device, n_kv_heads * new_k_cap * s_row)?;
-        let new_v_q = MtlBuffer::alloc(device, n_kv_heads * new_k_cap * q_row)?;
-        let new_v_s = MtlBuffer::alloc(device, n_kv_heads * new_k_cap * s_row)?;
+        let (k_q_row, k_s_row, v_q_row, v_s_row) = Self::row_byte_strides(head_dim, self.quant);
+        let new_k_q = MtlBuffer::alloc(device, n_kv_heads * new_k_cap * k_q_row)?;
+        let new_k_s = MtlBuffer::alloc(device, n_kv_heads * new_k_cap * k_s_row)?;
+        let new_v_q = MtlBuffer::alloc(device, n_kv_heads * new_k_cap * v_q_row)?;
+        let new_v_s = MtlBuffer::alloc(device, n_kv_heads * new_k_cap * v_s_row)?;
 
         let copy_toks = valid_tokens.min(self.k_cap);
         if copy_toks > 0
             && let Some(b) = blit
         {
-            let q_copy = copy_toks * q_row;
-            let s_copy = copy_toks * s_row;
+            let k_q_copy = copy_toks * k_q_row;
+            let k_s_copy = copy_toks * k_s_row;
+            let v_q_copy = copy_toks * v_q_row;
+            let v_s_copy = copy_toks * v_s_row;
             for h in 0..n_kv_heads {
-                let src_q = h * self.k_cap * q_row;
-                let dst_q = h * new_k_cap * q_row;
-                let src_s = h * self.k_cap * s_row;
-                let dst_s = h * new_k_cap * s_row;
+                let src_kq = h * self.k_cap * k_q_row;
+                let dst_kq = h * new_k_cap * k_q_row;
+                let src_ks = h * self.k_cap * k_s_row;
+                let dst_ks = h * new_k_cap * k_s_row;
+                let src_vq = h * self.k_cap * v_q_row;
+                let dst_vq = h * new_k_cap * v_q_row;
+                let src_vs = h * self.k_cap * v_s_row;
+                let dst_vs = h * new_k_cap * v_s_row;
                 unsafe {
                     b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                         self.k_q.raw(),
-                        src_q,
+                        src_kq,
                         new_k_q.raw(),
-                        dst_q,
-                        q_copy,
+                        dst_kq,
+                        k_q_copy,
                     );
                     b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                         self.v_q.raw(),
-                        src_q,
+                        src_vq,
                         new_v_q.raw(),
-                        dst_q,
-                        q_copy,
+                        dst_vq,
+                        v_q_copy,
                     );
                     b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                         self.k_s.raw(),
-                        src_s,
+                        src_ks,
                         new_k_s.raw(),
-                        dst_s,
-                        s_copy,
+                        dst_ks,
+                        k_s_copy,
                     );
                     b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                         self.v_s.raw(),
-                        src_s,
+                        src_vs,
                         new_v_s.raw(),
-                        dst_s,
-                        s_copy,
+                        dst_vs,
+                        v_s_copy,
                     );
                 }
             }
@@ -5209,6 +5839,12 @@ impl GlimmerEngine {
                 self.ctx.pipeline("glimmer_gqa_attn_gated_p1")?,
                 (32, 4, 1),
             ),
+            GlimmerKvQuant::K8V4 => (
+                self.ctx.pipeline("glimmer_kv_write_k8v4")?,
+                self.ctx.pipeline("glimmer_gqa_attn_gated_k8v4_1pass")?,
+                self.ctx.pipeline("glimmer_gqa_attn_gated_k8v4_p1")?,
+                (32, 4, 1),
+            ),
             GlimmerKvQuant::Tq4 => (
                 self.ctx.pipeline("glimmer_qk_norm_rope_kv_write_tq4")?,
                 self.ctx.pipeline("glimmer_gqa_attn_gated_tq4_1pass")?,
@@ -5472,7 +6108,7 @@ impl GlimmerEngine {
             tree_anc_mask,
         };
         if use_glimmer_swa_ring4_direct_l1(
-            self.ctx.metal_arch_gen(),
+            &self.ctx,
             kv.quant,
             kv.window,
             hp.n_heads,
@@ -6512,52 +7148,18 @@ impl GlimmerEngine {
         Ok(Some(logit_rows))
     }
 
-    fn encode_final_lm_head(
+    /// Encode LM head (`output.weight`) + 2-pass argmax over `logit_rows` (`1..=16`) normalized
+    /// hidden rows starting at byte offset `x_norm_byte_off` inside `state.scratch.x_norm`,
+    /// writing into `state.scratch.logits` and `state.scratch.argmax_out` at offset 0.
+    fn encode_lm_head_and_argmax_slice(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         state: &GlimmerState,
-        t_len: usize,
-        logits_mode: LogitsMode,
-        output_norm_ready: bool,
-    ) -> Result<usize> {
+        x_norm_byte_off: usize,
+        logit_rows: usize,
+    ) -> Result<()> {
         let hp = &self.hp;
         let sc = &state.scratch;
-        let (h_byte_off, logit_rows) = match logits_mode {
-            LogitsMode::None => return Ok(0),
-            LogitsMode::LastTokenOnly => ((t_len - 1) * hp.hidden * 2, 1usize),
-            LogitsMode::AllTokens => {
-                if t_len > GLIMMER_MAX_VERIFY_T {
-                    bail!(
-                        "LogitsMode::AllTokens supports at most {GLIMMER_MAX_VERIFY_T} tokens, got {t_len}"
-                    );
-                }
-                (0usize, t_len)
-            }
-        };
-
-        if !output_norm_ready {
-            let pso_rms = self.ctx.pipeline("glimmer_rmsnorm")?;
-            let norm_p = GlimmerRmsNormParams {
-                t: logit_rows as u32,
-                d: hp.hidden as u32,
-                has_weight: 1,
-                eps: hp.rms_eps,
-            };
-            MetalContext::dispatch_1d(
-                enc,
-                pso_rms,
-                &[
-                    (sc.h.raw(), h_byte_off),
-                    (self.output_norm.buf.raw(), self.output_norm.inner_offset),
-                    (sc.x_norm.raw(), 0),
-                ],
-                &[(3, bytemuck::bytes_of(&norm_p))],
-                (logit_rows, 1, 1),
-                (256, 1, 1),
-            );
-            MetalContext::barrier_all(enc);
-        }
-
         let lm_p = Q4kGemvParams {
             m: hp.vocab_size as u32,
             n: hp.hidden as u32,
@@ -6570,7 +7172,7 @@ impl GlimmerEngine {
         };
         if self.output_weight_dtype == GgmlType::Q4_K {
             let lm_bufs = [
-                (sc.x_norm.raw(), 0),
+                (sc.x_norm.raw(), x_norm_byte_off),
                 (
                     self.output_weight.buf.raw(),
                     self.output_weight.inner_offset,
@@ -6621,7 +7223,7 @@ impl GlimmerEngine {
         } else {
             let prefix = iq_kernel_prefix(self.output_weight_dtype)?;
             let lm_bufs = [
-                (sc.x_norm.raw(), 0),
+                (sc.x_norm.raw(), x_norm_byte_off),
                 (
                     self.output_weight.buf.raw(),
                     self.output_weight.inner_offset,
@@ -6645,7 +7247,7 @@ impl GlimmerEngine {
                 self.encode_iq_transpose_x(
                     enc,
                     sc.x_norm.raw(),
-                    0,
+                    x_norm_byte_off,
                     sc.xt_buf.raw(),
                     hp.hidden,
                     logit_rows,
@@ -6721,6 +7323,56 @@ impl GlimmerEngine {
             (32, 1, 1),
         );
 
+        Ok(())
+    }
+
+    fn encode_final_lm_head(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &GlimmerState,
+        t_len: usize,
+        logits_mode: LogitsMode,
+        output_norm_ready: bool,
+    ) -> Result<usize> {
+        let hp = &self.hp;
+        let sc = &state.scratch;
+        let (h_byte_off, logit_rows) = match logits_mode {
+            LogitsMode::None => return Ok(0),
+            LogitsMode::LastTokenOnly => ((t_len - 1) * hp.hidden * 2, 1usize),
+            LogitsMode::AllTokens => {
+                if t_len > GLIMMER_MAX_VERIFY_T {
+                    bail!(
+                        "LogitsMode::AllTokens supports at most {GLIMMER_MAX_VERIFY_T} tokens, got {t_len}"
+                    );
+                }
+                (0usize, t_len)
+            }
+        };
+
+        if !output_norm_ready {
+            let pso_rms = self.ctx.pipeline("glimmer_rmsnorm")?;
+            let norm_p = GlimmerRmsNormParams {
+                t: logit_rows as u32,
+                d: hp.hidden as u32,
+                has_weight: 1,
+                eps: hp.rms_eps,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                pso_rms,
+                &[
+                    (sc.h.raw(), h_byte_off),
+                    (self.output_norm.buf.raw(), self.output_norm.inner_offset),
+                    (sc.x_norm.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&norm_p))],
+                (logit_rows, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+        }
+
+        self.encode_lm_head_and_argmax_slice(enc, state, 0, logit_rows)?;
         Ok(logit_rows)
     }
 
@@ -7120,6 +7772,345 @@ impl GlimmerEngine {
         })
     }
 
+    /// Execute one multi-row `--bulk-copy` verification pass over `tokens` (`1 + k_bulk <= 129`):
+    /// runs the 52-layer transformer backbone ONCE writing all `t_len` normalized hidden rows
+    /// into `state.scratch.x_norm`, then evaluates LM head + exact greedy/sampled verification
+    /// in 8-row batches (`q4k_lm_head_batch_b8` / IQ batch) and stops immediately on the first
+    /// mismatch! Advances `state.seq_pos = pos0 + t_len`; caller rolls back to `pos0 + n_acc + 1`.
+    pub fn forward_bulk_verify(
+        &self,
+        state: &mut GlimmerState,
+        tokens: &[u32],
+        tap_out: Option<(&MtlBuffer, usize)>,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+    ) -> Result<(usize, u32)> {
+        let t_len = tokens.len();
+        if t_len == 0 {
+            bail!("forward_bulk_verify requires at least 1 anchor token");
+        }
+        if t_len > GLIMMER_MAX_PREFILL_CHUNK {
+            bail!(
+                "forward_bulk_verify token count {} exceeds GLIMMER_MAX_PREFILL_CHUNK ({})",
+                t_len,
+                GLIMMER_MAX_PREFILL_CHUNK
+            );
+        }
+        let pos0 = state.seq_pos;
+        if pos0 + t_len > state.max_seq {
+            bail!(
+                "Sequence position {} + {} exceeds max_seq ({})",
+                pos0,
+                t_len,
+                state.max_seq
+            );
+        }
+
+        state.ensure_global_kv_capacity(&self.ctx, &self.hp, pos0 + t_len)?;
+        state
+            .scratch
+            .ensure_prefill_capacity(&self.ctx.device, &self.hp, t_len)?;
+        if self.s3_pack.is_some() {
+            state.ensure_s3_scratch(&self.ctx.device, &self.hp, t_len)?;
+        }
+
+        // Gather BF16 token embeddings directly into `state.scratch.h`.
+        {
+            let h_dst = state
+                .scratch
+                .h
+                .as_mut_slice::<u16>(t_len * self.hp.hidden);
+            self.gather_embeddings_bf16(tokens, h_dst)?;
+        }
+
+        let embd_norm_p = GlimmerRmsNormParams {
+            t: t_len as u32,
+            d: self.hp.hidden as u32,
+            has_weight: 0,
+            eps: self.hp.rms_eps,
+        };
+        let pso_rms = self.ctx.pipeline("glimmer_rmsnorm")?;
+        // Final layer fuses `output_norm` across ALL `t_len` rows into `state.scratch.x_norm`!
+        let final_norm_opt = Some((
+            self.output_norm.buf.raw(),
+            self.output_norm.inner_offset,
+            1u32,
+        ));
+
+        match &self.weights {
+            GlimmerWeightStore::Resident { layers } => {
+                let n_layers = layers.len();
+                let cb_slice_layers = glimmer_prefill_cb_layers();
+                let slice_prefill =
+                    t_len >= 128 && cb_slice_layers > 0 && cb_slice_layers < n_layers;
+
+                let mut cb = self.ctx.new_command_buffer();
+                let mut enc = MetalContext::new_concurrent_encoder(&cb);
+                let mut prev_cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = None;
+
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_rms,
+                    &[
+                        (state.scratch.h.raw(), 0),
+                        (self.output_norm.buf.raw(), self.output_norm.inner_offset),
+                        (state.scratch.h.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&embd_norm_p))],
+                    (t_len, 1, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_all(&enc);
+
+                for (l, slice) in layers.iter().enumerate() {
+                    let next_norm = if l + 1 < n_layers {
+                        let next_slice = &layers[l + 1];
+                        Some((
+                            next_slice.buf.raw(),
+                            next_slice.inner_offset + self.layer_layouts[l + 1].offsets.attn_norm,
+                            1u32,
+                        ))
+                    } else {
+                        final_norm_opt
+                    };
+                    self.encode_layer(
+                        &cb,
+                        &mut enc,
+                        state,
+                        l,
+                        slice.buf.raw(),
+                        slice.inner_offset,
+                        t_len,
+                        pos0,
+                        tap_out,
+                        None,
+                        l > 0,
+                        next_norm,
+                        false,
+                    )?;
+                    if slice_prefill
+                        && (l + 1) < n_layers
+                        && (l + 1).is_multiple_of(cb_slice_layers)
+                    {
+                        enc.endEncoding();
+                        cb.commit();
+                        if let Some(pcb) = prev_cb.replace(cb) {
+                            crate::metal::wait_command_buffer(&pcb);
+                            if let Some(err) = pcb.error() {
+                                bail!(
+                                    "Metal command buffer failed in GlimmerEngine::forward_bulk_verify slice: {}",
+                                    err.localizedDescription()
+                                );
+                            }
+                        }
+                        cb = self.ctx.new_command_buffer();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                    }
+                }
+                enc.endEncoding();
+                cb.commit();
+                if let Some(pcb) = prev_cb {
+                    crate::metal::wait_command_buffer(&pcb);
+                    if let Some(err) = pcb.error() {
+                        bail!(
+                            "Metal command buffer failed in GlimmerEngine::forward_bulk_verify slice: {}",
+                            err.localizedDescription()
+                        );
+                    }
+                }
+                crate::metal::wait_command_buffer(&cb);
+                if let Some(err) = cb.error() {
+                    bail!(
+                        "Metal command buffer failed in GlimmerEngine::forward_bulk_verify: {}",
+                        err.localizedDescription()
+                    );
+                }
+            }
+            GlimmerWeightStore::Streamed {
+                pinned,
+                stage,
+                io_pool,
+                ..
+            } => {
+                let num_pinned = pinned.len();
+                let n_layers = self.hp.num_layers;
+
+                let cb_init = self.ctx.new_command_buffer();
+                let mut enc_init = MetalContext::new_concurrent_encoder(&cb_init);
+                MetalContext::dispatch_1d(
+                    &enc_init,
+                    pso_rms,
+                    &[
+                        (state.scratch.h.raw(), 0),
+                        (self.output_norm.buf.raw(), self.output_norm.inner_offset),
+                        (state.scratch.h.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&embd_norm_p))],
+                    (t_len, 1, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_all(&enc_init);
+                for (l, slice) in pinned.iter().enumerate() {
+                    let next_norm = if l + 1 < num_pinned {
+                        let next_slice = &pinned[l + 1];
+                        Some((
+                            next_slice.buf.raw(),
+                            next_slice.inner_offset + self.layer_layouts[l + 1].offsets.attn_norm,
+                            1u32,
+                        ))
+                    } else if l + 1 == n_layers {
+                        final_norm_opt
+                    } else {
+                        None
+                    };
+                    self.encode_layer(
+                        &cb_init,
+                        &mut enc_init,
+                        state,
+                        l,
+                        slice.buf.raw(),
+                        slice.inner_offset,
+                        t_len,
+                        pos0,
+                        tap_out,
+                        None,
+                        l > 0,
+                        next_norm,
+                        false,
+                    )?;
+                }
+                enc_init.endEncoding();
+                cb_init.commit();
+
+                if num_pinned < n_layers {
+                    let lay = &self.layer_layouts[num_pinned];
+                    let dst = stage[num_pinned & 1].as_mut_slice::<u8>(lay.span_bytes);
+                    self.ssd
+                        .pread_span_parallel(lay.file_offset, dst, io_pool)?;
+                }
+
+                let mut prev_cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = None;
+                for l in num_pinned..n_layers {
+                    let cb = self.ctx.new_command_buffer();
+                    let mut enc = MetalContext::new_concurrent_encoder(&cb);
+                    let next_norm = if l + 1 == n_layers {
+                        final_norm_opt
+                    } else {
+                        None
+                    };
+                    self.encode_layer(
+                        &cb,
+                        &mut enc,
+                        state,
+                        l,
+                        stage[l & 1].raw(),
+                        0,
+                        t_len,
+                        pos0,
+                        tap_out,
+                        None,
+                        false,
+                        next_norm,
+                        false,
+                    )?;
+                    enc.endEncoding();
+                    cb.commit();
+
+                    if let Some(pcb) = prev_cb.take() {
+                        crate::metal::wait_command_buffer(&pcb);
+                        if let Some(err) = pcb.error() {
+                            bail!(
+                                "Metal command buffer failed at bulk-verify streamed layer {}: {}",
+                                l - 1,
+                                err.localizedDescription()
+                            );
+                        }
+                    }
+                    if l + 1 < n_layers {
+                        let next_lay = &self.layer_layouts[l + 1];
+                        let dst = stage[(l + 1) & 1].as_mut_slice::<u8>(next_lay.span_bytes);
+                        self.ssd
+                            .pread_span_parallel(next_lay.file_offset, dst, io_pool)?;
+                    }
+                    prev_cb = Some(cb);
+                }
+                if let Some(last_cb) = prev_cb {
+                    crate::metal::wait_command_buffer(&last_cb);
+                    if let Some(err) = last_cb.error() {
+                        bail!(
+                            "Metal command buffer failed at final bulk-verify streamed layer: {}",
+                            err.localizedDescription()
+                        );
+                    }
+                } else {
+                    crate::metal::wait_command_buffer(&cb_init);
+                }
+                if let Some(err) = cb_init.error() {
+                    bail!(
+                        "Metal command buffer failed in GlimmerEngine::forward_bulk_verify pinned phase: {}",
+                        err.localizedDescription()
+                    );
+                }
+            }
+        }
+
+        state.seq_pos = pos0 + t_len;
+
+        // Evaluate LM head + exact greedy/sampled verification in 8-row batches, stopping on first mismatch!
+        let drafts = &tokens[1..];
+        let greedy = sampling.is_greedy();
+        let vocab = self.hp.vocab_size;
+        let row_bytes = self.hp.hidden * 2;
+        let mut row_start = 0usize;
+        while row_start < t_len {
+            let batch_rows = 8usize.min(t_len - row_start);
+            let cb_lm = self.ctx.new_command_buffer();
+            let enc_lm = MetalContext::new_concurrent_encoder(&cb_lm);
+            self.encode_lm_head_and_argmax_slice(
+                &enc_lm,
+                state,
+                row_start * row_bytes,
+                batch_rows,
+            )?;
+            enc_lm.endEncoding();
+            cb_lm.commit();
+            crate::metal::wait_command_buffer(&cb_lm);
+            if let Some(err) = cb_lm.error() {
+                bail!(
+                    "Metal command buffer failed in GlimmerEngine::forward_bulk_verify LM head batch: {}",
+                    err.localizedDescription()
+                );
+            }
+
+            let verdict = if greedy {
+                let argmax_batch = state.scratch.argmax_out.as_slice::<u32>(batch_rows);
+                verify_bulk_copy_batch_greedy(drafts, row_start, argmax_batch)
+            } else {
+                let logits_batch = state.scratch.logits.as_slice::<f32>(batch_rows * vocab);
+                verify_bulk_copy_batch_exact(
+                    drafts,
+                    row_start,
+                    batch_rows,
+                    logits_batch,
+                    vocab,
+                    vocab,
+                    sampling,
+                    rng,
+                )
+            };
+            if let BulkCopyBatchVerdict::Done {
+                n_accepted,
+                next_tok,
+            } = verdict
+            {
+                return Ok((n_accepted, next_tok));
+            }
+            row_start += batch_rows;
+        }
+
+        bail!("forward_bulk_verify exhausted all rows without producing a bonus token")
+    }
+
     /// Compact non-sequential winning tree KV slots `[pos0 + win_path[d]] -> [pos0 + d]` across
     /// all 52 layers concurrently (plus `taps_verify` rows via blit) in one GPU command buffer.
     /// Zero-cost no-op when `win_path == [0, 1, ..., keep - 1]`.
@@ -7141,6 +8132,7 @@ impl GlimmerEngine {
         let win_nodes = pack_u8_16(win_path);
         let pso = match state.kv_quant {
             GlimmerKvQuant::Q8 => self.ctx.pipeline("glimmer_compact_kv_tree")?,
+            GlimmerKvQuant::K8V4 => self.ctx.pipeline("glimmer_compact_kv_tree_k8v4")?,
             GlimmerKvQuant::Tq4 => self.ctx.pipeline("glimmer_compact_kv_tree_tq4")?,
         };
         let cb = self.ctx.new_command_buffer();
@@ -7365,6 +8357,95 @@ impl GlimmerDFlashShortlist {
     #[inline]
     pub fn buffer(&self) -> &MtlBuffer {
         &self.tile_ids_buf
+    }
+}
+
+/// GPU-backed dynamic pruned draft vocabulary (`vocab.bin`: 70,659 base IDs + dynamic history
+/// tail) for 2.7–2.86× smaller DFlash-2 draft `lm_head` projection while target verification
+/// remains over the full 202,048 vocabulary (100% lossless).
+pub struct GlimmerDraftVocabGpu {
+    vocab: PrunedDraftVocab,
+    row_ids_buf: MtlBuffer,
+    synced_len: usize,
+    padded_len: usize,
+    max_padded_len: usize,
+}
+
+impl GlimmerDraftVocabGpu {
+    pub fn new(device: &ProtocolObject<dyn MTLDevice>, vocab: PrunedDraftVocab) -> Result<Self> {
+        let max_padded_len = vocab.max_len().div_ceil(4) * 4;
+        let row_ids_buf = MtlBuffer::alloc(device, max_padded_len.max(4) * 4)?;
+        let mut dv = Self {
+            vocab,
+            row_ids_buf,
+            synced_len: 0,
+            padded_len: 0,
+            max_padded_len,
+        };
+        dv.sync();
+        Ok(dv)
+    }
+
+    pub fn observe_tokens(&mut self, ids: &[u32]) {
+        let _ = self.vocab.augment_from_history(ids);
+    }
+
+    pub fn reset(&mut self) {
+        let base_len = self.vocab.base_len();
+        self.vocab.reset();
+        if self.synced_len > base_len {
+            self.synced_len = base_len;
+        }
+    }
+
+    pub fn sync(&mut self) {
+        let n = self.vocab.active_ids().len();
+        let n_padded = n.div_ceil(4) * 4;
+        if !self.vocab.is_dirty() && self.synced_len == n && self.padded_len == n_padded {
+            return;
+        }
+        let ids = self.vocab.active_ids();
+        let buf = self.row_ids_buf.as_mut_slice::<u32>(n_padded);
+        if self.synced_len < n {
+            buf[self.synced_len..n].copy_from_slice(&ids[self.synced_len..n]);
+        }
+        let pad_id = self.vocab.n_vocab() as u32;
+        for slot in &mut buf[n..n_padded] {
+            *slot = pad_id;
+        }
+        self.synced_len = n;
+        self.padded_len = n_padded;
+        self.vocab.clear_dirty();
+    }
+
+    #[inline]
+    pub fn active_len(&self) -> usize {
+        self.vocab.active_ids().len()
+    }
+
+    #[inline]
+    pub fn base_len(&self) -> usize {
+        self.vocab.base_len()
+    }
+
+    #[inline]
+    pub fn padded_len(&self) -> usize {
+        self.padded_len
+    }
+
+    #[inline]
+    pub fn max_padded_len(&self) -> usize {
+        self.max_padded_len
+    }
+
+    #[inline]
+    pub fn buffer(&self) -> &MtlBuffer {
+        &self.row_ids_buf
+    }
+
+    #[inline]
+    pub fn resident_bytes(&self) -> usize {
+        self.row_ids_buf.len()
     }
 }
 
@@ -8022,6 +9103,87 @@ impl GlimmerSsdSelector {
         Ok(tree)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_neural_tree_cpu(
+        &mut self,
+        neural: &MuseNeuralTreeSelector,
+        cand_ids: &[u32],
+        cand_logits: &[f32],
+        h_proj_bf16: &[u16],
+        anchor_id: u32,
+        history: &[u32],
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<GlimmerDraftTree> {
+        let eff_depth = max_depth
+            .min(MUSE_TREE_DEPTHS)
+            .min(GLIMMER_DFLASH_NUM_PROPOSALS);
+        let eff_nodes = max_nodes.clamp(1, MUSE_TREE_MAX_NODES);
+        let prefetch_end = (eff_depth * GLIMMER_DFLASH_TOPK).min(cand_ids.len());
+        self.prefetch_succ_misses(&cand_ids[..prefetch_end])?;
+
+        let rank = self.rank;
+        let vocab_size = self.vocab_size;
+        let safe_anchor = self.clamp_tok(anchor_id);
+        let ssd = &self.ssd;
+        let pred_tensor = &self.pred_tensor;
+        let succ_tensor = &self.succ_tensor;
+        let pred_cache = &mut self.pred_cache;
+        let succ_cache = &mut self.succ_cache;
+
+        let clamp = |t: u32| if (t as usize) < vocab_size { t } else { 0 };
+        let mut pred_cold_bf16 = [0u16; SELECTOR_MAX_RANK];
+        let mut succ_cold_bf16 = [0u16; SELECTOR_MAX_RANK];
+        let mut scaled = [0.0f32; SELECTOR_MAX_RANK];
+
+        let selected = neural.select_tree(
+            safe_anchor,
+            cand_ids,
+            cand_logits,
+            history,
+            eff_depth,
+            eff_nodes,
+            |depth, parent_tok, cids, edge_out| {
+                let hp_end = (depth + 1) * rank;
+                if hp_end > h_proj_bf16.len() {
+                    edge_out.fill(0.0);
+                    return Ok(());
+                }
+                let hp = &h_proj_bf16[depth * rank..hp_end];
+                pred_cache.scale_pred_row(
+                    clamp(parent_tok),
+                    hp,
+                    &mut scaled[..rank],
+                    ssd,
+                    pred_tensor,
+                    &mut pred_cold_bf16,
+                    rank,
+                )?;
+                for k in 0..GLIMMER_DFLASH_TOPK {
+                    edge_out[k] = succ_cache.dot_succ_row(
+                        clamp(cids[k]),
+                        &scaled[..rank],
+                        ssd,
+                        succ_tensor,
+                        &mut succ_cold_bf16,
+                        rank,
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+
+        let mut tree = GlimmerDraftTree {
+            tokens: selected.tokens,
+            parents: selected.parents,
+            depths: selected.depths,
+            cum_probs: selected.cum_probs,
+            step_probs: selected.step_probs,
+        };
+        tree.reorder_likeliest_first();
+        Ok(tree)
+    }
+
     fn cache_bytes(&self) -> usize {
         self.pred_cache.byte_size() + self.succ_cache.byte_size()
     }
@@ -8668,6 +9830,7 @@ pub struct GlimmerDFlashRingLayout {
     pub num_proposals: usize,
     pub conv_proj_dim: usize,
     pub use_shortlist: bool,
+    pub draft_vocab_max_len: Option<usize>,
     pub vocab_size: usize,
     pub selector_rank: usize,
 }
@@ -8690,6 +9853,7 @@ impl GlimmerDFlashRingLayout {
             num_proposals: GLIMMER_DFLASH_NUM_PROPOSALS,
             conv_proj_dim: 2 * 2 * conv_groups,
             use_shortlist: false,
+            draft_vocab_max_len: None,
             vocab_size: 202_048,
             selector_rank: 256,
         }
@@ -8751,6 +9915,15 @@ impl GlimmerDFlashRingState {
         drafter: &GlimmerDFlashDrafter,
         max_chunk: usize,
     ) -> Result<Self> {
+        Self::new_with_draft_vocab(device, drafter, max_chunk, None)
+    }
+
+    pub fn new_with_draft_vocab(
+        device: &ProtocolObject<dyn MTLDevice>,
+        drafter: &GlimmerDFlashDrafter,
+        max_chunk: usize,
+        draft_vocab_max_len: Option<usize>,
+    ) -> Result<Self> {
         let layout = GlimmerDFlashRingLayout {
             active_layers: drafter.active_layers.clone(),
             ring_cap: drafter.ring_cap,
@@ -8763,6 +9936,7 @@ impl GlimmerDFlashRingState {
             num_proposals: drafter.num_proposals,
             conv_proj_dim: 2 * drafter.conv_taps * drafter.conv_groups,
             use_shortlist: drafter.use_shortlist,
+            draft_vocab_max_len,
             vocab_size: drafter.vocab_size,
             selector_rank: drafter.selector_rank,
         };
@@ -8797,7 +9971,9 @@ impl GlimmerDFlashRingState {
             ring_v.push(MtlBuffer::alloc(device, ring_bytes)?);
         }
 
-        let draft_logits_cols = if layout.use_shortlist {
+        let draft_logits_cols = if let Some(dv_max) = layout.draft_vocab_max_len {
+            dv_max.div_ceil(4) * 4
+        } else if layout.use_shortlist {
             GLIMMER_SHORTLIST_MAX_TILES * 16
         } else {
             layout.vocab_size
@@ -10554,7 +11730,8 @@ impl GlimmerDFlashDrafter {
     }
 
     /// Encode LM head + concurrent (top-16 shortlist + selector_hidden projection) for proposal
-    /// slots `slot_start .. slot_start + n_slots` (using `q4k_lm_head_batch_b8` when `n_slots <= 8`).
+    /// slots `slot_start .. slot_start + n_slots` (using `q4k_lm_head_batch_b8` when `n_slots <= 8`,
+    /// or `glimmer_lm_head_indexed_*` over ~71K active IDs when `draft_vocab` is opted in).
     #[allow(clippy::too_many_arguments)]
     fn encode_score_slots(
         &self,
@@ -10562,6 +11739,7 @@ impl GlimmerDFlashDrafter {
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         ring: &GlimmerDFlashRingState,
         shortlist: &GlimmerDFlashShortlist,
+        draft_vocab: Option<&GlimmerDraftVocabGpu>,
         m_active: usize,
         slot_start: usize,
         n_slots: usize,
@@ -10585,8 +11763,59 @@ impl GlimmerDFlashDrafter {
         let out_w = target.output_weight_slice();
         let out_dtype = target.output_weight_dtype();
 
-        // 4. Quantized LM head over full 202,048 vocab (default) or 49k-tile shortlist
-        if self.use_shortlist {
+        // 4. Quantized LM head: pruned draft vocab (`vocab.bin`), 49k-tile shortlist, or full 202K vocab
+        if let Some(dv) = draft_vocab {
+            let n_active = dv.padded_len();
+            if n_slots * n_active * 4 > ring.draft_logits.len() {
+                bail!(
+                    "ring.draft_logits ({} B) too small for n_slots={n_slots} x n_active={n_active}",
+                    ring.draft_logits.len()
+                );
+            }
+            let idx_p = GlimmerIndexedLmHeadParams {
+                b: n_slots as u32,
+                n: self.hidden as u32,
+                n_active: n_active as u32,
+                valid_vocab: self.vocab_size as u32,
+                logit_scale: 0.0,
+                softcap: 0.0,
+                pad0: 0,
+                pad1: 0,
+            };
+            if out_dtype == GgmlType::Q4_K {
+                let pso_lm_idx = ctx.pipeline("glimmer_lm_head_indexed_q4k")?;
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_lm_idx,
+                    &[
+                        (ring.x_norm.raw(), proposal_hs_off),
+                        (out_w.buf.raw(), out_w.inner_offset),
+                        (dv.buffer().raw(), 0),
+                        (ring.draft_logits.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&idx_p))],
+                    (n_active.div_ceil(32), 1, 1),
+                    (32, 1, 1),
+                );
+            } else {
+                let prefix = iq_kernel_prefix(out_dtype)?;
+                let pso_lm_idx = ctx.pipeline(&format!("glimmer_lm_head_indexed_{prefix}"))?;
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_lm_idx,
+                    &[
+                        (ring.x_norm.raw(), proposal_hs_off),
+                        (out_w.buf.raw(), out_w.inner_offset),
+                        (dv.buffer().raw(), 0),
+                        (ring.draft_logits.raw(), 0),
+                        (target.iq_tables_buf().raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&idx_p))],
+                    (n_active.div_ceil(64), 1, 1),
+                    (128, 1, 1),
+                );
+            }
+        } else if self.use_shortlist {
             let sl_p = Q4kShortlistParams {
                 b: n_slots as u32,
                 n: self.hidden as u32,
@@ -10699,14 +11928,17 @@ impl GlimmerDFlashDrafter {
         MetalContext::barrier_all(enc);
 
         // 5 & 6 CONCURRENTLY: top-16 reduction || selector_hidden projection
+        let (v_short, map_tiles, map_buf_raw) = if let Some(dv) = draft_vocab {
+            (dv.padded_len() as u32, 2u32, dv.buffer().raw())
+        } else if self.use_shortlist {
+            ((m_active * 16) as u32, 1u32, shortlist.buffer().raw())
+        } else {
+            (self.vocab_size as u32, 0u32, shortlist.buffer().raw())
+        };
         let topk_p = GlimmerDFlashTopk16Params {
             s: n_slots as u32,
-            v_short: if self.use_shortlist {
-                (m_active * 16) as u32
-            } else {
-                self.vocab_size as u32
-            },
-            map_tiles: u32::from(self.use_shortlist),
+            v_short,
+            map_tiles,
             output_multiplier: if self.apply_target_scale {
                 target.hp.logit_scale
             } else {
@@ -10726,7 +11958,7 @@ impl GlimmerDFlashDrafter {
             pso_topk16,
             &[
                 (ring.draft_logits.raw(), 0),
-                (shortlist.buffer().raw(), 0),
+                (map_buf_raw, 0),
                 (ring.cand_ids.raw(), cand_off),
                 (ring.cand_logits.raw(), cand_off),
             ],
@@ -10768,9 +12000,16 @@ impl GlimmerDFlashDrafter {
         target: &GlimmerEngine,
         ring: &mut GlimmerDFlashRingState,
         shortlist: &mut GlimmerDFlashShortlist,
+        draft_vocab: Option<&mut GlimmerDraftVocabGpu>,
         anchor_tok: u32,
     ) -> Result<(u32, usize)> {
-        let m_active = if self.use_shortlist {
+        let m_active = if let Some(dv) = draft_vocab {
+            dv.sync();
+            if dv.padded_len() == 0 {
+                bail!("GlimmerDraftVocabGpu has 0 active rows");
+            }
+            0
+        } else if self.use_shortlist {
             shortlist.sync();
             let m = shortlist.num_tiles();
             if m == 0 {
@@ -10816,14 +12055,36 @@ impl GlimmerDFlashDrafter {
         shortlist: &mut GlimmerDFlashShortlist,
         anchor_tok: u32,
     ) -> Result<[u32; GLIMMER_DFLASH_NUM_PROPOSALS]> {
+        self.propose_block_with_vocab(target, ring, shortlist, None, anchor_tok)
+    }
+
+    /// Variant of [`Self::propose_block`] accepting an optional opt-in [`GlimmerDraftVocabGpu`]
+    /// (`vocab.bin`, ~71K indexed draft rows).
+    pub fn propose_block_with_vocab(
+        &self,
+        target: &GlimmerEngine,
+        ring: &mut GlimmerDFlashRingState,
+        shortlist: &mut GlimmerDFlashShortlist,
+        mut draft_vocab: Option<&mut GlimmerDraftVocabGpu>,
+        anchor_tok: u32,
+    ) -> Result<[u32; GLIMMER_DFLASH_NUM_PROPOSALS]> {
         let (safe_anchor, m_active) =
-            self.prepare_block_inputs(target, ring, shortlist, anchor_tok)?;
+            self.prepare_block_inputs(target, ring, shortlist, draft_vocab.as_deref_mut(), anchor_tok)?;
 
         let ctx = &target.ctx;
         let cb = ctx.new_aux_command_buffer();
         let enc = MetalContext::new_concurrent_encoder(&cb);
         self.encode_dflash_body(ctx, &enc, ring)?;
-        self.encode_score_slots(target, &enc, ring, shortlist, m_active, 0, self.num_proposals)?;
+        self.encode_score_slots(
+            target,
+            &enc,
+            ring,
+            shortlist,
+            draft_vocab.as_deref(),
+            m_active,
+            0,
+            self.num_proposals,
+        )?;
         enc.endEncoding();
         cb.commit();
         crate::metal::wait_command_buffer(&cb);
@@ -10853,6 +12114,76 @@ impl GlimmerDFlashDrafter {
         };
         ring.last_slot_scores = slot_scores;
         Ok(drafts)
+    }
+
+    /// Run DFlash-2 + AtomicBot's `MUSETR01` neural tree selector (`selector.bin`, 1,634 params),
+    /// projecting ONLY `eff_depth <= 7` proposal slots (`B <= 8` fast path) and returning an
+    /// 8-node (`1` anchor + `7` drafted nodes) likeliest-first verification tree.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_neural_tree(
+        &self,
+        target: &GlimmerEngine,
+        ring: &mut GlimmerDFlashRingState,
+        shortlist: &mut GlimmerDFlashShortlist,
+        mut draft_vocab: Option<&mut GlimmerDraftVocabGpu>,
+        neural: &MuseNeuralTreeSelector,
+        anchor_tok: u32,
+        history: &[u32],
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<GlimmerDraftTree> {
+        let eff_depth = max_depth
+            .min(MUSE_TREE_DEPTHS)
+            .min(self.num_proposals)
+            .max(1);
+        let eff_nodes = max_nodes.clamp(1, MUSE_TREE_MAX_NODES);
+        let (safe_anchor, m_active) =
+            self.prepare_block_inputs(target, ring, shortlist, draft_vocab.as_deref_mut(), anchor_tok)?;
+
+        let ctx = &target.ctx;
+        let cb = ctx.new_aux_command_buffer();
+        let enc = MetalContext::new_concurrent_encoder(&cb);
+        self.encode_dflash_body(ctx, &enc, ring)?;
+        self.encode_score_slots(
+            target,
+            &enc,
+            ring,
+            shortlist,
+            draft_vocab.as_deref(),
+            m_active,
+            0,
+            eff_depth,
+        )?;
+        enc.endEncoding();
+        cb.commit();
+        crate::metal::wait_command_buffer(&cb);
+        if let Some(err) = cb.error() {
+            bail!(
+                "Metal command buffer failed in GlimmerDFlashDrafter::propose_neural_tree: {}",
+                err.localizedDescription()
+            );
+        }
+
+        let n_cands = eff_depth * GLIMMER_DFLASH_TOPK;
+        let n_hp = eff_depth * self.selector_rank;
+        let cand_ids = ring.cand_ids.as_slice::<u32>(n_cands);
+        let cand_logits = ring.cand_logits.as_slice::<f32>(n_cands);
+        let h_proj = ring.h_proj.as_slice::<u16>(n_hp);
+
+        let mut sel = self
+            .ssd_selector
+            .lock()
+            .map_err(|_| anyhow!("GlimmerSsdSelector mutex poisoned"))?;
+        sel.build_neural_tree_cpu(
+            neural,
+            cand_ids,
+            cand_logits,
+            h_proj,
+            safe_anchor,
+            history,
+            eff_depth,
+            eff_nodes,
+        )
     }
 
     /// Run DFlash-2 + calibrated (`T=1.5`) greedy-reach draft-tree construction with likeliest-first
@@ -10904,9 +12235,39 @@ impl GlimmerDFlashDrafter {
         rest_chance: f32,
         sam_suffix: Option<&[u32]>,
     ) -> Result<(GlimmerDraftTree, bool)> {
+        self.propose_unified_tree_with_vocab(
+            target,
+            ring,
+            shortlist,
+            None,
+            anchor_tok,
+            max_depth,
+            max_nodes,
+            tree_temp,
+            rest_chance,
+            sam_suffix,
+        )
+    }
+
+    /// Variant of [`Self::propose_unified_tree`] accepting an optional opt-in
+    /// [`GlimmerDraftVocabGpu`] (`vocab.bin`, ~71K indexed draft rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_unified_tree_with_vocab(
+        &self,
+        target: &GlimmerEngine,
+        ring: &mut GlimmerDFlashRingState,
+        shortlist: &mut GlimmerDFlashShortlist,
+        mut draft_vocab: Option<&mut GlimmerDraftVocabGpu>,
+        anchor_tok: u32,
+        max_depth: usize,
+        max_nodes: usize,
+        tree_temp: f32,
+        rest_chance: f32,
+        sam_suffix: Option<&[u32]>,
+    ) -> Result<(GlimmerDraftTree, bool)> {
         let max_depth = max_depth.min(self.num_proposals);
         let (safe_anchor, m_active) =
-            self.prepare_block_inputs(target, ring, shortlist, anchor_tok)?;
+            self.prepare_block_inputs(target, ring, shortlist, draft_vocab.as_deref_mut(), anchor_tok)?;
 
         let use_lazy = rest_chance > 0.0 && max_depth > GLIMMER_TREE_STAGE1_DEPTH;
         let stage1_slots = if use_lazy {
@@ -10920,7 +12281,16 @@ impl GlimmerDFlashDrafter {
         let cb1 = ctx.new_aux_command_buffer();
         let enc1 = MetalContext::new_concurrent_encoder(&cb1);
         self.encode_dflash_body(ctx, &enc1, ring)?;
-        self.encode_score_slots(target, &enc1, ring, shortlist, m_active, 0, stage1_slots)?;
+        self.encode_score_slots(
+            target,
+            &enc1,
+            ring,
+            shortlist,
+            draft_vocab.as_deref(),
+            m_active,
+            0,
+            stage1_slots,
+        )?;
         enc1.endEncoding();
         cb1.commit();
         crate::metal::wait_command_buffer(&cb1);
@@ -10944,6 +12314,7 @@ impl GlimmerDFlashDrafter {
         cand_logits[..s1_cands].copy_from_slice(ring.cand_logits.as_slice::<f32>(s1_cands));
         h_proj[..s1_hp].copy_from_slice(ring.h_proj.as_slice::<u16>(s1_hp));
 
+        let dv_ref = draft_vocab.as_deref();
         let mut sel = self
             .ssd_selector
             .lock()
@@ -10971,6 +12342,7 @@ impl GlimmerDFlashDrafter {
                     &enc2,
                     ring,
                     shortlist,
+                    dv_ref,
                     m_active,
                     stage1_slots,
                     stage2_slots,
@@ -11141,7 +12513,10 @@ struct GlimmerRuntime {
     drafter: Option<GlimmerDFlashDrafter>,
     df_ring: Option<GlimmerDFlashRingState>,
     df_shortlist: Option<GlimmerDFlashShortlist>,
+    neural_selector: Option<MuseNeuralTreeSelector>,
+    draft_vocab: Option<GlimmerDraftVocabGpu>,
     context_copy_only: bool,
+    bulk_copy: bool,
     timing: GlimmerTimingModel,
     dp_budget: GlimmerDpBudgetSelector,
     think_gear: ThinkGearTracker,
@@ -11178,19 +12553,33 @@ impl GlimmerRuntime {
             None
         };
 
-        let (drafter, df_ring, df_shortlist) = if let Some(ref df_path) = dflash_resolved {
-            let dr = GlimmerDFlashDrafter::load(df_path, &engine.ctx.device, engine.hp.vocab_size)?;
-            engine.set_tap_layers(dr.target_layers);
-            let ring = GlimmerDFlashRingState::new(
-                &engine.ctx.device,
-                &dr,
-                GLIMMER_DFLASH_DEFAULT_MAX_CHUNK,
-            )?;
-            let sl = GlimmerDFlashShortlist::new(&engine.ctx.device, engine.hp.vocab_size)?;
-            (Some(dr), Some(ring), Some(sl))
-        } else {
-            (None, None, None)
-        };
+        let (drafter, df_ring, df_shortlist, neural_selector, draft_vocab) =
+            if let Some(ref df_path) = dflash_resolved {
+                let dr =
+                    GlimmerDFlashDrafter::load(df_path, &engine.ctx.device, engine.hp.vocab_size)?;
+                engine.set_tap_layers(dr.target_layers);
+                let neural_sel = match cfg.neural_selector_path {
+                    Some(ref p) => Some(MuseNeuralTreeSelector::load(p)?),
+                    None => None,
+                };
+                let dv_gpu = match cfg.draft_vocab_path {
+                    Some(ref p) => {
+                        let pv = PrunedDraftVocab::load(p, engine.hp.vocab_size)?;
+                        Some(GlimmerDraftVocabGpu::new(&engine.ctx.device, pv)?)
+                    }
+                    None => None,
+                };
+                let ring = GlimmerDFlashRingState::new_with_draft_vocab(
+                    &engine.ctx.device,
+                    &dr,
+                    GLIMMER_DFLASH_DEFAULT_MAX_CHUNK,
+                    dv_gpu.as_ref().map(|dv| dv.max_padded_len()),
+                )?;
+                let sl = GlimmerDFlashShortlist::new(&engine.ctx.device, engine.hp.vocab_size)?;
+                (Some(dr), Some(ring), Some(sl), neural_sel, dv_gpu)
+            } else {
+                (None, None, None, None, None)
+            };
         let context_copy_only =
             force_copy_only || (drafter.is_none() && env_copy_only != Some(false));
 
@@ -11246,7 +12635,10 @@ impl GlimmerRuntime {
             drafter,
             df_ring,
             df_shortlist,
+            neural_selector,
+            draft_vocab,
             context_copy_only,
+            bulk_copy: cfg.bulk_copy,
             timing,
             dp_budget,
             think_gear,
@@ -11277,9 +12669,16 @@ impl GlimmerRuntime {
                 rt.state.global_alloc_ctx < rt.state.max_seq,
             ) {
                 (GlimmerKvQuant::Q8, false) => String::new(),
+                (GlimmerKvQuant::K8V4, false) => " (k8v4)".to_string(),
                 (GlimmerKvQuant::Tq4, false) => " (tq4)".to_string(),
                 (GlimmerKvQuant::Q8, true) => {
                     format!(" (dyn {}/{})", rt.state.global_alloc_ctx, rt.state.max_seq)
+                }
+                (GlimmerKvQuant::K8V4, true) => {
+                    format!(
+                        " (k8v4, dyn {}/{})",
+                        rt.state.global_alloc_ctx, rt.state.max_seq
+                    )
                 }
                 (GlimmerKvQuant::Tq4, true) => {
                     format!(
@@ -11305,13 +12704,26 @@ impl GlimmerRuntime {
                         Some(sl) => format!(", layers={}/5(skip=D{sl})", dr.active_layers.len()),
                         None => String::new(),
                     };
+                    let vocab_tag = if let Some(ref dv) = rt.draft_vocab {
+                        format!("pruned({})", dv.base_len())
+                    } else if dr.use_shortlist {
+                        "shortlist".to_string()
+                    } else {
+                        "full202k".to_string()
+                    };
+                    let tree_tag = if rt.neural_selector.is_some() {
+                        ", tree=neural(MUSETR01)"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "on(k={}, weights={}, vocab={}, rope={}, tap={}{})",
+                        "on(k={}, weights={}, vocab={}, rope={}, tap={}{}{})",
                         dflash_k,
                         if dr.nvfp_dual_active { "nvfp-dual" } else { "q4k" },
-                        if dr.use_shortlist { "shortlist" } else { "full202k" },
+                        vocab_tag,
                         if dr.rope_is_neox { "neox" } else { "norm" },
                         if rt.engine.tap_after { "after" } else { "before" },
+                        tree_tag,
                         layer_note,
                     )
                 } else if rt.context_copy_only {
@@ -11332,7 +12744,8 @@ impl GlimmerRuntime {
 
     fn active_ram_bytes(&self) -> usize {
         let df_bytes = self.drafter.as_ref().map_or(0, |d| d.resident_bytes())
-            + self.df_ring.as_ref().map_or(0, |r| r.resident_bytes());
+            + self.df_ring.as_ref().map_or(0, |r| r.resident_bytes())
+            + self.draft_vocab.as_ref().map_or(0, |v| v.resident_bytes());
         self.engine.active_ram_bytes(&self.state) + df_bytes
     }
 
@@ -11347,6 +12760,9 @@ impl GlimmerRuntime {
         }
         if let Some(ref mut sl) = self.df_shortlist {
             sl.reset();
+        }
+        if let Some(ref mut dv) = self.draft_vocab {
+            dv.reset();
         }
     }
 
@@ -11467,11 +12883,14 @@ impl GlimmerRuntime {
         }
 
         let slice = &prompt_ids[cached..];
-        if df_active
-            && self.drafter.as_ref().is_some_and(|d| d.use_shortlist)
-            && let Some(ref mut sl) = self.df_shortlist
-        {
-            sl.observe_tokens(slice);
+        if df_active {
+            if let Some(ref mut dv) = self.draft_vocab {
+                dv.observe_tokens(slice);
+            } else if self.drafter.as_ref().is_some_and(|d| d.use_shortlist)
+                && let Some(ref mut sl) = self.df_shortlist
+            {
+                sl.observe_tokens(slice);
+            }
         }
 
         let chunk_sz = self.prefill_chunk.clamp(1, GLIMMER_MAX_PREFILL_CHUNK);
@@ -11663,6 +13082,7 @@ impl GlimmerRuntime {
             && self.context_copy_only
             && logprobs_top_k.is_none();
         let mut copy_win = ContextCopyWindow::default();
+        let mut consecutive_full_copy_blocks = 0usize;
         let greedy = sampling.is_greedy();
         let use_tree = logprobs_top_k.is_none()
             && std::env::var("GLIMMER_DFLASH_TREE")
@@ -11713,6 +13133,142 @@ impl GlimmerRuntime {
                 base_max_k
             };
 
+            // Opt-in `--bulk-copy`: upgrade sustained exact-copy streaks (`>= 3` consecutive full
+            // copy blocks, `pos >= 2051`) to 64–128-row single-pass prefill verification with
+            // 8-row early-exit LM head verification and exact O(1) KV/ring rollback!
+            if self.bulk_copy
+                && (copy_only_active || df_active)
+                && consecutive_full_copy_blocks >= GLIMMER_BULK_COPY_TRIGGER_BLOCKS
+                && self.state.seq_pos >= GLIMMER_BULK_COPY_MIN_POS
+            {
+                let bulk_budget = remaining.min(room_kv).min(GLIMMER_BULK_COPY_MAX_SPAN);
+                if bulk_budget >= GLIMMER_BULK_COPY_MIN_SPAN
+                    && let Some((bulk_drafts, from_local_sam)) =
+                        self.propose_sam_with_global(cur_tok, bulk_budget)
+                    && let Some(k_bulk) = choose_glimmer_bulk_copy_chunk(
+                        self.bulk_copy,
+                        consecutive_full_copy_blocks,
+                        self.state.seq_pos,
+                        GLIMMER_BULK_COPY_MIN_POS,
+                        bulk_drafts.len(),
+                        bulk_budget,
+                    )
+                {
+                    if df_active && pending_taps > 0 {
+                        if let (Some(dr), Some(ring), Some(taps_buf)) = (
+                            self.drafter.as_ref(),
+                            self.df_ring.as_mut(),
+                            taps_buf_opt.as_ref(),
+                        ) {
+                            dr.append_context_hidden(
+                                &self.engine.ctx,
+                                ring,
+                                taps_buf,
+                                0,
+                                pending_taps,
+                            )?;
+                        }
+                        pending_taps = 0;
+                    }
+
+                    let pre_pos = self.state.seq_pos;
+                    let mut verify_toks = Vec::with_capacity(1 + k_bulk);
+                    verify_toks.push(cur_tok);
+                    verify_toks.extend_from_slice(&bulk_drafts[..k_bulk]);
+                    total_drafted += k_bulk;
+                    prompt_lookup_hits += 1;
+
+                    let taps_bulk = if df_active {
+                        Some(MtlBuffer::alloc(
+                            &self.engine.ctx.device,
+                            verify_toks.len() * tap_row_bytes,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let (n_acc, next_tok) = self.engine.forward_bulk_verify(
+                        &mut self.state,
+                        &verify_toks,
+                        taps_bulk.as_ref().map(|b| (b, 0)),
+                        sampling,
+                        rng,
+                    )?;
+
+                    if copy_only_active {
+                        copy_win.observe(k_bulk, n_acc);
+                    }
+                    if from_local_sam {
+                        self.sam.observe_outcome(k_bulk, n_acc);
+                    }
+
+                    let keep = n_acc + 1;
+                    self.state.rollback(pre_pos + keep);
+                    self.fed_tokens.extend_from_slice(&verify_toks[..keep]);
+                    self.sam.feed_slice(&verify_toks[..keep]);
+
+                    if let (Some(dr), Some(ring), Some(tbuf)) = (
+                        self.drafter.as_ref(),
+                        self.df_ring.as_mut(),
+                        taps_bulk.as_ref(),
+                    ) {
+                        dr.append_context_hidden(&self.engine.ctx, ring, tbuf, 0, keep)?;
+                    }
+
+                    let mut emitted_toks = Vec::with_capacity(keep);
+                    emitted_toks.extend_from_slice(&verify_toks[1..=n_acc]);
+                    emitted_toks.push(next_tok);
+
+                    if df_active {
+                        if let Some(ref mut dv) = self.draft_vocab {
+                            dv.observe_tokens(&emitted_toks);
+                        } else {
+                            let use_shortlist =
+                                self.drafter.as_ref().is_some_and(|d| d.use_shortlist);
+                            if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
+                                sl.observe_tokens(&emitted_toks);
+                            }
+                        }
+                        self.think_gear.observe_acceptance(k_bulk, n_acc);
+                        self.observe_think_gear_tokens(&emitted_toks);
+                    }
+
+                    if n_acc == k_bulk {
+                        consecutive_full_copy_blocks += 1;
+                    } else {
+                        consecutive_full_copy_blocks = 0;
+                        self.state
+                            .scratch
+                            .reclaim_prefill_scratch(&self.engine.ctx.device, &self.engine.hp)?;
+                    }
+
+                    cycles += 1;
+                    total_accepted += n_acc;
+
+                    let mut stopped = false;
+                    for &tok in &emitted_toks {
+                        if tokens.len() >= max_tokens {
+                            stopped = true;
+                            break;
+                        }
+                        tokens.push(tok);
+                        if stop_on_eos && eos_set.contains(&tok) {
+                            hit_eos = true;
+                            stopped = true;
+                            break;
+                        }
+                        if !on_token(tok, None) {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                    cur_tok = next_tok;
+                    continue;
+                }
+            }
+
             if copy_only_active && max_k > 0 {
                 // Zero-RAM ContextCopyOnly speculation (`VibeCodyH/glimmer15-16gb-mac`):
                 // widens burst window `7 -> 15` after a full-window hit; proposes 0 drafts on
@@ -11758,6 +13314,11 @@ impl GlimmerRuntime {
                     if from_local_sam {
                         self.sam.observe_outcome(k_draft, n_acc);
                     }
+                    if k_draft >= 4 && n_acc == k_draft {
+                        consecutive_full_copy_blocks += 1;
+                    } else {
+                        consecutive_full_copy_blocks = 0;
+                    }
 
                     let keep = n_acc + 1;
                     self.state.rollback(pre_pos + keep);
@@ -11795,6 +13356,7 @@ impl GlimmerRuntime {
                     continue;
                 } else {
                     copy_win.observe_miss();
+                    consecutive_full_copy_blocks = 0;
                 }
             }
 
@@ -11898,6 +13460,7 @@ impl GlimmerRuntime {
             // (Resident auto mode): skip doomed DFlash draft probes while buffering target taps
             // in `taps_verify` so context stays 100% synchronized at full standalone T=1 speed!
             if standalone_pl_hit.is_none() && auto_adaptive && self.timing.should_suppress_probe(max_k) {
+                consecutive_full_copy_blocks = 0;
                 if self.timing.skip_draft_remaining > 0 {
                     self.timing.skip_draft_remaining -= 1;
                 }
@@ -11920,7 +13483,9 @@ impl GlimmerRuntime {
                 self.fed_tokens.push(cur_tok);
                 self.sam.feed_token(cur_tok);
                 pending_taps += 1;
-                if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
+                if let Some(ref mut dv) = self.draft_vocab {
+                    dv.observe_tokens(&[cur_tok]);
+                } else if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
                     sl.observe_tokens(&[cur_tok]);
                 }
 
@@ -11983,21 +13548,54 @@ impl GlimmerRuntime {
                 sam_standalone_hit = true;
                 prompt_lookup_hits += 1;
             } else if use_tree && max_k >= 2 {
-                // Unified adaptive 16-node DFlash-2 + Unary Rescue + SAM Merged Verification Tree (`orochi` #2)
-                // with likeliest-first spine ordering and optional 2-stage lazy depth-7+8 evaluation.
-                let max_nodes = (1 + max_k).min(GLIMMER_MAX_VERIFY_T);
+                // Speculative tree drafting: either opt-in AtomicBot `MUSETR01` neural 8-node tree
+                // (`GLIMMER_NEURAL_SELECTOR=1`) or default unified adaptive 16-node DFlash-2 +
+                // Unary Rescue + SAM Merged Verification Tree (`orochi` #2).
+                let using_neural_tree = self.neural_selector.is_some();
+                let max_nodes = if using_neural_tree {
+                    (1 + max_k).min(MUSE_TREE_MAX_NODES)
+                } else {
+                    (1 + max_k).min(GLIMMER_MAX_VERIFY_T)
+                };
                 let tp0 = Instant::now();
-                let mut tree = {
+                let mut tree = if let Some(ref neural) = self.neural_selector {
                     let dr = self.drafter.as_ref().unwrap();
                     let ring = self.df_ring.as_mut().unwrap();
                     let sl = self.df_shortlist.as_mut().unwrap();
-                    if dr.use_shortlist {
+                    if let Some(ref mut dv) = self.draft_vocab {
+                        dv.observe_tokens(&[cur_tok]);
+                    } else if dr.use_shortlist {
                         sl.observe_tokens(&[cur_tok]);
                     }
-                    let (t, _ran_stage2) = dr.propose_unified_tree(
+                    let tail_n = self.fed_tokens.len().min(511);
+                    let mut recent_hist = Vec::with_capacity(tail_n + 1);
+                    recent_hist.extend_from_slice(&self.fed_tokens[self.fed_tokens.len() - tail_n..]);
+                    recent_hist.push(cur_tok);
+                    dr.propose_neural_tree(
                         &self.engine,
                         ring,
                         sl,
+                        self.draft_vocab.as_mut(),
+                        neural,
+                        cur_tok,
+                        &recent_hist,
+                        max_k,
+                        max_nodes,
+                    )?
+                } else {
+                    let dr = self.drafter.as_ref().unwrap();
+                    let ring = self.df_ring.as_mut().unwrap();
+                    let sl = self.df_shortlist.as_mut().unwrap();
+                    if let Some(ref mut dv) = self.draft_vocab {
+                        dv.observe_tokens(&[cur_tok]);
+                    } else if dr.use_shortlist {
+                        sl.observe_tokens(&[cur_tok]);
+                    }
+                    let (t, _ran_stage2) = dr.propose_unified_tree_with_vocab(
+                        &self.engine,
+                        ring,
+                        sl,
+                        self.draft_vocab.as_mut(),
                         cur_tok,
                         max_k,
                         max_nodes,
@@ -12007,7 +13605,7 @@ impl GlimmerRuntime {
                     )?;
                     t
                 };
-                if sam_hit.is_some() {
+                if !using_neural_tree && sam_hit.is_some() {
                     sam_used_for_verify = sam_hit.clone();
                 }
                 let prop_ms = tp0.elapsed().as_secs_f64() * 1000.0;
@@ -12050,6 +13648,7 @@ impl GlimmerRuntime {
                 };
 
                 if m_opt <= 1 {
+                    consecutive_full_copy_blocks = 0;
                     // Abort speculative verify in favor of T=1 standalone (`~91.7 ms` vs `~233 ms`!)
                     let tv0 = Instant::now();
                     let out = self.engine.forward_step(
@@ -12083,7 +13682,9 @@ impl GlimmerRuntime {
                         );
                     }
                     self.timing.observe_dflash_cycle(1, prop_ms + ver_ms);
-                    if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
+                    if let Some(ref mut dv) = self.draft_vocab {
+                        dv.observe_tokens(&[next_tok]);
+                    } else if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
                         sl.observe_tokens(&[next_tok]);
                     }
                     cycles += 1;
@@ -12115,10 +13716,18 @@ impl GlimmerRuntime {
                     let dr = self.drafter.as_ref().unwrap();
                     let ring = self.df_ring.as_mut().unwrap();
                     let sl = self.df_shortlist.as_mut().unwrap();
-                    if dr.use_shortlist {
+                    if let Some(ref mut dv) = self.draft_vocab {
+                        dv.observe_tokens(&[cur_tok]);
+                    } else if dr.use_shortlist {
                         sl.observe_tokens(&[cur_tok]);
                     }
-                    let d = dr.propose_block(&self.engine, ring, sl, cur_tok)?;
+                    let d = dr.propose_block_with_vocab(
+                        &self.engine,
+                        ring,
+                        sl,
+                        self.draft_vocab.as_mut(),
+                        cur_tok,
+                    )?;
                     (d, dr.apply_target_scale)
                 };
                 let prop_ms = tp0.elapsed().as_secs_f64() * 1000.0;
@@ -12179,6 +13788,7 @@ impl GlimmerRuntime {
                 dflash_prop_ms = Some(prop_ms);
 
                 if k_eff == 0 {
+                    consecutive_full_copy_blocks = 0;
                     // Abort speculative verify in favor of T=1 standalone (`~91.7 ms` vs `~233 ms`!)
                     let tv0 = Instant::now();
                     let out = self.engine.forward_step(
@@ -12208,7 +13818,9 @@ impl GlimmerRuntime {
                         );
                     }
                     self.timing.observe_dflash_cycle(1, prop_ms + ver_ms);
-                    if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
+                    if let Some(ref mut dv) = self.draft_vocab {
+                        dv.observe_tokens(&[next_tok]);
+                    } else if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
                         sl.observe_tokens(&[next_tok]);
                     }
                     cycles += 1;
@@ -12341,6 +13953,15 @@ impl GlimmerRuntime {
                     prompt_lookup_hits += 1;
                 }
                 self.sam.observe_outcome(sam_d.len(), sam_acc);
+                if (sam_standalone_hit && k_draft >= 4 && n_acc == k_draft)
+                    || (!sam_standalone_hit && sam_d.len() >= 4 && sam_acc == sam_d.len())
+                {
+                    consecutive_full_copy_blocks += 1;
+                } else {
+                    consecutive_full_copy_blocks = 0;
+                }
+            } else {
+                consecutive_full_copy_blocks = 0;
             }
 
             let ta0 = Instant::now();
@@ -12358,7 +13979,9 @@ impl GlimmerRuntime {
                     .observe_dflash_cycle(keep, prop_ms + ver_ms + app_ms);
             }
 
-            if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
+            if let Some(ref mut dv) = self.draft_vocab {
+                dv.observe_tokens(&emitted_toks);
+            } else if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
                 sl.observe_tokens(&emitted_toks);
             }
 
@@ -12401,6 +14024,12 @@ impl GlimmerRuntime {
             ) {
                 dr.append_context_hidden(&self.engine.ctx, ring, taps_buf, 0, pending_taps)?;
             }
+        }
+
+        if self.state.scratch.t_cap > GLIMMER_MAX_VERIFY_T {
+            self.state
+                .scratch
+                .reclaim_prefill_scratch(&self.engine.ctx.device, &self.engine.hp)?;
         }
 
         Ok(GlimmerDecodeStats {
@@ -13082,6 +14711,7 @@ pub fn run_bench(cfg: GlimmerConfig, pp_len: usize, tg_len: usize) -> Result<()>
     };
     let kv_tag = match rt.state.kv_quant {
         GlimmerKvQuant::Q8 => "",
+        GlimmerKvQuant::K8V4 => " (k8v4)",
         GlimmerKvQuant::Tq4 => " (tq4)",
     };
     println!("========================================================================");
@@ -13134,18 +14764,25 @@ pub fn run_bench(cfg: GlimmerConfig, pp_len: usize, tg_len: usize) -> Result<()>
 
     // 2b. DFlash-2 + Prompt-Lookup
     if let Some(ref dr) = rt.drafter {
-        let vocab_label = if dr.use_shortlist {
-            "shortlist"
+        let vocab_label = if let Some(ref dv) = rt.draft_vocab {
+            format!("pruned({})", dv.base_len())
+        } else if dr.use_shortlist {
+            "shortlist".to_string()
         } else {
-            "full202k"
+            "full202k".to_string()
+        };
+        let tree_label = if rt.neural_selector.is_some() {
+            ", tree=neural(MUSETR01)"
+        } else {
+            ""
         };
         let adapt_label = match rt.dflash_p_min {
             None => "auto-tps".to_string(),
             Some(p) => format!("p_min={p:.2}"),
         };
         println!(
-            "  --- Speculative (DFlash-2 k<={}, {}, vocab={} + PromptLookup) ---",
-            rt.dflash_k, adapt_label, vocab_label
+            "  --- Speculative (DFlash-2 k<={}, {}, vocab={}{} + PromptLookup) ---",
+            rt.dflash_k, adapt_label, vocab_label, tree_label
         );
         let mut spec_sum = 0.0f64;
         for (label, ids) in &domain_ids {
@@ -13276,8 +14913,12 @@ pub fn run_profile(cfg: GlimmerConfig) -> Result<()> {
                 let dr = rt.drafter.as_ref().unwrap();
                 let ring = rt.df_ring.as_mut().unwrap();
                 let sl = rt.df_shortlist.as_mut().unwrap();
-                sl.observe_tokens(&[cur]);
-                dr.propose_block(&rt.engine, ring, sl, cur)?
+                if let Some(ref mut dv) = rt.draft_vocab {
+                    dv.observe_tokens(&[cur]);
+                } else {
+                    sl.observe_tokens(&[cur]);
+                }
+                dr.propose_block_with_vocab(&rt.engine, ring, sl, rt.draft_vocab.as_mut(), cur)?
             };
             let prop_ms = tp0.elapsed().as_secs_f64() * 1000.0;
 
@@ -16356,9 +17997,9 @@ mod tests {
         let d = 128usize;
         let scale = 1.0f32 / (d as f32).sqrt();
 
-        // Verify 52-layer KV RAM math at 32K: dynamic starts at 4096 (79.4 MB Q8 / 39.7 MB TQ4)
-        // vs static 32K (272.8 MB Q8 / 136.4 MB TQ4), with SWA layers fixed at 2560!
-        for quant in [GlimmerKvQuant::Q8, GlimmerKvQuant::Tq4] {
+        // Verify 52-layer KV RAM math at 32K: dynamic starts at 4096 (79.4 MB Q8 / 60.7 MB K8V4 / 39.7 MB TQ4)
+        // vs static 32K (272.8 MB Q8 / 208.6 MB K8V4 / 136.4 MB TQ4), with SWA layers fixed at 2560!
+        for quant in [GlimmerKvQuant::Q8, GlimmerKvQuant::K8V4, GlimmerKvQuant::Tq4] {
             let swa = GlimmerKvLayer::new_with_quant(
                 &ctx.device,
                 n_kv,
@@ -16394,17 +18035,24 @@ mod tests {
                 / (1024.0 * 1024.0);
             let mb_static = (39 * swa.resident_bytes() + 13 * global_32k.resident_bytes()) as f64
                 / (1024.0 * 1024.0);
-            if quant == GlimmerKvQuant::Q8 {
-                assert!((mb_dyn - 79.42).abs() < 0.2, "unexpected Q8 dyn KV: {mb_dyn:.2} MB");
-                assert!((mb_static - 272.8).abs() < 0.5, "unexpected Q8 static 32K KV: {mb_static:.2} MB");
-            } else {
-                assert!((mb_dyn - 39.71).abs() < 0.2, "unexpected TQ4 dyn KV: {mb_dyn:.2} MB");
-                assert!((mb_static - 136.4).abs() < 0.5, "unexpected TQ4 static 32K KV: {mb_static:.2} MB");
+            match quant {
+                GlimmerKvQuant::Q8 => {
+                    assert!((mb_dyn - 79.42).abs() < 0.2, "unexpected Q8 dyn KV: {mb_dyn:.2} MB");
+                    assert!((mb_static - 272.8).abs() < 0.5, "unexpected Q8 static 32K KV: {mb_static:.2} MB");
+                }
+                GlimmerKvQuant::K8V4 => {
+                    assert!((mb_dyn - 60.73).abs() < 0.2, "unexpected K8V4 dyn KV: {mb_dyn:.2} MB");
+                    assert!((mb_static - 208.6).abs() < 0.5, "unexpected K8V4 static 32K KV: {mb_static:.2} MB");
+                }
+                GlimmerKvQuant::Tq4 => {
+                    assert!((mb_dyn - 39.71).abs() < 0.2, "unexpected TQ4 dyn KV: {mb_dyn:.2} MB");
+                    assert!((mb_static - 136.4).abs() < 0.5, "unexpected TQ4 static 32K KV: {mb_static:.2} MB");
+                }
             }
         }
 
         // 2. Real GPU bit-exact parity test: 4096 -> 8192 dynamic growth vs static 8192
-        //    for BOTH Q8 and TQ4 KV modes!
+        //    for Q8, K8V4, and TQ4 KV modes!
         let pso_attn_p2 = ctx.pipeline("glimmer_gqa_attn_gated_p2").unwrap();
         let q_norm: Vec<f32> = (0..d).map(|i| 0.90 + 0.0015 * i as f32).collect();
         let k_norm: Vec<f32> = (0..d).map(|i| 1.05 - 0.0015 * i as f32).collect();
@@ -16434,11 +18082,16 @@ mod tests {
         let v_in_buf = MtlBuffer::from_slice(&ctx.device, &v_all).unwrap();
         let g_buf = MtlBuffer::from_slice(&ctx.device, &g_cur).unwrap();
 
-        for quant in [GlimmerKvQuant::Q8, GlimmerKvQuant::Tq4] {
+        for quant in [GlimmerKvQuant::Q8, GlimmerKvQuant::K8V4, GlimmerKvQuant::Tq4] {
             let (pso_qk, pso_p1, attn_tg) = match quant {
                 GlimmerKvQuant::Q8 => (
                     ctx.pipeline("glimmer_qk_norm_rope_kv_write").unwrap(),
                     ctx.pipeline("glimmer_gqa_attn_gated_p1").unwrap(),
+                    (32, 4, 1),
+                ),
+                GlimmerKvQuant::K8V4 => (
+                    ctx.pipeline("glimmer_kv_write_k8v4").unwrap(),
+                    ctx.pipeline("glimmer_gqa_attn_gated_k8v4_p1").unwrap(),
                     (32, 4, 1),
                 ),
                 GlimmerKvQuant::Tq4 => (
@@ -17603,9 +19256,10 @@ mod tests {
 
     #[test]
     fn glimmer_gqa_swa_ring4_direct_l1_gpu_parity() {
-        // 1. Verify strict arch_gen >= 15 (Apple9+) runtime gating
-        assert!(!use_glimmer_swa_ring4_direct_l1(
-            13,
+        // 1. Verify probe/env gating (`GLIMMER_SWA_RING4=0/1` overrides probe; structural guards hold)
+        assert!(!use_glimmer_swa_ring4_direct_l1_with(
+            None,
+            false,
             GlimmerKvQuant::Q8,
             2048,
             32,
@@ -17613,17 +19267,9 @@ mod tests {
             1,
             2048
         ));
-        assert!(!use_glimmer_swa_ring4_direct_l1(
-            14,
-            GlimmerKvQuant::Q8,
-            2048,
-            32,
-            2,
-            16,
-            2048
-        ));
-        assert!(use_glimmer_swa_ring4_direct_l1(
-            15,
+        assert!(use_glimmer_swa_ring4_direct_l1_with(
+            None,
+            true,
             GlimmerKvQuant::Q8,
             2048,
             32,
@@ -17631,8 +19277,10 @@ mod tests {
             1,
             2048
         ));
-        assert!(use_glimmer_swa_ring4_direct_l1(
-            16,
+        // Explicit env override beats probe decision
+        assert!(use_glimmer_swa_ring4_direct_l1_with(
+            Some(true),
+            false,
             GlimmerKvQuant::Q8,
             2048,
             32,
@@ -17640,9 +19288,20 @@ mod tests {
             16,
             2048
         ));
-        // Must NOT trigger for global attention (window == 0), TQ4 KV, or prefill T > 16
-        assert!(!use_glimmer_swa_ring4_direct_l1(
-            15,
+        assert!(!use_glimmer_swa_ring4_direct_l1_with(
+            Some(false),
+            true,
+            GlimmerKvQuant::Q8,
+            2048,
+            32,
+            2,
+            16,
+            2048
+        ));
+        // Must NOT trigger for global attention (window == 0), TQ4/K8V4 KV, or prefill T > 16
+        assert!(!use_glimmer_swa_ring4_direct_l1_with(
+            Some(true),
+            true,
             GlimmerKvQuant::Q8,
             0,
             32,
@@ -17650,8 +19309,9 @@ mod tests {
             1,
             2048
         ));
-        assert!(!use_glimmer_swa_ring4_direct_l1(
-            15,
+        assert!(!use_glimmer_swa_ring4_direct_l1_with(
+            Some(true),
+            true,
             GlimmerKvQuant::Tq4,
             2048,
             32,
@@ -17659,8 +19319,19 @@ mod tests {
             1,
             2048
         ));
-        assert!(!use_glimmer_swa_ring4_direct_l1(
-            15,
+        assert!(!use_glimmer_swa_ring4_direct_l1_with(
+            Some(true),
+            true,
+            GlimmerKvQuant::K8V4,
+            2048,
+            32,
+            2,
+            1,
+            2048
+        ));
+        assert!(!use_glimmer_swa_ring4_direct_l1_with(
+            Some(true),
+            true,
             GlimmerKvQuant::Q8,
             2048,
             32,
@@ -17668,6 +19339,25 @@ mod tests {
             32,
             2048
         ));
+
+        // 1b. Verify 4-pair alternating selection rule (>=5% faster in >=3/4 pairs + parity)
+        let (sel, wins, _, _) = should_select_swa_ring4_from_pairs(
+            true,
+            &[(100.0, 90.0), (100.0, 94.0), (100.0, 95.0), (100.0, 98.0)],
+        );
+        assert!(sel && wins == 3, "3/4 wins >= 5% faster should select ring4");
+
+        let (sel_2of4, wins_2of4, _, _) = should_select_swa_ring4_from_pairs(
+            true,
+            &[(100.0, 90.0), (100.0, 92.0), (100.0, 96.0), (100.0, 97.0)],
+        );
+        assert!(!sel_2of4 && wins_2of4 == 2, "2/4 wins must NOT select ring4");
+
+        let (sel_fail_parity, _, _, _) = should_select_swa_ring4_from_pairs(
+            false,
+            &[(100.0, 50.0), (100.0, 50.0), (100.0, 50.0), (100.0, 50.0)],
+        );
+        assert!(!sel_fail_parity, "failed parity must NEVER select ring4");
 
         // 2. Run glimmer_gqa_swa_ring4_direct_l1 directly on GPU (including M1 Pro!) vs 1pass MMA
         let mut ctx = MetalContext::new().expect("MetalContext");
@@ -18064,5 +19754,614 @@ mod tests {
         assert!(!gear.is_bursting());
         assert_eq!(gear.max_verify_width(), 16);
         assert_eq!(gear.max_draft_k(), 15);
+    }
+
+    #[test]
+    fn glimmer_swa_ring4_runtime_probe_gpu_test() {
+        let mut ctx = MetalContext::new().expect("MetalContext");
+        ctx.compile_library(&[("glimmer", include_str!("../shaders/glimmer.metal"))], None)
+            .expect("compile glimmer.metal");
+
+        let res = probe_glimmer_swa_ring4_direct_l1(&ctx);
+        assert!(
+            res.failed_reason.is_none(),
+            "SWA ring4 probe unexpectedly failed: {:?}",
+            res
+        );
+        assert!(
+            res.parity_passed,
+            "SWA ring4 probe parity failed: rel_l2={:.3e}, max_diff={:.3e}",
+            res.rel_l2, res.max_diff
+        );
+        assert!(res.rel_l2 < 1e-3, "rel_l2 too high: {}", res.rel_l2);
+        assert!(res.max_diff < 5e-3, "max_diff too high: {}", res.max_diff);
+        assert_eq!(res.total_pairs, 4);
+        assert!(res.wins <= 4);
+        assert!(res.onepass_median_us > 0.0 && res.onepass_median_us.is_finite());
+        assert!(res.ring4_median_us > 0.0 && res.ring4_median_us.is_finite());
+
+        // Verify process-cached OnceLock returns deterministic cached decision on repeated calls
+        let c1 = cached_glimmer_swa_ring4_probe(&ctx);
+        let c2 = cached_glimmer_swa_ring4_probe(&ctx);
+        assert_eq!(c1.selected, c2.selected);
+        assert_eq!(c1.wins, c2.wins);
+        assert!(c1.parity_passed);
+    }
+
+    #[test]
+    fn glimmer_k8v4_kv_memory_and_attention_parity() {
+        // 1. Env & CLI parsing
+        assert_eq!(GlimmerKvQuant::from_str("q8"), Some(GlimmerKvQuant::Q8));
+        assert_eq!(GlimmerKvQuant::from_str("k8v4"), Some(GlimmerKvQuant::K8V4));
+        assert_eq!(GlimmerKvQuant::from_str("K8_V4"), Some(GlimmerKvQuant::K8V4));
+        assert_eq!(GlimmerKvQuant::from_str("tq4"), Some(GlimmerKvQuant::Tq4));
+        assert_eq!(GlimmerKvQuant::from_str("unknown"), None);
+        assert_eq!(
+            parse_glimmer_kv_quant_env(Some("k8v4"), Some("tq4")),
+            GlimmerKvQuant::K8V4
+        );
+        assert_eq!(
+            parse_glimmer_kv_quant_env(None, Some("k8_v4")),
+            GlimmerKvQuant::K8V4
+        );
+        assert_eq!(parse_glimmer_kv_quant_env(None, None), GlimmerKvQuant::Q8);
+
+        // 2. Exact KV memory byte savings: 208 B/head/tok vs 272 B (Q8, -23.53%) and 512 B (BF16, 2.46x smaller)
+        let mut ctx = MetalContext::new().expect("MetalContext");
+        ctx.compile_library(&[("glimmer", include_str!("../shaders/glimmer.metal"))], None)
+            .expect("compile glimmer.metal");
+
+        let n_q = 32usize;
+        let n_kv = 2usize;
+        let d = 128usize;
+        let (kq_b, ks_b, vq_b, vs_b) = GlimmerKvLayer::row_byte_strides(d, GlimmerKvQuant::K8V4);
+        assert_eq!((kq_b, ks_b, vq_b, vs_b), (128, 8, 64, 8));
+        assert_eq!(kq_b + ks_b + vq_b + vs_b, 208);
+
+        let kv_q8_layer = GlimmerKvLayer::new_with_quant(
+            &ctx.device,
+            n_kv,
+            d,
+            false,
+            GLIMMER_DEFAULT_SLIDING_WINDOW,
+            4096,
+            GlimmerKvQuant::Q8,
+        )
+        .unwrap();
+        let kv_k8v4_layer = GlimmerKvLayer::new_with_quant(
+            &ctx.device,
+            n_kv,
+            d,
+            false,
+            GLIMMER_DEFAULT_SLIDING_WINDOW,
+            4096,
+            GlimmerKvQuant::K8V4,
+        )
+        .unwrap();
+        assert_eq!(kv_k8v4_layer.resident_bytes(), n_kv * 4096 * 208);
+        assert_eq!(kv_q8_layer.resident_bytes(), n_kv * 4096 * 272);
+        let savings_vs_q8 =
+            1.0 - (kv_k8v4_layer.resident_bytes() as f64) / (kv_q8_layer.resident_bytes() as f64);
+        assert!(
+            (savings_vs_q8 - (64.0 / 272.0)).abs() < 1e-6,
+            "K8V4 savings vs Q8 must be exact 23.53%, got {:.4}%",
+            savings_vs_q8 * 100.0
+        );
+
+        // 3. GPU write + 1pass + Split-K p1+p2 parity vs Q8 & CPU FP32 reference!
+        let pso_qk_q8 = ctx.pipeline("glimmer_qk_norm_rope_kv_write").unwrap();
+        let pso_qk_k8v4 = ctx.pipeline("glimmer_kv_write_k8v4").unwrap();
+        let pso_attn_q8 = ctx.pipeline("glimmer_gqa_attn_gated_1pass").unwrap();
+        let pso_attn_k8v4_1p = ctx.pipeline("glimmer_gqa_attn_gated_k8v4_1pass").unwrap();
+        let pso_attn_k8v4_p1 = ctx.pipeline("glimmer_gqa_attn_gated_k8v4_p1").unwrap();
+        let pso_attn_p2 = ctx.pipeline("glimmer_gqa_attn_gated_p2").unwrap();
+
+        let q_norm: Vec<f32> = (0..d).map(|i| 0.90 + 0.0015 * i as f32).collect();
+        let k_norm: Vec<f32> = (0..d).map(|i| 1.05 - 0.0015 * i as f32).collect();
+        let q_norm_buf = MtlBuffer::from_slice(&ctx.device, &q_norm).unwrap();
+        let k_norm_buf = MtlBuffer::from_slice(&ctx.device, &k_norm).unwrap();
+
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let mut rng = Rng64::new(0x4B38_5634_2080_CAFEu64);
+        let mut rand_bf16 = |n: usize, amp: f32| -> Vec<u16> {
+            (0..n)
+                .map(|i| {
+                    let base = ((i as f32) * 0.017).sin() * 0.10;
+                    f32_to_bf16_rne(base + (rng.next_f32() * 2.0 - 1.0) * amp)
+                })
+                .collect()
+        };
+
+        // Test both local SWA (with ring wrap) and global full causal attention, T=1 and T=8
+        let cases: &[(usize, usize, usize, u32)] = &[
+            (1, 255, 512, 0),
+            (8, 260, 512, 256),
+            (4, 510, 512, 256),
+        ];
+
+        for &(t_len, pos0, k_cap, window) in cases {
+            let total_toks = pos0 + t_len;
+            let q_all = rand_bf16(total_toks * n_q * d, 0.45);
+            let k_all = rand_bf16(total_toks * n_kv * d, 0.45);
+            let v_all = rand_bf16(total_toks * n_kv * d, 0.45);
+            let g_cur = rand_bf16(t_len * n_q * d, 1.1);
+
+            let q_in_q8 = MtlBuffer::from_slice(&ctx.device, &q_all).unwrap();
+            let q_in_k8v4 = MtlBuffer::from_slice(&ctx.device, &q_all).unwrap();
+            let k_in_buf = MtlBuffer::from_slice(&ctx.device, &k_all).unwrap();
+            let v_in_buf = MtlBuffer::from_slice(&ctx.device, &v_all).unwrap();
+            let g_buf = MtlBuffer::from_slice(&ctx.device, &g_cur).unwrap();
+
+            let kv_q8 = GlimmerKvLayer::new_with_quant(
+                &ctx.device,
+                n_kv,
+                d,
+                window > 0,
+                if window > 0 { k_cap - GLIMMER_MAX_PREFILL_CHUNK.min(k_cap / 2) } else { 2048 },
+                k_cap,
+                GlimmerKvQuant::Q8,
+            )
+            .unwrap();
+            let kv_k8v4 = GlimmerKvLayer::new_with_quant(
+                &ctx.device,
+                n_kv,
+                d,
+                window > 0,
+                if window > 0 { k_cap - GLIMMER_MAX_PREFILL_CHUNK.min(k_cap / 2) } else { 2048 },
+                k_cap,
+                GlimmerKvQuant::K8V4,
+            )
+            .unwrap();
+            let eff_k_cap = kv_k8v4.k_cap;
+            let eff_window = if window > 0 { window.min(eff_k_cap as u32) } else { 0 };
+
+            let out_q8 = MtlBuffer::alloc(&ctx.device, t_len * n_q * d * 2).unwrap();
+            let out_k8v4_1p = MtlBuffer::alloc(&ctx.device, t_len * n_q * d * 2).unwrap();
+            let out_k8v4_sp = MtlBuffer::alloc(&ctx.device, t_len * n_q * d * 2).unwrap();
+            let splits = 4u32;
+            let part_o = MtlBuffer::alloc(&ctx.device, n_q * t_len * splits as usize * d * 4).unwrap();
+            let part_m = MtlBuffer::alloc(&ctx.device, n_q * t_len * splits as usize * 4).unwrap();
+            let part_l = MtlBuffer::alloc(&ctx.device, n_q * t_len * splits as usize * 4).unwrap();
+
+            let qk_p = GlimmerQkRopeKvParams {
+                t: total_toks as u32,
+                pos0: 0,
+                k_cap: eff_k_cap as u32,
+                window: eff_window,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                q_row_stride: (n_q * d) as u32,
+                k_row_stride: (n_kv * d) as u32,
+                v_row_stride: (n_kv * d) as u32,
+                rope_mode: if eff_window > 0 { 1 } else { 0 },
+                eps: GLIMMER_DEFAULT_RMS_EPS,
+                neg_log2_step: -0.29580576,
+                tree_depths: [0; 4],
+                is_tree: 0,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            let attn_p = GlimmerGqaAttnParams {
+                t: t_len as u32,
+                pos0: pos0 as u32,
+                k_cap: eff_k_cap as u32,
+                window: eff_window,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                splits: 1,
+                has_gate: 1,
+                scale,
+                is_tree: 0,
+                pad1: 0,
+                pad2: 0,
+                tree_depths: [0; 4],
+                tree_anc_mask: [0; 8],
+            };
+            let mut attn_sp_p = attn_p;
+            attn_sp_p.splits = splits;
+
+            let q_cur_byte_off = pos0 * n_q * d * 2;
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_qk_q8,
+                &[
+                    (q_in_q8.raw(), 0),
+                    (k_in_buf.raw(), 0),
+                    (v_in_buf.raw(), 0),
+                    (q_norm_buf.raw(), 0),
+                    (k_norm_buf.raw(), 0),
+                    (q_in_q8.raw(), 0),
+                    (kv_q8.k_q.raw(), 0),
+                    (kv_q8.k_s.raw(), 0),
+                    (kv_q8.v_q.raw(), 0),
+                    (kv_q8.v_s.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&qk_p))],
+                (n_q + 2 * n_kv, total_toks, 1),
+                (32, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_qk_k8v4,
+                &[
+                    (q_in_k8v4.raw(), 0),
+                    (k_in_buf.raw(), 0),
+                    (v_in_buf.raw(), 0),
+                    (q_norm_buf.raw(), 0),
+                    (k_norm_buf.raw(), 0),
+                    (q_in_k8v4.raw(), 0),
+                    (kv_k8v4.k_q.raw(), 0),
+                    (kv_k8v4.k_s.raw(), 0),
+                    (kv_k8v4.v_q.raw(), 0),
+                    (kv_k8v4.v_s.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&qk_p))],
+                (n_q + 2 * n_kv, total_toks, 1),
+                (32, 1, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_attn_q8,
+                &[
+                    (q_in_q8.raw(), q_cur_byte_off),
+                    (kv_q8.k_q.raw(), 0),
+                    (kv_q8.k_s.raw(), 0),
+                    (kv_q8.v_q.raw(), 0),
+                    (kv_q8.v_s.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_q8.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&attn_p))],
+                (1, n_kv, t_len),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_attn_k8v4_1p,
+                &[
+                    (q_in_k8v4.raw(), q_cur_byte_off),
+                    (kv_k8v4.k_q.raw(), 0),
+                    (kv_k8v4.k_s.raw(), 0),
+                    (kv_k8v4.v_q.raw(), 0),
+                    (kv_k8v4.v_s.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_k8v4_1p.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&attn_p))],
+                (1, n_kv, t_len),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_attn_k8v4_p1,
+                &[
+                    (q_in_k8v4.raw(), q_cur_byte_off),
+                    (kv_k8v4.k_q.raw(), 0),
+                    (kv_k8v4.k_s.raw(), 0),
+                    (kv_k8v4.v_q.raw(), 0),
+                    (kv_k8v4.v_s.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_k8v4_sp.raw(), 0),
+                    (part_o.raw(), 0),
+                    (part_m.raw(), 0),
+                    (part_l.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&attn_sp_p))],
+                (1, n_kv, t_len * splits as usize),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_attn_p2,
+                &[
+                    (part_o.raw(), 0),
+                    (part_m.raw(), 0),
+                    (part_l.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_k8v4_sp.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&attn_sp_p))],
+                (1, n_q, t_len),
+                (32, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error: {:?}", cb.error());
+
+            // Verify K buffers of K8V4 are 100% bit-identical to Q8!
+            assert_eq!(
+                kv_k8v4.k_q.as_slice::<u8>(kv_k8v4.k_q.len()),
+                kv_q8.k_q.as_slice::<u8>(kv_q8.k_q.len()),
+                "K8V4 keys must be bit-identical to Q8_0"
+            );
+            assert_eq!(
+                kv_k8v4.k_s.as_slice::<u8>(kv_k8v4.k_s.len()),
+                kv_q8.k_s.as_slice::<u8>(kv_q8.k_s.len()),
+                "K8V4 key scales must be bit-identical to Q8_0"
+            );
+
+            let o_q8 = out_q8.as_slice::<u16>(t_len * n_q * d);
+            let o_1p = out_k8v4_1p.as_slice::<u16>(t_len * n_q * d);
+            let o_sp = out_k8v4_sp.as_slice::<u16>(t_len * n_q * d);
+
+            let cosine = |a: &[u16], b: &[u16]| -> f64 {
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&ua, &ub) in a.iter().zip(b.iter()) {
+                    let fa = bf16_to_f32(ua) as f64;
+                    let fb = bf16_to_f32(ub) as f64;
+                    assert!(fa.is_finite() && fb.is_finite(), "NaN/Inf in K8V4 output");
+                    dot += fa * fb;
+                    na += fa * fa;
+                    nb += fb * fb;
+                }
+                dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+            };
+
+            let cos_1p = cosine(o_q8, o_1p);
+            let cos_sp = cosine(o_q8, o_sp);
+            let cos_1p_vs_sp = cosine(o_1p, o_sp);
+            assert!(
+                cos_1p >= 0.996,
+                "K8V4 1pass vs Q8 cosine too low for T={t_len}, pos0={pos0}, w={eff_window}: {cos_1p:.6}"
+            );
+            assert!(
+                cos_sp >= 0.996,
+                "K8V4 p1+p2 vs Q8 cosine too low for T={t_len}, pos0={pos0}, w={eff_window}: {cos_sp:.6}"
+            );
+            assert!(
+                cos_1p_vs_sp >= 0.9999,
+                "K8V4 1pass vs Split-K mismatch for T={t_len}, pos0={pos0}, w={eff_window}: {cos_1p_vs_sp:.6}"
+            );
+        }
+
+        // 4. Verify `glimmer_compact_kv_tree_k8v4` compacts non-sequential winning branch bit-exactly
+        let pso_compact_k8v4 = ctx.pipeline("glimmer_compact_kv_tree_k8v4").unwrap();
+        let k_cap = 32usize;
+        let pos0 = 4usize;
+        let kv_tree = GlimmerKvLayer::new_with_quant(
+            &ctx.device,
+            n_kv,
+            d,
+            false,
+            2048,
+            k_cap,
+            GlimmerKvQuant::K8V4,
+        )
+        .unwrap();
+        // Fill unique deterministic bytes per (head, slot)
+        {
+            let kq = kv_tree.k_q.as_mut_slice::<u8>(n_kv * k_cap * 128);
+            let ks = kv_tree.k_s.as_mut_slice::<u8>(n_kv * k_cap * 8);
+            let vq = kv_tree.v_q.as_mut_slice::<u8>(n_kv * k_cap * 64);
+            let vs = kv_tree.v_s.as_mut_slice::<u8>(n_kv * k_cap * 8);
+            for h in 0..n_kv {
+                for s in 0..k_cap {
+                    for i in 0..128 {
+                        kq[(h * k_cap + s) * 128 + i] = ((h * 37 + s * 13 + i) & 0xFF) as u8;
+                    }
+                    for i in 0..64 {
+                        vq[(h * k_cap + s) * 64 + i] = ((h * 53 + s * 19 + i + 7) & 0xFF) as u8;
+                    }
+                    for i in 0..8 {
+                        ks[(h * k_cap + s) * 8 + i] = ((h * 11 + s * 5 + i) & 0xFF) as u8;
+                        vs[(h * k_cap + s) * 8 + i] = ((h * 29 + s * 7 + i + 3) & 0xFF) as u8;
+                    }
+                }
+            }
+        }
+        let orig_kq = kv_tree.k_q.as_slice::<u8>(n_kv * k_cap * 128).to_vec();
+        let orig_ks = kv_tree.k_s.as_slice::<u8>(n_kv * k_cap * 8).to_vec();
+        let orig_vq = kv_tree.v_q.as_slice::<u8>(n_kv * k_cap * 64).to_vec();
+        let orig_vs = kv_tree.v_s.as_slice::<u8>(n_kv * k_cap * 8).to_vec();
+
+        let win_path: [u8; 4] = [0, 3, 5, 7];
+        let cp = GlimmerCompactKvTreeParams {
+            pos0: pos0 as u32,
+            k_cap: k_cap as u32,
+            window: 0,
+            num_kv_heads: n_kv as u32,
+            keep: win_path.len() as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+            win_nodes: pack_u8_16(&win_path),
+        };
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        MetalContext::dispatch_1d(
+            &enc,
+            pso_compact_k8v4,
+            &[
+                (kv_tree.k_q.raw(), 0),
+                (kv_tree.k_s.raw(), 0),
+                (kv_tree.v_q.raw(), 0),
+                (kv_tree.v_s.raw(), 0),
+            ],
+            &[(4, bytemuck::bytes_of(&cp))],
+            (n_kv, 1, 1),
+            (32, 1, 1),
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert!(cb.error().is_none());
+
+        let got_kq = kv_tree.k_q.as_slice::<u8>(n_kv * k_cap * 128);
+        let got_ks = kv_tree.k_s.as_slice::<u8>(n_kv * k_cap * 8);
+        let got_vq = kv_tree.v_q.as_slice::<u8>(n_kv * k_cap * 64);
+        let got_vs = kv_tree.v_s.as_slice::<u8>(n_kv * k_cap * 8);
+        for h in 0..n_kv {
+            for (d_idx, &src_node) in win_path.iter().enumerate() {
+                let dst_s = pos0 + d_idx;
+                let src_s = pos0 + src_node as usize;
+                assert_eq!(
+                    &got_kq[(h * k_cap + dst_s) * 128..(h * k_cap + dst_s + 1) * 128],
+                    &orig_kq[(h * k_cap + src_s) * 128..(h * k_cap + src_s + 1) * 128]
+                );
+                assert_eq!(
+                    &got_ks[(h * k_cap + dst_s) * 8..(h * k_cap + dst_s + 1) * 8],
+                    &orig_ks[(h * k_cap + src_s) * 8..(h * k_cap + src_s + 1) * 8]
+                );
+                assert_eq!(
+                    &got_vq[(h * k_cap + dst_s) * 64..(h * k_cap + dst_s + 1) * 64],
+                    &orig_vq[(h * k_cap + src_s) * 64..(h * k_cap + src_s + 1) * 64]
+                );
+                assert_eq!(
+                    &got_vs[(h * k_cap + dst_s) * 8..(h * k_cap + dst_s + 1) * 8],
+                    &orig_vs[(h * k_cap + src_s) * 8..(h * k_cap + src_s + 1) * 8]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn glimmer_bulk_copy_trigger_sizing_and_rollback_tests() {
+        // 1. Off-by-default & env parsing
+        assert!(!parse_glimmer_bulk_copy_env(None, None));
+        assert!(parse_glimmer_bulk_copy_env(Some("1"), None));
+        assert!(parse_glimmer_bulk_copy_env(None, Some("true")));
+        assert!(!parse_glimmer_bulk_copy_env(Some("0"), Some("1")));
+        if std::env::var_os("GLIMMER_BULK_COPY").is_none()
+            && std::env::var_os("PEWTER_BULK_COPY").is_none()
+        {
+            let cfg = GlimmerConfig::for_model(PathBuf::from("nonexistent.gguf"));
+            assert!(!cfg.bulk_copy, "bulk_copy must be opt-in (off by default)");
+        }
+
+        // 2. Trigger threshold (3 consecutive full blocks) + min_pos gating + chunk sizing (64 vs 128)
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(false, 5, 3000, GLIMMER_BULK_COPY_MIN_POS, 128, 256),
+            None
+        );
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 2, 3000, GLIMMER_BULK_COPY_MIN_POS, 128, 256),
+            None
+        );
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 2050, GLIMMER_BULK_COPY_MIN_POS, 128, 256),
+            None
+        );
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 2051, GLIMMER_BULK_COPY_MIN_POS, 15, 256),
+            None
+        );
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 2051, GLIMMER_BULK_COPY_MIN_POS, 128, 256),
+            Some(128)
+        );
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 2051, GLIMMER_BULK_COPY_MIN_POS, 100, 256),
+            Some(64)
+        );
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 2051, GLIMMER_BULK_COPY_MIN_POS, 128, 70),
+            Some(64)
+        );
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 2051, GLIMMER_BULK_COPY_MIN_POS, 45, 256),
+            Some(40)
+        );
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 2051, GLIMMER_BULK_COPY_MIN_POS, 16, 256),
+            Some(16)
+        );
+        // Custom min_pos for tests works cleanly
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 128, 64, 128, 128),
+            Some(128)
+        );
+
+        // 3. Exact mid-chunk mismatch rollback (greedy multi-batch 8-row early exit)
+        let drafts: Vec<u32> = (10..74).collect(); // 64 drafts
+        let pre_pos = 2100usize;
+        // Suppose mismatch occurs at draft index 19 (batch 2, row 3: expects 29, target predicts 999)
+        let mut batches_eval = 0usize;
+        let mut verdict = None;
+        for row_start in (0..drafts.len() + 1).step_by(8) {
+            batches_eval += 1;
+            let batch_rows = 8usize.min(drafts.len() + 1 - row_start);
+            let mut argmax = Vec::with_capacity(batch_rows);
+            for r in 0..batch_rows {
+                let g = row_start + r;
+                if g == 19 {
+                    argmax.push(999);
+                } else if g < drafts.len() {
+                    argmax.push(drafts[g]);
+                } else {
+                    argmax.push(777);
+                }
+            }
+            if let BulkCopyBatchVerdict::Done {
+                n_accepted,
+                next_tok,
+            } = verify_bulk_copy_batch_greedy(&drafts, row_start, &argmax)
+            {
+                verdict = Some((n_accepted, next_tok));
+                break;
+            }
+        }
+        assert_eq!(batches_eval, 3, "must early-exit on batch 2 (rows 16..24)");
+        assert_eq!(verdict, Some((19, 999)));
+        let keep = 19 + 1;
+        assert_eq!(pre_pos + keep, 2120, "exact rollback pos after mid-chunk mismatch");
+
+        // 4. Full 64-draft accept + bonus token across 9 batches (65 rows)
+        let mut full_verdict = None;
+        for row_start in (0..drafts.len() + 1).step_by(8) {
+            let batch_rows = 8usize.min(drafts.len() + 1 - row_start);
+            let mut argmax = Vec::with_capacity(batch_rows);
+            for r in 0..batch_rows {
+                let g = row_start + r;
+                argmax.push(if g < drafts.len() { drafts[g] } else { 888 });
+            }
+            if let BulkCopyBatchVerdict::Done {
+                n_accepted,
+                next_tok,
+            } = verify_bulk_copy_batch_greedy(&drafts, row_start, &argmax)
+            {
+                full_verdict = Some((n_accepted, next_tok));
+                break;
+            }
+        }
+        assert_eq!(full_verdict, Some((64, 888)));
+
+        // 5. Sampled exact verification mid-chunk mismatch (identical distribution to 1-by-1 sampling)
+        let vocab = 16usize;
+        let drafts_s: Vec<u32> = vec![3, 5, 7, 9, 11, 13, 2, 4, 6, 8];
+        let mut logits_all = vec![-20.0f32; (drafts_s.len() + 1) * vocab];
+        for (i, &d_tok) in drafts_s.iter().enumerate() {
+            // Make rows 0..4 deterministic on d_tok, row 4 deterministic on token 1 (mismatch!)
+            let winner = if i == 4 { 1usize } else { d_tok as usize };
+            logits_all[i * vocab + winner] = 20.0;
+        }
+        logits_all[drafts_s.len() * vocab + 15] = 20.0;
+        let params = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.9,
+        };
+        let mut rng = Rng64::new(0xB01C_C097);
+        let v_batch0 = verify_bulk_copy_batch_exact(
+            &drafts_s,
+            0,
+            8,
+            &logits_all[..8 * vocab],
+            vocab,
+            vocab,
+            params,
+            &mut rng,
+        );
+        assert_eq!(
+            v_batch0,
+            BulkCopyBatchVerdict::Done {
+                n_accepted: 4,
+                next_tok: 1
+            }
+        );
     }
 }

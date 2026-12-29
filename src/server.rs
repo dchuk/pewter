@@ -445,6 +445,19 @@ pub trait InferenceBackend: Send + Sync + 'static {
         tx: mpsc::UnboundedSender<Result<GenChunk>>,
     ) -> Result<()>;
 
+    /// Active prefill precision reported by `/v1/models` and startup metadata
+    /// (`"bf16"` or `"int8"`). Defaults to `"bf16"` until overridden by an engine wired
+    /// with `--prefill int8|bf16|auto`.
+    fn prefill_precision(&self) -> &str {
+        "bf16"
+    }
+
+    /// Configured shallow prefix checkpoint boundary in tokens (`PEWTER_SHALLOW_PREFIX_TOKENS`,
+    /// default `2048`, `0` disables two-point shallow checkpointing).
+    fn shallow_prefix_tokens(&self) -> usize {
+        crate::checkpoint::shallow_prefix_tokens_from_env()
+    }
+
     /// Optional hook called on server startup when [`ServerConfig::session_dir`] is configured
     /// to attach crash-safe persistent NVMe session resume to the backend's
     /// [`crate::checkpoint::PrefixCheckpointBank`].
@@ -530,6 +543,38 @@ impl Default for ServerConfig {
             session_dir: None,
         }
     }
+}
+
+/// Runtime startup/model metadata exposed via `/v1/models` and startup banners.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerRuntimeMetadata {
+    pub model_id: String,
+    pub prefill_precision: String,
+    pub shallow_prefix_tokens: usize,
+}
+
+/// Snapshot [`ServerRuntimeMetadata`] from an [`InferenceBackend`].
+pub fn backend_runtime_metadata(backend: &dyn InferenceBackend) -> ServerRuntimeMetadata {
+    ServerRuntimeMetadata {
+        model_id: backend.model_id().to_string(),
+        prefill_precision: backend.prefill_precision().to_string(),
+        shallow_prefix_tokens: backend.shallow_prefix_tokens(),
+    }
+}
+
+/// Plan the optional intermediate shallow prefix checkpoint boundary for a server request
+/// (returns `Some(shallow_boundary)` when `prompt_len >= shallow_boundary * 2` and
+/// `reused_tokens < shallow_boundary`; `None` when disabled or unnecessary).
+pub fn plan_two_point_prefix_checkpoint(
+    prompt_len: usize,
+    reused_tokens: usize,
+    shallow_boundary: usize,
+) -> Option<usize> {
+    crate::checkpoint::plan_shallow_checkpoint_boundary(
+        prompt_len,
+        reused_tokens,
+        shallow_boundary,
+    )
 }
 
 /// Attach `cfg.session_dir` (when `Some`) to `bank`, logging the resulting
@@ -3739,15 +3784,20 @@ async fn handle_health(State(state): State<ServerState>) -> Json<Value> {
 }
 
 async fn handle_models(State(state): State<ServerState>) -> Json<Value> {
-    let model_id = state.backend.model_id();
+    let meta = backend_runtime_metadata(state.backend.as_ref());
     Json(json!({
         "object": "list",
         "data": [
             {
-                "id": model_id,
+                "id": meta.model_id,
                 "object": "model",
                 "created": state.started_unix,
-                "owned_by": "pewter"
+                "owned_by": "pewter",
+                "prefill_precision": meta.prefill_precision,
+                "pewter": {
+                    "prefill_precision": meta.prefill_precision,
+                    "shallow_prefix_tokens": meta.shallow_prefix_tokens,
+                }
             }
         ]
     }))
@@ -10650,5 +10700,60 @@ mod tests {
         )
         .await;
         assert_eq!(enc_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn handle_models_exposes_prefill_precision_and_two_point_prefix_metadata() {
+        struct PrecisionBackend {
+            precision: &'static str,
+            shallow: usize,
+        }
+        impl InferenceBackend for PrecisionBackend {
+            fn model_id(&self) -> &str {
+                "pewter-test-model"
+            }
+            fn generate_stream(
+                &self,
+                _req: GenRequest,
+                _tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn prefill_precision(&self) -> &str {
+                self.precision
+            }
+            fn shallow_prefix_tokens(&self) -> usize {
+                self.shallow
+            }
+        }
+
+        for (prec, shallow) in [("bf16", 2048usize), ("int8", 1024usize)] {
+            let state = ServerState {
+                backend: Arc::new(PrecisionBackend {
+                    precision: prec,
+                    shallow,
+                }),
+                started_unix: 1_700_000_000,
+                stuck_cfg: StuckDetectorConfig::default(),
+                stuck_stats: Arc::new(StuckStats::default()),
+                result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+                global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
+                think_leash_default: false,
+                telemetry: None,
+                sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+                quiet_stderr: true,
+            };
+            let Json(val) = handle_models(State(state)).await;
+            assert_eq!(val["object"], "list");
+            assert_eq!(val["data"][0]["id"], "pewter-test-model");
+            assert_eq!(val["data"][0]["prefill_precision"], prec);
+            assert_eq!(val["data"][0]["pewter"]["prefill_precision"], prec);
+            assert_eq!(val["data"][0]["pewter"]["shallow_prefix_tokens"], shallow);
+        }
+
+        assert_eq!(plan_two_point_prefix_checkpoint(6000, 0, 2048), Some(2048));
+        assert_eq!(plan_two_point_prefix_checkpoint(3000, 0, 2048), None);
+        assert_eq!(plan_two_point_prefix_checkpoint(6000, 2048, 2048), None);
+        assert_eq!(plan_two_point_prefix_checkpoint(6000, 0, 0), None);
     }
 }

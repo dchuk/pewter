@@ -25,6 +25,12 @@ use crate::embed_stream::EmbedTable;
 use crate::format::{DFlashSplitBufs, PupBinManifest};
 use crate::metal::{MetalContext, MtlBuffer};
 use crate::pack::{bf16_to_f32, f32_to_bf16_rne};
+#[allow(unused_imports)]
+pub use crate::prompt_lookup::{
+    BULK_COPY_DEFAULT_MIN_POS, BULK_COPY_ESCALATION_THRESHOLD, BULK_COPY_LARGE_LEN,
+    BULK_COPY_MIN_FULL_BLOCK, BULK_COPY_MIN_REMAINING, BULK_COPY_SMALL_LEN, BulkCopyTracker,
+    bulk_copy_env_enabled, parse_bulk_copy_env_str,
+};
 
 /// Number of DFlash2 decoder layers.
 pub const DFLASH_LAYERS: usize = 5;

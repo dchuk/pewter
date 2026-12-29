@@ -8,6 +8,11 @@
 ## Model Downloads & Shared Cache
 - Always download HuggingFace models into the standard shared HuggingFace Hub cache (`HF_HUB_CACHE` → `$HF_HOME/hub` → `~/.cache/huggingface/hub/`), using `hf download <repo> ...` without `--local-dir`, so models are shared across `pewter`, `mlx-lm`, `omlx`, `llama.cpp`, and other local engines without duplicate downloads.
 
+## Benchmarking & Experiment Tracking
+- Validate performance optimizations with `./scripts/bench-ab.py` using **paired alternating fresh-process runs** (`A,B` on odd rounds, `B,A` on even rounds, `--rounds 3` minimum, `--cooldown 2.0`), verifying **100% SHA-256 greedy parity** and clean macOS thermal/swap telemetry.
+- Log structured run data to `benchmarks/experiments.csv` (automatic via `scripts/bench-ab.py`) and record **both accepted wins and rejected/opt-in trials** in `docs/EXPERIMENTS.md` so future contributors do not repeat disproven experiments.
+- Gate Apple9+ / Apple10+ kernel paths cleanly on `MTLDevice` GPU family (`arch_gen >= 15` / `MTLGPUFamilyApple10`) so Apple7 (M1) and Apple8 (M2) never regress.
+
 ## Documentation & README Freshness
 - Whenever you add or change a supported model, named preset, CLI command/flag, environment toggle, HTTP endpoint, GUI feature, or verified benchmark number, update `README.md` (and `src/presets.rs` if preset RAM/speed changed) before committing.
 - **Two-Layer Writing Standard (No Jargon Walls):** Write every feature or optimization in `README.md` so both non-technical Mac users and LLM/Metal engineers get value immediately:

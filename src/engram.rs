@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -27,6 +27,10 @@ pub const ENGRAM_DEFAULT_WIDTH: usize = 128;
 
 /// Qwen4 EOS reset token ID used by `shift_right_ignore_eos`.
 pub const ENGRAM_EOS_ID: i64 = 248_044;
+
+/// Maximum OS pages advised per anchor-token `madvise(MADV_WILLNEED)` prefetch call
+/// (16 heads x up to 2 disjoint pages for trits + scale = 32 pages max, <= 512 KiB on Apple Silicon).
+pub const ANCHOR_PREFETCH_MAX_PAGES: usize = 32;
 
 /// Maximum bytes per single `libc::pread` syscall (`1 GiB`) to avoid Darwin's `> INT_MAX` `EINVAL`.
 const MAX_PREAD_CHUNK_BYTES: usize = 1024 * 1024 * 1024;
@@ -295,6 +299,34 @@ impl EpochDedupIndexer {
     }
 }
 
+/// Exact shard and byte-offset address of one Engram row (`128` ternary elements + `f16` scale).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnchorRowAddress {
+    /// Global row index across all 128 shards (`shard * rows_per_shard + row_in_shard`).
+    pub row_index: u32,
+    /// Shard index (`0..ENGRAM_NUM_SHARDS`).
+    pub shard: usize,
+    /// Row index within `shard` (`0..rows_per_shard`).
+    pub row_in_shard: usize,
+    /// Byte offset of packed base-3 trits within the `.tern` shard file.
+    pub trits_byte_offset: usize,
+    /// Byte length of packed base-3 trits covering all 128 elements (`26` or `27` bytes).
+    pub trits_byte_len: usize,
+    /// Byte offset of the FP16 row scale within the `.tern` shard file.
+    pub scale_byte_offset: usize,
+    /// Byte length of the FP16 row scale (`2` bytes).
+    pub scale_byte_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct EngramNgramParams {
+    multipliers: [i64; 3],
+    vocab_sizes: [i64; 16],
+    offsets: [i64; 16],
+}
+
+type PrefetchWorkerShared = (Mutex<PrefetchState>, Condvar);
+
 /// Layer-2 ternary Engram lookup table (`128` shards x `[rows_per_shard, 128]`).
 pub struct EngramTable {
     pub mode: EngramMode,
@@ -304,6 +336,8 @@ pub struct EngramTable {
     pub scale_bytes_per_shard: usize,
     backing: EngramBacking,
     dedup: Mutex<EpochDedupIndexer>,
+    ngram_params: OnceLock<EngramNgramParams>,
+    prefetch_worker: Mutex<Option<Weak<PrefetchWorkerShared>>>,
 }
 
 impl EngramTable {
@@ -444,7 +478,255 @@ impl EngramTable {
             scale_bytes_per_shard,
             backing,
             dedup: Mutex::new(EpochDedupIndexer::new()),
+            ngram_params: OnceLock::new(),
+            prefetch_worker: Mutex::new(None),
         })
+    }
+
+    /// Store the model's Layer-1 PLE n-gram hash parameters so [`Self::prefetch_anchor_token`]
+    /// can compute the exact 16 head row addresses without callers passing table parameters each step.
+    pub fn set_ngram_params(
+        &self,
+        multipliers: [i64; 3],
+        vocab_sizes: [i64; 16],
+        offsets: [i64; 16],
+    ) {
+        let _ = self.ngram_params.set(EngramNgramParams {
+            multipliers,
+            vocab_sizes,
+            offsets,
+        });
+    }
+
+    fn attach_prefetch_worker(&self, worker: Weak<PrefetchWorkerShared>) {
+        if let Ok(mut guard) = self.prefetch_worker.lock() {
+            *guard = Some(worker);
+        }
+    }
+
+    /// Compute the exact 16 n-gram row indices for a single upcoming anchor token given its
+    /// preceding 2-token history `(prev2, prev1)` (`None` maps to `ENGRAM_EOS_ID`, matching
+    /// `shift_right_ignore_eos` in full verification).
+    #[inline]
+    pub fn compute_anchor_ngram_indices(
+        prev2: Option<u32>,
+        prev1: Option<u32>,
+        anchor_tok: u32,
+        mult: &[i64; 3],
+        vocab_sizes: &[i64; 16],
+        offsets: &[i64; 16],
+    ) -> [u32; 16] {
+        let mut ctx = [
+            prev2.map_or(ENGRAM_EOS_ID, |t| t as i64),
+            prev1.map_or(ENGRAM_EOS_ID, |t| t as i64),
+        ];
+        let mut out = [0u32; 16];
+        Self::compute_ngram_indices_into(&[anchor_tok], &mut ctx, mult, vocab_sizes, offsets, &mut out);
+        out
+    }
+
+    /// Resolve a global Engram row index to its exact `(shard, row_in_shard, trits_off/len, scale_off/len)`
+    /// address, using the identical byte layout as [`Self::gather_cpu_bf16`].
+    #[inline]
+    pub fn resolve_row_address(&self, row_index: u32) -> Option<AnchorRowAddress> {
+        let idx = row_index as usize;
+        let shard = idx / self.rows_per_shard;
+        if shard >= ENGRAM_NUM_SHARDS {
+            return None;
+        }
+        let row_in_shard = idx - shard * self.rows_per_shard;
+        let e0 = row_in_shard * self.width;
+        let b0 = e0 / 5;
+        let d0 = e0 - b0 * 5;
+        let n_bytes = (d0 + self.width + 4) / 5;
+        let sc_off = self.trits_bytes_per_shard + row_in_shard * 2;
+        Some(AnchorRowAddress {
+            row_index,
+            shard,
+            row_in_shard,
+            trits_byte_offset: b0,
+            trits_byte_len: n_bytes,
+            scale_byte_offset: sc_off,
+            scale_byte_len: 2,
+        })
+    }
+
+    /// Compute the exact 16 shard/row addresses for a single anchor token `(prev2, prev1, anchor_tok)`.
+    pub fn compute_anchor_row_addresses(
+        &self,
+        prev2: Option<u32>,
+        prev1: Option<u32>,
+        anchor_tok: u32,
+        mult: &[i64; 3],
+        vocab_sizes: &[i64; 16],
+        offsets: &[i64; 16],
+    ) -> [Option<AnchorRowAddress>; 16] {
+        let indices =
+            Self::compute_anchor_ngram_indices(prev2, prev1, anchor_tok, mult, vocab_sizes, offsets);
+        std::array::from_fn(|h| self.resolve_row_address(indices[h]))
+    }
+
+    /// Bounded, best-effort anchor-token cold Engram/PLE prefetch (`DeeStiz/quench` PR #225).
+    ///
+    /// Invoke right before launching the 5-layer DFlash-2 draft GPU pass so macOS/NVMe fetches
+    /// token 0's scattered Engram pages concurrently with neural drafting:
+    /// - `CpuMmap`: issues bounded `libc::madvise(..., MADV_WILLNEED)` on deduplicated,
+    ///   page-aligned shard row pages (clamped to [`ANCHOR_PREFETCH_MAX_PAGES`]).
+    /// - `SsdStream`: enqueues a non-blocking anchor warm-up job into the attached
+    ///   `pup-engram-prefetch` worker so the upcoming verification gather hits the decoded
+    ///   token-0 cache with 0 extra NVMe reads.
+    /// - `MetalNocopy`: zero-cost no-op (already resident in unified Metal memory).
+    ///
+    /// Returns the number of OS pages advised (`CpuMmap`) or rows enqueued (`SsdStream`), or `0`
+    /// on no-op / unconfigured parameters.
+    pub fn prefetch_anchor_token(
+        &self,
+        prev2: Option<u32>,
+        prev1: Option<u32>,
+        anchor_tok: u32,
+    ) -> usize {
+        if matches!(self.backing, EngramBacking::MetalNocopy { .. }) {
+            return 0;
+        }
+        let Some(params) = self.ngram_params.get() else {
+            return 0;
+        };
+        self.prefetch_anchor_token_with_params(
+            prev2,
+            prev1,
+            anchor_tok,
+            &params.multipliers,
+            &params.vocab_sizes,
+            &params.offsets,
+        )
+    }
+
+    /// Same as [`Self::prefetch_anchor_token`] with explicit n-gram hash parameters.
+    pub fn prefetch_anchor_token_with_params(
+        &self,
+        prev2: Option<u32>,
+        prev1: Option<u32>,
+        anchor_tok: u32,
+        mult: &[i64; 3],
+        vocab_sizes: &[i64; 16],
+        offsets: &[i64; 16],
+    ) -> usize {
+        if matches!(self.backing, EngramBacking::MetalNocopy { .. }) {
+            return 0;
+        }
+        let indices =
+            Self::compute_anchor_ngram_indices(prev2, prev1, anchor_tok, mult, vocab_sizes, offsets);
+        self.prefetch_anchor_indices(&indices)
+    }
+
+    /// Low-level bounded anchor prefetch operating directly on precomputed 16-head row indices.
+    pub fn prefetch_anchor_indices(&self, indices: &[u32; 16]) -> usize {
+        match &self.backing {
+            EngramBacking::MetalNocopy { .. } => 0,
+            EngramBacking::CpuMmap { mmaps, .. } => {
+                #[cfg(unix)]
+                {
+                    let ps_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                    if ps_raw <= 0 {
+                        return 0;
+                    }
+                    let ps = ps_raw as usize;
+                    let page_mask = !(ps - 1);
+                    let mut pages = [0usize; ANCHOR_PREFETCH_MAX_PAGES];
+                    let mut n_pages = 0usize;
+
+                    let push_range = |pages: &mut [usize; ANCHOR_PREFETCH_MAX_PAGES],
+                                      n_pages: &mut usize,
+                                      mm: &Mmap,
+                                      off: usize,
+                                      len: usize| {
+                        if *n_pages >= ANCHOR_PREFETCH_MAX_PAGES || off >= mm.len() || len == 0 {
+                            return;
+                        }
+                        let base = mm.as_ptr() as usize;
+                        let end_off = off.saturating_add(len).min(mm.len());
+                        let mut p = (base + off) & page_mask;
+                        let last_byte = base + end_off - 1;
+                        let end_p = last_byte & page_mask;
+                        loop {
+                            if !pages[..*n_pages].contains(&p) {
+                                pages[*n_pages] = p;
+                                *n_pages += 1;
+                                if *n_pages >= ANCHOR_PREFETCH_MAX_PAGES {
+                                    break;
+                                }
+                            }
+                            if p >= end_p {
+                                break;
+                            }
+                            p += ps;
+                        }
+                    };
+
+                    for &idx in indices {
+                        if n_pages >= ANCHOR_PREFETCH_MAX_PAGES {
+                            break;
+                        }
+                        let Some(addr) = self.resolve_row_address(idx) else {
+                            continue;
+                        };
+                        if addr.shard >= mmaps.len() {
+                            continue;
+                        }
+                        let mm = &mmaps[addr.shard];
+                        push_range(
+                            &mut pages,
+                            &mut n_pages,
+                            mm,
+                            addr.trits_byte_offset,
+                            addr.trits_byte_len,
+                        );
+                        push_range(
+                            &mut pages,
+                            &mut n_pages,
+                            mm,
+                            addr.scale_byte_offset,
+                            addr.scale_byte_len,
+                        );
+                    }
+
+                    let mut advised = 0usize;
+                    for &page_addr in &pages[..n_pages] {
+                        let rc = unsafe {
+                            libc::madvise(
+                                page_addr as *mut libc::c_void,
+                                ps,
+                                libc::MADV_WILLNEED,
+                            )
+                        };
+                        if rc == 0 {
+                            advised += 1;
+                        }
+                    }
+                    advised
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (mmaps, indices);
+                    0
+                }
+            }
+            EngramBacking::SsdStream(_) => {
+                let worker = self
+                    .prefetch_worker
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(Weak::upgrade));
+                let Some(shared) = worker else {
+                    return 0;
+                };
+                if enqueue_anchor_warmup(&shared, *indices) {
+                    indices.len()
+                } else {
+                    0
+                }
+            }
+        }
     }
 
     /// Return `(trits_lo, trits_hi, scales_f16)` Metal buffers when in `MetalNocopy` mode.
@@ -821,24 +1103,54 @@ fn pread_exact(fd: libc::c_int, mut buf: &mut [u8], mut offset: libc::off_t) -> 
 // Async Overlapped Prefetch Worker (runs during Layer 0 so Layer 1 waits 0 ms)
 // =============================================================================
 
-struct PrefetchJob {
-    indices: Vec<u32>,
-    out_buf: MtlBuffer,
-    out_offset_u16: usize,
+enum PrefetchWork {
+    Full {
+        indices: Vec<u32>,
+        out_buf: MtlBuffer,
+        out_offset_u16: usize,
+    },
+    AnchorWarmup {
+        indices: [u32; 16],
+    },
+}
+
+struct AnchorDecodedCache {
+    indices: [u32; 16],
+    bf16: [u16; 16 * ENGRAM_DEFAULT_WIDTH],
 }
 
 struct PrefetchState {
-    pending: Option<PrefetchJob>,
+    pending: Option<PrefetchWork>,
     recycled_indices: Vec<u32>,
+    anchor_cache: Option<Box<AnchorDecodedCache>>,
+    recycled_anchor_box: Option<Box<AnchorDecodedCache>>,
+    anchor_cache_hits: u64,
     in_flight: bool,
     last_error: Option<String>,
     shutdown: bool,
 }
 
+fn enqueue_anchor_warmup(shared: &PrefetchWorkerShared, indices: [u32; 16]) -> bool {
+    let (lock, cv) = shared;
+    let Ok(mut st) = lock.lock() else {
+        return false;
+    };
+    if st.shutdown || st.in_flight || st.pending.is_some() {
+        return false;
+    }
+    if st.anchor_cache.as_ref().is_some_and(|c| c.indices == indices) {
+        return true;
+    }
+    st.in_flight = true;
+    st.pending = Some(PrefetchWork::AnchorWarmup { indices });
+    cv.notify_one();
+    true
+}
+
 /// Persistent background worker thread that overlaps CPU/NVMe Engram gathering
 /// with Layer 0 GPU execution, writing BF16 embeddings directly into a shared `MtlBuffer`.
 pub struct AsyncEngramPrefetch {
-    shared: Arc<(Mutex<PrefetchState>, Condvar)>,
+    shared: Arc<PrefetchWorkerShared>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -849,19 +1161,23 @@ impl AsyncEngramPrefetch {
             Mutex::new(PrefetchState {
                 pending: None,
                 recycled_indices: Vec::with_capacity(128),
+                anchor_cache: None,
+                recycled_anchor_box: None,
+                anchor_cache_hits: 0,
                 in_flight: false,
                 last_error: None,
                 shutdown: false,
             }),
             Condvar::new(),
         ));
+        table.attach_prefetch_worker(Arc::downgrade(&shared));
         let worker_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("pup-engram-prefetch".to_string())
             .spawn(move || {
                 let (lock, cv) = &*worker_shared;
                 loop {
-                    let job = {
+                    let (work, cached_anchor, warmup_box) = {
                         let mut st = lock.lock().unwrap();
                         while st.pending.is_none() && !st.shutdown {
                             st = cv.wait(st).unwrap();
@@ -869,25 +1185,88 @@ impl AsyncEngramPrefetch {
                         if st.shutdown {
                             return;
                         }
-                        st.pending.take().unwrap()
+                        let work = st.pending.take().unwrap();
+                        match &work {
+                            PrefetchWork::Full { indices, .. } => {
+                                let hit = st
+                                    .anchor_cache
+                                    .as_ref()
+                                    .is_some_and(|c| indices.len() >= 16 && indices[..16] == c.indices);
+                                let cached = if hit {
+                                    st.anchor_cache_hits = st.anchor_cache_hits.saturating_add(1);
+                                    st.anchor_cache.take()
+                                } else {
+                                    None
+                                };
+                                (work, cached, None)
+                            }
+                            PrefetchWork::AnchorWarmup { .. } => {
+                                let bx = st.recycled_anchor_box.take().or_else(|| st.anchor_cache.take());
+                                (work, None, bx)
+                            }
+                        }
                     };
 
-                    let needed = job.indices.len() * table.width;
-                    let dst = job
-                        .out_buf
-                        .as_mut_slice::<u16>(job.out_offset_u16 + needed);
-                    let res = table
-                        .gather_cpu_bf16(&job.indices, &mut dst[job.out_offset_u16..]);
+                    match work {
+                        PrefetchWork::Full {
+                            indices,
+                            out_buf,
+                            out_offset_u16,
+                        } => {
+                            let needed = indices.len() * table.width;
+                            let dst = out_buf.as_mut_slice::<u16>(out_offset_u16 + needed);
+                            let res = if let Some(ref cached) = cached_anchor {
+                                let anchor_elems = 16 * table.width;
+                                dst[out_offset_u16..out_offset_u16 + anchor_elems]
+                                    .copy_from_slice(&cached.bf16[..anchor_elems]);
+                                if indices.len() > 16 {
+                                    table.gather_cpu_bf16(
+                                        &indices[16..],
+                                        &mut dst[out_offset_u16 + anchor_elems..],
+                                    )
+                                } else {
+                                    Ok(())
+                                }
+                            } else {
+                                table.gather_cpu_bf16(&indices, &mut dst[out_offset_u16..])
+                            };
 
-                    let mut st = lock.lock().unwrap();
-                    let mut recycled = job.indices;
-                    recycled.clear();
-                    if recycled.capacity() > st.recycled_indices.capacity() {
-                        st.recycled_indices = recycled;
+                            let mut st = lock.lock().unwrap();
+                            let mut recycled = indices;
+                            recycled.clear();
+                            if recycled.capacity() > st.recycled_indices.capacity() {
+                                st.recycled_indices = recycled;
+                            }
+                            if let Some(c) = cached_anchor {
+                                if st.anchor_cache.is_none() {
+                                    st.anchor_cache = Some(c);
+                                } else {
+                                    st.recycled_anchor_box = Some(c);
+                                }
+                            }
+                            st.last_error = res.err().map(|e| format!("{e:#}"));
+                            st.in_flight = false;
+                            cv.notify_all();
+                        }
+                        PrefetchWork::AnchorWarmup { indices } => {
+                            let mut slot = warmup_box.unwrap_or_else(|| {
+                                Box::new(AnchorDecodedCache {
+                                    indices: [0u32; 16],
+                                    bf16: [0u16; 16 * ENGRAM_DEFAULT_WIDTH],
+                                })
+                            });
+                            let res = table.gather_cpu_bf16(&indices, &mut slot.bf16);
+                            let mut st = lock.lock().unwrap();
+                            if res.is_ok() {
+                                slot.indices = indices;
+                                st.anchor_cache = Some(slot);
+                            } else {
+                                st.recycled_anchor_box = Some(slot);
+                            }
+                            st.in_flight = false;
+                            cv.notify_all();
+                        }
                     }
-                    st.last_error = res.err().map(|e| format!("{e:#}"));
-                    st.in_flight = false;
-                    cv.notify_all();
                 }
             })
             .expect("Failed to spawn pup-engram-prefetch thread");
@@ -896,6 +1275,18 @@ impl AsyncEngramPrefetch {
             shared,
             handle: Some(handle),
         }
+    }
+
+    /// Enqueue a best-effort non-blocking 16-head anchor-token warmup job into the worker.
+    /// Returns `true` if queued or already cached.
+    pub fn prefetch_anchor_indices(&self, indices: [u32; 16]) -> bool {
+        enqueue_anchor_warmup(&self.shared, indices)
+    }
+
+    /// Lifetime count of full-gather calls whose token-0 rows were served directly from the
+    /// overlapped anchor warmup cache.
+    pub fn anchor_cache_hits(&self) -> u64 {
+        self.shared.0.lock().unwrap().anchor_cache_hits
     }
 
     /// Kick off an asynchronous Engram gather directly into `out_buf` (at `out_offset_u16` BF16 elements).
@@ -907,7 +1298,7 @@ impl AsyncEngramPrefetch {
         }
         st.last_error = None;
         st.in_flight = true;
-        st.pending = Some(PrefetchJob {
+        st.pending = Some(PrefetchWork::Full {
             indices,
             out_buf,
             out_offset_u16,
@@ -947,7 +1338,7 @@ impl AsyncEngramPrefetch {
         );
         st.last_error = None;
         st.in_flight = true;
-        st.pending = Some(PrefetchJob {
+        st.pending = Some(PrefetchWork::Full {
             indices,
             out_buf,
             out_offset_u16,
@@ -1301,5 +1692,178 @@ mod tests {
         let live_res = macos_available_working_set_bytes(Some(2048));
         assert!(live_full >= live_res);
         assert_eq!(live_full.saturating_sub(live_res), 2048 * mib);
+    }
+
+    #[test]
+    fn anchor_token_prefetch_addresses_match_full_verification_and_ssd_cache_parity() {
+        let rows_per_shard = 64usize;
+        let width = ENGRAM_DEFAULT_WIDTH;
+        let trits_bps = (rows_per_shard * width).div_ceil(5);
+        let scale_bps = rows_per_shard * 2;
+        let total_rows = (ENGRAM_NUM_SHARDS * rows_per_shard) as i64;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("scratch")
+            .join(format!("engram_anchor_prefetch_{}", std::process::id()));
+        let lookup_dir = dir.join("lookup");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&lookup_dir).unwrap();
+        let _guard = ScratchDirGuard(dir.clone());
+
+        let mut shard_bytes = Vec::with_capacity(ENGRAM_NUM_SHARDS);
+        for s in 0..ENGRAM_NUM_SHARDS {
+            let mut buf = vec![0u8; trits_bps + scale_bps];
+            for (j, byte) in buf[..trits_bps].iter_mut().enumerate() {
+                *byte = ((s * 41 + j * 19 + 5) % 243) as u8;
+            }
+            for r in 0..rows_per_shard {
+                let sc_val = 0.04f32 + ((s * 11 + r * 5) % 31) as f32 * 0.03125;
+                let bits = f16::from_f32(sc_val).to_le_bytes();
+                buf[trits_bps + r * 2] = bits[0];
+                buf[trits_bps + r * 2 + 1] = bits[1];
+            }
+            std::fs::write(lookup_dir.join(format!("{s:03}.tern")), &buf).unwrap();
+            shard_bytes.push(buf);
+        }
+
+        let mult = [100_003i64, 200_003, 300_007];
+        let per_head = total_rows / 16; // 512 rows per head -> spans all 128 shards
+        let vocab_sizes: [i64; 16] = std::array::from_fn(|i| per_head - (i as i64) * 3);
+        let offsets: [i64; 16] = std::array::from_fn(|i| (i as i64) * per_head);
+
+        let mmap_tbl = EngramTable::open(&dir, rows_per_shard, width, EngramMode::CpuMmap, None)
+            .expect("open CpuMmap");
+        mmap_tbl.set_ngram_params(mult, vocab_sizes, offsets);
+
+        let ssd_tbl = Arc::new(
+            EngramTable::open(&dir, rows_per_shard, width, EngramMode::SsdStream, None)
+                .expect("open SsdStream"),
+        );
+        ssd_tbl.set_ngram_params(mult, vocab_sizes, offsets);
+
+        // 1. Regression check across start-of-sequence, 1-token prefix, EOS reset, and general histories:
+        //    anchor-token indices & shard/row byte addresses must match full verification 100% identically!
+        let cases: &[(Option<u32>, Option<u32>, u32, [u32; 4])] = &[
+            (None, None, 42, [42, 100, 200, 300]),
+            (None, Some(17), 42, [42, 101, 201, 301]),
+            (Some(99), Some(ENGRAM_EOS_ID as u32), 77, [77, 102, 202, 302]),
+            (Some(ENGRAM_EOS_ID as u32), Some(55), 88, [88, 103, 203, 303]),
+            (Some(12_345), Some(67_890), 111_222, [111_222, 9, 8, 7]),
+        ];
+
+        for &(prev2, prev1, anchor, verify_block) in cases {
+            assert_eq!(verify_block[0], anchor);
+
+            let anchor_indices = EngramTable::compute_anchor_ngram_indices(
+                prev2,
+                prev1,
+                anchor,
+                &mult,
+                &vocab_sizes,
+                &offsets,
+            );
+            let mut full_ctx = [
+                prev2.map_or(ENGRAM_EOS_ID, |t| t as i64),
+                prev1.map_or(ENGRAM_EOS_ID, |t| t as i64),
+            ];
+            let full_indices = EngramTable::compute_ngram_indices(
+                &verify_block,
+                &mut full_ctx,
+                &mult,
+                &vocab_sizes,
+                &offsets,
+            );
+
+            assert_eq!(
+                &anchor_indices[..],
+                &full_indices[..16],
+                "anchor n-gram indices must match token 0 of full verification for ({prev2:?}, {prev1:?}, {anchor})"
+            );
+
+            let addrs = mmap_tbl.compute_anchor_row_addresses(
+                prev2,
+                prev1,
+                anchor,
+                &mult,
+                &vocab_sizes,
+                &offsets,
+            );
+            for h in 0..16 {
+                let addr = addrs[h].expect("in-bounds anchor address");
+                let idx = full_indices[h] as usize;
+                let expected_shard = idx / rows_per_shard;
+                let expected_row = idx - expected_shard * rows_per_shard;
+                let expected_e0 = expected_row * width;
+                let expected_b0 = expected_e0 / 5;
+                let expected_d0 = expected_e0 - expected_b0 * 5;
+                let expected_nbytes = (expected_d0 + width + 4) / 5;
+                let expected_sc_off = trits_bps + expected_row * 2;
+
+                assert_eq!(addr.row_index, full_indices[h]);
+                assert_eq!(addr.shard, expected_shard);
+                assert_eq!(addr.row_in_shard, expected_row);
+                assert_eq!(addr.trits_byte_offset, expected_b0);
+                assert_eq!(addr.trits_byte_len, expected_nbytes);
+                assert_eq!(addr.scale_byte_offset, expected_sc_off);
+                assert_eq!(addr.scale_byte_len, 2);
+            }
+
+            // CpuMmap bounded madvise(MADV_WILLNEED) succeeds and respects page budget.
+            let pages = mmap_tbl.prefetch_anchor_token(prev2, prev1, anchor);
+            assert!(
+                pages <= ANCHOR_PREFETCH_MAX_PAGES,
+                "CpuMmap prefetch exceeded max page budget: {pages} > {ANCHOR_PREFETCH_MAX_PAGES}"
+            );
+            #[cfg(unix)]
+            assert!(pages >= 1, "expected >= 1 advised page on Unix CpuMmap");
+        }
+
+        // 2. SsdStream async worker anchor warmup -> full verification gather hits decoded token-0 cache
+        //    and produces 100% bit-exact BF16 output!
+        let Ok(metal_ctx) = crate::metal::MetalContext::new() else {
+            return;
+        };
+        let prefetcher = AsyncEngramPrefetch::start(Arc::clone(&ssd_tbl));
+        let prev2 = Some(12_345u32);
+        let prev1 = Some(67_890u32);
+        let verify_block = [111_222u32, 9, 8, 7];
+
+        let queued = ssd_tbl.prefetch_anchor_token(prev2, prev1, verify_block[0]);
+        assert_eq!(queued, 16, "SsdStream should enqueue 16 anchor rows into pup-engram-prefetch");
+        prefetcher.wait().expect("anchor warmup complete");
+
+        let out_buf = MtlBuffer::alloc(&metal_ctx.device, verify_block.len() * 16 * width * 2).unwrap();
+        let mut ctx_async = [prev2.unwrap() as i64, prev1.unwrap() as i64];
+        prefetcher.prefetch_tokens(
+            &verify_block,
+            &mut ctx_async,
+            &mult,
+            &vocab_sizes,
+            &offsets,
+            out_buf.clone(),
+            0,
+        );
+        prefetcher.wait().expect("full verify gather complete");
+        assert_eq!(
+            prefetcher.anchor_cache_hits(),
+            1,
+            "full verify gather must hit warmed anchor cache for token 0"
+        );
+
+        let mut ctx_ref = [prev2.unwrap() as i64, prev1.unwrap() as i64];
+        let ref_indices = EngramTable::compute_ngram_indices(
+            &verify_block,
+            &mut ctx_ref,
+            &mult,
+            &vocab_sizes,
+            &offsets,
+        );
+        let expected_bf16 = naive_decode_synthetic(&shard_bytes, rows_per_shard, trits_bps, &ref_indices);
+        assert_eq!(
+            out_buf.as_slice::<u16>(expected_bf16.len()),
+            expected_bf16.as_slice(),
+            "SsdStream anchor-cached full verify gather must be bit-exact"
+        );
     }
 }

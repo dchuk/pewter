@@ -207,6 +207,88 @@ pub fn propose_prompt_lookup_with_config(
     Some((drafts, take))
 }
 
+/// Variable-length variant of [`propose_prompt_lookup_with_config`] supporting long verbatim
+/// continuations (e.g., `64..=128` tokens for opt-in `--bulk-copy` prefill verification).
+///
+/// Uses the same non-overlapping, self-repetition-guarded backwards suffix scan while returning
+/// up to `max_draft` continuation tokens as a `Vec<u32>`.
+pub fn propose_prompt_lookup_long(
+    fed_tokens: &[u32],
+    cur_tok: u32,
+    max_draft: usize,
+    cfg: PromptLookupConfig,
+) -> Option<Vec<u32>> {
+    let min_n = cfg.min_ngram;
+    let max_n = cfg.max_ngram;
+    let len = fed_tokens.len();
+
+    if max_draft == 0 || min_n == 0 || min_n > max_n || len < 2 * min_n {
+        return None;
+    }
+
+    let max_end = len - min_n - 1;
+    let min_end = match cfg.max_scan_window {
+        Some(win) if win < len => (len - win).max(min_n - 1),
+        _ => min_n - 1,
+    };
+    if min_end > max_end {
+        return None;
+    }
+
+    let min_prefix_len = min_n - 1;
+    let min_prefix = &fed_tokens[len - min_prefix_len..len];
+
+    // Tracks `(best_n, best_take, best_end)` preferring longer suffix match, then longer
+    // non-overlapping continuation, then most recent occurrence.
+    let mut best: Option<(usize, usize, usize)> = None;
+
+    let mut end = max_end;
+    loop {
+        if fed_tokens[end] == cur_tok && fed_tokens[end - min_prefix_len..end] == *min_prefix {
+            let max_n_here = max_n.min(end + 1).min(len - 1 - end);
+            let mut matched_n = min_n;
+            while matched_n < max_n_here
+                && fed_tokens[end - matched_n] == fed_tokens[len - matched_n]
+            {
+                matched_n += 1;
+            }
+
+            let mut n = matched_n;
+            while n >= min_n {
+                let pos = end + 1 - n;
+                let suffix_start = len - (n - 1);
+                let cont_start = end + 1;
+                let avail = suffix_start.saturating_sub(cont_start);
+                let take = avail.min(max_draft);
+                if take > 0 && !is_recent_self_cycle(fed_tokens, pos, suffix_start, take.min(16) + n)
+                {
+                    let better = match best {
+                        None => true,
+                        Some((bn, bt, _)) => n > bn || (n == bn && take > bt),
+                    };
+                    if better {
+                        best = Some((n, take, end));
+                    }
+                    break;
+                }
+                n -= 1;
+            }
+            if best.is_some_and(|(bn, bt, _)| bn == max_n && bt == max_draft) {
+                break;
+            }
+        }
+
+        if end == min_end {
+            break;
+        }
+        end -= 1;
+    }
+
+    let (_, take, end) = best?;
+    let cont_start = end + 1;
+    Some(fed_tokens[cont_start..cont_start + take].to_vec())
+}
+
 // =============================================================================
 // Incremental Suffix Automaton (SAM) Prompt-Lookup Drafter + Rejection Cooldown
 // =============================================================================
@@ -1163,6 +1245,146 @@ impl GlobalSamCache {
     }
 }
 
+// =============================================================================
+// Opt-In `--bulk-copy` 64–128-Row Prefill Verification Tracker (`DeeStiz/quench`)
+// =============================================================================
+
+/// Consecutive full copy-only blocks required before escalating to 64–128-row bulk verification.
+pub const BULK_COPY_ESCALATION_THRESHOLD: usize = 3;
+
+/// Default minimum sequence position before escalating to bulk copy verification (`2051`).
+pub const BULK_COPY_DEFAULT_MIN_POS: usize = 2051;
+
+/// Minimum remaining generation budget required to consider bulk copy escalation (`16`).
+pub const BULK_COPY_MIN_REMAINING: usize = 16;
+
+/// Minimum proposed block length counted as a full copy block toward escalation (`7`).
+pub const BULK_COPY_MIN_FULL_BLOCK: usize = 7;
+
+/// Smaller bulk verification continuation length (`64` draft tokens -> `65` total rows).
+pub const BULK_COPY_SMALL_LEN: usize = 64;
+
+/// Larger bulk verification continuation length (`128` draft tokens -> `129` total rows).
+pub const BULK_COPY_LARGE_LEN: usize = 128;
+
+/// Parse an environment value for `PEWTER_BULK_COPY` (`1|true|yes|on` -> `true`, default `false`).
+#[inline]
+pub fn parse_bulk_copy_env_str(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Returns `true` when `PEWTER_BULK_COPY` is explicitly enabled (`"1"` / `"true"` / `"yes"` / `"on"`).
+/// Opt-in and disabled (`false`) by default.
+#[inline]
+pub fn bulk_copy_env_enabled() -> bool {
+    let raw = std::env::var("PEWTER_BULK_COPY").ok();
+    parse_bulk_copy_env_str(raw.as_deref())
+}
+
+/// Shared state machine controlling opt-in `--bulk-copy` 64–128-row prefill verification
+/// for long repeated spans (inspired by `DeeStiz/quench` `docs/copy-drafts.md`).
+///
+/// Escalates only after `>= 3` consecutive full copy blocks (`proposed >= 7 && accepted == proposed`)
+/// at sequence position `pos >= min_pos` (default `2051`) with `max_remaining >= 16`.
+/// Any partial acceptance, short block, or non-copy block immediately resets the streak to `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkCopyTracker {
+    /// Consecutive full copy-only blocks (`proposed >= 7 && accepted == proposed`).
+    pub consecutive_full_copy_blocks: usize,
+    /// Opt-in enable flag (`false` by default unless `--bulk-copy` or `PEWTER_BULK_COPY=1`).
+    pub enabled: bool,
+    /// Minimum sequence position before escalating to bulk verification (default `2051`).
+    pub min_pos: usize,
+}
+
+impl Default for BulkCopyTracker {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl BulkCopyTracker {
+    /// Construct a tracker with explicit `enabled` flag and default `min_pos = 2051`.
+    #[inline]
+    pub const fn new(enabled: bool) -> Self {
+        Self {
+            consecutive_full_copy_blocks: 0,
+            enabled,
+            min_pos: BULK_COPY_DEFAULT_MIN_POS,
+        }
+    }
+
+    /// Construct a tracker with explicit `enabled` flag and custom `min_pos`.
+    #[inline]
+    pub const fn with_min_pos(enabled: bool, min_pos: usize) -> Self {
+        Self {
+            consecutive_full_copy_blocks: 0,
+            enabled,
+            min_pos,
+        }
+    }
+
+    /// Construct a tracker honoring `PEWTER_BULK_COPY` (default `false`).
+    #[inline]
+    pub fn from_env() -> Self {
+        Self::new(bulk_copy_env_enabled())
+    }
+
+    /// Reset consecutive full-copy streak to `0`.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.consecutive_full_copy_blocks = 0;
+    }
+
+    /// Record the outcome of a copy-only speculative verification block.
+    ///
+    /// Increments `consecutive_full_copy_blocks` iff `proposed >= 7 && accepted == proposed`;
+    /// otherwise resets the streak to `0`.
+    #[inline]
+    pub fn record_copy_block(&mut self, proposed: usize, accepted: usize) {
+        if proposed >= BULK_COPY_MIN_FULL_BLOCK && accepted == proposed {
+            self.consecutive_full_copy_blocks =
+                self.consecutive_full_copy_blocks.saturating_add(1);
+        } else {
+            self.consecutive_full_copy_blocks = 0;
+        }
+    }
+
+    /// Record any non-copy block (DFlash-2 neural draft or solo `T=1` step), resetting the streak.
+    #[inline]
+    pub fn record_non_copy_block(&mut self) {
+        self.consecutive_full_copy_blocks = 0;
+    }
+
+    /// Returns `true` when all escalation gates are met:
+    /// `enabled && consecutive_full_copy_blocks >= 3 && pos >= min_pos && max_remaining >= 16`.
+    #[inline]
+    pub fn should_escalate(&self, pos: usize, max_remaining: usize) -> bool {
+        self.enabled
+            && self.consecutive_full_copy_blocks >= BULK_COPY_ESCALATION_THRESHOLD
+            && pos >= self.min_pos
+            && max_remaining >= BULK_COPY_MIN_REMAINING
+    }
+
+    /// Choose the bulk verification draft length (`128`, `64`, or `0` to fall back to normal 7-row copy).
+    #[inline]
+    pub fn choose_bulk_len(&self, available_cont: usize, max_remaining: usize) -> usize {
+        let avail = available_cont.min(max_remaining);
+        if avail >= BULK_COPY_LARGE_LEN {
+            BULK_COPY_LARGE_LEN
+        } else if avail >= BULK_COPY_SMALL_LEN {
+            BULK_COPY_SMALL_LEN
+        } else {
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1598,6 +1820,112 @@ mod tests {
         assert!(cache.is_empty());
         assert_eq!(cache.propose_suffix(&[1070, 1071, 1072, 1073], 4), None);
         assert_eq!(cache.stats().resets, 1);
+    }
+
+    #[test]
+    fn bulk_copy_tracker_escalation_sizing_reset_and_gating() {
+        // Off by default (unless PEWTER_BULK_COPY=1 is set externally).
+        let default_tracker = BulkCopyTracker::default();
+        assert!(!default_tracker.enabled);
+        assert_eq!(default_tracker.min_pos, BULK_COPY_DEFAULT_MIN_POS);
+        assert_eq!(default_tracker.consecutive_full_copy_blocks, 0);
+
+        // Env parser: opt-in only on 1/true/yes/on.
+        assert!(parse_bulk_copy_env_str(Some("1")));
+        assert!(parse_bulk_copy_env_str(Some("true")));
+        assert!(parse_bulk_copy_env_str(Some("TRUE")));
+        assert!(parse_bulk_copy_env_str(Some("yes")));
+        assert!(parse_bulk_copy_env_str(Some("on")));
+        assert!(!parse_bulk_copy_env_str(Some("0")));
+        assert!(!parse_bulk_copy_env_str(Some("false")));
+        assert!(!parse_bulk_copy_env_str(Some("")));
+        assert!(!parse_bulk_copy_env_str(None));
+
+        // Disabled tracker never escalates even after 3+ full blocks at pos >= 2051.
+        let mut disabled = BulkCopyTracker::new(false);
+        for _ in 0..5 {
+            disabled.record_copy_block(7, 7);
+        }
+        assert_eq!(disabled.consecutive_full_copy_blocks, 5);
+        assert!(!disabled.should_escalate(4096, 256));
+
+        // Enabled tracker requires 3 consecutive full copy blocks (proposed >= 7, accepted == proposed).
+        let mut tracker = BulkCopyTracker::new(true);
+        assert!(!tracker.should_escalate(2051, 256));
+
+        // Short block (< 7) resets instead of incrementing.
+        tracker.record_copy_block(6, 6);
+        assert_eq!(tracker.consecutive_full_copy_blocks, 0);
+
+        tracker.record_copy_block(7, 7);
+        assert_eq!(tracker.consecutive_full_copy_blocks, 1);
+        assert!(!tracker.should_escalate(2051, 256));
+
+        tracker.record_copy_block(7, 7);
+        assert_eq!(tracker.consecutive_full_copy_blocks, 2);
+        assert!(!tracker.should_escalate(2051, 256));
+
+        // 3rd consecutive full block unlocks escalation!
+        tracker.record_copy_block(7, 7);
+        assert_eq!(tracker.consecutive_full_copy_blocks, 3);
+        assert!(tracker.should_escalate(2051, 256));
+        assert!(tracker.should_escalate(2051, 16));
+
+        // min_pos gating (default 2051) and max_remaining >= 16 gating.
+        assert!(!tracker.should_escalate(2050, 256));
+        assert!(!tracker.should_escalate(0, 256));
+        assert!(!tracker.should_escalate(2051, 15));
+        assert!(!tracker.should_escalate(4096, 0));
+
+        // Custom min_pos respected.
+        let mut custom = BulkCopyTracker::with_min_pos(true, 512);
+        for _ in 0..3 {
+            custom.record_copy_block(15, 15);
+        }
+        assert!(!custom.should_escalate(511, 128));
+        assert!(custom.should_escalate(512, 128));
+
+        // Bulk length sizing: 128 if min(avail, rem) >= 128, else 64 if >= 64, else 0.
+        assert_eq!(tracker.choose_bulk_len(200, 256), 128);
+        assert_eq!(tracker.choose_bulk_len(128, 128), 128);
+        assert_eq!(tracker.choose_bulk_len(128, 127), 64);
+        assert_eq!(tracker.choose_bulk_len(127, 256), 64);
+        assert_eq!(tracker.choose_bulk_len(64, 64), 64);
+        assert_eq!(tracker.choose_bulk_len(63, 256), 0);
+        assert_eq!(tracker.choose_bulk_len(128, 63), 0);
+        assert_eq!(tracker.choose_bulk_len(0, 256), 0);
+
+        // Partial mismatch resets consecutive count immediately.
+        tracker.record_copy_block(7, 6);
+        assert_eq!(tracker.consecutive_full_copy_blocks, 0);
+        assert!(!tracker.should_escalate(4096, 256));
+
+        // Re-escalate and verify record_non_copy_block resets cleanly.
+        for _ in 0..3 {
+            tracker.record_copy_block(7, 7);
+        }
+        assert!(tracker.should_escalate(4096, 256));
+        tracker.record_non_copy_block();
+        assert_eq!(tracker.consecutive_full_copy_blocks, 0);
+        assert!(!tracker.should_escalate(4096, 256));
+    }
+
+    #[test]
+    fn propose_prompt_lookup_long_extracts_128_token_span() {
+        let mut fed: Vec<u32> = (10_000..10_100).collect();
+        let anchor_prefix: Vec<u32> = vec![42, 43, 44, 45];
+        let cur_tok = 46u32;
+        let cont: Vec<u32> = (1_000..1_140).collect(); // 140 continuation tokens
+        fed.extend_from_slice(&anchor_prefix);
+        fed.push(cur_tok);
+        fed.extend_from_slice(&cont);
+        fed.extend(20_000..20_050);
+        fed.extend_from_slice(&anchor_prefix);
+
+        let got = propose_prompt_lookup_long(&fed, cur_tok, 128, PromptLookupConfig::default())
+            .expect("expected 128-token long continuation");
+        assert_eq!(got.len(), 128);
+        assert_eq!(got, cont[..128]);
     }
 
     #[test]

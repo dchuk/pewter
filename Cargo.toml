@@ -5,7 +5,7 @@ resolver = "2"
 
 [package]
 name = "pewter-metal"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 description = "Native Apple Silicon Rust + Metal 4.0 / 3.1 + Hybrid ANE inference engine for Pack-of-Pups, Muse Glimmer 1.5-30B, Inkling-2-Mini, and Neutrino-2"

@@ -201,7 +201,7 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Muse Glimmer 1.5-30B",
         mode_tag: "Fast · Resident Ora-2.5bpw + DFlash-2 + Hybrid ANE",
         ram_summary: "~10.2 GB Metal (Ora-2.5bpw)",
-        speed_summary: "13.0 tok/s · 87 pp (ANE)",
+        speed_summary: "14.3 tok/s · 87 pp (ANE)",
         description: "All 52 dense layers pinned zero-copy (~10.2 GB Ora-2.5bpw or ~16.8 GB Q4_K) with DFlash-2 draft trees and Hybrid ANE prefill. Fits 16–32+ GB Macs.",
         min_system_ram_gb: 16,
         hf_repo: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
@@ -778,7 +778,7 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
                         lo.contains("2.5bpw") || lo.contains("3.1bpw") || lo.contains("ora-")
                     })
                     .unwrap_or(false);
-            let base = if is_ora_iq { 13.0 } else { 14.2 };
+            let base = if is_ora_iq { 14.3 } else { 14.5 };
             format!("~{:.1} tok/s", base * eff_scale)
         }
         PresetId::GlimmerLowRam => {

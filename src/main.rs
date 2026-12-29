@@ -27,11 +27,15 @@ mod hkv;
 #[allow(dead_code)]
 mod inkling;
 #[allow(dead_code)]
+mod int8_prefill;
+#[allow(dead_code)]
 mod memory_plan;
 #[allow(dead_code)]
 mod metal;
 #[allow(dead_code)]
 mod model;
+#[allow(dead_code)]
+mod muse_selector;
 #[allow(dead_code)]
 mod neutrino;
 #[allow(dead_code)]
@@ -307,6 +311,21 @@ enum Command {
         /// Optional HorizonKV bounded O(1) active GPU KV token budget for Pack-of-Pups QSA (e.g. `4096` for 128K+ contexts; also via `PEWTER_KV_GPU_TOKENS`)
         #[arg(long, value_parser = parse_max_seq)]
         kv_gpu_tokens: Option<usize>,
+        /// KV cache quantization mode for Muse Glimmer (`q8`, `k8v4`, `tq4`; also via `PEWTER_KV_QUANT`)
+        #[arg(long)]
+        kv_quant: Option<String>,
+        /// Opt-in 64–128-row prefill bulk verification after 3 consecutive full copy blocks (also via `PEWTER_BULK_COPY=1`)
+        #[arg(long)]
+        bulk_copy: bool,
+        /// Prefill activation precision (`bf16`, `int8`, `auto`; INT8 activates on Apple10/M5+ and falls back to BF16 on M1–M4; also via `PEWTER_PREFILL_PRECISION`)
+        #[arg(long)]
+        prefill: Option<String>,
+        /// Opt-in AtomicBot Muse neural tree selector (`1` for HF cache auto-discovery or path to `selector.bin`; also via `GLIMMER_NEURAL_SELECTOR`)
+        #[arg(long)]
+        neural_selector: Option<String>,
+        /// Opt-in AtomicBot Muse pruned draft vocabulary (`1` for HF cache auto-discovery or path to `vocab.bin`; also via `GLIMMER_DRAFT_VOCAB`)
+        #[arg(long)]
+        draft_vocab: Option<String>,
     },
     /// Interactive streaming chat CLI
     Chat {
@@ -372,6 +391,21 @@ enum Command {
         /// Optional HorizonKV bounded O(1) active GPU KV token budget for Pack-of-Pups QSA (e.g. `4096` for 128K+ contexts; also via `PEWTER_KV_GPU_TOKENS`)
         #[arg(long, value_parser = parse_max_seq)]
         kv_gpu_tokens: Option<usize>,
+        /// KV cache quantization mode for Muse Glimmer (`q8`, `k8v4`, `tq4`; also via `PEWTER_KV_QUANT`)
+        #[arg(long)]
+        kv_quant: Option<String>,
+        /// Opt-in 64–128-row prefill bulk verification after 3 consecutive full copy blocks (also via `PEWTER_BULK_COPY=1`)
+        #[arg(long)]
+        bulk_copy: bool,
+        /// Prefill activation precision (`bf16`, `int8`, `auto`; INT8 activates on Apple10/M5+ and falls back to BF16 on M1–M4; also via `PEWTER_PREFILL_PRECISION`)
+        #[arg(long)]
+        prefill: Option<String>,
+        /// Opt-in AtomicBot Muse neural tree selector (`1` for HF cache auto-discovery or path to `selector.bin`; also via `GLIMMER_NEURAL_SELECTOR`)
+        #[arg(long)]
+        neural_selector: Option<String>,
+        /// Opt-in AtomicBot Muse pruned draft vocabulary (`1` for HF cache auto-discovery or path to `vocab.bin`; also via `GLIMMER_DRAFT_VOCAB`)
+        #[arg(long)]
+        draft_vocab: Option<String>,
     },
     /// Benchmark prefill (pp512) and 3-domain decode (tg128) + RAM footprint
     Bench {
@@ -431,6 +465,21 @@ enum Command {
         /// Optional HorizonKV bounded O(1) active GPU KV token budget for Pack-of-Pups QSA (e.g. `4096` for 128K+ contexts; also via `PEWTER_KV_GPU_TOKENS`)
         #[arg(long, value_parser = parse_max_seq)]
         kv_gpu_tokens: Option<usize>,
+        /// KV cache quantization mode for Muse Glimmer (`q8`, `k8v4`, `tq4`; also via `PEWTER_KV_QUANT`)
+        #[arg(long)]
+        kv_quant: Option<String>,
+        /// Opt-in 64–128-row prefill bulk verification after 3 consecutive full copy blocks (also via `PEWTER_BULK_COPY=1`)
+        #[arg(long)]
+        bulk_copy: bool,
+        /// Prefill activation precision (`bf16`, `int8`, `auto`; INT8 activates on Apple10/M5+ and falls back to BF16 on M1–M4; also via `PEWTER_PREFILL_PRECISION`)
+        #[arg(long)]
+        prefill: Option<String>,
+        /// Opt-in AtomicBot Muse neural tree selector (`1` for HF cache auto-discovery or path to `selector.bin`; also via `GLIMMER_NEURAL_SELECTOR`)
+        #[arg(long)]
+        neural_selector: Option<String>,
+        /// Opt-in AtomicBot Muse pruned draft vocabulary (`1` for HF cache auto-discovery or path to `vocab.bin`; also via `GLIMMER_DRAFT_VOCAB`)
+        #[arg(long)]
+        draft_vocab: Option<String>,
     },
     /// Profile cold-DRAM per-component GPU breakdown (T=1, T=8, T=512) + DFlash2 diagnostics
     Profile {
@@ -543,6 +592,21 @@ enum Command {
         /// Optional HorizonKV bounded O(1) active GPU KV token budget for Pack-of-Pups QSA (e.g. `4096` for 128K+ contexts; also via `PEWTER_KV_GPU_TOKENS`)
         #[arg(long, value_parser = parse_max_seq)]
         kv_gpu_tokens: Option<usize>,
+        /// KV cache quantization mode for Muse Glimmer (`q8`, `k8v4`, `tq4`; also via `PEWTER_KV_QUANT`)
+        #[arg(long)]
+        kv_quant: Option<String>,
+        /// Opt-in 64–128-row prefill bulk verification after 3 consecutive full copy blocks (also via `PEWTER_BULK_COPY=1`)
+        #[arg(long)]
+        bulk_copy: bool,
+        /// Prefill activation precision (`bf16`, `int8`, `auto`; INT8 activates on Apple10/M5+ and falls back to BF16 on M1–M4; also via `PEWTER_PREFILL_PRECISION`)
+        #[arg(long)]
+        prefill: Option<String>,
+        /// Opt-in AtomicBot Muse neural tree selector (`1` for HF cache auto-discovery or path to `selector.bin`; also via `GLIMMER_NEURAL_SELECTOR`)
+        #[arg(long)]
+        neural_selector: Option<String>,
+        /// Opt-in AtomicBot Muse pruned draft vocabulary (`1` for HF cache auto-discovery or path to `vocab.bin`; also via `GLIMMER_DRAFT_VOCAB`)
+        #[arg(long)]
+        draft_vocab: Option<String>,
     },
     /// Attach the realtime dashboard TUI to a running `pups serve` instance via /v1/metrics
     Monitor {
@@ -634,6 +698,57 @@ enum Command {
         #[arg(last = true)]
         extra_args: Vec<String>,
     },
+}
+
+fn apply_runtime_feature_flags(
+    kv_quant: Option<&str>,
+    bulk_copy: bool,
+    prefill: Option<&str>,
+    neural_selector: Option<&str>,
+    draft_vocab: Option<&str>,
+) -> Result<()> {
+    if let Some(kvq) = kv_quant {
+        let parsed = glimmer::GlimmerKvQuant::from_str(kvq).ok_or_else(|| {
+            anyhow!("Invalid --kv-quant '{kvq}'; expected 'q8', 'k8v4', or 'tq4'")
+        })?;
+        let tag = match parsed {
+            glimmer::GlimmerKvQuant::Q8 => "q8",
+            glimmer::GlimmerKvQuant::K8V4 => "k8v4",
+            glimmer::GlimmerKvQuant::Tq4 => "tq4",
+        };
+        // SAFETY: invoked at CLI entry before spawning worker threads.
+        unsafe {
+            std::env::set_var("PEWTER_KV_QUANT", tag);
+            std::env::set_var("GLIMMER_KV_QUANT", tag);
+        }
+    }
+    if bulk_copy {
+        // SAFETY: invoked at CLI entry before spawning worker threads.
+        unsafe {
+            std::env::set_var("PEWTER_BULK_COPY", "1");
+            std::env::set_var("GLIMMER_BULK_COPY", "1");
+        }
+    }
+    if let Some(pf) = prefill {
+        let parsed = int8_prefill::PrefillPrecision::from_str(pf)?;
+        // SAFETY: invoked at CLI entry before spawning worker threads.
+        unsafe {
+            std::env::set_var("PEWTER_PREFILL_PRECISION", parsed.as_str());
+        }
+    }
+    if let Some(sel) = neural_selector {
+        // SAFETY: invoked at CLI entry before spawning worker threads.
+        unsafe {
+            std::env::set_var("GLIMMER_NEURAL_SELECTOR", sel);
+        }
+    }
+    if let Some(dv) = draft_vocab {
+        // SAFETY: invoked at CLI entry before spawning worker threads.
+        unsafe {
+            std::env::set_var("GLIMMER_DRAFT_VOCAB", dv);
+        }
+    }
+    Ok(())
 }
 
 fn resolve_inkling_model_path(path: &Path) -> Option<PathBuf> {
@@ -1389,11 +1504,29 @@ impl RuntimeBundle {
         } else {
             None
         };
+        let split_shallow = if reuse_prefix && self.checkpoint_bank.is_enabled() {
+            self.checkpoint_bank
+                .plan_two_point_prefill(prompt_ids, reused)
+                .shallow_boundary
+                .filter(|&sh_n| Some(sh_n) != split_sys)
+        } else {
+            None
+        };
+
+        let mut split_points: Vec<(usize, bool)> = Vec::with_capacity(2);
+        if let Some(sys_n) = split_sys {
+            split_points.push((sys_n, true));
+        }
+        if let Some(sh_n) = split_shallow {
+            split_points.push((sh_n, false));
+        }
+        split_points.sort_by_key(|&(pos, _)| pos);
 
         let total_prompt = prompt_ids.len();
-        let first_tok = if let Some(sys_n) = split_sys {
+        let mut cur_start = reused;
+        for (split_pos, is_pinned_sys) in split_points {
             let _ = self.prefill_slice_cancellable(
-                &prompt_ids[reused..sys_n],
+                &prompt_ids[cur_start..split_pos],
                 use_dflash,
                 false,
                 sampling,
@@ -1401,7 +1534,7 @@ impl RuntimeBundle {
                 rng,
                 None,
                 is_cancelled,
-                reused,
+                cur_start,
                 total_prompt,
                 match on_progress {
                     Some(ref mut f) => Some(&mut **f),
@@ -1409,42 +1542,38 @@ impl RuntimeBundle {
                 },
             )?;
             self.engine.flush_pending_gdn(&mut self.state)?;
-            self.checkpoint_bank.capture_and_store(
-                &self.fed_tokens,
-                true,
-                &self.state,
-                self.df_ring.as_ref(),
-                self.df_shortlist.as_ref(),
-            );
+            if is_pinned_sys {
+                self.checkpoint_bank.capture_and_store(
+                    &self.fed_tokens,
+                    true,
+                    &self.state,
+                    self.df_ring.as_ref(),
+                    self.df_shortlist.as_ref(),
+                );
+            } else {
+                self.checkpoint_bank.capture_shallow_checkpoint(
+                    &self.fed_tokens,
+                    &self.state,
+                    self.df_ring.as_ref(),
+                    self.df_shortlist.as_ref(),
+                );
+            }
             self.sync_checkpoint_telemetry();
-            self.prefill_slice_cancellable(
-                &prompt_ids[sys_n..],
-                use_dflash,
-                true,
-                sampling,
-                penalties,
-                rng,
-                grammar,
-                is_cancelled,
-                sys_n,
-                total_prompt,
-                on_progress,
-            )?
-        } else {
-            self.prefill_slice_cancellable(
-                &prompt_ids[reused..],
-                use_dflash,
-                true,
-                sampling,
-                penalties,
-                rng,
-                grammar,
-                is_cancelled,
-                reused,
-                total_prompt,
-                on_progress,
-            )?
-        };
+            cur_start = split_pos;
+        }
+        let first_tok = self.prefill_slice_cancellable(
+            &prompt_ids[cur_start..],
+            use_dflash,
+            true,
+            sampling,
+            penalties,
+            rng,
+            grammar,
+            is_cancelled,
+            cur_start,
+            total_prompt,
+            on_progress,
+        )?;
 
         let pp_sec = t0.elapsed().as_secs_f64();
         let newly_prefilled = total_prompt.saturating_sub(reused);
@@ -2011,26 +2140,121 @@ impl RuntimeBundle {
                 let dr = self.drafter.as_ref().unwrap();
                 let ring = self.df_ring.as_mut().unwrap();
                 let sl = self.df_shortlist.as_mut().unwrap();
-                let d = dr.propose_block(
-                    &self.engine.ctx,
-                    &self.engine.shared_buf,
-                    &self.engine.embed,
-                    self.lm_head_bits,
-                    self.lm_q_or_ql_off,
-                    self.lm_qh_off,
-                    self.lm_s_off,
-                    ring,
-                    sl,
-                    cur_tok,
-                )?;
+                let d = self
+                    .engine
+                    .dflash_propose_block(&self.state, dr, ring, sl, cur_tok)?;
                 (d, None)
             };
 
+            let mut bulk_tracker = crate::prompt_lookup::BulkCopyTracker::new(self.engine.bulk_copy);
+            let mut bulk_taps_buf: Option<MtlBuffer> = None;
             let mut next_round_bypassed = false;
             while generated.len() < max_tokens {
                 cycles += 1;
                 copy_fp.tick_round();
                 let round_t0 = Instant::now();
+
+                // Opt-in `--bulk-copy` (quench): after 3 consecutive full 7-token copy blocks,
+                // escalate long verbatim spans to 64–128-row prefill verification with batched
+                // 8-row LM-head checks and exact GDN/QSA rollback on first mismatch.
+                if is_greedy
+                    && !next_round_bypassed
+                    && bulk_tracker.should_escalate(
+                        self.state.seq_pos,
+                        max_tokens.saturating_sub(generated.len()),
+                    )
+                {
+                    let taps_ref = if bulk_taps_buf.is_none() {
+                        bulk_taps_buf = Some(MtlBuffer::alloc(
+                            &self.engine.ctx.device,
+                            129 * (5 * 2048) * 2,
+                        )?);
+                        bulk_taps_buf.as_ref().unwrap()
+                    } else {
+                        bulk_taps_buf.as_ref().unwrap()
+                    };
+                    let remaining_budget = max_tokens.saturating_sub(generated.len());
+                    let stop_tok_fn = |tok: u32| stop_on_eos && self.tokenizer.is_eos(tok);
+                    if let Some((bulk_drafts, res)) = self.engine.try_bulk_copy_step(
+                        &mut self.state,
+                        &mut bulk_tracker,
+                        &self.fed_tokens,
+                        cur_tok,
+                        remaining_budget,
+                        &copy_fp,
+                        global_sam_ref.as_deref(),
+                        stop_tok_fn,
+                        Some((taps_ref, 0)),
+                    )? {
+                        let k_bulk = bulk_drafts.len();
+                        total_drafted += k_bulk;
+                        total_accepted += res.n_accepted;
+                        copy_fp.record_copy_outcome(k_bulk, res.n_accepted);
+                        if res.stopped_early {
+                            bulk_tracker.reset();
+                        }
+
+                        let mut emitted = Vec::with_capacity(res.keep);
+                        emitted.extend_from_slice(&bulk_drafts[..res.n_accepted]);
+                        emitted.push(res.next_token);
+                        if let Some(ref mut sl) = self.df_shortlist {
+                            sl.observe_tokens(&emitted);
+                        }
+
+                        let mut hit_eos = false;
+                        for tok in emitted {
+                            if generated.len() >= max_tokens {
+                                break;
+                            }
+                            generated.push(tok);
+                            let keep_going = on_token(tok, None);
+                            if !keep_going || (stop_on_eos && self.tokenizer.is_eos(tok)) {
+                                hit_eos = true;
+                                break;
+                            }
+                        }
+                        self.fed_tokens.push(cur_tok);
+                        self.fed_tokens
+                            .extend_from_slice(&bulk_drafts[..res.keep.saturating_sub(1)]);
+                        cur_tok = res.next_token;
+
+                        let dr = self.drafter.as_ref().unwrap();
+                        let ring = self.df_ring.as_mut().unwrap();
+                        if hit_eos || generated.len() >= max_tokens {
+                            dr.append_context_hidden(&self.engine.ctx, ring, taps_ref, res.keep)?;
+                            break;
+                        }
+                        let next_k_pl = choose_k_draft(
+                            self.adaptive_draft,
+                            is_bounded_slru,
+                            ema_acc,
+                            ema_alpha,
+                            ema_miss,
+                            ema_pf_hit,
+                            true,
+                        );
+                        if let Some((pl_drafts, pl_len)) =
+                            try_copy_draft(&self.fed_tokens, cur_tok, next_k_pl, &copy_fp)
+                        {
+                            dr.append_context_hidden(&self.engine.ctx, ring, taps_ref, res.keep)?;
+                            greedy_drafts = pl_drafts;
+                            pending_pl_len = Some(pl_len);
+                        } else {
+                            let sl = self.df_shortlist.as_mut().unwrap();
+                            greedy_drafts = self.engine.dflash_append_and_propose(
+                                &self.state,
+                                dr,
+                                ring,
+                                sl,
+                                taps_ref,
+                                res.keep,
+                                cur_tok,
+                            )?;
+                            pending_pl_len = None;
+                        }
+                        continue;
+                    }
+                }
 
                 // Zero-probe `p_top1` adaptive speculative bypass (ninfer): after consecutive
                 // 0-accept cycles on noisy prose in Low-RAM SLRU mode, execute a cheap `T=1` step
@@ -2095,14 +2319,9 @@ impl RuntimeBundle {
                         pending_pl_len = Some(pl_len);
                     } else {
                         let sl = self.df_shortlist.as_mut().unwrap();
-                        greedy_drafts = dr.append_and_propose(
-                            &self.engine.ctx,
-                            &self.engine.shared_buf,
-                            &self.engine.embed,
-                            self.lm_head_bits,
-                            self.lm_q_or_ql_off,
-                            self.lm_qh_off,
-                            self.lm_s_off,
+                        greedy_drafts = self.engine.dflash_append_and_propose(
+                            &self.state,
+                            dr,
                             ring,
                             sl,
                             &taps_buf,
@@ -2209,6 +2428,9 @@ impl RuntimeBundle {
                 total_accepted += n_acc;
                 if pending_pl_len.is_some() {
                     copy_fp.record_copy_outcome(k_draft, n_acc);
+                    bulk_tracker.record_copy_block(k_draft, n_acc);
+                } else {
+                    bulk_tracker.record_non_copy_block();
                 }
                 let step_ms = round_t0.elapsed().as_secs_f64() * 1000.0;
                 adaptive_ctrl.observe_spec_outcome(k_draft, n_acc);
@@ -2328,14 +2550,9 @@ impl RuntimeBundle {
                     let dr = self.drafter.as_ref().unwrap();
                     let ring = self.df_ring.as_mut().unwrap();
                     let sl = self.df_shortlist.as_mut().unwrap();
-                    greedy_drafts = dr.append_and_propose(
-                        &self.engine.ctx,
-                        &self.engine.shared_buf,
-                        &self.engine.embed,
-                        self.lm_head_bits,
-                        self.lm_q_or_ql_off,
-                        self.lm_qh_off,
-                        self.lm_s_off,
+                    greedy_drafts = self.engine.dflash_append_and_propose(
+                        &self.state,
+                        dr,
                         ring,
                         sl,
                         &taps_buf,
@@ -2474,12 +2691,17 @@ struct PupsServerBackend {
     /// Lock-free clone of the tokenizer so `POST /v1/messages/count_tokens` computes exact
     /// prompt token counts without acquiring `bundle` or touching GPU state.
     tokenizer: Arc<PupTokenizer>,
+    prefill_precision: String,
     bundle: Mutex<RuntimeBundle>,
 }
 
 impl InferenceBackend for PupsServerBackend {
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn prefill_precision(&self) -> &str {
+        &self.prefill_precision
     }
 
     fn count_tokens(&self, req: &server::CountTokensInput) -> Result<usize> {
@@ -3252,6 +3474,11 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             context_copy_only: false,
             encrypt_cache: false,
             kv_gpu_tokens: None,
+            kv_quant: None,
+            bulk_copy: false,
+            prefill: None,
+            neural_selector: None,
+            draft_vocab: None,
         },
         picker::PickerAction::ServeTui | picker::PickerAction::ServeHeadless => Command::Serve {
             pupbin: model,
@@ -3289,6 +3516,11 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             context_copy_only: false,
             encrypt_cache: false,
             kv_gpu_tokens: None,
+            kv_quant: None,
+            bulk_copy: false,
+            prefill: None,
+            neural_selector: None,
+            draft_vocab: None,
         },
         picker::PickerAction::LaunchClaude
         | picker::PickerAction::LaunchPi
@@ -3341,6 +3573,11 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             context_copy_only: false,
             encrypt_cache: false,
             kv_gpu_tokens: None,
+            kv_quant: None,
+            bulk_copy: false,
+            prefill: None,
+            neural_selector: None,
+            draft_vocab: None,
         },
     }
 }
@@ -3487,7 +3724,19 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             context_copy_only,
             encrypt_cache,
             kv_gpu_tokens,
+            kv_quant,
+            bulk_copy,
+            prefill,
+            neural_selector,
+            draft_vocab,
         } => {
+            apply_runtime_feature_flags(
+                kv_quant.as_deref(),
+                bulk_copy,
+                prefill.as_deref(),
+                neural_selector.as_deref(),
+                draft_vocab.as_deref(),
+            )?;
             if encrypt_cache {
                 // SAFETY: set before spawning worker threads.
                 unsafe {
@@ -3649,7 +3898,19 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             context_copy_only,
             encrypt_cache,
             kv_gpu_tokens,
+            kv_quant,
+            bulk_copy,
+            prefill,
+            neural_selector,
+            draft_vocab,
         } => {
+            apply_runtime_feature_flags(
+                kv_quant.as_deref(),
+                bulk_copy,
+                prefill.as_deref(),
+                neural_selector.as_deref(),
+                draft_vocab.as_deref(),
+            )?;
             if encrypt_cache {
                 // SAFETY: set before spawning worker threads.
                 unsafe {
@@ -3832,7 +4093,19 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             context_copy_only,
             encrypt_cache,
             kv_gpu_tokens,
+            kv_quant,
+            bulk_copy,
+            prefill,
+            neural_selector,
+            draft_vocab,
         } => {
+            apply_runtime_feature_flags(
+                kv_quant.as_deref(),
+                bulk_copy,
+                prefill.as_deref(),
+                neural_selector.as_deref(),
+                draft_vocab.as_deref(),
+            )?;
             if encrypt_cache {
                 // SAFETY: set before spawning worker threads.
                 unsafe {
@@ -4052,7 +4325,19 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             context_copy_only,
             encrypt_cache,
             kv_gpu_tokens,
+            kv_quant,
+            bulk_copy,
+            prefill,
+            neural_selector,
+            draft_vocab,
         } => {
+            apply_runtime_feature_flags(
+                kv_quant.as_deref(),
+                bulk_copy,
+                prefill.as_deref(),
+                neural_selector.as_deref(),
+                draft_vocab.as_deref(),
+            )?;
             if encrypt_cache {
                 // SAFETY: set before spawning worker threads.
                 unsafe {
@@ -4199,11 +4484,19 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                         &bundle.build_config_info(&addr, stuck_cfg.mode.as_str()).quant_label,
                         max_seq,
                     );
+                    let prefill_res = int8_prefill::resolve_prefill_precision_for_context(
+                        int8_prefill::PrefillPrecision::from_env(),
+                        &bundle.engine.ctx,
+                    );
+                    if !tui && int8_prefill::PrefillPrecision::from_env() != int8_prefill::PrefillPrecision::Bf16 {
+                        eprintln!("[prefill] {}", prefill_res.reason);
+                    }
                     let tokenizer = bundle.tokenizer.clone();
                     let backend = Arc::new(PupsServerBackend {
                         model_id: "LoyalAI/Pack-of-Pups".to_string(),
                         model_fingerprint,
                         tokenizer,
+                        prefill_precision: prefill_res.effective.as_str().to_string(),
                         bundle: Mutex::new(bundle),
                     });
                     (backend, store)
@@ -4546,11 +4839,19 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                         &bundle.build_config_info(&bound_addr, stuck_cfg.mode.as_str()).quant_label,
                         max_seq,
                     );
+                    let prefill_res = int8_prefill::resolve_prefill_precision_for_context(
+                        int8_prefill::PrefillPrecision::from_env(),
+                        &bundle.engine.ctx,
+                    );
+                    if int8_prefill::PrefillPrecision::from_env() != int8_prefill::PrefillPrecision::Bf16 {
+                        eprintln!("[prefill] {}", prefill_res.reason);
+                    }
                     let tokenizer = bundle.tokenizer.clone();
                     let backend = Arc::new(PupsServerBackend {
                         model_id: "LoyalAI/Pack-of-Pups".to_string(),
                         model_fingerprint,
                         tokenizer,
+                        prefill_precision: prefill_res.effective.as_str().to_string(),
                         bundle: Mutex::new(bundle),
                     });
                     (backend, store)

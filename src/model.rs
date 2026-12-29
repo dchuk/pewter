@@ -30,10 +30,14 @@ use crate::ane::{
     ane_split_pct_from_env,
 };
 use crate::embed_stream::{EmbedMode, EmbedTable};
-use crate::engram::{AsyncEngramPrefetch, EngramMode, EngramTable};
+use crate::engram::{AsyncEngramPrefetch, ENGRAM_EOS_ID, EngramMode, EngramTable};
 use crate::expert_cache::ExpertStore;
 use crate::format::{DFlashSplitBufs, PupBinFile, PupBinManifest};
 use crate::metal::{MetalContext, MtlBuffer};
+use crate::prompt_lookup::{
+    BULK_COPY_LARGE_LEN, BULK_COPY_SMALL_LEN, BulkCopyTracker, GlobalSamCache, PromptLookupConfig,
+    bulk_copy_env_enabled, propose_prompt_lookup_long,
+};
 use crate::state::{CAUCHY_MAX_SURV, GdnLayerState, MAX_VERIFY_LEN, ModelState, QSA_K_SEL};
 
 /// Layers whose post-`attn_hyper_connection` `x_mixed` feeds DFlash2's 5 context taps.
@@ -664,6 +668,251 @@ impl PupAnePrefill {
     }
 }
 
+/// Pack-of-Pups decode / speculative generation configuration options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PupDecodeConfig {
+    /// Opt-in `--bulk-copy` 64–128-row prefill verification for long repeated spans
+    /// (default: [`bulk_copy_env_enabled`], i.e. `false` unless `PEWTER_BULK_COPY=1`).
+    pub bulk_copy: bool,
+}
+
+impl Default for PupDecodeConfig {
+    fn default() -> Self {
+        Self {
+            bulk_copy: bulk_copy_env_enabled(),
+        }
+    }
+}
+
+/// Exact pre-chunk snapshot of Pack-of-Pups mutable recurrent/indexer state
+/// (30 GDN `conv_state` + FP32 `ssm_state`, 10 QSA cursors + `idx_raw_tail`,
+/// Layer-1 PLE `ngram_ctx` + `conv_state`, and `seq_pos`) for lossless mid-chunk
+/// rollback after bulk-copy verification.
+pub struct BulkCopyStateSnapshot {
+    pub seq_pos: usize,
+    gdn_conv: Vec<Vec<u16>>,
+    gdn_ssm: Vec<Vec<f32>>,
+    qsa_meta: Vec<(usize, usize, usize, Vec<u16>)>,
+    ple_ngram_ctx: [i64; 2],
+    ple_conv: Vec<u16>,
+}
+
+impl BulkCopyStateSnapshot {
+    /// Capture an exact, bit-for-bit snapshot of `state` before running a bulk-copy chunk.
+    ///
+    /// Caller must flush any deferred `state.pending_gdn_accept` before capturing.
+    pub fn capture(state: &ModelState) -> Self {
+        let gdn_conv = state
+            .gdn
+            .iter()
+            .map(|g| g.conv_state.as_slice::<u16>(3 * 8192).to_vec())
+            .collect();
+        let gdn_ssm = state
+            .gdn
+            .iter()
+            .map(|g| g.ssm_state.as_slice::<f32>(32 * 128 * 128).to_vec())
+            .collect();
+        let qsa_meta = state
+            .qsa
+            .iter()
+            .map(|q| {
+                let tail_elems = q.tail_len * 128;
+                let tail = if tail_elems > 0 {
+                    q.idx_raw_tail.as_slice::<u16>(tail_elems).to_vec()
+                } else {
+                    Vec::new()
+                };
+                (q.offset, q.n_pooled, q.tail_len, tail)
+            })
+            .collect();
+        let ple_conv = state.ple.conv_state.as_slice::<u16>(9 * 8192).to_vec();
+        Self {
+            seq_pos: state.seq_pos,
+            gdn_conv,
+            gdn_ssm,
+            qsa_meta,
+            ple_ngram_ctx: state.ple.ngram_ctx,
+            ple_conv,
+        }
+    }
+
+    /// Restore `state` bit-for-bit back to the pre-chunk boundary.
+    pub fn restore(&self, state: &mut ModelState) {
+        for (g, (conv, ssm)) in state
+            .gdn
+            .iter_mut()
+            .zip(self.gdn_conv.iter().zip(self.gdn_ssm.iter()))
+        {
+            g.conv_state
+                .as_mut_slice::<u16>(conv.len())
+                .copy_from_slice(conv);
+            g.ssm_state
+                .as_mut_slice::<f32>(ssm.len())
+                .copy_from_slice(ssm);
+        }
+        for (q, (offset, n_pooled, tail_len, tail)) in
+            state.qsa.iter_mut().zip(self.qsa_meta.iter())
+        {
+            q.offset = *offset;
+            q.n_pooled = *n_pooled;
+            q.tail_len = *tail_len;
+            if !tail.is_empty() {
+                q.idx_raw_tail
+                    .as_mut_slice::<u16>(tail.len())
+                    .copy_from_slice(tail);
+            }
+        }
+        state.ple.ngram_ctx = self.ple_ngram_ctx;
+        state
+            .ple
+            .conv_state
+            .as_mut_slice::<u16>(self.ple_conv.len())
+            .copy_from_slice(&self.ple_conv);
+        state.seq_pos = self.seq_pos;
+        state.pending_gdn_accept = None;
+    }
+}
+
+/// Outcome of a Pack-of-Pups opt-in `--bulk-copy` 64–128-row prefill verification round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkCopyVerifyResult {
+    /// Number of proposed draft tokens accepted (`0..=drafts.len()`).
+    pub n_accepted: usize,
+    /// Number of input tokens `[anchor, drafts[0..]]` committed in `ModelState` (`1..=1 + drafts.len()`).
+    pub keep: usize,
+    /// Bonus or correction token predicted after the last accepted draft token.
+    pub next_token: u32,
+    /// Total LM-head rows evaluated in 8-row batches before stopping at first mismatch/stop.
+    pub lm_head_rows_computed: usize,
+    /// `true` if a mid-chunk mismatch or stop triggered exact snapshot restore + prefix replay.
+    pub replayed: bool,
+    /// `true` if verification stopped early on a stop token or `max_emit` budget.
+    pub stopped_early: bool,
+}
+
+/// Evaluate greedy speculative verification over `[anchor, drafts[0..L]]` in `batch_size`-row
+/// LM-head batches (default `8`), stopping immediately upon the first rejected draft token so
+/// no `lm_head` work is wasted on rows past the first mismatch.
+///
+/// Returns `(n_accepted, next_token, lm_head_rows_computed)`.
+pub fn verify_bulk_batches_greedy<F>(
+    drafts: &[u32],
+    batch_size: usize,
+    eval_batch: F,
+) -> Result<(usize, u32, usize)>
+where
+    F: FnMut(usize, usize) -> Result<Vec<u32>>,
+{
+    let (n_acc, next_tok, rows, _) =
+        verify_bulk_batches_greedy_with_stop(drafts, batch_size, usize::MAX, |_| false, eval_batch)?;
+    Ok((n_acc, next_tok, rows))
+}
+
+/// Same as [`verify_bulk_batches_greedy`], also stopping immediately if an accepted draft hits
+/// `is_stop(tok)` or reaches `max_emit` emitted tokens.
+///
+/// Returns `(n_accepted, next_token, lm_head_rows_computed, stopped_early)`.
+pub fn verify_bulk_batches_greedy_with_stop<F, S>(
+    drafts: &[u32],
+    batch_size: usize,
+    max_emit: usize,
+    mut is_stop: S,
+    mut eval_batch: F,
+) -> Result<(usize, u32, usize, bool)>
+where
+    F: FnMut(usize, usize) -> Result<Vec<u32>>,
+    S: FnMut(u32) -> bool,
+{
+    let total_rows = drafts.len() + 1;
+    let step = batch_size.max(1);
+    let mut row_start = 0usize;
+    let mut n_accepted = 0usize;
+    let mut rows_computed = 0usize;
+
+    while row_start < total_rows {
+        let batch = (total_rows - row_start).min(step);
+        let preds = eval_batch(row_start, batch)?;
+        if preds.len() < batch {
+            bail!(
+                "verify_bulk_batches_greedy: eval_batch returned {} preds < expected {batch}",
+                preds.len()
+            );
+        }
+        rows_computed += batch;
+
+        for (i, &pred) in preds.iter().take(batch).enumerate() {
+            let r = row_start + i;
+            if r < drafts.len() {
+                if pred == drafts[r] {
+                    n_accepted += 1;
+                    if n_accepted >= max_emit || is_stop(pred) {
+                        return Ok((n_accepted, pred, rows_computed, true));
+                    }
+                } else {
+                    return Ok((n_accepted, pred, rows_computed, false));
+                }
+            } else {
+                return Ok((n_accepted, pred, rows_computed, false));
+            }
+        }
+        row_start += batch;
+    }
+
+    unreachable!("verify_bulk_batches_greedy loop always terminates at row == drafts.len()")
+}
+
+/// Find a long verbatim continuation (up to `max_len`, typically `128`) for opt-in `--bulk-copy`
+/// verification across `CopyOnlyFastPath`, in-context `propose_prompt_lookup_long`, and opt-in
+/// `GlobalSamCache`. Returns `Some(continuation)` only if at least `BULK_COPY_SMALL_LEN` (`64`)
+/// tokens are available.
+pub fn propose_bulk_copy_continuation(
+    fed_tokens: &[u32],
+    cur_tok: u32,
+    copy_fp: &crate::dflash::CopyOnlyFastPath,
+    global_sam: Option<&GlobalSamCache>,
+    max_len: usize,
+) -> Option<Vec<u32>> {
+    let cap = max_len.min(BULK_COPY_LARGE_LEN);
+    if cap < BULK_COPY_SMALL_LEN || copy_fp.is_in_backoff() {
+        return None;
+    }
+
+    let mut ctx = Vec::with_capacity(fed_tokens.len() + 1);
+    ctx.extend_from_slice(fed_tokens);
+    ctx.push(cur_tok);
+
+    let mut best: Option<Vec<u32>> = None;
+    let consider = |best: &mut Option<Vec<u32>>, cand: Option<Vec<u32>>| {
+        if let Some(v) = cand
+            && v.len() >= BULK_COPY_SMALL_LEN
+            && best.as_ref().is_none_or(|b| v.len() > b.len())
+        {
+            *best = Some(v);
+        }
+    };
+
+    consider(&mut best, copy_fp.propose_copy_only_window(&ctx, cap));
+    if best.as_ref().is_some_and(|b| b.len() >= cap) {
+        return best;
+    }
+
+    consider(
+        &mut best,
+        propose_prompt_lookup_long(fed_tokens, cur_tok, cap, PromptLookupConfig::default()),
+    );
+    if best.as_ref().is_some_and(|b| b.len() >= cap) {
+        return best;
+    }
+
+    if let Some(gsam) = global_sam
+        && gsam.is_enabled()
+    {
+        consider(&mut best, gsam.propose_suffix(&ctx, cap));
+    }
+
+    best
+}
+
 /// Full 40-layer `Pack-of-Pups` inference engine.
 pub struct PupEngine {
     pub ctx: MetalContext,
@@ -676,6 +925,8 @@ pub struct PupEngine {
     pub dflash_buf: Option<MtlBuffer>,
     pub dflash_split: Option<DFlashSplitBufs>,
     pub default_max_seq: usize,
+    /// Opt-in `--bulk-copy` 64–128-row prefill verification toggle (default: `false` unless `PEWTER_BULK_COPY=1`).
+    pub bulk_copy: bool,
     use_gdn_wy16: bool,
     use_lazy_gdn: bool,
     use_qmv_m23: bool,
@@ -799,7 +1050,11 @@ impl PupEngine {
         };
 
         let (shared, layers) = resolve_weights(&file)?;
+        if let Some(ple_w) = shared.ple {
+            engram.set_ngram_params(ple_w.multipliers, ple_w.vocab_sizes, ple_w.offsets);
+        }
         let manifest = file.manifest.clone();
+        let bulk_copy = bulk_copy_env_enabled();
         let use_gdn_wy16 = std::env::var("PUPS_GDN_WY16")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
             .unwrap_or(false);
@@ -878,6 +1133,7 @@ impl PupEngine {
             dflash_buf,
             dflash_split,
             default_max_seq: max_seq,
+            bulk_copy,
             use_gdn_wy16,
             use_lazy_gdn,
             use_qmv_m23,
@@ -1757,6 +2013,317 @@ impl PupEngine {
     }
 
     // =========================================================================
+    // In-Flight DFlash-2 Anchor-Token Cold Engram/PLE Prefetch (`quench` #225)
+    // =========================================================================
+
+    /// Issue a bounded, best-effort cold Engram/PLE prefetch for the upcoming verification block's
+    /// already-known anchor token (`token 0`) using `state.ple.ngram_ctx`.
+    ///
+    /// Invoke right BEFORE launching the 5-layer DFlash-2 GPU draft pass so macOS/NVMe fetches
+    /// token 0's scattered Engram pages concurrently while the GPU drafts tokens `1..k`.
+    pub fn prefetch_engram_anchor_token(&self, state: &ModelState, anchor_tok: u32) -> usize {
+        if self.shared.ple.is_none() {
+            return 0;
+        }
+        let prev2 = if state.ple.ngram_ctx[0] == ENGRAM_EOS_ID || state.ple.ngram_ctx[0] < 0 {
+            None
+        } else {
+            Some(state.ple.ngram_ctx[0] as u32)
+        };
+        let prev1 = if state.ple.ngram_ctx[1] == ENGRAM_EOS_ID || state.ple.ngram_ctx[1] < 0 {
+            None
+        } else {
+            Some(state.ple.ngram_ctx[1] as u32)
+        };
+        self.engram.prefetch_anchor_token(prev2, prev1, anchor_tok)
+    }
+
+    /// Launch DFlash-2 `propose_block` after firing best-effort in-flight cold Engram prefetch
+    /// for `anchor_tok` so macOS/NVMe overlaps with the 5-layer DFlash-2 GPU pass.
+    pub fn dflash_propose_block(
+        &self,
+        state: &ModelState,
+        drafter: &crate::dflash::DFlashDrafter,
+        ring: &mut crate::dflash::DFlashRingState,
+        shortlist: &mut crate::dflash::DFlashShortlist,
+        anchor_tok: u32,
+    ) -> Result<[u32; crate::dflash::DFLASH_NUM_PROPOSALS]> {
+        self.prefetch_engram_anchor_token(state, anchor_tok);
+        let (lm_bits, lm_q, lm_qh, lm_s) = self.lm_head_offsets();
+        drafter.propose_block(
+            &self.ctx,
+            &self.shared_buf,
+            &self.embed,
+            lm_bits,
+            lm_q,
+            lm_qh,
+            lm_s,
+            ring,
+            shortlist,
+            anchor_tok,
+        )
+    }
+
+    /// Launch DFlash-2 `append_and_propose` after firing best-effort in-flight cold Engram prefetch
+    /// for `anchor_tok` (using `state.ple.ngram_ctx`, which `rollback_async` already restored on CPU)
+    /// so macOS/NVMe overlaps with the 5-layer DFlash-2 GPU pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_append_and_propose(
+        &self,
+        state: &ModelState,
+        drafter: &crate::dflash::DFlashDrafter,
+        ring: &mut crate::dflash::DFlashRingState,
+        shortlist: &mut crate::dflash::DFlashShortlist,
+        taps_buf: &MtlBuffer,
+        keep: usize,
+        anchor_tok: u32,
+    ) -> Result<[u32; crate::dflash::DFLASH_NUM_PROPOSALS]> {
+        self.prefetch_engram_anchor_token(state, anchor_tok);
+        let (lm_bits, lm_q, lm_qh, lm_s) = self.lm_head_offsets();
+        drafter.append_and_propose(
+            &self.ctx,
+            &self.shared_buf,
+            &self.embed,
+            lm_bits,
+            lm_q,
+            lm_qh,
+            lm_s,
+            ring,
+            shortlist,
+            taps_buf,
+            keep,
+            anchor_tok,
+        )
+    }
+
+    // =========================================================================
+    // Opt-In `--bulk-copy` 64–128-Row Prefill Verification & Exact Rollback
+    // =========================================================================
+
+    /// Returns `true` when `state` can safely execute a `bulk_total_tokens`-row bulk-copy chunk
+    /// without exceeding `max_seq` or wrapping a bounded-GPU HorizonKV QSA ring buffer.
+    #[inline]
+    pub fn can_bulk_copy_state(&self, state: &ModelState, bulk_total_tokens: usize) -> bool {
+        if bulk_total_tokens < 2 || bulk_total_tokens > crate::state::MAX_PREFILL_CHUNK {
+            return false;
+        }
+        let end_pos = state.seq_pos.saturating_add(bulk_total_tokens);
+        state
+            .qsa
+            .iter()
+            .all(|q| end_pos <= q.max_seq && end_pos <= q.gpu_cap)
+    }
+
+    /// Evaluate `batch` (`<= 8`) rows of `hc_mixer + lm_head + 2-stage GPU argmax` starting at
+    /// token row `row_start` in `state.scratch.h_4stream`, returning greedy argmax token IDs.
+    fn eval_bulk_logits_batch(
+        &self,
+        state: &ModelState,
+        row_start: usize,
+        batch: usize,
+    ) -> Result<Vec<u32>> {
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_concurrent_encoder(&cb);
+        let h_byte_off = row_start * 8192 * 2;
+        self.encode_hc_mix(&enc, state, self.shared.hc_mixer, batch, false, h_byte_off)?;
+        self.encode_lm_head_full(
+            &enc,
+            &state.scratch.x_mixed,
+            0,
+            &state.scratch.logits_f32,
+            0,
+            batch,
+        )?;
+        MetalContext::barrier_buffers(&enc, &[state.scratch.logits_f32.raw()]);
+        self.encode_argmax_2stage(&enc, state, batch)?;
+        enc.endEncoding();
+        cb.commit();
+        crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
+        Ok(state.scratch.out_ids_u32.as_slice::<u32>(batch).to_vec())
+    }
+
+    /// Verify a long verbatim copy candidate `[anchor_tok, drafts[0], ..., drafts[L-1]]` (`L` = 64
+    /// or 128) through Pack-of-Pups's fast multi-token prefill forward path:
+    /// 1. Flushes any pending lazy GDN commit and captures an exact [`BulkCopyStateSnapshot`].
+    /// 2. Runs `[anchor_tok, drafts...]` through all 40 layers keeping full `[T, 8192]` hidden rows.
+    /// 3. Computes `hc_mixer + lm_head + argmax` in 8-row batches, stopping immediately at the first
+    ///    rejected draft token so no `lm_head` compute is wasted past the first mismatch.
+    /// 4. If 100% accepted (`keep == T`), commits with 0 rollback and 0 replay; otherwise restores
+    ///    the exact pre-chunk snapshot and replays ONLY the accepted prefix `[anchor, drafts[..n_acc]]`
+    ///    so GDN, QSA, and Layer-1 PLE state remain 100% bit-exact.
+    pub fn verify_bulk_copy_greedy(
+        &mut self,
+        state: &mut ModelState,
+        anchor_tok: u32,
+        drafts: &[u32],
+        tap_out: Option<(&MtlBuffer, usize)>,
+    ) -> Result<BulkCopyVerifyResult> {
+        self.verify_bulk_copy_greedy_with_stop(
+            state,
+            anchor_tok,
+            drafts,
+            usize::MAX,
+            |_| false,
+            tap_out,
+        )
+    }
+
+    /// Stop-aware variant of [`Self::verify_bulk_copy_greedy`] that also halts LM-head evaluation
+    /// and state replay immediately if an accepted draft triggers `is_stop(tok)` or hits `max_emit`.
+    pub fn verify_bulk_copy_greedy_with_stop<S>(
+        &mut self,
+        state: &mut ModelState,
+        anchor_tok: u32,
+        drafts: &[u32],
+        max_emit: usize,
+        is_stop: S,
+        tap_out: Option<(&MtlBuffer, usize)>,
+    ) -> Result<BulkCopyVerifyResult>
+    where
+        S: FnMut(u32) -> bool,
+    {
+        if drafts.is_empty() {
+            bail!("verify_bulk_copy_greedy requires non-empty drafts");
+        }
+        let bulk_total = drafts.len() + 1;
+        if !self.can_bulk_copy_state(state, bulk_total) {
+            bail!(
+                "Bulk-copy chunk of {bulk_total} tokens at seq_pos={} exceeds QSA capacity or MAX_PREFILL_CHUNK",
+                state.seq_pos
+            );
+        }
+
+        // 1. Flush any deferred GDN commit and capture exact pre-chunk GDN/QSA/PLE snapshot.
+        self.flush_pending_gdn(state)?;
+        let snapshot = BulkCopyStateSnapshot::capture(state);
+
+        let mut bulk_tokens = Vec::with_capacity(bulk_total);
+        bulk_tokens.push(anchor_tok);
+        bulk_tokens.extend_from_slice(drafts);
+
+        // 2. Run all 40 layers on `bulk_tokens`, keeping final-layer `[T, 8192]` hidden rows.
+        state
+            .scratch
+            .ensure_prefill_capacity(&self.ctx.device, bulk_total)?;
+        let _ = self.forward_chunk_impl(
+            state,
+            &bulk_tokens,
+            LogitsMode::None,
+            tap_out,
+            false,
+            true,
+        )?;
+
+        // 3. Evaluate `hc_mixer + lm_head + argmax` in 8-row batches, stopping at first mismatch/stop.
+        let batch_size = state.scratch.max_verify.min(MAX_VERIFY_LEN).max(1);
+        let (n_accepted, next_token, lm_head_rows_computed, stopped_early) =
+            verify_bulk_batches_greedy_with_stop(
+                drafts,
+                batch_size,
+                max_emit,
+                is_stop,
+                |row_start, batch| self.eval_bulk_logits_batch(state, row_start, batch),
+            )?;
+
+        // When stopped early on an accepted EOS/limit draft, only `n_accepted` input tokens
+        // (`[anchor, drafts[0..n_accepted-1]]`) should be committed, leaving `drafts[n_accepted-1]`
+        // unfed just like standard speculative decode. Otherwise commit `n_accepted + 1` tokens.
+        let keep = if stopped_early {
+            n_accepted.max(1)
+        } else {
+            n_accepted + 1
+        };
+
+        // 4. Exact rollback: 0 work on 100% full acceptance; exact snapshot restore + prefix replay
+        //    on mid-chunk mismatch or early stop.
+        let replayed = if keep < bulk_total {
+            snapshot.restore(state);
+            let _ = self.forward_chunk_impl(
+                state,
+                &bulk_tokens[..keep],
+                LogitsMode::None,
+                None,
+                false,
+                false,
+            )?;
+            true
+        } else {
+            false
+        };
+
+        state.scratch.reclaim_prefill_scratch(&self.ctx.device)?;
+        if let Some(ref mut ane) = self.ane_prefill {
+            ane.release_scratch();
+        }
+        state
+            .scratch
+            .cauchy_prev_top1
+            .store(next_token, Ordering::Relaxed);
+
+        Ok(BulkCopyVerifyResult {
+            n_accepted,
+            keep,
+            next_token,
+            lm_head_rows_computed,
+            replayed,
+            stopped_early,
+        })
+    }
+
+    /// High-level Pack-of-Pups decode-loop integration helper for opt-in `--bulk-copy`:
+    ///
+    /// Checks `self.bulk_copy && tracker.should_escalate(state.seq_pos, max_remaining)`, looks up
+    /// a `>= 64`-token verbatim continuation from `copy_fp` / `prompt_lookup` / `GlobalSamCache`,
+    /// chooses `128` or `64` via [`BulkCopyTracker::choose_bulk_len`], runs
+    /// [`Self::verify_bulk_copy_greedy_with_stop`], updates `tracker`, and returns the verified
+    /// `(drafts, BulkCopyVerifyResult)`. Returns `Ok(None)` when escalation does not trigger or
+    /// the continuation is shorter than `64` tokens (caller falls back to normal 7-row copy).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_bulk_copy_step<S>(
+        &mut self,
+        state: &mut ModelState,
+        tracker: &mut BulkCopyTracker,
+        fed_tokens: &[u32],
+        cur_tok: u32,
+        max_remaining: usize,
+        copy_fp: &crate::dflash::CopyOnlyFastPath,
+        global_sam: Option<&GlobalSamCache>,
+        is_stop: S,
+        tap_out: Option<(&MtlBuffer, usize)>,
+    ) -> Result<Option<(Vec<u32>, BulkCopyVerifyResult)>>
+    where
+        S: FnMut(u32) -> bool,
+    {
+        if !self.bulk_copy || !tracker.should_escalate(state.seq_pos, max_remaining) {
+            return Ok(None);
+        }
+        let Some(cand) = propose_bulk_copy_continuation(
+            fed_tokens,
+            cur_tok,
+            copy_fp,
+            global_sam,
+            BULK_COPY_LARGE_LEN.min(max_remaining),
+        ) else {
+            return Ok(None);
+        };
+        let bulk_len = tracker.choose_bulk_len(cand.len(), max_remaining);
+        if bulk_len == 0 || !self.can_bulk_copy_state(state, bulk_len + 1) {
+            return Ok(None);
+        }
+        let drafts = cand[..bulk_len].to_vec();
+        let res = self.verify_bulk_copy_greedy_with_stop(
+            state,
+            cur_tok,
+            &drafts,
+            max_remaining,
+            is_stop,
+            tap_out,
+        )?;
+        tracker.record_copy_block(bulk_len, res.n_accepted);
+        Ok(Some((drafts, res)))
+    }
+
+    // =========================================================================
     // Internal Chunk Forward Execution
     // =========================================================================
 
@@ -1767,6 +2334,18 @@ impl PupEngine {
         compute_logits: LogitsMode,
         tap_out: Option<(&MtlBuffer, usize)>,
         capture_snapshots: bool,
+    ) -> Result<ForwardOut> {
+        self.forward_chunk_impl(state, tokens, compute_logits, tap_out, capture_snapshots, false)
+    }
+
+    fn forward_chunk_impl(
+        &mut self,
+        state: &mut ModelState,
+        tokens: &[u32],
+        compute_logits: LogitsMode,
+        tap_out: Option<(&MtlBuffer, usize)>,
+        capture_snapshots: bool,
+        keep_final_layer_hidden: bool,
     ) -> Result<ForwardOut> {
         let t_len = tokens.len();
         let use_t1_fast = t_len == 1 && !capture_snapshots;
@@ -1997,13 +2576,14 @@ impl PupEngine {
             }
 
             // B. Sequence Mixing: GDN (30 layers) or QSA (10 layers) -> sub_out
-            let skip_post_kv = should_skip_final_layer_post_kv(
-                layer_idx,
-                num_layers,
-                compute_logits,
-                tap_out.is_some(),
-                capture_snapshots,
-            );
+            let skip_post_kv = !keep_final_layer_hidden
+                && should_skip_final_layer_post_kv(
+                    layer_idx,
+                    num_layers,
+                    compute_logits,
+                    tap_out.is_some(),
+                    capture_snapshots,
+                );
             match lw.attn {
                 AttnWeights::Gdn(gdn_w) => {
                     (cb, enc) = self.encode_gdn_layer(
@@ -2047,13 +2627,14 @@ impl PupEngine {
 
             // E. MoE (8 routed 9-bit LUT experts || Q8 shared expert) + fused 4-stream HC inject!
             let prefetch_next_moe = layer_idx + 1 < num_layers
-                && !should_skip_final_layer_post_kv(
-                    layer_idx + 1,
-                    num_layers,
-                    compute_logits,
-                    tap_out.is_some(),
-                    capture_snapshots,
-                );
+                && !(!keep_final_layer_hidden
+                    && should_skip_final_layer_post_kv(
+                        layer_idx + 1,
+                        num_layers,
+                        compute_logits,
+                        tap_out.is_some(),
+                        capture_snapshots,
+                    ));
             (cb, enc) = self.encode_moe_layer(
                 cb,
                 enc,
@@ -11087,6 +11668,230 @@ mod tests {
             assert!(
                 dn_max_diff < 1e-4,
                 "pup_moe_dn2d_t1_32row parity failed (use_slot_map={use_slot_map}): max_diff={dn_max_diff:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_copy_batched_8row_verification_early_stop_and_full_accept() {
+        // 1. Default PupDecodeConfig is opt-in (false unless PEWTER_BULK_COPY=1).
+        if std::env::var_os("PEWTER_BULK_COPY").is_none() {
+            assert!(!PupDecodeConfig::default().bulk_copy);
+        }
+
+        // 2. Immediate mismatch at draft index 0 of 64 -> stops after ONE 8-row batch (8 rows, not 65!).
+        let drafts64: Vec<u32> = (100..164).collect();
+        let mut batches_called = 0usize;
+        let (n_acc, next_tok, rows) = verify_bulk_batches_greedy(&drafts64, 8, |start, batch| {
+            batches_called += 1;
+            let mut out = vec![0u32; batch];
+            for i in 0..batch {
+                let r = start + i;
+                out[i] = if r == 0 { 9999 } else { drafts64.get(r).copied().unwrap_or(777) };
+            }
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(batches_called, 1);
+        assert_eq!(rows, 8);
+        assert_eq!(n_acc, 0);
+        assert_eq!(next_tok, 9999);
+
+        // 3. Mid-chunk mismatch at draft index 12 of 128 -> stops after TWO 8-row batches (16 rows, not 129!).
+        let drafts128: Vec<u32> = (1_000..1_128).collect();
+        batches_called = 0;
+        let (n_acc, next_tok, rows) = verify_bulk_batches_greedy(&drafts128, 8, |start, batch| {
+            batches_called += 1;
+            let mut out = vec![0u32; batch];
+            for i in 0..batch {
+                let r = start + i;
+                out[i] = if r == 12 {
+                    8888
+                } else if r < drafts128.len() {
+                    drafts128[r]
+                } else {
+                    7777
+                };
+            }
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(batches_called, 2);
+        assert_eq!(rows, 16);
+        assert_eq!(n_acc, 12);
+        assert_eq!(next_tok, 8888);
+
+        // 4. Mismatch at final draft index 63 of 64 -> stops after 8th 8-row batch (64 rows, skips row 64!).
+        batches_called = 0;
+        let (n_acc, next_tok, rows) = verify_bulk_batches_greedy(&drafts64, 8, |start, batch| {
+            batches_called += 1;
+            let mut out = vec![0u32; batch];
+            for i in 0..batch {
+                let r = start + i;
+                out[i] = if r == 63 { 5555 } else { drafts64.get(r).copied().unwrap_or(777) };
+            }
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(batches_called, 8);
+        assert_eq!(rows, 64);
+        assert_eq!(n_acc, 63);
+        assert_eq!(next_tok, 5555);
+
+        // 5. Full 64-draft accept -> evaluates 65 rows (8x8 + 1) and returns bonus token from row 64.
+        batches_called = 0;
+        let (n_acc, next_tok, rows) = verify_bulk_batches_greedy(&drafts64, 8, |start, batch| {
+            batches_called += 1;
+            let mut out = vec![0u32; batch];
+            for i in 0..batch {
+                let r = start + i;
+                out[i] = drafts64.get(r).copied().unwrap_or(42_424);
+            }
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(batches_called, 9);
+        assert_eq!(rows, 65);
+        assert_eq!(n_acc, 64);
+        assert_eq!(next_tok, 42_424);
+
+        // 6. Full 128-draft accept -> evaluates 129 rows (16x8 + 1) and returns bonus token from row 128.
+        batches_called = 0;
+        let (n_acc, next_tok, rows) = verify_bulk_batches_greedy(&drafts128, 8, |start, batch| {
+            batches_called += 1;
+            let mut out = vec![0u32; batch];
+            for i in 0..batch {
+                let r = start + i;
+                out[i] = drafts128.get(r).copied().unwrap_or(99_999);
+            }
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(batches_called, 17);
+        assert_eq!(rows, 129);
+        assert_eq!(n_acc, 128);
+        assert_eq!(next_tok, 99_999);
+
+        // 7. Stop-token early exit inside batch 2 (index 10 == EOS) stops without evaluating remaining batches.
+        let eos_tok = drafts64[10];
+        batches_called = 0;
+        let (n_acc, next_tok, rows, stopped) = verify_bulk_batches_greedy_with_stop(
+            &drafts64,
+            8,
+            64,
+            |t| t == eos_tok,
+            |start, batch| {
+                batches_called += 1;
+                Ok((start..start + batch)
+                    .map(|r| drafts64.get(r).copied().unwrap_or(777))
+                    .collect())
+            },
+        )
+        .unwrap();
+        assert!(stopped);
+        assert_eq!(batches_called, 2);
+        assert_eq!(rows, 16);
+        assert_eq!(n_acc, 11);
+        assert_eq!(next_tok, eos_tok);
+    }
+
+    #[test]
+    fn bulk_copy_propose_continuation_and_state_snapshot_roundtrip() {
+        // 1. Continuation extraction from both in-context history and GlobalSamCache.
+        let copy_fp = crate::dflash::CopyOnlyFastPath::new();
+        let mut fed: Vec<u32> = (50_000..50_040).collect();
+        let pat: Vec<u32> = vec![10, 11, 12, 13, 14, 15];
+        let span: Vec<u32> = (2_000..2_140).collect(); // 140 tokens
+        fed.extend_from_slice(&pat);
+        fed.extend_from_slice(&span);
+        fed.extend(60_000..60_020);
+        fed.extend_from_slice(&pat[..5]);
+
+        let cand = propose_bulk_copy_continuation(&fed, pat[5], &copy_fp, None, 128)
+            .expect("expected 128-token in-context bulk continuation");
+        assert_eq!(cand.len(), 128);
+        assert_eq!(cand, span[..128]);
+
+        // Cross-request GlobalSamCache fallback when current context has no match.
+        let gsam = GlobalSamCache::with_capacity(4096);
+        let mut prior_req = pat.clone();
+        prior_req.extend(3_000..3_080); // 80 tokens
+        gsam.ingest_request(&prior_req);
+        let cand_gsam = propose_bulk_copy_continuation(
+            &pat[..5],
+            pat[5],
+            &copy_fp,
+            Some(&gsam),
+            128,
+        )
+        .expect("expected 80-token GlobalSam bulk continuation");
+        assert_eq!(cand_gsam.len(), 80);
+        assert_eq!(cand_gsam, (3_000..3_080).collect::<Vec<u32>>());
+
+        // 2. Exact bit-for-bit BulkCopyStateSnapshot capture/restore roundtrip on Metal ModelState.
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let mut state = ModelState::new_with_options(&ctx.device, 8, 256, 1024, true)
+            .expect("small ModelState");
+        assert_eq!(state.gdn.len(), 6);
+        assert_eq!(state.qsa.len(), 2);
+
+        state.seq_pos = 19;
+        state.ple.ngram_ctx = [111, 222];
+        state.ple.conv_state.as_mut_slice::<u16>(9 * 8192)[123] = 0x3C00;
+        for (i, g) in state.gdn.iter_mut().enumerate() {
+            g.conv_state.as_mut_slice::<u16>(3 * 8192)[i * 17 + 3] = (0x3800 + i) as u16;
+            g.ssm_state.as_mut_slice::<f32>(32 * 128 * 128)[i * 97 + 5] = (i as f32 + 1.0) * 0.25;
+        }
+        for (i, q) in state.qsa.iter_mut().enumerate() {
+            q.offset = 19;
+            q.n_pooled = 4;
+            q.tail_len = 3;
+            q.idx_raw_tail.as_mut_slice::<u16>(3 * 128)[i * 7 + 11] = (0x4100 + i) as u16;
+        }
+
+        let snap = BulkCopyStateSnapshot::capture(&state);
+
+        // Mutate every state component as a mid-chunk bulk forward pass would.
+        state.seq_pos = 84;
+        state.pending_gdn_accept = Some((0, 4));
+        state.ple.ngram_ctx = [999, 888];
+        state.ple.conv_state.as_mut_slice::<u16>(9 * 8192)[123] = 0xDEAD;
+        for (i, g) in state.gdn.iter_mut().enumerate() {
+            g.conv_state.as_mut_slice::<u16>(3 * 8192)[i * 17 + 3] = 0xBEEF;
+            g.ssm_state.as_mut_slice::<f32>(32 * 128 * 128)[i * 97 + 5] = -999.5;
+        }
+        for (i, q) in state.qsa.iter_mut().enumerate() {
+            q.offset = 84;
+            q.n_pooled = 21;
+            q.tail_len = 0;
+            q.idx_raw_tail.as_mut_slice::<u16>(3 * 128)[i * 7 + 11] = 0xCAFE;
+        }
+
+        // Restore must recover every single bit identically!
+        snap.restore(&mut state);
+        assert_eq!(state.seq_pos, 19);
+        assert_eq!(state.pending_gdn_accept, None);
+        assert_eq!(state.ple.ngram_ctx, [111, 222]);
+        assert_eq!(state.ple.conv_state.as_slice::<u16>(9 * 8192)[123], 0x3C00);
+        for (i, g) in state.gdn.iter().enumerate() {
+            assert_eq!(
+                g.conv_state.as_slice::<u16>(3 * 8192)[i * 17 + 3],
+                (0x3800 + i) as u16
+            );
+            assert_eq!(
+                g.ssm_state.as_slice::<f32>(32 * 128 * 128)[i * 97 + 5],
+                (i as f32 + 1.0) * 0.25
+            );
+        }
+        for (i, q) in state.qsa.iter().enumerate() {
+            assert_eq!(q.offset, 19);
+            assert_eq!(q.n_pooled, 4);
+            assert_eq!(q.tail_len, 3);
+            assert_eq!(
+                q.idx_raw_tail.as_slice::<u16>(3 * 128)[i * 7 + 11],
+                (0x4100 + i) as u16
             );
         }
     }

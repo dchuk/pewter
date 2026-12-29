@@ -98,12 +98,28 @@ Apple Silicon generation:
    cargo test --release && cargo build --release
    ```
 2. Verify greedy parity (identical generated tokens between standalone and
-   speculative / new kernel path).
-3. Run **3 alternating A/B pairs** (baseline vs. candidate) on AC power and
-   report the median of each metric (`pp512`, `tg128` Code/Math/Prose/Mean,
-   Metal RAM, Phys RAM). Only keep changes with a reproducible net win (`>= +2%`
-   speed or meaningful RAM reduction) and zero quality/parity regressions.
-4. Run zero-PII check before committing:
+   speculative / new kernel path — `scripts/bench-ab.py` checks SHA-256 parity
+   automatically on `pewter generate` runs).
+3. Run **>= 3 alternating fresh-process A/B pairs** (`A,B` / `B,A`) on AC power
+   using `./scripts/bench-ab.py` (which captures macOS thermal state, memory
+   pressure, and swap deltas, computes median paired deltas & wins/pairs, and
+   appends structured rows to `benchmarks/experiments.csv`):
+   ```bash
+   ./scripts/bench-ab.py \
+     --experiment-id <slug> \
+     --binary-a ./target/release/pewter \
+     --args "bench --pups-fast --pp-len 512 --tg-len 128" \
+     --candidate-env <FLAG>=1 \
+     --rounds 3 --warmup --cooldown 2.0 \
+     --csv benchmarks/experiments.csv
+   ```
+   Only enable changes by default with a reproducible net win (`>= +2%` median
+   paired speedup winning a majority of pairs, or meaningful RAM reduction) and
+   zero parity/thermal/swap issues.
+4. Record **both accepted wins and rejected / opt-in trials** in
+   `docs/EXPERIMENTS.md` (with the pasted Markdown summary from
+   `scripts/bench-ab.py`) so dead ends are never repeated.
+5. Run zero-PII check before committing:
    ```bash
    git grep -E '/Users/|@gmail\.com|ghp_[A-Za-z0-9]|sk-[A-Za-z0-9]{16}|hf_[A-Za-z0-9]{16}' -- . ':!target'
    ```
@@ -111,7 +127,8 @@ Apple Silicon generation:
 ### 5. Prepare Upstream PR & Community Benchmark Row
 
 1. Append the verified zero-PII benchmark row(s) to
-   `docs/COMMUNITY_BENCHMARKS.md`.
+   `docs/COMMUNITY_BENCHMARKS.md` and record the experiment verdict in
+   `docs/EXPERIMENTS.md` (alongside the raw rows in `benchmarks/experiments.csv`).
 2. Update `README.md` (and `src/presets.rs` if preset stats changed) following
    `.agents/rules/docs-freshness.md`: keep the **two-layer plain-English +
    `*Under the hood:*` format** (no jargon walls), keep numbers synced across

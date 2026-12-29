@@ -1658,6 +1658,186 @@ struct PrefetchShared {
     staging: Mutex<HashMap<ColdBlockKey, Vec<u8>>>,
 }
 
+/// Metadata entry for a prefix checkpoint tracked inside [`HorizonKvStore`]'s bounded LRU
+/// two-point shallow + deep prefix index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HkvPrefixCheckpoint {
+    pub tokens: Vec<u32>,
+    pub prefix_hash: u64,
+    pub n_blocks: usize,
+    pub is_shallow: bool,
+    pub approx_bytes: usize,
+    pub lru_tick: u64,
+    pub hits: u64,
+}
+
+/// Bounded LRU + byte-budget index of shallow and deep prefix checkpoints tracked alongside
+/// HorizonKV cold blocks (`is_shallow` entries participate fairly in LRU eviction).
+#[derive(Debug, Clone)]
+pub struct HkvPrefixCheckpointIndex {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    tick: u64,
+    entries: Vec<HkvPrefixCheckpoint>,
+    shallow_hits: u64,
+}
+
+impl HkvPrefixCheckpointIndex {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+            tick: 0,
+            entries: Vec::new(),
+            shallow_hits: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[inline]
+    pub fn shallow_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.is_shallow).count()
+    }
+
+    #[inline]
+    pub fn shallow_hits(&self) -> u64 {
+        self.shallow_hits
+    }
+
+    pub fn set_limits(&mut self, max_entries: usize, max_bytes: usize) {
+        self.max_entries = max_entries;
+        self.max_bytes = max_bytes;
+        self.enforce_limits();
+    }
+
+    /// Returns `true` if an exact checkpoint for `prefix_tokens` (verified by hash + equality) exists.
+    pub fn has_exact(&self, prefix_tokens: &[u32]) -> bool {
+        let h = crate::checkpoint::hash_token_prefix(prefix_tokens);
+        self.entries.iter().any(|e| {
+            e.tokens.len() == prefix_tokens.len()
+                && e.prefix_hash == h
+                && e.tokens.as_slice() == prefix_tokens
+        })
+    }
+
+    /// Return `Some(boundary)` when a shallow checkpoint should be captured at `boundary` for
+    /// `prompt_tokens` starting from `reused_tokens` (skipping if already present in this index).
+    pub fn shallow_checkpoint_target(
+        &self,
+        prompt_tokens: &[u32],
+        reused_tokens: usize,
+        shallow_boundary: usize,
+    ) -> Option<usize> {
+        if self.max_entries == 0 {
+            return None;
+        }
+        let b = crate::checkpoint::plan_shallow_checkpoint_boundary(
+            prompt_tokens.len(),
+            reused_tokens,
+            shallow_boundary,
+        )?;
+        if self.has_exact(&prompt_tokens[..b]) {
+            None
+        } else {
+            Some(b)
+        }
+    }
+
+    /// Insert or refresh a shallow or deep prefix checkpoint, evicting LRU entries as needed to
+    /// respect both `max_entries` and `max_bytes`.
+    pub fn insert(
+        &mut self,
+        prefix_tokens: &[u32],
+        is_shallow: bool,
+        approx_bytes: usize,
+    ) -> bool {
+        if self.max_entries == 0 || prefix_tokens.is_empty() {
+            return false;
+        }
+        let h = crate::checkpoint::hash_token_prefix(prefix_tokens);
+        self.tick += 1;
+        if let Some(existing) = self.entries.iter_mut().find(|e| {
+            e.tokens.len() == prefix_tokens.len()
+                && e.prefix_hash == h
+                && e.tokens.as_slice() == prefix_tokens
+        }) {
+            existing.lru_tick = self.tick;
+            if !is_shallow {
+                existing.is_shallow = false;
+            }
+            return true;
+        }
+        let n_blocks = prefix_tokens.len().div_ceil(HKV_BLOCK_TOKENS);
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.push(HkvPrefixCheckpoint {
+            tokens: prefix_tokens.to_vec(),
+            prefix_hash: h,
+            n_blocks,
+            is_shallow,
+            approx_bytes,
+            lru_tick: self.tick,
+            hits: 0,
+        });
+        self.enforce_limits();
+        true
+    }
+
+    /// Match the longest strict prefix of `prompt_tokens`, bumping its LRU tick & hit counters.
+    pub fn match_longest_prefix(&mut self, prompt_tokens: &[u32]) -> Option<HkvPrefixCheckpoint> {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, ent) in self.entries.iter().enumerate() {
+            let n = ent.tokens.len();
+            if n > 0 && n < prompt_tokens.len() && prompt_tokens.starts_with(&ent.tokens) {
+                if best.is_none_or(|(_, bl)| n > bl) {
+                    best = Some((idx, n));
+                }
+            }
+        }
+        let (idx, _) = best?;
+        self.tick += 1;
+        let ent = &mut self.entries[idx];
+        ent.lru_tick = self.tick;
+        ent.hits += 1;
+        if ent.is_shallow {
+            self.shallow_hits += 1;
+        }
+        Some(ent.clone())
+    }
+
+    fn enforce_limits(&mut self) {
+        while self.entries.len() > self.max_entries
+            || (self.max_bytes > 0 && self.total_bytes > self.max_bytes && self.entries.len() > 1)
+        {
+            let Some((victim, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.lru_tick)
+            else {
+                break;
+            };
+            let removed = self.entries.swap_remove(victim);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+        }
+    }
+}
+
 /// Adaptive Tiered Host-RAM / 4 KiB-Aligned `F_NOCACHE` NVMe L4 Cold Store with
 /// resident or `.mbox`-spilled `MomentBox` index, optional per-session AES-256-GCM AEAD +
 /// crypto-shredding, coalesced batch spills, and staggered 1-step-ahead async NVMe prefetching.
@@ -1665,6 +1845,7 @@ pub struct HorizonKvStore {
     config: HorizonKvConfig,
     nvme_dir: PathBuf,
     slots: HashMap<ColdBlockKey, ColdBlockSlot>,
+    prefix_index: HkvPrefixCheckpointIndex,
     lru_tick: u64,
     ram_tier_bytes: usize,
     nvme_bytes: usize,
@@ -1789,10 +1970,15 @@ impl HorizonKvStore {
             })
             .context("failed to spawn HorizonKV prefetch worker thread")?;
 
+        let prefix_budget = config.ram_budget_bytes;
         Ok(Self {
             config,
             nvme_dir,
             slots: HashMap::new(),
+            prefix_index: HkvPrefixCheckpointIndex::new(
+                crate::checkpoint::DEFAULT_PREFIX_CACHE_SLOTS * 2,
+                prefix_budget,
+            ),
             lru_tick: 0,
             ram_tier_bytes: 0,
             nvme_bytes: 0,
@@ -2462,6 +2648,43 @@ impl HorizonKvStore {
             .collect();
         out.sort_unstable_by_key(|&(b, _)| b);
         out
+    }
+
+    /// Access the bounded LRU shallow + deep prefix checkpoint index for this HorizonKV store.
+    #[inline]
+    pub fn prefix_index(&self) -> &HkvPrefixCheckpointIndex {
+        &self.prefix_index
+    }
+
+    /// Mutably access the bounded LRU shallow + deep prefix checkpoint index.
+    #[inline]
+    pub fn prefix_index_mut(&mut self) -> &mut HkvPrefixCheckpointIndex {
+        &mut self.prefix_index
+    }
+
+    /// Returns `true` if `prefix_tokens` is already registered in HorizonKV's prefix checkpoint index.
+    pub fn has_prefix_checkpoint(&self, prefix_tokens: &[u32]) -> bool {
+        self.prefix_index.has_exact(prefix_tokens)
+    }
+
+    /// Register a shallow (`is_shallow = true`) or deep (`is_shallow = false`) prefix checkpoint
+    /// in HorizonKV's bounded LRU prefix index.
+    pub fn register_prefix_checkpoint(
+        &mut self,
+        prefix_tokens: &[u32],
+        is_shallow: bool,
+        approx_bytes: usize,
+    ) -> bool {
+        self.prefix_index
+            .insert(prefix_tokens, is_shallow, approx_bytes)
+    }
+
+    /// Find the longest strict matching prefix checkpoint in HorizonKV's prefix index.
+    pub fn match_longest_prefix_checkpoint(
+        &mut self,
+        prompt_tokens: &[u32],
+    ) -> Option<HkvPrefixCheckpoint> {
+        self.prefix_index.match_longest_prefix(prompt_tokens)
     }
 
     /// Snapshot current memory, NVMe, MomentBox, prefetch, and encryption telemetry.
@@ -5322,5 +5545,45 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hkv_two_point_shallow_and_deep_prefix_index_matches_and_evicts_fairly() {
+        let mut idx = HkvPrefixCheckpointIndex::new(3, 1024);
+
+        let sess_a: Vec<u32> = (0u32..6000).collect();
+        assert_eq!(
+            idx.shallow_checkpoint_target(&sess_a, 0, 2048),
+            Some(2048)
+        );
+        assert!(idx.insert(&sess_a[..2048], true, 256));
+        assert!(idx.insert(&sess_a, false, 512));
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.shallow_count(), 1);
+        assert!(idx.has_exact(&sess_a[..2048]));
+        // Duplicate shallow target is suppressed once present.
+        assert_eq!(idx.shallow_checkpoint_target(&sess_a, 0, 2048), None);
+
+        // Session B shares first 3,200 tokens -> hits 2,048 shallow checkpoint!
+        let mut sess_b: Vec<u32> = (0u32..3200).collect();
+        sess_b.extend(50_000u32..51_800);
+        let hit_b = idx.match_longest_prefix(&sess_b).expect("shallow hit");
+        assert_eq!(hit_b.tokens.len(), 2048);
+        assert!(hit_b.is_shallow);
+        assert_eq!(idx.shallow_hits(), 1);
+
+        // Session C extends full Session A -> hits 6,000 deep checkpoint!
+        let mut sess_c = sess_a.clone();
+        sess_c.extend(90_000u32..90_100);
+        let hit_c = idx.match_longest_prefix(&sess_c).expect("deep hit");
+        assert_eq!(hit_c.tokens.len(), 6000);
+        assert!(!hit_c.is_shallow);
+
+        // Byte-budget / LRU pressure evicts oldest entries including shallow checkpoints cleanly.
+        assert!(idx.insert(&sess_b, false, 400));
+        assert!(idx.total_bytes() <= 1024);
+        assert!(idx.insert(&(70_000u32..75_000).collect::<Vec<_>>(), false, 600));
+        assert!(idx.total_bytes() <= 1024);
+        assert!(!idx.has_exact(&sess_a[..2048]));
     }
 }

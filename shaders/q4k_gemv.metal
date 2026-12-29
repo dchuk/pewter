@@ -217,11 +217,11 @@ kernel void q4k_gemv_t1(
     float acc1 = 0.0f;
 
     for (uint b = 0u; b < n_blocks; ++b) {
-        const ulong bu4 = ulong(b) * 9ul;
-        const ulong xb  = ulong(b) * 32ul + ulong(x_lo_u4);
+        const uint bu4 = b * 9u;
+        const uint xb  = b * 32u + x_lo_u4;
 
-        const uint4 xla = x4[xb + 0ul], xlb = x4[xb + 1ul];
-        const uint4 xha = x4[xb + 4ul], xhb = x4[xb + 5ul];
+        const uint4 xla = x4[xb + 0u], xlb = x4[xb + 1u];
+        const uint4 xha = x4[xb + 4u], xhb = x4[xb + 5u];
         const float4 xl0 = q4k_bf4_to_f4(xla.xy), xl1 = q4k_bf4_to_f4(xla.zw);
         const float4 xl2 = q4k_bf4_to_f4(xlb.xy), xl3 = q4k_bf4_to_f4(xlb.zw);
         const float4 xh0 = q4k_bf4_to_f4(xha.xy), xh1 = q4k_bf4_to_f4(xha.zw);
@@ -316,11 +316,11 @@ kernel void q4k_swiglu_pair_t1(
     float acc_u = 0.0f;
 
     for (uint b = 0u; b < n_blocks; ++b) {
-        const ulong bu4 = ulong(b) * 9ul;
-        const ulong xb  = ulong(b) * 32ul + ulong(x_lo_u4);
+        const uint bu4 = b * 9u;
+        const uint xb  = b * 32u + x_lo_u4;
 
-        const uint4 xla = x4[xb + 0ul], xlb = x4[xb + 1ul];
-        const uint4 xha = x4[xb + 4ul], xhb = x4[xb + 5ul];
+        const uint4 xla = x4[xb + 0u], xlb = x4[xb + 1u];
+        const uint4 xha = x4[xb + 4u], xhb = x4[xb + 5u];
         const float4 xl0 = q4k_bf4_to_f4(xla.xy), xl1 = q4k_bf4_to_f4(xla.zw);
         const float4 xl2 = q4k_bf4_to_f4(xlb.xy), xl3 = q4k_bf4_to_f4(xlb.zw);
         const float4 xh0 = q4k_bf4_to_f4(xha.xy), xh1 = q4k_bf4_to_f4(xha.zw);
@@ -432,7 +432,7 @@ kernel void q4k_gemv_smallb(
         for (uint ch = 0u; ch < n_chunks64; ++ch) {
             const uint blk = ch >> 2;
             const uint j   = ch & 3u;
-            const device uint4* bp = w4_row + ulong(blk) * 9ul;
+            const device uint4* bp = w4_row + blk * 9u;
             half2 scl, dml, sch, dmh;
             q4k_unpack_hdr_chunk_h2(bp[0], j, scl, dml, sch, dmh);
             const uint4 q0 = bp[1u + j * 2u];
@@ -440,7 +440,7 @@ kernel void q4k_gemv_smallb(
 
             // --- Sub-step 0: low nibbles (32 K) ---
             {
-                const uint4 xv = x4_lo[ulong(ch) * 8ul];
+                const uint4 xv = x4_lo[ch * 8u];
                 sx_lo[0] = q4k_bf4_u2_to_half4_fast(xv.xy);
                 sx_lo[1] = q4k_bf4_u2_to_half4_fast(xv.zw);
             }
@@ -471,7 +471,7 @@ kernel void q4k_gemv_smallb(
 
             // --- Sub-step 1: high nibbles (32 K, q0/q1 already in registers!) ---
             {
-                const uint4 xv = x4_lo[ulong(ch) * 8ul + 4ul];
+                const uint4 xv = x4_lo[ch * 8u + 4u];
                 sx_lo[0] = q4k_bf4_u2_to_half4_fast(xv.xy);
                 sx_lo[1] = q4k_bf4_u2_to_half4_fast(xv.zw);
             }
@@ -531,7 +531,7 @@ kernel void q4k_gemv_smallb(
         for (uint ch = 0u; ch < n_chunks64; ++ch) {
             const uint blk = ch >> 2;
             const uint j   = ch & 3u;
-            const device uint4* bp = w4_row + ulong(blk) * 9ul;
+            const device uint4* bp = w4_row + blk * 9u;
             half2 scl, dml, sch, dmh;
             q4k_unpack_hdr_chunk_h2(bp[0], j, scl, dml, sch, dmh);
             const uint4 q0 = bp[1u + j * 2u];
@@ -539,8 +539,8 @@ kernel void q4k_gemv_smallb(
 
             // --- Sub-step 0: low nibbles (32 K) ---
             {
-                const uint4 x0 = x4_lo[ulong(ch) * 8ul];
-                const uint4 x1 = x4_hi[ulong(ch) * 8ul];
+                const uint4 x0 = x4_lo[ch * 8u];
+                const uint4 x1 = x4_hi[ch * 8u];
                 sx_lo[0] = q4k_bf4_u2_to_half4_fast(x0.xy);
                 sx_lo[1] = q4k_bf4_u2_to_half4_fast(x0.zw);
                 sx_hi[0] = q4k_bf4_u2_to_half4_fast(x1.xy);
@@ -578,8 +578,8 @@ kernel void q4k_gemv_smallb(
 
             // --- Sub-step 1: high nibbles (32 K) ---
             {
-                const uint4 x0 = x4_lo[ulong(ch) * 8ul + 4ul];
-                const uint4 x1 = x4_hi[ulong(ch) * 8ul + 4ul];
+                const uint4 x0 = x4_lo[ch * 8u + 4u];
+                const uint4 x1 = x4_hi[ch * 8u + 4u];
                 sx_lo[0] = q4k_bf4_u2_to_half4_fast(x0.xy);
                 sx_lo[1] = q4k_bf4_u2_to_half4_fast(x0.zw);
                 sx_hi[0] = q4k_bf4_u2_to_half4_fast(x1.xy);
@@ -718,7 +718,7 @@ kernel void q4k_gemm_prefill(
 
     for (uint sub = 0u; sub < n_sub32; ++sub) {
         {
-            const uint4 xv = x4_row[ulong(sub) * 4ul];
+            const uint4 xv = x4_row[sub * 4u];
             sx_dst4[0] = q4k_bf4_u2_to_half4_fast(xv.xy);
             sx_dst4[1] = q4k_bf4_u2_to_half4_fast(xv.zw);
         }
@@ -726,7 +726,7 @@ kernel void q4k_gemm_prefill(
             const uint blk   = sub >> 3;
             const uint j     = (sub >> 1) & 3u;
             const uint is_hi = sub & 1u;
-            const device uint4* bp = w4_row + ulong(blk) * 9ul;
+            const device uint4* bp = w4_row + blk * 9u;
             const uint4 hdr = bp[0];
             const uint4 qv  = bp[1u + j * 2u + w_hlf];
 
@@ -881,7 +881,7 @@ kernel void q4k_gemm_prefill_bm64(
             const uint blk   = sub >> 3;
             const uint j     = (sub >> 1) & 3u;
             const uint is_hi = sub & 1u;
-            const device uint4* bp = w4_row + ulong(blk) * 9ul;
+            const device uint4* bp = w4_row + blk * 9u;
             const uint4 hdr = bp[0];
             const uint4 qv  = bp[1u + j * 2u + w_hlf];
 
@@ -903,16 +903,16 @@ kernel void q4k_gemm_prefill_bm64(
             q4k_dequant_lo4_col(qs.z, sc2, dm2, sw_col +  8u * 36u, 36u);
             q4k_dequant_lo4_col(qs.w, sc2, dm2, sw_col + 12u * 36u, 36u);
         } else {
-            const ulong s_off = ulong(sub) * 4ul;
-            const uint4 xv00 = x4_row0[s_off + 0ul];
-            const uint4 xv01 = x4_row0[s_off + 1ul];
+            const uint s_off = sub * 4u;
+            const uint4 xv00 = x4_row0[s_off + 0u];
+            const uint4 xv01 = x4_row0[s_off + 1u];
             sx_dst4_0[0] = q4k_bf4_u2_to_half4_fast(xv00.xy);
             sx_dst4_0[1] = q4k_bf4_u2_to_half4_fast(xv00.zw);
             sx_dst4_0[2] = q4k_bf4_u2_to_half4_fast(xv01.xy);
             sx_dst4_0[3] = q4k_bf4_u2_to_half4_fast(xv01.zw);
 
-            const uint4 xv10 = x4_row1[s_off + 0ul];
-            const uint4 xv11 = x4_row1[s_off + 1ul];
+            const uint4 xv10 = x4_row1[s_off + 0u];
+            const uint4 xv11 = x4_row1[s_off + 1u];
             sx_dst4_1[0] = q4k_bf4_u2_to_half4_fast(xv10.xy);
             sx_dst4_1[1] = q4k_bf4_u2_to_half4_fast(xv10.zw);
             sx_dst4_1[2] = q4k_bf4_u2_to_half4_fast(xv11.xy);
@@ -1003,11 +1003,11 @@ kernel void q4k_lm_head_t1(
     float acc1 = 0.0f;
 
     for (uint b = 0u; b < n_blocks; ++b) {
-        const ulong bu4 = ulong(b) * 9ul;
-        const ulong xb  = ulong(b) * 32ul + ulong(x_lo_u4);
+        const uint bu4 = b * 9u;
+        const uint xb  = b * 32u + x_lo_u4;
 
-        const uint4 xla = x4[xb + 0ul], xlb = x4[xb + 1ul];
-        const uint4 xha = x4[xb + 4ul], xhb = x4[xb + 5ul];
+        const uint4 xla = x4[xb + 0u], xlb = x4[xb + 1u];
+        const uint4 xha = x4[xb + 4u], xhb = x4[xb + 5u];
         const float4 xl0 = q4k_bf4_to_f4(xla.xy), xl1 = q4k_bf4_to_f4(xla.zw);
         const float4 xl2 = q4k_bf4_to_f4(xlb.xy), xl3 = q4k_bf4_to_f4(xlb.zw);
         const float4 xh0 = q4k_bf4_to_f4(xha.xy), xh1 = q4k_bf4_to_f4(xha.zw);
@@ -1111,14 +1111,14 @@ kernel void q4k_lm_head_batch(
         for (uint ch = 0u; ch < n_chunks64; ++ch) {
             const uint blk = ch >> 2;
             const uint j   = ch & 3u;
-            const device uint4* bp = w4_row + ulong(blk) * 9ul;
+            const device uint4* bp = w4_row + blk * 9u;
             half2 scl, dml, sch, dmh;
             q4k_unpack_hdr_chunk_h2(bp[0], j, scl, dml, sch, dmh);
             const uint4 q0 = bp[1u + j * 2u];
             const uint4 q1 = bp[2u + j * 2u];
 
             {
-                const uint4 xv = x4_lo[ulong(ch) * 8ul];
+                const uint4 xv = x4_lo[ch * 8u];
                 sx_lo[0] = q4k_bf4_u2_to_half4_fast(xv.xy);
                 sx_lo[1] = q4k_bf4_u2_to_half4_fast(xv.zw);
             }
@@ -1148,7 +1148,7 @@ kernel void q4k_lm_head_batch(
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             {
-                const uint4 xv = x4_lo[ulong(ch) * 8ul + 4ul];
+                const uint4 xv = x4_lo[ch * 8u + 4u];
                 sx_lo[0] = q4k_bf4_u2_to_half4_fast(xv.xy);
                 sx_lo[1] = q4k_bf4_u2_to_half4_fast(xv.zw);
             }
@@ -1209,15 +1209,15 @@ kernel void q4k_lm_head_batch(
         for (uint ch = 0u; ch < n_chunks64; ++ch) {
             const uint blk = ch >> 2;
             const uint j   = ch & 3u;
-            const device uint4* bp = w4_row + ulong(blk) * 9ul;
+            const device uint4* bp = w4_row + blk * 9u;
             half2 scl, dml, sch, dmh;
             q4k_unpack_hdr_chunk_h2(bp[0], j, scl, dml, sch, dmh);
             const uint4 q0 = bp[1u + j * 2u];
             const uint4 q1 = bp[2u + j * 2u];
 
             {
-                const uint4 x0 = x4_lo[ulong(ch) * 8ul];
-                const uint4 x1 = x4_hi[ulong(ch) * 8ul];
+                const uint4 x0 = x4_lo[ch * 8u];
+                const uint4 x1 = x4_hi[ch * 8u];
                 sx_lo[0] = q4k_bf4_u2_to_half4_fast(x0.xy);
                 sx_lo[1] = q4k_bf4_u2_to_half4_fast(x0.zw);
                 sx_hi[0] = q4k_bf4_u2_to_half4_fast(x1.xy);
@@ -1254,8 +1254,8 @@ kernel void q4k_lm_head_batch(
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             {
-                const uint4 x0 = x4_lo[ulong(ch) * 8ul + 4ul];
-                const uint4 x1 = x4_hi[ulong(ch) * 8ul + 4ul];
+                const uint4 x0 = x4_lo[ch * 8u + 4u];
+                const uint4 x1 = x4_hi[ch * 8u + 4u];
                 sx_lo[0] = q4k_bf4_u2_to_half4_fast(x0.xy);
                 sx_lo[1] = q4k_bf4_u2_to_half4_fast(x0.zw);
                 sx_hi[0] = q4k_bf4_u2_to_half4_fast(x1.xy);
@@ -1382,14 +1382,14 @@ kernel void q4k_lm_head_shortlist(
         for (uint ch = 0u; ch < n_chunks64; ++ch) {
             const uint blk = ch >> 2;
             const uint j   = ch & 3u;
-            const device uint4* bp = w4_row + ulong(blk) * 9ul;
+            const device uint4* bp = w4_row + blk * 9u;
             half2 scl, dml, sch, dmh;
             q4k_unpack_hdr_chunk_h2(bp[0], j, scl, dml, sch, dmh);
             const uint4 q0 = bp[1u + j * 2u];
             const uint4 q1 = bp[2u + j * 2u];
 
             {
-                const uint4 xv = x4_lo[ulong(ch) * 8ul];
+                const uint4 xv = x4_lo[ch * 8u];
                 sx_lo[0] = q4k_bf4_u2_to_half4_fast(xv.xy);
                 sx_lo[1] = q4k_bf4_u2_to_half4_fast(xv.zw);
             }
@@ -1419,7 +1419,7 @@ kernel void q4k_lm_head_shortlist(
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             {
-                const uint4 xv = x4_lo[ulong(ch) * 8ul + 4ul];
+                const uint4 xv = x4_lo[ch * 8u + 4u];
                 sx_lo[0] = q4k_bf4_u2_to_half4_fast(xv.xy);
                 sx_lo[1] = q4k_bf4_u2_to_half4_fast(xv.zw);
             }
@@ -1482,15 +1482,15 @@ kernel void q4k_lm_head_shortlist(
         for (uint ch = 0u; ch < n_chunks64; ++ch) {
             const uint blk = ch >> 2;
             const uint j   = ch & 3u;
-            const device uint4* bp = w4_row + ulong(blk) * 9ul;
+            const device uint4* bp = w4_row + blk * 9u;
             half2 scl, dml, sch, dmh;
             q4k_unpack_hdr_chunk_h2(bp[0], j, scl, dml, sch, dmh);
             const uint4 q0 = bp[1u + j * 2u];
             const uint4 q1 = bp[2u + j * 2u];
 
             {
-                const uint4 x0 = x4_lo[ulong(ch) * 8ul];
-                const uint4 x1 = x4_hi[ulong(ch) * 8ul];
+                const uint4 x0 = x4_lo[ch * 8u];
+                const uint4 x1 = x4_hi[ch * 8u];
                 sx_lo[0] = q4k_bf4_u2_to_half4_fast(x0.xy);
                 sx_lo[1] = q4k_bf4_u2_to_half4_fast(x0.zw);
                 sx_hi[0] = q4k_bf4_u2_to_half4_fast(x1.xy);
@@ -1527,8 +1527,8 @@ kernel void q4k_lm_head_shortlist(
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             {
-                const uint4 x0 = x4_lo[ulong(ch) * 8ul + 4ul];
-                const uint4 x1 = x4_hi[ulong(ch) * 8ul + 4ul];
+                const uint4 x0 = x4_lo[ch * 8u + 4u];
+                const uint4 x1 = x4_hi[ch * 8u + 4u];
                 sx_lo[0] = q4k_bf4_u2_to_half4_fast(x0.xy);
                 sx_lo[1] = q4k_bf4_u2_to_half4_fast(x0.zw);
                 sx_hi[0] = q4k_bf4_u2_to_half4_fast(x1.xy);
@@ -1684,8 +1684,8 @@ static inline void q4k_gemv_t24_impl(
     }
 
     for (uint b = 0u; b < n_blocks; ++b) {
-        const ulong bu4 = ulong(b) * 9ul;
-        const uint  xb  = b * 32u + x_lo_u4;
+        const uint bu4 = b * 9u;
+        const uint xb  = b * 32u + x_lo_u4;
         const uint4 h0  = w0[bu4],            h1 = w1[bu4];
         const uint4 q0  = w0[bu4 + q_u4_off], q1 = w1[bu4 + q_u4_off];
 
@@ -1866,8 +1866,8 @@ static inline void q4k_swiglu_pair_t24_impl(
     }
 
     for (uint b = 0u; b < n_blocks; ++b) {
-        const ulong bu4 = ulong(b) * 9ul;
-        const uint  xb  = b * 32u + x_lo_u4;
+        const uint bu4 = b * 9u;
+        const uint xb  = b * 32u + x_lo_u4;
         const uint4 hg  = wg[bu4],            hu = wu[bu4];
         const uint4 qg  = wg[bu4 + q_u4_off], qu = wu[bu4 + q_u4_off];
 
@@ -2046,8 +2046,8 @@ static inline void q4k_lm_head_t24_impl(
     }
 
     for (uint b = 0u; b < n_blocks; ++b) {
-        const ulong bu4 = ulong(b) * 9ul;
-        const uint  xb  = b * 32u + x_lo_u4;
+        const uint bu4 = b * 9u;
+        const uint xb  = b * 32u + x_lo_u4;
         const uint4 h0  = w0[bu4],            h1 = w1[bu4];
         const uint4 q0  = w0[bu4 + q_u4_off], q1 = w1[bu4 + q_u4_off];
 
@@ -2246,14 +2246,14 @@ kernel void q4k_gemv_smallb_b8(
     for (uint ch = 0u; ch < n_chunks64; ++ch) {
         const uint blk = ch >> 2;
         const uint j   = ch & 3u;
-        const device uint4* bp = w4_row + ulong(blk) * 9ul;
+        const device uint4* bp = w4_row + blk * 9u;
         half2 scl, dml, sch, dmh;
         q4k_unpack_hdr_chunk_h2(bp[0], j, scl, dml, sch, dmh);
         const uint4 qv = bp[1u + j * 2u + my_h];
 
         // lo 32
         {
-            const uint4 xv = x4_row[ulong(ch) * 8ul];
+            const uint4 xv = x4_row[ch * 8u];
             sx_dst[0] = q4k_bf4_u2_to_half4_fast(xv.xy);
             sx_dst[1] = q4k_bf4_u2_to_half4_fast(xv.zw);
             const uint base_k = my_h * 16u;
@@ -2276,7 +2276,7 @@ kernel void q4k_gemv_smallb_b8(
 
         // hi 32
         {
-            const uint4 xv = x4_row[ulong(ch) * 8ul + 4ul];
+            const uint4 xv = x4_row[ch * 8u + 4u];
             sx_dst[0] = q4k_bf4_u2_to_half4_fast(xv.xy);
             sx_dst[1] = q4k_bf4_u2_to_half4_fast(xv.zw);
             const uint base_k = my_h * 16u;
@@ -2370,7 +2370,7 @@ kernel void q4k_lm_head_batch_b8(
     for (uint ch = 0u; ch < n_chunks64; ++ch) {
         const uint blk = ch >> 2;
         const uint j   = ch & 3u;
-        const device uint4* bp = w4_row + ulong(blk) * 9ul;
+        const device uint4* bp = w4_row + blk * 9u;
         half2 scl, dml, sch, dmh;
         q4k_unpack_hdr_chunk_h2(bp[0], j, scl, dml, sch, dmh);
         const uint4 q0 = bp[1u + j * 2u + 0u];
@@ -2378,7 +2378,7 @@ kernel void q4k_lm_head_batch_b8(
 
         // lo 32
         {
-            const uint4 xv = x4_row[ulong(ch) * 8ul];
+            const uint4 xv = x4_row[ch * 8u];
             sx_dst[0] = q4k_bf4_u2_to_half4_fast(xv.xy);
             sx_dst[1] = q4k_bf4_u2_to_half4_fast(xv.zw);
             q4k_dequant_lo4_col(q0.x, scl, dml, sw_col +  0u * 36u, 36u);
@@ -2408,7 +2408,7 @@ kernel void q4k_lm_head_batch_b8(
 
         // hi 32
         {
-            const uint4 xv = x4_row[ulong(ch) * 8ul + 4ul];
+            const uint4 xv = x4_row[ch * 8u + 4u];
             sx_dst[0] = q4k_bf4_u2_to_half4_fast(xv.xy);
             sx_dst[1] = q4k_bf4_u2_to_half4_fast(xv.zw);
             q4k_dequant_hi4_col(q0.x, sch, dmh, sw_col +  0u * 36u, 36u);

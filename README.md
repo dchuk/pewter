@@ -14,6 +14,7 @@
 
 <p align="center">
   <a href="#supported-models">Models</a> ·
+  <a href="#performance-vs-baseline-apple-m1-pro">Performance vs. Baseline</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#benchmarks-apple-m1-pro">Benchmarks</a> ·
   <a href="#how-pewter-works-plain-english--technical-deep-dive">How It Works</a> ·
@@ -36,11 +37,29 @@ One binary automatically detects and runs all four model families:
 | Model | What It's Great For | Resident M1 Pro Speed *(Read / Write)* | RAM Footprint *(Resident / Low-RAM)* | License |
 | :--- | :--- | :---: | :---: | :--- |
 | **[LoyalAI/Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups)** *(Qwen4-35B-A3B MoE)* | Fastest all-around coding & reasoning | **`399–424 tok/s`** read<br>**`71.4 tok/s`** write *(93 math / 73 code)* | **`12.0 GB`** resident<br>**`2.7–6.0 GB`** streaming SLRU | Apache-2.0 |
-| **[Meta Muse Glimmer 1.5-30B](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF)** *(Dense 30B GGUF)* | Strong 30B dense writing, math & code | **`62–87 tok/s`** read *(w/ ANE)*<br>**`13.0 tok/s`** write *(`14.2–14.7` Q4_K)* | **`10.2 GB`** (`Ora-2.5bpw`)<br>**`8.5 GB`** (`--context-copy-only`) | Apache-2.0 |
+| **[Meta Muse Glimmer 1.5-30B](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF)** *(Dense 30B GGUF)* | Strong 30B dense writing, math & code | **`62–87 tok/s`** read *(w/ ANE)*<br>**`14.3 tok/s`** write *(`14.2–14.7` Q4_K)* | **`10.2 GB`** (`Ora-2.5bpw`)<br>**`8.5 GB`** (`--context-copy-only`) | Apache-2.0 |
 | **[Inkling-2-Mini 26.4B](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)** *(GSQ-RCO-IQ2_S)* | Open looped 26.4B MoE reasoning | **`164 tok/s`** read *(w/ ANE)*<br>**`19.7 tok/s`** write *(20.5 prose / 20.2 math)* | **`8.5 GB`** Metal<br>(`0.14 GB` dirty Phys RAM) | Apache-2.0 |
 | **[Fermion Research Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2)** *(Looped 26.4B)* | Compact 32K-context reasoning | **`184–201 tok/s`** read<br>**`26.8–30.0 tok/s`** write | **`5.4–5.5 GB`** Resident<br>(`0.08–0.11 s` cold load) | Fermion v1.1 |
 
 > **Powered by Neutrino, Fermion Research.** Neutrino-2 weights and runtime libraries are licensed under the Fermion Community License v1.1 (see [Acknowledgments & Attribution](#acknowledgments--attribution)).
+
+---
+
+## Performance vs. Baseline (Apple M1 Pro)
+
+Measured on a 5-year-old **Apple M1 Pro (14-core GPU, 32 GB RAM, 200 GB/s DRAM)** comparing `pewter`'s early baselines against **`v0.6.0`** (all gains verified with paired alternating `A,B / B,A` runs and exact output parity in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)):
+
+| Model Family & Preset | Metric | Early Baseline | `v0.6.0` Now | Stacked Improvement |
+| :--- | :--- | :---: | :---: | :--- |
+| **Pack-of-Pups 35B MoE** (`--pups-fast`, `12.0 GB`) | Prompt Read (`pp512`)<br>3-Domain Write (`tg128`)<br>2K Verbatim Copy (`--bulk-copy`) | `386.0 tok/s`<br>`~61.0 tok/s`<br>`97.5 tok/s` | **`423.9 tok/s`**<br>**`71.4 tok/s`**<br>**`132.8 tok/s`** | **`+9.8%`** prefill (Hybrid ANE)<br>**`+17.1%`** write *(near 200 GB/s bus limit)*<br>**`+36.1%`** file rewrites & quoting *(bit-exact)* |
+| **Pack-of-Pups 35B MoE** (`--pups-low-ram`, `3.3 GB`) | 3-Domain Write (`tg128`) | `~18–20 tok/s` | **`23.6 tok/s`** | **`+24–31%`** in 3.3 GB RAM *(+ in-flight anchor Engram prefetch)* |
+| **Muse Glimmer 1.5-30B** (`--glimmer-fast`, `10.2 GB`) | Prompt Read (`pp512`)<br>DFlash-2 Write (`tg128`)<br>Long-Context KV (`--kv-quant k8v4`) | `57.3 tok/s`<br>`9.1–12.45 tok/s`<br>`272 B/head/tok` (`Q8`) | **`87.4 tok/s`**<br>**`14.26 tok/s`**<br>**`208 B/head/tok`** | **`+52.6%`** prefill (Hybrid ANE + `BM64`)<br>**`+14.5%`** vs early DFlash-2 (**`1.56×`** vs standalone)<br>**`−23.5%`** KV RAM vs `Q8` (**`2.46×`** smaller than BF16) |
+| **Muse Glimmer 1.5-30B** (`--glimmer-low-ram`) | Active Metal RAM | `16.76 GB` (`Q4_K`) | **`8.46 GB`** | **`−49.5%` RAM** (zero-RAM `ContextCopyOnly`, `9.1–13.9 tok/s`) |
+| **Inkling-2-Mini 26.4B** (`--inkling-fast`, `8.5 GB`) | Prompt Read (`pp512`)<br>Standalone Write (`tg128`) | `139.9 tok/s`<br>`18.15 tok/s` | **`163.9 tok/s`**<br>**`19.70 tok/s`** | **`+17.2%`** prefill (ANE 3× loop reuse + `BM64` + BF16 acts)<br>**`+8.5%`** decode *(Apache-2.0 native Metal)* |
+| **Neutrino-2 26.4B** (`--neutrino-fast`, `5.5 GB`) | Prompt Read (`pp512`)<br>Speculative Write (`tg128`) | `183.8 tok/s`<br>`26.8 tok/s` | **`201.4 tok/s`**<br>**`30.0 tok/s`** | **`+9.6%`** prefill · **`+11.9%`** decode (`32K` ctx, `0.08 s` load) |
+
+- **How these stack out of the box:** Hybrid `GPU || ANE` prefill, 32-bit inner-loop indexing, lazy running-max softmax, two-point shallow (`2K`) + deep prefix checkpointing, in-flight anchor Engram prefetch, runtime wrapped-SWA probing, and auto-cached 70.7K `vocab.bin` pruned draft `lm_head` are all **on by default**.
+- **Optional workload boosters:** Pass `--bulk-copy` for `+36%` faster long file rewrites/quoting, `--kv-quant k8v4` for `23.5%` smaller Glimmer KV caches, `--neural-selector 1` for AtomicBot's 6.5 KB `MUSETR01` tree MLP, or `--prefill int8` on Apple M5+ hardware.
 
 ---
 
@@ -60,7 +79,7 @@ brew install dchuk/tap/pewter
 # Cargo (crates.io — installs the `pewter` CLI binary)
 cargo install pewter-metal
 
-# Or download `Pewter-v0.5.1-aarch64-apple-darwin.zip` from GitHub Releases for the native macOS app
+# Or download `Pewter-v0.6.0-aarch64-apple-darwin.zip` from GitHub Releases for the native macOS app
 ```
 
 <details>
@@ -102,7 +121,7 @@ pewter download inkling-fast
 # (Hybrid GPU || ANE prefill is enabled automatically; set PEWTER_ANE_PREFILL=0 to disable)
 pewter chat --pups-fast                     # 12.0 GB Metal, ~71 tok/s on M1 Pro
 pewter serve --pups-low-ram --tui           # 3.3 GB Metal, fits 8–16 GB Macs
-pewter chat --glimmer-fast                  # 10.2 GB Metal, 87 pp / 13 tok/s
+pewter chat --glimmer-fast                  # 10.2 GB Metal, 87 pp / 14.3 tok/s
 pewter chat --glimmer-low-ram               # 8.5 GB Metal, 87 pp / 9.1–13.9 tok/s (no drafter)
 pewter chat --inkling-fast                  # 8.5 GB Metal, 164 pp / 20 tok/s
 pewter launch claude --neutrino-fast        # 5.5 GB Resident, 32K ctx
@@ -117,7 +136,7 @@ Seven clear presets aligned to Apple Silicon RAM tiers (both hyphenated `--pups-
 | `--pups-fast` | `~12.0 GB` / `0.3 GB` | `71.4 tok/s` · `424 pp` | 24–32+ GB Macs, fastest coding & reasoning |
 | `--pups-balanced` | `~6.0 GB` Metal | `37–45 tok/s` · `381 pp` | 16 GB Macs (4 GiB SLRU expert cache) |
 | `--pups-low-ram` | `~3.3 GB` / `1.9 GB` | `23.6 tok/s` · `371 pp` | 8–16 GB Macs alongside heavy apps (`--expert-cache-mib 1024` for `2.7 GB`) |
-| `--glimmer-fast` | `~10.2 GB` (`Ora-2.5bpw`)<br>`~16.8 GB` (`Q4_K`) | `13.0 tok/s` · `87 pp` (`Ora`)<br>`14.2–14.7 tok/s` (`Q4_K`) | 16–32+ GB Macs, dense 30B quality + DFlash-2 |
+| `--glimmer-fast` | `~10.2 GB` (`Ora-2.5bpw`)<br>`~16.8 GB` (`Q4_K`) | `14.3 tok/s` · `87 pp` (`Ora`)<br>`14.2–14.7 tok/s` (`Q4_K`) | 16–32+ GB Macs, dense 30B quality + DFlash-2 |
 | `--glimmer-low-ram` | `~8.5 GB` (`Ora-2.5bpw`) | `9.1–13.9 tok/s` · `87 pp` | Tight 16 GB Macs (skips DFlash-2 drafter, `-1.74 GB` RAM, ContextCopy edits) |
 | `--inkling-fast` | `~8.5 GB` / `0.14 GB` | `19.7 tok/s` · `164 pp` | Open Apache-2.0 looped 26.4B reasoning on 16+ GB Macs |
 | `--neutrino-fast` | `~5.5 GB` Resident | `26.8–30.0 tok/s` · `184–201 pp` | Fast 32K-context reasoning on 8–16+ GB Macs |
@@ -223,7 +242,7 @@ Normally, Apple Silicon's 16-core Neural Engine sits completely idle while the G
 
 | Preset / Quant | Active Metal RAM | Dirty Phys RAM | Cold Load | `pp512` | Standalone `tg128` | DFlash-2 `tg128` *(Code / Math / Prose → Mean)* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`--glimmer-fast`** (`Ora-2.5bpw`, `52/52`) | **10.20 GB** *(`9.88 GB` 4L)* | **0.16 → 0.26 GB** | **0.60–0.73 s** | **87.4 tok/s** *(`62.1` GPU)* | **9.12 tok/s**<br>*(`10.24` `S3_G128`)* | **13.04** / **15.75** / **10.42** → **13.02 tok/s**<br>*(`12.46` 4L `-320 MB`)* |
+| **`--glimmer-fast`** (`Ora-2.5bpw`, `52/52`) | **10.20 GB** *(`9.88 GB` 4L)* | **0.16 → 0.26 GB** | **0.60–0.73 s** | **87.4 tok/s** *(`62.1` GPU)* | **9.12 tok/s**<br>*(`10.24` `S3_G128`)* | **14.26 tok/s** default *(auto `vocab.bin`)*<br>*(`13.55` full vocab · `13.02` v0.5.1 · `12.46` 4L)* |
 | **`--glimmer-low-ram`** (`Ora-2.5bpw`, `--context-copy-only`) | **8.46 GB** *(-1.74 GB, no drafter)* | **0.16 → 0.24 GB** | **0.60 s** | **87.4 tok/s** | **9.12 tok/s** | **9.1–13.9 tok/s** *(up to `1.90×` on code edits)* |
 | **`--glimmer-fast`** (`UD-Q4_K_XL`, `52/52`) | **16.76 GB** *(16.28 `NVFP-Dual`)* | **0.16 → 0.26 GB** | **0.51–0.67 s** | **57.4** *(63.3 cool)* | **9.52 tok/s** *(10.20 cool)* | **12.98** / **18.55** / 11.18 → **14.24 tok/s** *(14.72 cool)* |
 | `Q4_K` NVMe stream (`--layer-cache-mib 8192`) | **11.05 GB** | **0.17 → 0.90 GB** | **0.48 s** | **58.3** *(pp256)* | **2.54 tok/s** | 5.35 / **11.33** / 3.92 → **6.87 tok/s** *(2.71× speedup)* |
@@ -273,7 +292,7 @@ Below is how `pewter` tackles each wall — explained in plain English first, wi
 
 - **Eliminating GPU tail stalls & wasted final-layer work**
   When reading a prompt, later tokens have more history to attend to than earlier tokens. Launching the longest rows *first* prevents a few slow rows from straggling at the end while other GPU cores sit idle, and skipping unused feed-forward work on the final layer of non-final chunks avoids compute that never affects the next token.
-  - *Under the hood:* Reverse causal Q-block launch (`q_idx = T - 1 - q_idx`) in `shaders/glimmer.metal`; `0-ULP` final-untapped-layer post-KV skip on layer 51 (Glimmer) and layer 39 (Pups); 8-layer prefill command-buffer slicing (`GLIMMER_PREFILL_CB_LAYERS=8`) for responsive desktop multitasking; and Split-KV `qsa_tq4_attn_decode_gqa8` routing for short multi-turn follow-ups (`T=2..16 && pos0 >= 256`) so all GPU cores stay saturated.
+  - *Under the hood:* Reverse causal Q-block launch (`q_idx = T - 1 - q_idx`) in `shaders/glimmer.metal`; `0-ULP` final-untapped-layer post-KV skip on layer 51 (Glimmer) and layer 39 (Pups); 8-layer prefill command-buffer slicing (`GLIMMER_PREFILL_CB_LAYERS=8`); Split-KV `qsa_tq4_attn_decode_gqa8` routing (`T=2..16 && pos0 >= 256`); and opt-in Apple10/M5 `--prefill int8|bf16|auto` (`src/int8_prefill.rs`, block-64/256 asymmetric INT8 packing + Metal 4 TG-staged INT8×Q4/Q8 kernels, auto-falling back to BF16 on M1–M4).
 
 ---
 
@@ -281,12 +300,13 @@ Below is how `pewter` tackles each wall — explained in plain English first, wi
 
 - **Guessing multiple words ahead without changing a single output token (`1.4×–2.7×` faster)**
   Normally an LLM reads its entire 10–16 GB weight file just to produce *one* word. `pewter` pairs the main model with a tiny fast drafter (**DFlash-2**, **EAGLE-3**, or zero-RAM **ContextCopy / SAM** suffix matching) that proposes up to 8–16 candidate words or a branching draft tree at once. The main model verifies all of them in one parallel pass and rejects any mismatch — so the output is **100% mathematically identical** to running without speculation, just much faster.
-  - *Under the hood:* Unified 16-node DFlash-2 + Unary Rescue + `O(1)` Suffix Automaton (SAM) tree (`k <= 15`, full 202k vocab, lossless greedy & exact Leviathan-Chen sampled), FuseSpec online latency-calibrated DP verify-width selector (`GLIMMER_DP_BUDGET=1`), fused DFlash-2 draft epilogue (`glimmer_dflash_conv_res_rmsnorm`, cutting 10 dispatches & 10 barriers/round), zero-RAM `--context-copy-only` widening `7→15` suffix mode (drops Glimmer `Ora-2.5bpw` RAM from `10.20 → 8.46 GB` and hits `13.9 tok/s` on code edits), and opt-in 64K cross-request Global SAM (`PEWTER_GLOBAL_SAM=1`).
+  - *Under the hood:* Unified 16-node DFlash-2 + Unary Rescue + `O(1)` Suffix Automaton (SAM) tree (`k <= 15`, full 202k vocab, lossless greedy & exact Leviathan-Chen sampled), FuseSpec online DP verify-width selector (`GLIMMER_DP_BUDGET=1`), fused DFlash-2 draft epilogue (`-10` dispatches/round), zero-RAM `--context-copy-only` (`8.46 GB` Metal RAM, `13.9 tok/s` on code edits), and opt-in 64K Global SAM (`PEWTER_GLOBAL_SAM=1`).
+  - *Pruned draft vocab (auto-cached & ON by default), neural tree & bulk-copy (100% lossless):* `pewter` auto-caches and uses AtomicBot's 282 KB `vocab.bin` (70,659 frequent IDs + dynamic history via per-row indexed MMA across all 10 Glimmer quant types: **`+5.23%`**, `13.55 → 14.26 tok/s`, bit-exact; `GLIMMER_DRAFT_VOCAB=0` to disable). Opt-in `--neural-selector 1` adds the 6.5 KB `MUSETR01` 1,634-param tree MLP (**`+1.36%–3.03%`**); opt-in `--bulk-copy` escalates 3 consecutive full copy blocks to 64–128-row prefill verification (**`+36.1%`**, `97.5 → 132.8 tok/s` on 2K verbatim code copies, exact SHA-256 parity).
 
-- **Doing more work per trip to memory (kernel fusion & single-pass math)**
-  Generating text on a Mac is almost always bottlenecked by how fast data travels between RAM and the GPU, not raw math speed. `pewter` merges back-to-back steps into single GPU dispatches so intermediate results stay inside ultra-fast on-chip registers instead of making round-trips to RAM.
-  - *Under the hood:* Single-pass register-resident RMSNorm (`H=2048`/`2304`, eliminating the 2nd memory read across 40–48 layers), super-fused 1-dispatch GDN (`gdn_fused_step_1`, `1.58×` faster), and concurrent `shared_expert` alongside MoE routing.
-  - *Attention & chip paths:* 1-pass `BK=32` MMA GQA (`glimmer_gqa_attn_gated_1pass`), grouped 8-Q-head MMA QSA (`qsa_tq4_attn_decode_gqa8`, up to `5.24×`), Inkling shared-KV Split-K (`8 KB` TG SRAM), plus Apple9+ (`arch_gen >= 15`) Direct-L1 SWA ring, 1-SG Q8 AMX, 32-row MoE, and Apple10 / M5 detection.
+- **Doing more work per trip to memory (kernel fusion, 32-bit inner loops & runtime probing)**
+  Generating text on a Mac is almost always bottlenecked by how fast data travels between RAM and the GPU, not raw math speed. `pewter` merges back-to-back steps into single GPU dispatches, shrinks hot inner-loop address math to 32-bit integers, skips redundant softmax rescaling when the running maximum hasn't changed, and benchmarks competing attention kernels once on your actual chip at startup.
+  - *Under the hood:* Single-pass register-resident RMSNorm (`H=2048`/`2304`), super-fused 1-dispatch GDN (`gdn_fused_step_1`, `1.58×`), concurrent `shared_expert` beside MoE routing, 32-bit `uint` inner-loop weight/KV offsets + lazy `tmax > m` running-max softmax (`+4.1%` Glimmer baseline decode), and a cached 4-pair alternating GPU-timing + parity probe for wrapped Muse SWA ring attention (`glimmer_gqa_swa_ring4_direct_l1` vs `1pass`).
+  - *Attention & KV paths:* 1-pass `BK=32` MMA GQA, grouped 8-Q-head MMA QSA (`2.13×–5.24×`), Inkling shared-KV Split-K (`8 KB` TG SRAM), mixed `--kv-quant k8v4` (`Q8_0` keys + 4-bit values, **23.5% smaller** than `Q8`, **2.46× smaller** than BF16), plus Apple9+ 1-SG Q8 AMX / 32-row MoE and Apple10/M5 detection.
 
 - **Skipping math on impossible vocabulary words (`+4%–8%` standalone Pups, `0-ULP` exact)**
   At the end of every word, the model normally scores all 200,000+ words in its dictionary just to pick the top one. Using an exact mathematical upper bound (Cauchy-Schwarz inequality), `pewter` proves which candidate rows *cannot possibly beat* the current leader and skips reading them from memory altogether — achieving **245 GB/s effective throughput on a 200 GB/s memory bus** with zero accuracy loss.
@@ -306,7 +326,7 @@ Below is how `pewter` tackles each wall — explained in plain English first, wi
 
 - **Streaming cold lookup tables from SSD (`-516 MB` to `-963 MB` saved per model)**
   Token embedding tables and speculative selector codebooks are huge (`500 MB–930 MB`), yet only a few rows are touched per word. Reading just the needed rows straight from SSD with a tiny CPU hot cache cuts nearly a gigabyte of GPU RAM with essentially zero speed cost.
-  - *Under the hood:* Zero-bloat `F_NOCACHE` `pread` streaming (1 GiB Darwin cap) for Pack-of-Pups Engram + embeddings + DFlash selectors (`-645 MB`), Muse Glimmer `token_embd` + selectors (`-963 MB`), and Inkling-2-Mini BF16 `token_embd` (`-926 MB` → `0 B` GPU RAM).
+  - *Under the hood:* Zero-bloat `F_NOCACHE` `pread` streaming (1 GiB Darwin cap) for Pack-of-Pups Engram + embeddings + DFlash selectors (`-645 MB`), in-flight DFlash-2 anchor-token Engram prefetch (`MADV_WILLNEED` / async `AnchorWarmup` overlapping draft GPU time), Muse Glimmer `token_embd` + selectors (`-963 MB`), Inkling-2-Mini BF16 `token_embd` (`-926 MB` → `0 B` GPU RAM), and two-point shallow (`2048`-tok) + deep prefix cache checkpointing (`PEWTER_SHALLOW_PREFIX_TOKENS=2048`) so multi-session IDE switches reuse shared system prompts & tools.
 
 - **Shrinking conversation memory (KV cache) without losing long context**
   Long chats normally eat gigabytes of KV cache RAM. `pewter` compresses KV caches to 4-bit (**TurboQuant TQ4** / **Fermion-KV**), grows global KV buffers dynamically on demand instead of pre-allocating everything up front (`-70.9%` upfront KV RAM at 32K), trims idle KV tail pages back to macOS between sessions, and supports **HorizonKV (`--kv-gpu-tokens`)** to cap active GPU KV memory to constant `O(1)` size even at 128K–1M context while spilling cold blocks to encrypted NVMe with zero-drop moment residuals.
@@ -440,7 +460,8 @@ Below is how `pewter` tackles each wall — explained in plain English first, wi
 | **[maderix/ANE](https://github.com/maderix/ANE)** & **[Anemll/anemll-forge](https://github.com/Anemll/anemll-forge)** | MIT | Pure-Rust `AppleNeuralEngine.framework` `_ANEInMemoryModel` FFI + textual MIL v1.3 + zero-copy `Metal ↔ IOSurface` hybrid `GPU \|\| ANE` prefill (`PEWTER_ANE_PREFILL=1`), plus 256-thread closed-form 4-step Neumann WY inverse and branchless GDN softplus |
 | **[Kith-Precision-Services/annul](https://github.com/Kith-Precision-Services/annul)** | Apache-2.0 | Direct-L1 4-token QSA decode, `BK=32` MMA 1-pass Glimmer GQA, opt-in `GLIMMER_KV_QUANT=tq4`, Apple10 M5 probe, Apple9+ 1-SG zero-barrier Q8 AMX + small-N router BF16 GEMV, opt-in 4-gear `</think>` burst (`PEWTER_THINK_GEAR=1`), `--thinking-answer-room <N>`, and SSE prefill progress comments |
 | **[1picassoai/orochi](https://github.com/1picassoai/orochi)** | Apache-2.0 | Unified 16-node DFlash-2 + Unary Rescue + SAM verification tree, dynamic growing global KV (`-70.9%` upfront @ 32K), 8-layer prefill CB slicing, opt-in `S3_G128` + `hi_plane` cascade, and opt-in INT8 `CandidateSelector` hot-row cache (`GLIMMER_SELECTOR_INT8=1`) |
-| **[AtomicBot-ai/atomic-engine](https://github.com/AtomicBot-ai/atomic-engine)** | MIT | Grouped 8-Q-head MMA QSA decode (`2.13×–5.24×`), shared 4-query QSA index scorer, Apple9+ Direct-L1 4-Q-head SWA ring attention, zero-alloc Engram rollback, and pressure-gated Session Bank safeguards |
+| **[AtomicBot-ai/atomic-engine](https://github.com/AtomicBot-ai/atomic-engine)** | MIT | Grouped 8-Q-head MMA QSA decode (`2.13×–5.24×`), shared 4-query QSA index scorer, Direct-L1 4-Q-head SWA ring attention + PR #34 runtime parity/GPU-timing probe, `vocab.bin` (70.7K pruned draft `lm_head`, `+5.23%`), `selector.bin` (`MUSETR01` 1,634-param tree MLP), zero-alloc Engram rollback, and pressure-gated Session Bank safeguards |
+| **[DeeStiz/quench](https://github.com/DeeStiz/quench)** | Apache-2.0 | 32-bit inner-loop weight/KV indexing & lazy running-max softmax (`+4.1%` Glimmer baseline), mixed `K8V4` KV cache (`-23.5%` vs `Q8`), opt-in `--bulk-copy` 64–128-row prefill verification (`+36.1%` verbatim copy), two-point shallow+deep prefix checkpointing, in-flight DFlash-2 anchor-token PLE/Engram prefetch, Apple10/M5 `--prefill int8` architecture, and paired alternating A/B benchmarking (`scripts/bench-ab.py` + `docs/EXPERIMENTS.md`) |
 | **[FuseSpec](https://arxiv.org/html/2612.37709v1)** *(NVIDIA + Cornell Tech)* | CC BY 4.0 | Training-free online latency-calibrated Dynamic Programming verify-width selector (`GLIMMER_DP_BUDGET=1`, 100% bit-exact) |
 | **[andginja/spark.cu](https://github.com/andginja/spark.cu)** | MIT | Two-Phase `S=16` 0-ULP Cauchy-Schwarz pruned Q8 `lm_head` (`245 GB/s` effective on 200 GB/s M1 Pro), opt-in 64K Global SAM (`PEWTER_GLOBAL_SAM=1`), `--think-leash` unfed trigger-token sync fix, and disconnect cancellation |
 | **[VibeCodyH/glimmer15-16gb-mac](https://github.com/VibeCodyH/glimmer15-16gb-mac)** | MIT | Zero-RAM `ContextCopyOnly` widening `7→15` suffix speculation (`--context-copy-only`, `8.46 GB` Metal RAM on `Ora-2.5bpw`, `13.9 tok/s` on code edits) |

@@ -348,9 +348,9 @@ struct IqX16 {
 template <uint FMT>
 static inline IqX16 iq_load_x16(const device bfloat* x, uint sb, uint l16) {
     const device uint4* x4 = reinterpret_cast<const device uint4*>(x);
-    const ulong xb = ulong(sb) * 32ul + ulong(l16) * 2ul;
-    const uint4 u0 = x4[xb + 0ul];
-    const uint4 u1 = x4[xb + 1ul];
+    const uint xb = sb * 32u + l16 * 2u;
+    const uint4 u0 = x4[xb + 0u];
+    const uint4 u1 = x4[xb + 1u];
     IqX16 r;
     r.x0 = iq_bf4_to_f4(u0.xy);
     r.x1 = iq_bf4_to_f4(u0.zw);
@@ -968,23 +968,23 @@ template <uint FMT, uint TC>
 static inline void iq_stream_2rows_direct(
     const device uchar* b0, const device uchar* b1,
     uint sb, uint l16,
-    const device bfloat* x, ulong ks,
+    const device bfloat* x, uint ks,
     IqLutRef lut,
     thread float4& a0, thread float4& a1)
 {
     const IqW16Hdr h0 = iq_load_w16_hdr<FMT>(b0, l16);
     const IqW16Hdr h1 = iq_load_w16_hdr<FMT>(b1, l16);
-    const device bfloat* p = x + ulong(sb) * 256ul + ulong(l16) * 16ul;
+    const device bfloat* p = x + sb * 256u + l16 * 16u;
 
     float4 s0 = 0.0f, s1 = 0.0f;
     float4 sx = 0.0f;
     #pragma unroll
     for (uint c = 0u; c < 4u; ++c) {
-        const device bfloat* pc = p + ulong(c) * 4ul;
+        const device bfloat* pc = p + c * 4u;
         const float4 t0 = iq_ld_bf4(pc);
         const float4 t1 = iq_ld_bf4(pc + ks);
-        const float4 t2 = (TC > 2u) ? iq_ld_bf4(pc + 2ul * ks) : float4(0.0f);
-        const float4 t3 = (TC > 3u) ? iq_ld_bf4(pc + 3ul * ks) : float4(0.0f);
+        const float4 t2 = (TC > 2u) ? iq_ld_bf4(pc + 2u * ks) : float4(0.0f);
+        const float4 t3 = (TC > 3u) ? iq_ld_bf4(pc + 3u * ks) : float4(0.0f);
         const float4 v0 = float4(t0.x, t1.x, t2.x, t3.x);
         const float4 v1 = float4(t0.y, t1.y, t2.y, t3.y);
         const float4 v2 = float4(t0.z, t1.z, t2.z, t3.z);
@@ -1419,8 +1419,8 @@ static inline void iq_gemv_t1_impl(
     const uint r2 = metal::min(r0 + 2u, p.M - 1u);
     const uint r3 = metal::min(r0 + 3u, p.M - 1u);
     const uint  n_sb  = p.N >> 8u;
-    const ulong blk_b = ulong(iq_block_bytes(FMT));
-    const ulong row_b = ulong(n_sb) * blk_b;
+    const uint  blk_u = iq_block_bytes(FMT);
+    const ulong row_b = ulong(n_sb) * ulong(blk_u);
     const device uchar* w0 = w + ulong(r0) * row_b;
     const device uchar* w1 = w + ulong(r1) * row_b;
     const device uchar* w2 = w + ulong(r2) * row_b;
@@ -1431,7 +1431,7 @@ static inline void iq_gemv_t1_impl(
     if (T1_SPLIT_SB) {
         for (uint sb = sub_id; sb < n_sb; sb += 2u) {
             const IqX16 xv = iq_load_x16<FMT>(x, sb, l16);
-            const ulong boff = ulong(sb) * blk_b;
+            const uint boff = sb * blk_u;
             a0 += iq_fast_dot16<FMT>(w0 + boff, l16, lut, tbl, xv);
             a1 += iq_fast_dot16<FMT>(w1 + boff, l16, lut, tbl, xv);
             a2 += iq_fast_dot16<FMT>(w2 + boff, l16, lut, tbl, xv);
@@ -1444,7 +1444,7 @@ static inline void iq_gemv_t1_impl(
     } else {
         for (uint sb = 0u; sb < n_sb; ++sb) {
             const IqX16 xv = iq_load_x16<FMT>(x, sb, l16);
-            const ulong boff = ulong(sb) * blk_b;
+            const uint boff = sb * blk_u;
             a0 += iq_fast_dot16<FMT>(w0 + boff, l16, lut, tbl, xv);
             a1 += iq_fast_dot16<FMT>(w1 + boff, l16, lut, tbl, xv);
             a2 += iq_fast_dot16<FMT>(w2 + boff, l16, lut, tbl, xv);
@@ -1486,8 +1486,8 @@ static inline void iq_gemv_t2_xt_impl(
     const uint sub_id = lane >> 4u;
     const uint l16    = lane & 15u;
     const uint  n_sb  = p.N >> 8u;
-    const ulong blk_b = ulong(iq_block_bytes(FMT));
-    const ulong row_b = ulong(n_sb) * blk_b;
+    const uint  blk_u = iq_block_bytes(FMT);
+    const ulong row_b = ulong(n_sb) * ulong(blk_u);
     const ulong ms    = ulong(p.M);
 
     if (T24_NR4) {
@@ -1500,7 +1500,7 @@ static inline void iq_gemv_t2_xt_impl(
         const device uchar* w3 = w0 + ((nr > 3u) ? (3ul * row_b) : 0ul);
         float2 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (uint sb = sub_id; sb < n_sb; sb += 2u) {
-            const ulong boff = ulong(sb) * blk_b;
+            const uint boff = sb * blk_u;
             iq_stream_4rows_t2_xt<FMT>(w0 + boff, w1 + boff, w2 + boff, w3 + boff, sb, l16, xt, lut, a0, a1, a2, a3);
         }
         const float2 s[4] = {
@@ -1535,7 +1535,7 @@ static inline void iq_gemv_t2_xt_impl(
     const device uchar* w1 = w0 + ((nr > 1u) ? row_b : 0ul);
     float2 a0 = 0.0f, a1 = 0.0f;
     for (uint sb = 0u; sb < n_sb; ++sb) {
-        const ulong boff = ulong(sb) * blk_b;
+        const uint boff = sb * blk_u;
         iq_stream_2rows_t2_xt<FMT>(w0 + boff, w1 + boff, sb, l16, xt, lut, a0, a1);
     }
     const float2 s0 = iq_hw_sum2(a0);
@@ -1574,8 +1574,8 @@ static inline void iq_gemv_t3_xt_impl(
     const uint sub_id = lane >> 4u;
     const uint l16    = lane & 15u;
     const uint  n_sb  = p.N >> 8u;
-    const ulong blk_b = ulong(iq_block_bytes(FMT));
-    const ulong row_b = ulong(n_sb) * blk_b;
+    const uint  blk_u = iq_block_bytes(FMT);
+    const ulong row_b = ulong(n_sb) * ulong(blk_u);
     const ulong ms    = ulong(p.M);
 
     if (T24_NR4) {
@@ -1588,7 +1588,7 @@ static inline void iq_gemv_t3_xt_impl(
         const device uchar* w3 = w0 + ((nr > 3u) ? (3ul * row_b) : 0ul);
         float3 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (uint sb = sub_id; sb < n_sb; sb += 2u) {
-            const ulong boff = ulong(sb) * blk_b;
+            const uint boff = sb * blk_u;
             iq_stream_4rows_t3_xt<FMT>(w0 + boff, w1 + boff, w2 + boff, w3 + boff, sb, l16, xt, lut, a0, a1, a2, a3);
         }
         const float3 s[4] = {
@@ -1625,7 +1625,7 @@ static inline void iq_gemv_t3_xt_impl(
     const device uchar* w1 = w0 + ((nr > 1u) ? row_b : 0ul);
     float3 a0 = 0.0f, a1 = 0.0f;
     for (uint sb = 0u; sb < n_sb; ++sb) {
-        const ulong boff = ulong(sb) * blk_b;
+        const uint boff = sb * blk_u;
         iq_stream_2rows_t3_xt<FMT>(w0 + boff, w1 + boff, sb, l16, xt, lut, a0, a1);
     }
     const float3 s0 = iq_hw_sum3(a0);
@@ -1668,8 +1668,8 @@ static inline void iq_gemv_t4_xt_impl(
     const uint sub_id = lane >> 4u;
     const uint l16    = lane & 15u;
     const uint  n_sb  = p.N >> 8u;
-    const ulong blk_b = ulong(iq_block_bytes(FMT));
-    const ulong row_b = ulong(n_sb) * blk_b;
+    const uint  blk_u = iq_block_bytes(FMT);
+    const ulong row_b = ulong(n_sb) * ulong(blk_u);
     const ulong ms    = ulong(p.M);
 
     if (T24_NR4) {
@@ -1682,7 +1682,7 @@ static inline void iq_gemv_t4_xt_impl(
         const device uchar* w3 = w0 + ((nr > 3u) ? (3ul * row_b) : 0ul);
         float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (uint sb = sub_id; sb < n_sb; sb += 2u) {
-            const ulong boff = ulong(sb) * blk_b;
+            const uint boff = sb * blk_u;
             iq_stream_4rows_t4_xt<FMT>(w0 + boff, w1 + boff, w2 + boff, w3 + boff, sb, l16, xt, lut, a0, a1, a2, a3);
         }
         const float4 s[4] = {
@@ -1721,7 +1721,7 @@ static inline void iq_gemv_t4_xt_impl(
     const device uchar* w1 = w0 + ((nr > 1u) ? row_b : 0ul);
     float4 a0 = 0.0f, a1 = 0.0f;
     for (uint sb = 0u; sb < n_sb; ++sb) {
-        const ulong boff = ulong(sb) * blk_b;
+        const uint boff = sb * blk_u;
         iq_stream_2rows_t4_xt<FMT>(w0 + boff, w1 + boff, sb, l16, xt, lut, a0, a1);
     }
     const float4 s0 = iq_hw_sum4(a0);
@@ -1773,16 +1773,16 @@ static inline void iq_gemv_tc_direct_impl(
     }
     const uint nr = metal::min(2u, p.M - r0);
     const uint  n_sb  = p.N >> 8u;
-    const ulong blk_b = ulong(iq_block_bytes(FMT));
-    const ulong row_b = ulong(n_sb) * blk_b;
-    const ulong ks    = ulong(p.N);
+    const uint  blk_u = iq_block_bytes(FMT);
+    const ulong row_b = ulong(n_sb) * ulong(blk_u);
+    const uint  ks    = p.N;
     const device uchar* w0 = w + ulong(r0) * row_b;
     const device uchar* w1 = w0 + ((nr > 1u) ? row_b : 0ul);
 
     float4 a0 = 0.0f, a1 = 0.0f;
 
     for (uint sb = 0u; sb < n_sb; ++sb) {
-        const ulong boff = ulong(sb) * blk_b;
+        const uint boff = sb * blk_u;
         iq_stream_2rows_direct<FMT, TC>(w0 + boff, w1 + boff, sb, l16, x, ks, lut, a0, a1);
     }
 
@@ -1848,8 +1848,8 @@ static inline void iq_gemv_smallb_1sg_impl(
 
     const uint  n_blocks = p.N >> 8u;
     const uint  n_sub32  = p.N >> 5u;
-    const ulong blk_b    = ulong(iq_block_bytes(FMT));
-    const ulong row_b    = ulong(n_blocks) * blk_b;
+    const uint  blk_u    = iq_block_bytes(FMT);
+    const ulong row_b    = ulong(n_blocks) * ulong(blk_u);
     const ulong x_row_u4 = ulong(p.N >> 3u);
     const device uint4* x4 = reinterpret_cast<const device uint4*>(x);
 
@@ -1870,11 +1870,11 @@ static inline void iq_gemv_smallb_1sg_impl(
         simdgroup_float8x8 C3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
         for (uint sub = 0u; sub < n_sub32; ++sub) {
-            const uint4 xv = x4_row[ulong(sub) * 4ul];
+            const uint4 xv = x4_row[sub * 4u];
             sx_dst4[0] = iq_bf4_u2_to_half4(xv.xy);
             sx_dst4[1] = iq_bf4_u2_to_half4(xv.zw);
 
-            const device uchar* blk = w_row_ptr + ulong(sub >> 3u) * blk_b;
+            const device uchar* blk = w_row_ptr + (sub >> 3u) * blk_u;
             const uint ib32 = sub & 7u;
             iq_dequant16_col_dev<FMT>(blk, ib32, 0u, tbl, sw_col0, 36u);
             iq_dequant16_col_dev<FMT>(blk, ib32, 1u, tbl, sw_col1, 36u);
@@ -1933,14 +1933,14 @@ static inline void iq_gemv_smallb_1sg_impl(
         simdgroup_float8x8 C13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
         for (uint sub = 0u; sub < n_sub32; ++sub) {
-            const uint4 xv0 = x4_row0[ulong(sub) * 4ul];
+            const uint4 xv0 = x4_row0[sub * 4u];
             sx_dst0[0] = iq_bf4_u2_to_half4(xv0.xy);
             sx_dst0[1] = iq_bf4_u2_to_half4(xv0.zw);
-            const uint4 xv1 = x4_row1[ulong(sub) * 4ul];
+            const uint4 xv1 = x4_row1[sub * 4u];
             sx_dst1[0] = iq_bf4_u2_to_half4(xv1.xy);
             sx_dst1[1] = iq_bf4_u2_to_half4(xv1.zw);
 
-            const device uchar* blk = w_row_ptr + ulong(sub >> 3u) * blk_b;
+            const device uchar* blk = w_row_ptr + (sub >> 3u) * blk_u;
             const uint ib32 = sub & 7u;
             iq_dequant16_col_dev<FMT>(blk, ib32, 0u, tbl, sw_col0, 36u);
             iq_dequant16_col_dev<FMT>(blk, ib32, 1u, tbl, sw_col1, 36u);
@@ -2037,8 +2037,8 @@ static inline void iq_gemv_smallb_impl(
 
     const uint  n_blocks = p.N >> 8u;
     const uint  n_sub32  = p.N >> 5u;
-    const ulong blk_b    = ulong(iq_block_bytes(FMT));
-    const ulong row_b    = ulong(n_blocks) * blk_b;
+    const uint  blk_u    = iq_block_bytes(FMT);
+    const ulong row_b    = ulong(n_blocks) * ulong(blk_u);
     const ulong x_row_u4 = ulong(p.N >> 3u);
     const device uint4* x4 = reinterpret_cast<const device uint4*>(x);
 
@@ -2063,11 +2063,11 @@ static inline void iq_gemv_smallb_impl(
 
         for (uint sub = 0u; sub < n_sub32; ++sub) {
             if (load_x) {
-                const uint4 xv = x4_row[ulong(sub) * 4ul];
+                const uint4 xv = x4_row[sub * 4u];
                 sx_dst4[0] = iq_bf4_u2_to_half4(xv.xy);
                 sx_dst4[1] = iq_bf4_u2_to_half4(xv.zw);
             }
-            iq_dequant16_col_tg<FMT>(w_row_ptr + ulong(sub >> 3u) * blk_b, sub & 7u, w_hlf, lut, sw_col, 72u);
+            iq_dequant16_col_tg<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll
@@ -2113,11 +2113,11 @@ static inline void iq_gemv_smallb_impl(
 
         for (uint sub = 0u; sub < n_sub32; ++sub) {
             if (load_x) {
-                const uint4 xv = x4_row[ulong(sub) * 4ul];
+                const uint4 xv = x4_row[sub * 4u];
                 sx_dst4[0] = iq_bf4_u2_to_half4(xv.xy);
                 sx_dst4[1] = iq_bf4_u2_to_half4(xv.zw);
             }
-            iq_dequant16_col_tg<FMT>(w_row_ptr + ulong(sub >> 3u) * blk_b, sub & 7u, w_hlf, lut, sw_col, 72u);
+            iq_dequant16_col_tg<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll
@@ -2223,8 +2223,8 @@ static inline void iq_gemm_prefill_impl(
 
     const uint  n_blocks = p.N >> 8u;
     const uint  n_sub32  = p.N >> 5u;
-    const ulong blk_b    = ulong(iq_block_bytes(FMT));
-    const ulong row_b    = ulong(n_blocks) * blk_b;
+    const uint  blk_u    = iq_block_bytes(FMT);
+    const ulong row_b    = ulong(n_blocks) * ulong(blk_u);
 
     const uint x_tok     = tid >> 2u;
     const uint x_qtr     = tid & 3u;
@@ -2241,11 +2241,11 @@ static inline void iq_gemm_prefill_impl(
 
     for (uint sub = 0u; sub < n_sub32; ++sub) {
         {
-            const uint4 xv = x4_row[ulong(sub) * 4ul];
+            const uint4 xv = x4_row[sub * 4u];
             sx_dst4[0] = iq_bf4_u2_to_half4(xv.xy);
             sx_dst4[1] = iq_bf4_u2_to_half4(xv.zw);
         }
-        iq_dequant16_col_dev<FMT>(w_row_ptr + ulong(sub >> 3u) * blk_b, sub & 7u, w_hlf, tbl, sw_col, 72u);
+        iq_dequant16_col_dev<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, tbl, sw_col, 72u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
@@ -2335,8 +2335,8 @@ static inline void iq_gemm_prefill_bm64_impl(
 
     const uint  n_blocks = p.N >> 8u;
     const uint  n_sub32  = p.N >> 5u;
-    const ulong blk_b    = ulong(iq_block_bytes(FMT));
-    const ulong row_b    = ulong(n_blocks) * blk_b;
+    const uint  blk_u    = iq_block_bytes(FMT);
+    const ulong row_b    = ulong(n_blocks) * ulong(blk_u);
     const ulong x_row_u4 = ulong(p.N >> 3u);
 
     // Warp-specialized cooperative tile load (100% simdgroup-uniform, zero divergence):
@@ -2366,18 +2366,18 @@ static inline void iq_gemm_prefill_bm64_impl(
 
     for (uint sub = 0u; sub < n_sub32; ++sub) {
         if (sg < 2u) {
-            iq_dequant16_col_dev<FMT>(w_row_ptr + ulong(sub >> 3u) * blk_b, sub & 7u, w_hlf, tbl, sw_col, 36u);
+            iq_dequant16_col_dev<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, tbl, sw_col, 36u);
         } else {
-            const ulong s_off = ulong(sub) * 4ul;
-            const uint4 xv00 = x4_row0[s_off + 0ul];
-            const uint4 xv01 = x4_row0[s_off + 1ul];
+            const uint s_off = sub * 4u;
+            const uint4 xv00 = x4_row0[s_off + 0u];
+            const uint4 xv01 = x4_row0[s_off + 1u];
             sx_dst4_0[0] = iq_bf4_u2_to_half4(xv00.xy);
             sx_dst4_0[1] = iq_bf4_u2_to_half4(xv00.zw);
             sx_dst4_0[2] = iq_bf4_u2_to_half4(xv01.xy);
             sx_dst4_0[3] = iq_bf4_u2_to_half4(xv01.zw);
 
-            const uint4 xv10 = x4_row1[s_off + 0ul];
-            const uint4 xv11 = x4_row1[s_off + 1ul];
+            const uint4 xv10 = x4_row1[s_off + 0u];
+            const uint4 xv11 = x4_row1[s_off + 1u];
             sx_dst4_1[0] = iq_bf4_u2_to_half4(xv10.xy);
             sx_dst4_1[1] = iq_bf4_u2_to_half4(xv10.zw);
             sx_dst4_1[2] = iq_bf4_u2_to_half4(xv11.xy);
@@ -2453,8 +2453,8 @@ static inline void iq_lm_head_shortlist_impl(
 
     const uint  n_blocks = p.N >> 8u;
     const uint  n_sub32  = p.N >> 5u;
-    const ulong blk_b    = ulong(iq_block_bytes(FMT));
-    const ulong row_b    = ulong(n_blocks) * blk_b;
+    const uint  blk_u    = iq_block_bytes(FMT);
+    const ulong row_b    = ulong(n_blocks) * ulong(blk_u);
     const ulong x_row_u4 = ulong(p.N >> 3u);
     const device uint4* x4 = reinterpret_cast<const device uint4*>(x);
 
@@ -2489,11 +2489,11 @@ static inline void iq_lm_head_shortlist_impl(
 
         for (uint sub = 0u; sub < n_sub32; ++sub) {
             if (load_x) {
-                const uint4 xv = x4_row[ulong(sub) * 4ul];
+                const uint4 xv = x4_row[sub * 4u];
                 sx_dst4[0] = iq_bf4_u2_to_half4(xv.xy);
                 sx_dst4[1] = iq_bf4_u2_to_half4(xv.zw);
             }
-            iq_dequant16_col_tg<FMT>(w_row_ptr + ulong(sub >> 3u) * blk_b, sub & 7u, w_hlf, lut, sw_col, 72u);
+            iq_dequant16_col_tg<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll
@@ -2534,11 +2534,11 @@ static inline void iq_lm_head_shortlist_impl(
 
         for (uint sub = 0u; sub < n_sub32; ++sub) {
             if (load_x) {
-                const uint4 xv = x4_row[ulong(sub) * 4ul];
+                const uint4 xv = x4_row[sub * 4u];
                 sx_dst4[0] = iq_bf4_u2_to_half4(xv.xy);
                 sx_dst4[1] = iq_bf4_u2_to_half4(xv.zw);
             }
-            iq_dequant16_col_tg<FMT>(w_row_ptr + ulong(sub >> 3u) * blk_b, sub & 7u, w_hlf, lut, sw_col, 72u);
+            iq_dequant16_col_tg<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll

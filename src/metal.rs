@@ -53,6 +53,56 @@ pub fn parse_apple_silicon_arch_gen(device_name: &str) -> Option<u32> {
     None
 }
 
+/// Embedded Apple10/M5 INT8 prefill + portable reference Metal shader source.
+pub const INT8_PREFILL_SHADER_SOURCE: &str = include_str!("../shaders/int8_prefill.metal");
+
+/// Parse a macOS product version string (e.g. `"26.5.1"`, `"27.0"`, `"15.4"`) into its major version.
+pub fn parse_macos_major_version(ver: &str) -> u32 {
+    ver.trim()
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// Query the running macOS product major version (e.g. `15`, `26`, `27`) via
+/// `sysctlbyname("kern.osproductversion")` without spawning `sw_vers`, cached in a `OnceLock`.
+/// Returns `0` on non-macOS platforms or if the syscall fails.
+pub fn macos_major_version() -> u32 {
+    static MACOS_MAJOR: OnceLock<u32> = OnceLock::new();
+    *MACOS_MAJOR.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let mut buf = [0u8; 64];
+            let mut len = buf.len();
+            let name = c"kern.osproductversion";
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    name.as_ptr(),
+                    buf.as_mut_ptr() as *mut c_void,
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 && len > 0 {
+                let end = buf[..len.min(buf.len())]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or_else(|| len.min(buf.len()));
+                if let Ok(ver) = std::str::from_utf8(&buf[..end]) {
+                    return parse_macos_major_version(ver);
+                }
+            }
+            0
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    })
+}
+
 /// Raw `MTLGPUFamilyApple10` enum value (Apple M5 family hardware Neural Accelerators / Metal 4.1 MPP).
 pub const MTL_GPU_FAMILY_APPLE10_RAW: isize = 1010;
 
@@ -1116,6 +1166,17 @@ impl MetalContext {
         self.apple10_mpp_supported
     }
 
+    /// Whether this GPU supports Apple10 / M5+ hardware INT8 prefill matrix units (`arch_gen >= 16`).
+    #[inline]
+    pub fn supports_apple10_int8_prefill(&self) -> bool {
+        self.metal_arch_gen() >= 16
+    }
+
+    /// Compile the built-in `shaders/int8_prefill.metal` kernel library into `self.pipelines`.
+    pub fn compile_int8_prefill_library(&mut self, cache_dir: Option<&Path>) -> Result<()> {
+        self.compile_library(&[("int8_prefill", INT8_PREFILL_SHADER_SOURCE)], cache_dir)
+    }
+
     /// Whether Metal 4 has been demoted to the independent Metal 3 fallback queue.
     #[inline]
     pub fn metal4_demoted(&self) -> bool {
@@ -1186,6 +1247,18 @@ impl MetalContext {
         let opts = MTLCompileOptions::new();
         opts.setMathMode(MTLMathMode::Fast);
         opts.setLanguageVersion(self.lang_version);
+
+        // Automatically include `shaders/int8_prefill.metal` once per MetalContext so all
+        // engines have the portable + Metal 4.0 INT8 prefill kernels available without duplicate
+        // compilation or breaking Metal 3.1 shader builds.
+        let mut expanded_sources: Vec<(&str, &str)> = sources.to_vec();
+        let already_listed = sources
+            .iter()
+            .any(|&(label, _)| label == "int8_prefill" || label == "int8_prefill.metal");
+        if !already_listed && !self.pipelines.contains_key("int8_pack_g64") {
+            expanded_sources.push(("int8_prefill", INT8_PREFILL_SHADER_SOURCE));
+        }
+        let sources = expanded_sources.as_slice();
 
         // Optionally open or create a shader-hashed binary archive for pipeline caching.
         let archive_name = cache_dir.map(|_| {
@@ -1901,5 +1974,63 @@ mod tests {
         );
         assert_eq!(outcome, GpuWaitOutcome::Completed);
         assert!(!ctx.metal4_demoted());
+    }
+
+    #[test]
+    fn macos_major_version_parses_and_queries_live_os() {
+        assert_eq!(parse_macos_major_version("26.5.1"), 26);
+        assert_eq!(parse_macos_major_version("27.0"), 27);
+        assert_eq!(parse_macos_major_version("15.4.1"), 15);
+        assert_eq!(parse_macos_major_version(" 26 "), 26);
+        assert_eq!(parse_macos_major_version(""), 0);
+        assert_eq!(parse_macos_major_version("invalid"), 0);
+
+        #[cfg(target_os = "macos")]
+        {
+            let major = macos_major_version();
+            assert!(major >= 13, "expected macOS major version >= 13, got {major}");
+            assert_eq!(major, macos_major_version());
+        }
+    }
+
+    #[test]
+    fn int8_prefill_shader_compiles_cleanly_on_metal_3_1_and_4_0() {
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+
+        // 1. Verify compilation under active language version (Metal 4.0 on macOS 26+).
+        ctx.compile_int8_prefill_library(None)
+            .expect("int8_prefill.metal must compile cleanly under active Metal language version");
+        assert!(ctx.pipeline("int8_pack_g64").is_ok());
+        assert!(ctx.pipeline("int8_pack_g256").is_ok());
+        assert!(ctx.pipeline("int8_matmul_q8_g64_portable").is_ok());
+        if ctx.lang_version == MTLLanguageVersion::Version4_0 {
+            assert!(ctx.pipeline("int8_matmul_q8_g64_m5").is_ok());
+            assert!(ctx.pipeline("int8_matmul_q4_g64_m5").is_ok());
+        }
+
+        // 2. Explicitly verify Metal 3.1 compatibility (without breaking existing 3.1 targets).
+        let mut ctx31 = MetalContext::new().expect("MetalContext::new");
+        ctx31.lang_version = MTLLanguageVersion::Version3_1;
+        ctx31.lang_version_str = METAL_LANG_VERSION_3_1;
+        ctx31
+            .compile_int8_prefill_library(None)
+            .expect("int8_prefill.metal must compile cleanly under Metal 3.1");
+        assert!(ctx31.pipeline("int8_pack_g64").is_ok());
+        assert!(ctx31.pipeline("int8_pack_g256").is_ok());
+        assert!(ctx31.pipeline("int8_matmul_q8_g64_portable").is_ok());
+        assert!(
+            ctx31.pipeline("int8_matmul_q8_g64_m5").is_err(),
+            "Metal 4.0+ M5 kernels must stay guarded out under Metal 3.1"
+        );
+        assert!(
+            ctx31.pipeline("int8_matmul_q4_g64_m5").is_err(),
+            "Metal 4.0+ M5 Q4 kernel must stay guarded out under Metal 3.1"
+        );
+        assert_eq!(
+            ctx.supports_apple10_int8_prefill(),
+            ctx.metal_arch_gen() >= 16
+        );
     }
 }
