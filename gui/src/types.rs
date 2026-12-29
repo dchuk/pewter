@@ -76,6 +76,7 @@ pub struct PresetsCatalog {
 pub enum FamilyKey {
     Pups,
     Glimmer,
+    Inkling,
     Neutrino,
 }
 
@@ -83,6 +84,7 @@ impl FamilyKey {
     pub const ALL: &'static [FamilyKey] = &[
         FamilyKey::Pups,
         FamilyKey::Glimmer,
+        FamilyKey::Inkling,
         FamilyKey::Neutrino,
     ];
 
@@ -90,6 +92,7 @@ impl FamilyKey {
         match self {
             Self::Pups => "pups",
             Self::Glimmer => "glimmer",
+            Self::Inkling => "inkling",
             Self::Neutrino => "neutrino",
         }
     }
@@ -98,6 +101,7 @@ impl FamilyKey {
         match self {
             Self::Pups => "Pack-of-Pups 35B MoE",
             Self::Glimmer => "Muse Glimmer 1.5-30B",
+            Self::Inkling => "Inkling-2-Mini 26.4B",
             Self::Neutrino => "Neutrino-2 26.4B",
         }
     }
@@ -106,6 +110,7 @@ impl FamilyKey {
         match self {
             Self::Pups => "LoyalAI · Ternary MoE + GDN/QSA + DFlash-2",
             Self::Glimmer => "Meta / Ora · Dense 52L Ora-2.5bpw / Q4_K + DFlash-2",
+            Self::Inkling => "ISTA-DASLab · Apache-2.0 Looped 48L MoE + Hybrid ANE",
             Self::Neutrino => "Fermion Research · Looped 26.4B + Fermion-KV 32K",
         }
     }
@@ -113,7 +118,8 @@ impl FamilyKey {
     pub fn ram_range(self) -> &'static str {
         match self {
             Self::Pups => "2.7 – 12.0 GB Metal",
-            Self::Glimmer => "10.3 – 16.8 GB Metal",
+            Self::Glimmer => "10.2 – 16.8 GB Metal",
+            Self::Inkling => "8.5 GB Metal",
             Self::Neutrino => "5.4 – 5.5 GB Resident",
         }
     }
@@ -121,7 +127,8 @@ impl FamilyKey {
     pub fn blurb(self) -> &'static str {
         match self {
             Self::Pups => "Fastest all-around coding & reasoning MoE with 4 presets from Ultra-Low 2.7 GB to full 12 GB Q8.",
-            Self::Glimmer => "Strong 30B dense model with Spine-First DFlash-2 draft trees (~10.3 GB Ora-2.5bpw resident or 8 GiB NVMe stream).",
+            Self::Glimmer => "Strong 30B dense model with Spine-First DFlash-2 draft trees (~10.2 GB Ora-2.5bpw resident or 8 GiB NVMe stream).",
+            Self::Inkling => "Open Apache-2.0 looped 26.4B MoE (GSQ-RCO IQ2_S) in pure Rust + Metal + Hybrid GPU||ANE prefill (3× loop reuse).",
             Self::Neutrino => "Compact 32K-context reasoning model with 0.08 s load and EAGLE-3 speculative decoding.",
         }
     }

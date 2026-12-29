@@ -307,6 +307,7 @@ impl PewterApp {
 
         let selected_family = match default_preset.map(|p| p.family_slug.as_str()) {
             Some("glimmer") => FamilyKey::Glimmer,
+            Some("inkling") => FamilyKey::Inkling,
             Some("neutrino") => FamilyKey::Neutrino,
             _ => FamilyKey::Pups,
         };
@@ -1475,7 +1476,7 @@ impl PewterApp {
                     .max_w(px(1160.0))
                     .mx_auto()
                     .gap_5()
-                    // Section 1: Model Families (3 equal-width grid columns)
+                    // Section 1: Model Families (2x2 balanced grid for 4 model families)
                     .child(
                         v_flex()
                             .w_full()
@@ -1489,7 +1490,7 @@ impl PewterApp {
                             .child(
                                 div()
                                     .grid()
-                                    .grid_cols(3)
+                                    .grid_cols(2)
                                     .gap_3p5()
                                     .w_full()
                                     .children(family_cards),

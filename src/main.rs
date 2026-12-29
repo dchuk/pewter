@@ -25,6 +25,8 @@ mod grammar;
 #[allow(dead_code)]
 mod hkv;
 #[allow(dead_code)]
+mod inkling;
+#[allow(dead_code)]
 mod memory_plan;
 #[allow(dead_code)]
 mod metal;
@@ -622,6 +624,34 @@ enum Command {
         #[arg(last = true)]
         extra_args: Vec<String>,
     },
+}
+
+fn resolve_inkling_model_path(path: &Path) -> Option<PathBuf> {
+    let s = path.to_string_lossy();
+    if s.eq_ignore_ascii_case("inkling")
+        || s.eq_ignore_ascii_case("inkling-2")
+        || s.eq_ignore_ascii_case("inkling2")
+        || s.eq_ignore_ascii_case("inkling-2-mini")
+    {
+        return inkling::default_inkling_gguf_path();
+    }
+    if inkling::is_inkling_gguf(path) {
+        return Some(path.to_path_buf());
+    }
+    None
+}
+
+fn build_inkling_config(
+    model_path: PathBuf,
+    max_seq: usize,
+    context_copy_only: bool,
+    quiet: bool,
+) -> inkling::InklingConfig {
+    let mut cfg = inkling::InklingConfig::for_model(model_path);
+    cfg.max_seq = max_seq;
+    cfg.context_copy_only = context_copy_only || cfg.context_copy_only;
+    cfg.quiet = quiet;
+    cfg
 }
 
 fn resolve_glimmer_model_path(path: &Path) -> Option<PathBuf> {
@@ -3092,6 +3122,11 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let kv_mode = rcfg.kv_mode;
             let kv_blk_skip = rcfg.kv_blk_skip;
             let max_seq = rcfg.max_seq;
+            if let Some(i_path) = resolve_inkling_model_path(&pupbin) {
+                let cfg = build_inkling_config(i_path, max_seq, context_copy_only, false);
+                inkling::run_generate(cfg, &prompt, max_tokens, thinking, raw, temperature, top_p)?;
+                return Ok(());
+            }
             if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
                 let cfg = build_glimmer_config(
                     g_path,
@@ -3244,6 +3279,11 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let kv_mode = rcfg.kv_mode;
             let kv_blk_skip = rcfg.kv_blk_skip;
             let max_seq = rcfg.max_seq;
+            if let Some(i_path) = resolve_inkling_model_path(&pupbin) {
+                let cfg = build_inkling_config(i_path, max_seq, context_copy_only, false);
+                inkling::run_chat(cfg, max_tokens, thinking, temperature, top_p)?;
+                return Ok(());
+            }
             if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
                 let cfg = build_glimmer_config(
                     g_path,
@@ -3418,6 +3458,11 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let kv_mode = rcfg.kv_mode;
             let kv_blk_skip = rcfg.kv_blk_skip;
             let max_seq = rcfg.max_seq;
+            if let Some(i_path) = resolve_inkling_model_path(&pupbin) {
+                let cfg = build_inkling_config(i_path, max_seq, context_copy_only, false);
+                inkling::run_bench(cfg, pp_len, tg_len)?;
+                return Ok(());
+            }
             if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
                 let cfg = build_glimmer_config(
                     g_path,
@@ -3657,7 +3702,15 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 think_leash || crate::think_leash::ThinkLeashConfig::from_env().enabled;
 
             let (backend, store): (Arc<dyn InferenceBackend>, TelemetryStore) =
-                if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
+                if let Some(i_path) = resolve_inkling_model_path(&pupbin) {
+                    let cfg = build_inkling_config(i_path, max_seq, context_copy_only, tui);
+                    let ib = inkling::InklingBundle::load(cfg)?;
+                    let store = TelemetryStore::new(
+                        ib.build_config_info(&addr, stuck_cfg.mode.as_str()),
+                    );
+                    let ib = ib.with_telemetry(store.clone());
+                    (Arc::new(ib), store)
+                } else if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
                     let cfg = build_glimmer_config(
                         g_path,
                         dflash_gguf,
@@ -3998,7 +4051,15 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let base_url = format!("http://{bound_addr}");
 
             let (backend, store): (Arc<dyn InferenceBackend>, TelemetryStore) =
-                if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
+                if let Some(i_path) = resolve_inkling_model_path(&pupbin) {
+                    let cfg = build_inkling_config(i_path, max_seq, context_copy_only, false);
+                    let ib = inkling::InklingBundle::load(cfg)?;
+                    let store = TelemetryStore::new(
+                        ib.build_config_info(&bound_addr, stuck_cfg.mode.as_str()),
+                    );
+                    let ib = ib.with_telemetry(store.clone());
+                    (Arc::new(ib), store)
+                } else if let Some(g_path) = resolve_glimmer_model_path(&pupbin) {
                     let cfg = build_glimmer_config(
                         g_path,
                         dflash_gguf,

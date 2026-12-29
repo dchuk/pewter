@@ -8,6 +8,7 @@ use clap::{Args, ValueEnum};
 use serde::Serialize;
 
 use crate::glimmer;
+use crate::inkling;
 use crate::neutrino;
 use crate::sysmon::SysMonitor;
 
@@ -16,6 +17,7 @@ use crate::sysmon::SysMonitor;
 pub enum ModelFamily {
     PackOfPups,
     MuseGlimmer,
+    Inkling2,
     Neutrino2,
 }
 
@@ -24,6 +26,7 @@ impl ModelFamily {
         match self {
             Self::PackOfPups => "Pack-of-Pups 35B MoE",
             Self::MuseGlimmer => "Muse Glimmer 1.5-30B",
+            Self::Inkling2 => "Inkling-2-Mini 26.4B",
             Self::Neutrino2 => "Neutrino-2 26.4B",
         }
     }
@@ -50,6 +53,9 @@ pub enum PresetId {
     /// Muse Glimmer 1.5-30B 8 GiB NVMe layer streaming + DFlash-2 (~11.1 GB Metal / 0.9 GB Phys, ~6.9 tok/s mean / 11.3 math)
     #[value(name = "glimmer-low-ram", alias = "glimmer_low_ram")]
     GlimmerLowRam,
+    /// Inkling-2-Mini 26.4B GSQ-RCO-IQ2_S native Metal + Hybrid ANE prefill (~8.5 GB Metal / 0.15 GB Phys, ~18.2 tok/s on M1 Pro)
+    #[value(name = "inkling-fast", alias = "inkling_fast")]
+    InklingFast,
     /// Neutrino-2 26.4B k4v2 + EAGLE-3 Tree16, 32K ctx (~5.5 GB RAM, ~27-30 tok/s on M1 Pro)
     #[value(name = "neutrino-fast", alias = "neutrino_fast")]
     NeutrinoFast,
@@ -93,7 +99,7 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Pack-of-Pups 35B MoE",
         mode_tag: "Fast · Resident Q8 + DFlash-2",
         ram_summary: "~12.0 GB Metal / 0.3 GB Phys",
-        speed_summary: "62.7–65.4 tok/s · 388–406 pp",
+        speed_summary: "65.4–66.5 tok/s · 399–417 pp (ANE)",
         description: "Lossless Q8 dense + ternary MoE resident in unified memory. Best coding accuracy & top speed on 24–32+ GB Macs.",
         min_system_ram_gb: 24,
         hf_repo: "LoyalAI/Pack-of-Pups",
@@ -185,7 +191,7 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Muse Glimmer 1.5-30B",
         mode_tag: "Fast · Resident Ora-2.5bpw / Q4_K + DFlash-2",
         ram_summary: "~10.2 GB Metal (Ora-2.5bpw)",
-        speed_summary: "10.1–10.7 tok/s · 58.9 pp (Ora-2.5bpw) · 14.2–14.7 (Q4_K)",
+        speed_summary: "12.5 tok/s · 59–83 pp (ANE) · 14.2–14.7 (Q4_K)",
         description: "All 52 dense layers pinned zero-copy (~10.2 GB Ora-2.5bpw or ~16.8 GB Q4_K) with Spine-First DFlash-2 draft-tree verification. Fits 16–32+ GB Macs.",
         min_system_ram_gb: 16,
         hf_repo: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
@@ -218,6 +224,29 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         embed: "ssd",
         expert_cache_mib: None,
         layer_cache_mib: Some(8192),
+        kv_mode: None,
+        kv_blk_skip: false,
+        default_max_seq: 4096,
+        prefer_q4h: false,
+    },
+    PresetSpec {
+        id: PresetId::InklingFast,
+        slug: "inkling-fast",
+        flag: "--inkling-fast",
+        family: ModelFamily::Inkling2,
+        title: "Inkling-2-Mini 26.4B",
+        mode_tag: "Fast · GSQ-RCO IQ2_S + Hybrid ANE (Apache-2.0)",
+        ram_summary: "~8.5 GB Metal / 0.15 GB Phys",
+        speed_summary: "18.2 tok/s · 142 pp (ANE 3× loop reuse)",
+        description: "Open Apache-2.0 looped 26.4B MoE (24 phys / 48 logical layers) in pure Rust + Metal + Hybrid GPU||ANE prefill with SSD-streamed BF16 embeddings and zero-RAM ContextCopy speculation.",
+        min_system_ram_gb: 16,
+        hf_repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+        download_size_summary: "~8.98 GB (GSQ-RCO-IQ2_S)",
+        dflash: false,
+        engram: "ssd",
+        embed: "ssd",
+        expert_cache_mib: None,
+        layer_cache_mib: None,
         kv_mode: None,
         kv_blk_skip: false,
         default_max_seq: 4096,
@@ -312,6 +341,10 @@ pub struct PresetArgs {
     #[arg(long = "glimmer-low-ram", alias = "glimmer_low_ram")]
     pub glimmer_low_ram: bool,
 
+    /// Shorthand for `--preset inkling-fast` (Inkling-2-Mini 26.4B GSQ-RCO-IQ2_S + Hybrid ANE, ~8.5 GB)
+    #[arg(long = "inkling-fast", alias = "inkling_fast")]
+    pub inkling_fast: bool,
+
     /// Shorthand for `--preset neutrino-fast` (Neutrino-2 26.4B k4v2 + EAGLE-3, ~5.5 GB)
     #[arg(long = "neutrino-fast", alias = "neutrino_fast")]
     pub neutrino_fast: bool,
@@ -335,6 +368,7 @@ impl PresetArgs {
             (self.pups_ultra_low, PresetId::PupsUltraLow),
             (self.glimmer_fast, PresetId::GlimmerFast),
             (self.glimmer_low_ram, PresetId::GlimmerLowRam),
+            (self.inkling_fast, PresetId::InklingFast),
             (self.neutrino_fast, PresetId::NeutrinoFast),
             (self.neutrino_compact, PresetId::NeutrinoCompact),
         ];
@@ -505,6 +539,13 @@ pub fn resolve_preset_model(spec: &PresetSpec) -> (PathBuf, bool) {
                 (p, true)
             } else {
                 (PathBuf::from("glimmer"), false)
+            }
+        }
+        ModelFamily::Inkling2 => {
+            if let Some(p) = inkling::default_inkling_gguf_path() {
+                (p, true)
+            } else {
+                (PathBuf::from("inkling"), false)
             }
         }
         ModelFamily::Neutrino2 => {
@@ -681,7 +722,7 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
     let eff_scale = 1.0 / (0.85 / bw_scale + 0.15);
 
     match spec.id {
-        PresetId::PupsFast => format!("~{:.0} tok/s", 65.4 * eff_scale),
+        PresetId::PupsFast => format!("~{:.0} tok/s", 66.5 * eff_scale),
         PresetId::PupsBalanced | PresetId::PupsLowRam | PresetId::PupsUltraLow => {
             let mib = spec.expert_cache_mib.unwrap_or(1536);
             let total_slots = (mib * 1024 * 1024) / crate::format::EXPERT_STRIDE_BYTES;
@@ -707,7 +748,7 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
                         lo.contains("2.5bpw") || lo.contains("3.1bpw") || lo.contains("ora-")
                     })
                     .unwrap_or(false);
-            let base = if is_ora_iq { 10.5 } else { 14.2 };
+            let base = if is_ora_iq { 12.5 } else { 14.2 };
             format!("~{:.1} tok/s", base * eff_scale)
         }
         PresetId::GlimmerLowRam => {
@@ -715,6 +756,9 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
             // `pewter bench` mean on M1 Pro).
             let t_ms = (72.0 / eff_scale) + 74.0;
             format!("~{:.1} tok/s", 1000.0 / t_ms)
+        }
+        PresetId::InklingFast => {
+            format!("~{:.1} tok/s", 18.2 * eff_scale)
         }
         PresetId::NeutrinoFast | PresetId::NeutrinoCompact => {
             format!("~{:.0} tok/s", 27.0 * eff_scale)
@@ -777,6 +821,7 @@ pub fn build_presets_catalog_json() -> PresetsCatalogJson {
             let family_slug = match spec.family {
                 ModelFamily::PackOfPups => "pups",
                 ModelFamily::MuseGlimmer => "glimmer",
+                ModelFamily::Inkling2 => "inkling",
                 ModelFamily::Neutrino2 => "neutrino",
             };
             let ram_summary = format_preset_ram_summary(spec, &path, installed);

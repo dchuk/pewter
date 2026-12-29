@@ -78,6 +78,7 @@ constant uint ANE_IQ_FMT_IQ2XS  = 5u;
 constant uint ANE_IQ_FMT_IQ2XXS = 6u;
 constant uint ANE_IQ_FMT_IQ1M   = 7u;
 constant uint ANE_IQ_FMT_Q6K    = 8u;
+constant uint ANE_IQ_FMT_IQ1S   = 9u;
 
 static inline uint ane_iq_block_bytes(uint fmt) {
     if (fmt == ANE_IQ_FMT_Q5K)    return 176u;
@@ -88,6 +89,7 @@ static inline uint ane_iq_block_bytes(uint fmt) {
     if (fmt == ANE_IQ_FMT_IQ2XS)  return  74u;
     if (fmt == ANE_IQ_FMT_IQ2XXS) return  66u;
     if (fmt == ANE_IQ_FMT_IQ1M)   return  56u;
+    if (fmt == ANE_IQ_FMT_IQ1S)   return  50u;
     return 210u; // ANE_IQ_FMT_Q6K
 }
 
@@ -784,6 +786,25 @@ static inline void ane_dequant_iq_tile_impl(
         return;
     }
 
+    if (FMT == ANE_IQ_FMT_IQ1S) {
+        const float d   = float(ane_ld_half(blk + 0u));
+        const uint qh_w = uint(ane_ld_u16(blk + 34u + sub_l * 2u));
+        const float dl  = d * float(2u * ((qh_w >> 12u) & 7u) + 1u);
+        const float dm  = ((qh_w & 0x8000u) != 0u) ? -1.125f : -0.875f;
+
+        const ushort qs2 = ane_ld_u16(blk + 2u + sub_l * 4u + hlf * 2u);
+        const uint l0    = hlf * 2u;
+        const uint l1    = l0 + 1u;
+        const uint idx0  = (uint(qs2) & 0xFFu) | (((qh_w >> (3u * l0)) & 7u) << 8u);
+        const uint idx1  = (uint(qs2) >> 8u)   | (((qh_w >> (3u * l1)) & 7u) << 8u);
+        const ushort g0  = tbl->iq1s_grid[idx0];
+        const ushort g1  = tbl->iq1s_grid[idx1];
+
+        ane_iq1_dequant8_h4x2(g0, dl, dm, dst4 + 0u);
+        ane_iq1_dequant8_h4x2(g1, dl, dm, dst4 + 2u);
+        return;
+    }
+
     // ANE_IQ_FMT_Q6K (210 B)
     {
         (void)tbl;
@@ -827,4 +848,157 @@ DEFINE_ANE_IQ_DEQUANT_KERNEL(iq2s,   ANE_IQ_FMT_IQ2S)
 DEFINE_ANE_IQ_DEQUANT_KERNEL(iq2xs,  ANE_IQ_FMT_IQ2XS)
 DEFINE_ANE_IQ_DEQUANT_KERNEL(iq2xxs, ANE_IQ_FMT_IQ2XXS)
 DEFINE_ANE_IQ_DEQUANT_KERNEL(iq1m,   ANE_IQ_FMT_IQ1M)
+DEFINE_ANE_IQ_DEQUANT_KERNEL(iq1s,   ANE_IQ_FMT_IQ1S)
 DEFINE_ANE_IQ_DEQUANT_KERNEL(q6k,    ANE_IQ_FMT_Q6K)
+
+// =============================================================================
+// 6. GGML Small-Block & BF16 Tile Dequantizers -> Contiguous FP16 [N_t, K_t]
+//    Covers Q8_0 (34B/32w), IQ4_NL (18B/32w), Q2_0 (18B/64w), and BF16.
+// =============================================================================
+
+// Q8_0 (type 8, 34 B / 32 weights): 1 thread per 32-weight block -> 8 x half4
+// Grid: (((K_t >> 5) + 31) / 32, (N_t + 3) / 4, 1), TG: (32, 4, 1)
+kernel void ane_dequant_q8_0_tile_to_fp16(
+    const device uchar*            w_q8_0   [[buffer(0)]],
+    device half*                   dst_fp16 [[buffer(1)]],
+    constant AneDequantTileParams& p        [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint r        = gid.y;
+    const uint blk_tile = gid.x;
+    const uint n_b_tile = p.K_t >> 5u;
+    if (r >= p.N_t || blk_tile >= n_b_tile) {
+        return;
+    }
+    const ulong dst_off = ulong(r) * ulong(p.K_t) + ulong(blk_tile) * 32ul;
+    device half4* dst4  = reinterpret_cast<device half4*>(dst_fp16 + dst_off);
+
+    const uint src_row  = p.row0 + r;
+    const uint n_b_full = p.K_full >> 5u;
+    const uint blk_src  = (p.k0 >> 5u) + blk_tile;
+    if (src_row >= p.M_full || blk_src >= n_b_full) {
+        #pragma unroll
+        for (uint g = 0u; g < 8u; ++g) { dst4[g] = half4(0.0h); }
+        return;
+    }
+
+    const device uchar* blk = w_q8_0 + ulong(src_row) * ulong(n_b_full) * 34ul + ulong(blk_src) * 34ul;
+    const float d = float(ane_ld_half(blk));
+    const device char* qs = reinterpret_cast<const device char*>(blk + 2u);
+    #pragma unroll
+    for (uint g = 0u; g < 8u; ++g) {
+        const uint b0 = g * 4u;
+        dst4[g] = half4(float4(float(qs[b0]), float(qs[b0 + 1u]), float(qs[b0 + 2u]), float(qs[b0 + 3u])) * d);
+    }
+}
+
+// IQ4_NL (type 20, 18 B / 32 weights): 1 thread per 32-weight block -> 8 x half4
+// Grid: (((K_t >> 5) + 31) / 32, (N_t + 3) / 4, 1), TG: (32, 4, 1)
+kernel void ane_dequant_iq4nl_tile_to_fp16(
+    const device uchar*            w_iq4nl  [[buffer(0)]],
+    device half*                   dst_fp16 [[buffer(1)]],
+    constant AneDequantTileParams& p        [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint r        = gid.y;
+    const uint blk_tile = gid.x;
+    const uint n_b_tile = p.K_t >> 5u;
+    if (r >= p.N_t || blk_tile >= n_b_tile) {
+        return;
+    }
+    const ulong dst_off = ulong(r) * ulong(p.K_t) + ulong(blk_tile) * 32ul;
+    device half4* dst4  = reinterpret_cast<device half4*>(dst_fp16 + dst_off);
+
+    const uint src_row  = p.row0 + r;
+    const uint n_b_full = p.K_full >> 5u;
+    const uint blk_src  = (p.k0 >> 5u) + blk_tile;
+    if (src_row >= p.M_full || blk_src >= n_b_full) {
+        #pragma unroll
+        for (uint g = 0u; g < 8u; ++g) { dst4[g] = half4(0.0h); }
+        return;
+    }
+
+    const device uchar* blk = w_iq4nl + ulong(src_row) * ulong(n_b_full) * 18ul + ulong(blk_src) * 18ul;
+    const float d = float(ane_ld_half(blk));
+    const device uchar* qs = blk + 2u;
+    #pragma unroll
+    for (uint g = 0u; g < 4u; ++g) {
+        const uint qv = ane_ld_u32_unaligned(qs + g * 4u);
+        const uchar4 lo = as_type<uchar4>(qv & 0x0F0F0F0Fu);
+        const uchar4 hi = as_type<uchar4>((qv >> 4u) & 0x0F0F0F0Fu);
+        dst4[g] = half4(float4(
+            ane_kvalues_iq4nl_f[lo.x], ane_kvalues_iq4nl_f[lo.y],
+            ane_kvalues_iq4nl_f[lo.z], ane_kvalues_iq4nl_f[lo.w]) * d);
+        dst4[4u + g] = half4(float4(
+            ane_kvalues_iq4nl_f[hi.x], ane_kvalues_iq4nl_f[hi.y],
+            ane_kvalues_iq4nl_f[hi.z], ane_kvalues_iq4nl_f[hi.w]) * d);
+    }
+}
+
+// Q2_0 (type 42, 18 B / 64 weights): 1 thread per 64-weight block -> 16 x half4
+// Grid: (((K_t >> 6) + 31) / 32, (N_t + 3) / 4, 1), TG: (32, 4, 1)
+kernel void ane_dequant_q2_0_tile_to_fp16(
+    const device uchar*            w_q2_0   [[buffer(0)]],
+    device half*                   dst_fp16 [[buffer(1)]],
+    constant AneDequantTileParams& p        [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint r        = gid.y;
+    const uint blk_tile = gid.x;
+    const uint n_b_tile = p.K_t >> 6u;
+    if (r >= p.N_t || blk_tile >= n_b_tile) {
+        return;
+    }
+    const ulong dst_off = ulong(r) * ulong(p.K_t) + ulong(blk_tile) * 64ul;
+    device half4* dst4  = reinterpret_cast<device half4*>(dst_fp16 + dst_off);
+
+    const uint src_row  = p.row0 + r;
+    const uint n_b_full = p.K_full >> 6u;
+    const uint blk_src  = (p.k0 >> 6u) + blk_tile;
+    if (src_row >= p.M_full || blk_src >= n_b_full) {
+        #pragma unroll
+        for (uint g = 0u; g < 16u; ++g) { dst4[g] = half4(0.0h); }
+        return;
+    }
+
+    const device uchar* blk = w_q2_0 + ulong(src_row) * ulong(n_b_full) * 18ul + ulong(blk_src) * 18ul;
+    const float d = float(ane_ld_half(blk));
+    const device uchar* qs = blk + 2u;
+    #pragma unroll
+    for (uint g = 0u; g < 16u; ++g) {
+        const uint b = uint(qs[g]);
+        const float4 qf = float4(
+            float(int( b        & 3u) - 1),
+            float(int((b >> 2u) & 3u) - 1),
+            float(int((b >> 4u) & 3u) - 1),
+            float(int((b >> 6u) & 3u) - 1));
+        dst4[g] = half4(qf * d);
+    }
+}
+
+// BF16 weights -> contiguous FP16 tile [N_t, K_t] (4 weights per thread)
+// Grid: (((K_t >> 2) + 31) / 32, (N_t + 3) / 4, 1), TG: (32, 4, 1)
+kernel void ane_dequant_bf16_tile_to_fp16(
+    const device ushort*           w_bf16   [[buffer(0)]],
+    device half*                   dst_fp16 [[buffer(1)]],
+    constant AneDequantTileParams& p        [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint r        = gid.y;
+    const uint col_base = gid.x * 4u;
+    if (r >= p.N_t || col_base >= p.K_t) {
+        return;
+    }
+    const ulong dst_off = ulong(r) * ulong(p.K_t) + ulong(col_base);
+    device half4* dst4  = reinterpret_cast<device half4*>(dst_fp16 + dst_off);
+
+    const uint src_row = p.row0 + r;
+    const uint src_col = p.k0 + col_base;
+    if (src_row >= p.M_full || src_col >= p.K_full) {
+        *dst4 = half4(0.0h);
+        return;
+    }
+    const ushort4 raw = *(reinterpret_cast<const device ushort4*>(
+        w_bf16 + ulong(src_row) * ulong(p.K_full) + ulong(src_col)));
+    *dst4 = ane_f4_to_clamped_h4(ane_bf4_u16x4_to_f4(raw));
+}

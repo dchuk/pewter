@@ -52,6 +52,16 @@ const GLIMMER_DFLASH_DIRTY_BYTES: u64 = 128 * MIB;
 /// Muse Glimmer target activation scratch (~128 MiB).
 const GLIMMER_SCRATCH_BYTES: u64 = 128 * MIB;
 
+// ---- Inkling-2-Mini 26.4B (GSQ-RCO-IQ2_S) constants ----
+/// Default Inkling-2-Mini GSQ-RCO-IQ2_S GGUF file size (~8.98 GB).
+const INKLING_DEFAULT_IQ2S_BYTES: u64 = 8_980_000_000;
+/// SSD-streamed BF16 `token_embd.weight` (~926 MB) excluded from Metal residency (`0 B` GPU).
+const INKLING_SSD_TOKEN_EMBD_BYTES: u64 = 926_000_000;
+/// FP16 KV cache across 48 logical slots (SWA 1024 + global) @ 4K tokens (~368.0 MiB, 16 KiB aligned).
+pub const INKLING_KV_BYTES_PER_4K: u64 = align_16k(385_875_968);
+/// Inkling-2-Mini activation & short-conv history scratch (~96 MiB).
+const INKLING_SCRATCH_BYTES: u64 = 96 * MIB;
+
 // ---- Neutrino-2 26.4B constants ----
 /// Neutrino-2 compressed looped target + EAGLE-3 draft weights (~5.15 GB).
 const NEUTRINO_WEIGHTS_BYTES: u64 = 5_150_000_000;
@@ -111,6 +121,7 @@ pub fn kv_bytes_per_4k(spec: &PresetSpec) -> u64 {
     match spec.family {
         ModelFamily::PackOfPups => PUPS_QSA_KV_BYTES_PER_4K,
         ModelFamily::MuseGlimmer => GLIMMER_KV_BYTES_PER_4K,
+        ModelFamily::Inkling2 => INKLING_KV_BYTES_PER_4K,
         ModelFamily::Neutrino2 => match spec.kv_mode.unwrap_or("k4v2") {
             "k3v2" => NEUTRINO_KV_K3V2_BYTES_PER_4K,
             "k2qjl" => NEUTRINO_KV_K2QJL_BYTES_PER_4K,
@@ -287,6 +298,28 @@ pub fn plan_preset_memory_for_ram(
                 );
                 (weights, kv, dflash, scratch, dirty)
             }
+        }
+        ModelFamily::Inkling2 => {
+            let gguf_bytes = if installed {
+                std::fs::metadata(model_path)
+                    .ok()
+                    .map(|m| m.len())
+                    .filter(|&b| b >= 1_000_000_000)
+                    .unwrap_or(INKLING_DEFAULT_IQ2S_BYTES)
+            } else {
+                INKLING_DEFAULT_IQ2S_BYTES
+            };
+            let resident_gguf = if gguf_bytes > INKLING_SSD_TOKEN_EMBD_BYTES.saturating_add(1_000_000_000) {
+                gguf_bytes.saturating_sub(INKLING_SSD_TOKEN_EMBD_BYTES)
+            } else {
+                gguf_bytes
+            };
+            let weights = align_16k(resident_gguf);
+            let kv = scale_kv_for_seq(per_4k, seq);
+            let dflash = 0;
+            let scratch = align_16k(INKLING_SCRATCH_BYTES);
+            let dirty = align_16k(kv.saturating_add(scratch));
+            (weights, kv, dflash, scratch, dirty)
         }
         ModelFamily::Neutrino2 => {
             let weights = align_16k(NEUTRINO_WEIGHTS_BYTES);

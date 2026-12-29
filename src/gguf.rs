@@ -115,6 +115,7 @@ pub enum GgmlType {
     IQ4_XS = 23,
     IQ1_M = 29,
     BF16 = 30,
+    Q2_0 = 42,
 }
 
 impl GgmlType {
@@ -143,6 +144,7 @@ impl GgmlType {
             23 => Ok(Self::IQ4_XS),
             29 => Ok(Self::IQ1_M),
             30 => Ok(Self::BF16),
+            42 => Ok(Self::Q2_0),
             other => bail!("Unsupported GGML tensor type ID {other}"),
         }
     }
@@ -153,6 +155,7 @@ impl GgmlType {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::IQ4_NL => 32,
+            Self::Q2_0 => 64,
             Self::Q2_K
             | Self::Q3_K
             | Self::Q4_K
@@ -181,7 +184,7 @@ impl GgmlType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
-            Self::Q4_0 | Self::IQ4_NL => 18,
+            Self::Q4_0 | Self::IQ4_NL | Self::Q2_0 => 18,
             Self::Q4_1 => 20,
             Self::Q5_0 => 22,
             Self::Q5_1 => 24,
@@ -228,6 +231,7 @@ impl GgmlType {
                 | Self::IQ2_XXS
                 | Self::IQ1_S
                 | Self::IQ1_M
+                | Self::Q2_0
         )
     }
 
@@ -319,7 +323,11 @@ pub enum GgufValue {
     F64(f64),
     Array(Vec<GgufValue>),
     /// Large array (`len > 256`, e.g. `tokenizer.ggml.tokens` / `merges`) skipped without allocation.
-    SkippedArray { elem_type: u32, len: u64 },
+    SkippedArray {
+        elem_type: u32,
+        len: u64,
+        file_offset: u64,
+    },
 }
 
 /// Metadata entry for a single tensor in a GGUF file.
@@ -612,8 +620,13 @@ impl<'a> GgufSliceReader<'a> {
                 let elem_type = self.read_u32()?;
                 let len = self.read_u64()?;
                 if len > GGUF_SKIP_ARRAY_THRESHOLD {
+                    let file_offset = self.pos as u64;
                     self.skip_array_elements(elem_type, len)?;
-                    Ok(GgufValue::SkippedArray { elem_type, len })
+                    Ok(GgufValue::SkippedArray {
+                        elem_type,
+                        len,
+                        file_offset,
+                    })
                 } else {
                     let mut elems = Vec::with_capacity(len as usize);
                     for _ in 0..len {
@@ -874,6 +887,119 @@ impl GgufFile {
             }
         }
         Some(out)
+    }
+
+    /// Read a string array KV entry (including large `SkippedArray` entries such as
+    /// `tokenizer.ggml.tokens` or `tokenizer.ggml.merges`) on demand from the GGUF file.
+    pub fn read_string_array(&self, key: &str) -> Result<Vec<String>> {
+        match self.kv.get(key) {
+            Some(GgufValue::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        GgufValue::String(s) => out.push(s.clone()),
+                        other => bail!("GGUF key '{key}' expected string element, found {other:?}"),
+                    }
+                }
+                Ok(out)
+            }
+            Some(GgufValue::SkippedArray {
+                elem_type,
+                len,
+                file_offset,
+            }) => {
+                if *elem_type != 8 {
+                    bail!(
+                        "GGUF key '{key}' has elem_type={elem_type}, expected 8 (string)"
+                    );
+                }
+                let file = File::open(&self.path).with_context(|| {
+                    format!(
+                        "Failed to open GGUF '{}' to read string array '{key}'",
+                        self.path.display()
+                    )
+                })?;
+                let mmap = unsafe { Mmap::map(&file) }.with_context(|| {
+                    format!(
+                        "Failed to mmap GGUF '{}' to read string array '{key}'",
+                        self.path.display()
+                    )
+                })?;
+                let start = usize::try_from(*file_offset)
+                    .map_err(|_| anyhow!("file_offset overflow for '{key}'"))?;
+                if start > mmap.len() {
+                    bail!("file_offset {start} exceeds file size for '{key}'");
+                }
+                let mut reader = GgufSliceReader::new(&mmap[start..]);
+                let mut out = Vec::with_capacity(*len as usize);
+                for _ in 0..*len {
+                    out.push(reader.read_string()?);
+                }
+                Ok(out)
+            }
+            Some(other) => bail!("GGUF key '{key}' is not a string array: {other:?}"),
+            None => bail!("GGUF key '{key}' not found in '{}'", self.path.display()),
+        }
+    }
+
+    /// Read an `i32` array KV entry (including large `SkippedArray` entries such as
+    /// `tokenizer.ggml.token_type`) on demand from the GGUF file.
+    pub fn read_i32_array(&self, key: &str) -> Result<Vec<i32>> {
+        match self.kv.get(key) {
+            Some(GgufValue::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        GgufValue::I32(v) => out.push(*v),
+                        GgufValue::U32(v) => out.push(*v as i32),
+                        other => bail!("GGUF key '{key}' expected i32 element, found {other:?}"),
+                    }
+                }
+                Ok(out)
+            }
+            Some(GgufValue::SkippedArray {
+                elem_type,
+                len,
+                file_offset,
+            }) => {
+                if *elem_type != 5 && *elem_type != 4 {
+                    bail!(
+                        "GGUF key '{key}' has elem_type={elem_type}, expected 4/5 (u32/i32)"
+                    );
+                }
+                let file = File::open(&self.path).with_context(|| {
+                    format!(
+                        "Failed to open GGUF '{}' to read i32 array '{key}'",
+                        self.path.display()
+                    )
+                })?;
+                let mmap = unsafe { Mmap::map(&file) }.with_context(|| {
+                    format!(
+                        "Failed to mmap GGUF '{}' to read i32 array '{key}'",
+                        self.path.display()
+                    )
+                })?;
+                let start = usize::try_from(*file_offset)
+                    .map_err(|_| anyhow!("file_offset overflow for '{key}'"))?;
+                let byte_len = (*len as usize)
+                    .checked_mul(4)
+                    .ok_or_else(|| anyhow!("i32 array byte length overflow for '{key}'"))?;
+                let end = start
+                    .checked_add(byte_len)
+                    .ok_or_else(|| anyhow!("i32 array end offset overflow for '{key}'"))?;
+                if end > mmap.len() {
+                    bail!("i32 array '{key}' exceeds file size");
+                }
+                let slice = &mmap[start..end];
+                let mut out = Vec::with_capacity(*len as usize);
+                for c in slice.chunks_exact(4) {
+                    out.push(i32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                }
+                Ok(out)
+            }
+            Some(other) => bail!("GGUF key '{key}' is not an i32 array: {other:?}"),
+            None => bail!("GGUF key '{key}' not found in '{}'", self.path.display()),
+        }
     }
 
     /// Look up a tensor metadata entry by name.
@@ -2627,6 +2753,20 @@ pub fn dequant_row_f32(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<()> 
                 }
             }
         }
+        GgmlType::Q2_0 => {
+            let n_blocks = cols / 64;
+            for b in 0..n_blocks {
+                let blk = &src[b * 18..(b + 1) * 18];
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let qs = &blk[2..18];
+                let dst = &mut out[b * 64..(b + 1) * 64];
+                for j in 0..64usize {
+                    let q = (qs[j / 4] >> ((j % 4) * 2)) & 0x03;
+                    // 00=-1, 01=0, 10=+1, 11=+2
+                    dst[j] = ((q as i32) - 1) as f32 * d;
+                }
+            }
+        }
         other => bail!("dequant_row_f32 does not support GGML type {other:?}"),
     }
     Ok(())
@@ -3930,13 +4070,14 @@ mod tests {
             gguf.get_bool_array("muse-glimmer.attention.sliding_window_pattern"),
             Some(vec![true, true, true, false])
         );
-        assert_eq!(
+        assert!(matches!(
             gguf.kv.get("tokenizer.ggml.tokens"),
             Some(&GgufValue::SkippedArray {
                 elem_type: 8,
-                len: 300
+                len: 300,
+                ..
             })
-        );
+        ));
 
         let t_norm = gguf.tensor("norm.weight").unwrap();
         assert_eq!(t_norm.dims, vec![8]);
@@ -4251,6 +4392,95 @@ mod tests {
                 &got[i * n_cols..(i + 1) * n_cols],
                 expected_rows[rid as usize].as_slice()
             );
+        }
+    }
+
+    #[test]
+    fn test_inkling_quant_dequant_exact_q2_0_iq1_s_iq4_nl_q8_0() {
+        // 1. Q2_0 (type 42, QK2_0 = 64, 18 bytes/block): 00=-1, 01=0, 10=+1, 11=+2
+        assert_eq!(GgmlType::from_u32(42).unwrap(), GgmlType::Q2_0);
+        assert_eq!(GgmlType::Q2_0.block_elems(), 64);
+        assert_eq!(GgmlType::Q2_0.block_bytes(), 18);
+        assert!(GgmlType::Q2_0.supports_row_dequant());
+
+        let d_q2 = f16::from_f32(0.5);
+        let mut blk_q2 = [0u8; 18];
+        blk_q2[0..2].copy_from_slice(&d_q2.to_le_bytes());
+        // Byte 0: j=0 -> 00 (-1), j=1 -> 01 (0), j=2 -> 10 (+1), j=3 -> 11 (+2) => 0b11_10_01_00 = 0xE4
+        for byte_idx in 0..16usize {
+            blk_q2[2 + byte_idx] = if byte_idx % 2 == 0 { 0xE4 } else { 0x1B };
+        }
+        let mut out_q2 = vec![0.0f32; 64];
+        dequant_row_f32(GgmlType::Q2_0, &blk_q2, &mut out_q2).unwrap();
+        let d_f = d_q2.to_f32();
+        for j in 0..64usize {
+            let expected_q = ((blk_q2[2 + j / 4] >> ((j % 4) * 2)) & 3) as i32 - 1;
+            assert!(
+                (out_q2[j] - expected_q as f32 * d_f).abs() < 1e-7,
+                "Q2_0 mismatch at j={j}"
+            );
+        }
+        assert_eq!(out_q2[0], -0.5);
+        assert_eq!(out_q2[1], 0.0);
+        assert_eq!(out_q2[2], 0.5);
+        assert_eq!(out_q2[3], 1.0);
+
+        // 2. Q8_0 (type 8, QK8_0 = 32, 34 bytes/block)
+        let d_q8 = f16::from_f32(0.25);
+        let mut blk_q8 = [0u8; 34];
+        blk_q8[0..2].copy_from_slice(&d_q8.to_le_bytes());
+        for j in 0..32usize {
+            blk_q8[2 + j] = (j as i8 - 16) as u8;
+        }
+        let mut out_q8 = vec![0.0f32; 32];
+        dequant_row_f32(GgmlType::Q8_0, &blk_q8, &mut out_q8).unwrap();
+        for j in 0..32usize {
+            assert!((out_q8[j] - (j as i32 - 16) as f32 * 0.25).abs() < 1e-7);
+        }
+
+        // 3. IQ4_NL (type 20, QK4_NL = 32, 18 bytes/block)
+        let d_nl = f16::from_f32(0.125);
+        let mut blk_nl = [0u8; 18];
+        blk_nl[0..2].copy_from_slice(&d_nl.to_le_bytes());
+        for j in 0..16usize {
+            blk_nl[2 + j] = (j as u8) | (((15 - j) as u8) << 4);
+        }
+        let mut out_nl = vec![0.0f32; 32];
+        dequant_row_f32(GgmlType::IQ4_NL, &blk_nl, &mut out_nl).unwrap();
+        for j in 0..16usize {
+            assert!((out_nl[j] - KVALUES_IQ4NL[j] as f32 * 0.125).abs() < 1e-7);
+            assert!((out_nl[16 + j] - KVALUES_IQ4NL[15 - j] as f32 * 0.125).abs() < 1e-7);
+        }
+
+        // 4. IQ1_S (type 19, QK_K = 256, 50 bytes/block)
+        let d_iq1 = f16::from_f32(0.0625);
+        let mut blk_iq1 = [0u8; 50];
+        blk_iq1[0..2].copy_from_slice(&d_iq1.to_le_bytes());
+        for i in 0..32usize {
+            blk_iq1[2 + i] = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        for ib in 0..8usize {
+            let qh_w: u16 = ((ib as u16) << 12) | if ib % 2 == 1 { 0x8000 } else { 0 } | ((ib as u16 * 173) & 0x0FFF);
+            blk_iq1[34 + 2 * ib..36 + 2 * ib].copy_from_slice(&qh_w.to_le_bytes());
+        }
+        let mut out_iq1 = vec![0.0f32; 256];
+        dequant_row_f32(GgmlType::IQ1_S, &blk_iq1, &mut out_iq1).unwrap();
+        let d_iq1_f = d_iq1.to_f32();
+        for ib in 0..8usize {
+            let qh_w = u16::from_le_bytes([blk_iq1[34 + 2 * ib], blk_iq1[35 + 2 * ib]]);
+            let dl = d_iq1_f * (2 * (((qh_w >> 12) & 7) as i32) + 1) as f32;
+            let delta = if (qh_w & 0x8000) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+            for l in 0..4usize {
+                let idx = (blk_iq1[2 + ib * 4 + l] as usize) | ((((qh_w >> (3 * l)) & 7) as usize) << 8);
+                let grid = IQ1S_GRID[idx].to_le_bytes();
+                for j in 0..8usize {
+                    let expected = dl * ((grid[j] as i8) as f32 + delta);
+                    assert!(
+                        (out_iq1[ib * 32 + l * 8 + j] - expected).abs() < 1e-7,
+                        "IQ1_S mismatch at ib={ib} l={l} j={j}"
+                    );
+                }
+            }
         }
     }
 }

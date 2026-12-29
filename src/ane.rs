@@ -1049,7 +1049,12 @@ pub struct AneBridgePipelines {
     pub dequant_iq2xs_tile_to_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub dequant_iq2xxs_tile_to_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub dequant_iq1m_tile_to_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub dequant_iq1s_tile_to_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub dequant_q6k_tile_to_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub dequant_q8_0_tile_to_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub dequant_iq4nl_tile_to_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub dequant_q2_0_tile_to_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub dequant_bf16_tile_to_fp16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
 unsafe impl Send for AneBridgePipelines {}
@@ -1071,6 +1076,11 @@ impl AneBridgePipelines {
                 | GgmlType::IQ2_XS
                 | GgmlType::IQ2_XXS
                 | GgmlType::IQ1_M
+                | GgmlType::IQ1_S
+                | GgmlType::Q8_0
+                | GgmlType::IQ4_NL
+                | GgmlType::Q2_0
+                | GgmlType::BF16
         )
     }
 
@@ -1100,7 +1110,12 @@ impl AneBridgePipelines {
             dequant_iq2xs_tile_to_fp16: get("ane_dequant_iq2xs_tile_to_fp16")?,
             dequant_iq2xxs_tile_to_fp16: get("ane_dequant_iq2xxs_tile_to_fp16")?,
             dequant_iq1m_tile_to_fp16: get("ane_dequant_iq1m_tile_to_fp16")?,
+            dequant_iq1s_tile_to_fp16: get("ane_dequant_iq1s_tile_to_fp16")?,
             dequant_q6k_tile_to_fp16: get("ane_dequant_q6k_tile_to_fp16")?,
+            dequant_q8_0_tile_to_fp16: get("ane_dequant_q8_0_tile_to_fp16")?,
+            dequant_iq4nl_tile_to_fp16: get("ane_dequant_iq4nl_tile_to_fp16")?,
+            dequant_q2_0_tile_to_fp16: get("ane_dequant_q2_0_tile_to_fp16")?,
+            dequant_bf16_tile_to_fp16: get("ane_dequant_bf16_tile_to_fp16")?,
         })
     }
 
@@ -1626,6 +1641,55 @@ impl AneBridgePipelines {
                 enc, w_buf, w_offset, dst_fp16, m_full, k_full, row0, k0, n_t, k_t,
             );
         }
+        if matches!(
+            dtype,
+            GgmlType::Q8_0 | GgmlType::IQ4_NL | GgmlType::Q2_0 | GgmlType::BF16
+        ) {
+            if n_t == 0 || k_t == 0 {
+                return Ok(());
+            }
+            let align = match dtype {
+                GgmlType::Q8_0 | GgmlType::IQ4_NL => 32usize,
+                GgmlType::Q2_0 => 64usize,
+                GgmlType::BF16 => 4usize,
+                _ => unreachable!(),
+            };
+            if !k_full.is_multiple_of(align)
+                || !k0.is_multiple_of(align)
+                || !k_t.is_multiple_of(align)
+            {
+                bail!(
+                    "encode_dequant_ggml_tile({dtype:?}) requires k_full ({k_full}), k0 ({k0}), k_t ({k_t}) to be multiples of {align}"
+                );
+            }
+            let (pso, gx): (&ProtocolObject<dyn MTLComputePipelineState>, usize) = match dtype {
+                GgmlType::Q8_0 => (&self.dequant_q8_0_tile_to_fp16, (k_t >> 5).div_ceil(32)),
+                GgmlType::IQ4_NL => (&self.dequant_iq4nl_tile_to_fp16, (k_t >> 5).div_ceil(32)),
+                GgmlType::Q2_0 => (&self.dequant_q2_0_tile_to_fp16, (k_t >> 6).div_ceil(32)),
+                GgmlType::BF16 => (&self.dequant_bf16_tile_to_fp16, (k_t >> 2).div_ceil(32)),
+                _ => unreachable!(),
+            };
+            let params = AneDequantTileParams {
+                m_full: m_full as u32,
+                k_full: k_full as u32,
+                row0: row0 as u32,
+                k0: k0 as u32,
+                n_t: n_t as u32,
+                k_t: k_t as u32,
+                pad0: 0,
+                pad1: 0,
+            };
+            let gy = n_t.div_ceil(4);
+            MetalContext::dispatch_2d(
+                enc,
+                pso,
+                &[(w_buf.raw(), w_offset), (dst_fp16.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&params))],
+                (gx, gy, 1),
+                (32, 4, 1),
+            );
+            return Ok(());
+        }
         if !k_full.is_multiple_of(256) || !k0.is_multiple_of(256) || !k_t.is_multiple_of(256) {
             bail!(
                 "encode_dequant_ggml_tile({dtype:?}) requires k_full ({k_full}), k0 ({k0}), k_t ({k_t}) to be multiples of 256"
@@ -1646,6 +1710,7 @@ impl AneBridgePipelines {
             GgmlType::IQ2_XS => &self.dequant_iq2xs_tile_to_fp16,
             GgmlType::IQ2_XXS => &self.dequant_iq2xxs_tile_to_fp16,
             GgmlType::IQ1_M => &self.dequant_iq1m_tile_to_fp16,
+            GgmlType::IQ1_S => &self.dequant_iq1s_tile_to_fp16,
             GgmlType::Q6_K => &self.dequant_q6k_tile_to_fp16,
             other => bail!("encode_dequant_ggml_tile does not support GGML type {other:?}"),
         };

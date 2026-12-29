@@ -336,6 +336,16 @@ pub fn resolve_download_plan(target: &str) -> Result<DownloadPlan> {
             ],
             pack: Some(PostDownloadPack::PupsQ4H),
         }),
+        "inkling" | "inkling-fast" | "inkling-2" | "inkling2" | "inkling-2-mini" => {
+            Ok(DownloadPlan {
+                target_label: normalized,
+                items: vec![HfDownloadItem {
+                    repo_id: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF".to_string(),
+                    files: vec!["Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf".to_string()],
+                }],
+                pack: None,
+            })
+        }
         "neutrino" | "neutrino-fast" | "neutrino-compact" => Ok(DownloadPlan {
             target_label: normalized,
             items: vec![
@@ -372,7 +382,8 @@ pub fn resolve_download_plan(target: &str) -> Result<DownloadPlan> {
                     "Unknown download target '{raw}'. Supported targets: \
                      glimmer, glimmer-fast, glimmer-low-ram, glimmer-ora-2.5, glimmer-3.1, \
                      pups, pups-fast, pups-balanced, pups-low-ram, pups-ultra-low, \
-                     neutrino, neutrino-fast, neutrino-compact, or an explicit <org>/<repo>."
+                     inkling, inkling-fast, neutrino, neutrino-fast, neutrino-compact, \
+                     or an explicit <org>/<repo>."
                 );
             }
         }
