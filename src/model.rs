@@ -679,6 +679,7 @@ pub struct PupEngine {
     use_gdn_wy16: bool,
     use_lazy_gdn: bool,
     use_qmv_m23: bool,
+    use_q8_1sg: bool,
     use_split_moe: bool,
     use_cauchy_lm_head: bool,
     ane_prefill: Option<PupAnePrefill>,
@@ -810,6 +811,14 @@ impl PupEngine {
         let use_qmv_m23 = std::env::var("PUPS_QMV_M23")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(expert_cache_mib.is_some() || manifest.dense_bits < 8);
+        // Single-SG zero-barrier Q8 AMX (`annul` PR #286) excels on Apple9+ Dynamic Caching
+        // GPUs (M3/M4/M5), whereas Apple7/8 (M1/M2) achieves +5.5% higher throughput on our
+        // 2-SG `q8_gemv_smallb_16` path (71.44 vs 67.72 tok/s on M1 Pro). Explicit
+        // `PEWTER_Q8_1SG=0|1` overrides on any chip.
+        let use_q8_1sg = std::env::var("PEWTER_Q8_1SG")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .unwrap_or(ctx.metal_arch_gen() >= 15);
         let use_split_moe = std::env::var("PUPS_SPLIT_MOE")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(true);
@@ -864,6 +873,7 @@ impl PupEngine {
             use_gdn_wy16,
             use_lazy_gdn,
             use_qmv_m23,
+            use_q8_1sg,
             use_split_moe,
             use_cauchy_lm_head,
             ane_prefill,
@@ -2710,6 +2720,21 @@ impl PupEngine {
                             (m.div_ceil(64), t_len.div_ceil(8), 1),
                             (128, 1, 1),
                         );
+                    } else if self.use_q8_1sg {
+                        let pso = self.ctx.pipeline("q8_gemv_1sg_smallb")?;
+                        MetalContext::dispatch_1d(
+                            enc,
+                            pso,
+                            &[
+                                (x_buf.raw(), x_off),
+                                (self.shared_buf.raw(), w.q),
+                                (self.shared_buf.raw(), w.s),
+                                (y_buf.raw(), y_off),
+                            ],
+                            &[(4, bytemuck::bytes_of(&params))],
+                            (m.div_ceil(8), 1, 1),
+                            (32, 1, 1),
+                        );
                     } else {
                         let pso = self.ctx.pipeline("q8_gemv_smallb_16")?;
                         MetalContext::dispatch_1d(
@@ -2951,7 +2976,32 @@ impl PupEngine {
             b: t_len as u32,
             pad: 0,
         };
-        if out_f32 {
+        if (2..=16).contains(&t_len) {
+            let tile_b: usize = if m <= 64 { 1 } else { 4 };
+            let smalln_p = Bf16MatmulParams {
+                m: m as u32,
+                n: n as u32,
+                b: t_len as u32,
+                pad: tile_b as u32,
+            };
+            let pso = self.ctx.pipeline(if out_f32 {
+                "bf16_gemv_smalln_1sg_f32"
+            } else {
+                "bf16_gemv_smalln_1sg"
+            })?;
+            MetalContext::dispatch_2d(
+                enc,
+                pso,
+                &[
+                    (x_buf.raw(), 0),
+                    (self.shared_buf.raw(), w_off),
+                    (y_buf.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&smalln_p))],
+                (m, t_len.div_ceil(tile_b), 1),
+                (32, 1, 1),
+            );
+        } else if out_f32 {
             let pso = self.ctx.pipeline("bf16_gemv_small_f32")?;
             MetalContext::dispatch_1d(
                 enc,
@@ -4381,14 +4431,16 @@ impl PupEngine {
         );
 
         // 5. Hadamard-Domain TQ4 GQA-8 Attention + Fused `sigmoid(gate)` -> `attn_y [T, 4096]`
-        if !is_prefill {
+        if qsa_use_split_kv_decode(is_prefill, t_len, pos0, qsa.gpu_cap, qsa.max_seq) {
             let active_blks = if has_sparse {
                 QSA_K_SEL
             } else {
                 (pos0 + t_len) / 4
             };
             let use_gqa8 = qsa_decode_use_gqa8(t_len, active_blks);
-            let max_splits_cap = state.scratch.qsa_part_m.len() / (16 * 4 * t_len);
+            let max_splits_cap = (state.scratch.qsa_part_m.len() / (16 * 4 * t_len))
+                .min(state.scratch.qsa_part_l.len() / (16 * 4 * t_len))
+                .min(state.scratch.qsa_part_o.len() / (16 * 256 * 4 * t_len));
             let splits = qsa_decode_splits(t_len, active_blks, max_splits_cap, use_gqa8);
             let attn_p = QsaTq4AttnParams {
                 l_q: t_len as u32,
@@ -6384,6 +6436,25 @@ impl PupEngine {
             ExpertStore::BoundedSlru(cache) => cache.slab_buf(),
         }
     }
+}
+
+/// Route decode/verify (`!is_prefill`) AND short follow-up prompt chunks
+/// (`2 <= t_len <= 16 && pos0 >= 256`) through Split-KV `qsa_tq4_attn_decode_gqa8`
+/// (`jundot/omlx` PR #7133), unless HorizonKV bounded-GPU cold-spill is active
+/// (`gpu_cap < max_seq`).
+#[inline]
+pub(crate) fn qsa_use_split_kv_decode(
+    is_prefill: bool,
+    t_len: usize,
+    pos0: usize,
+    gpu_cap: usize,
+    max_seq: usize,
+) -> bool {
+    if !is_prefill {
+        return true;
+    }
+    let hkv_cold_spill = gpu_cap < max_seq;
+    !hkv_cold_spill && (2..=16).contains(&t_len) && pos0 >= 256
 }
 
 /// Choose whether to dispatch the grouped 8-Q-head-per-KV-tile MMA decode kernel
@@ -10121,5 +10192,512 @@ mod tests {
 
         pool.release_scratch();
         assert_eq!(pool.scratch_bytes(), 0);
+    }
+
+    #[test]
+    fn qsa_short_followup_prefill_vs_decode_gqa8_parity() {
+        // 1. Verify routing policy (`jundot/omlx` PR #7133) + HorizonKV cold-spill guard.
+        assert!(qsa_use_split_kv_decode(false, 1, 0, 4096, 4096));
+        assert!(qsa_use_split_kv_decode(false, 8, 128, 4096, 131072));
+        assert!(!qsa_use_split_kv_decode(true, 1, 512, 4096, 4096));
+        assert!(!qsa_use_split_kv_decode(true, 4, 255, 4096, 4096));
+        assert!(qsa_use_split_kv_decode(true, 2, 256, 4096, 4096));
+        assert!(qsa_use_split_kv_decode(true, 4, 512, 4096, 4096));
+        assert!(qsa_use_split_kv_decode(true, 9, 256, 4096, 4096));
+        assert!(qsa_use_split_kv_decode(true, 16, 512, 4096, 4096));
+        assert!(!qsa_use_split_kv_decode(true, 17, 512, 4096, 4096));
+        // Bounded-GPU HorizonKV cold-spill (`gpu_cap < max_seq`) must NOT take the short-prefill split path.
+        assert!(!qsa_use_split_kv_decode(true, 4, 512, 4096, 131072));
+        assert!(!qsa_use_split_kv_decode(true, 12, 512, 4096, 131072));
+
+        // 2. GPU parity comparing `qsa_tq4_attn_prefill` vs Split-KV `qsa_tq4_attn_decode_gqa8` (+ `p2`).
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_pre = ctx.pipeline("qsa_tq4_attn_prefill").unwrap();
+        let pso_gqa8 = ctx.pipeline("qsa_tq4_attn_decode_gqa8").unwrap();
+        let pso_p2 = ctx.pipeline("qsa_tq4_attn_decode_p2").unwrap();
+
+        let k_cap = 3072usize;
+        let max_t = 12usize;
+        let max_splits = 4usize;
+        let k_sel = QSA_K_SEL;
+
+        let mut seed = 0x7133_CAFE_BABE_1234u64;
+        let mut q_host = vec![0u16; 16 * max_t * 256];
+        for v in &mut q_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.4);
+        }
+        let mut gate_host = vec![0u16; max_t * 4096];
+        for v in &mut gate_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 1.1);
+        }
+        let mut kc_host = vec![0u8; 2 * k_cap * 128];
+        let mut vc_host = vec![0u8; 2 * k_cap * 128];
+        for b in &mut kc_host {
+            *b = ((lcg_next(&mut seed) * 0.5 + 0.5) * 255.0) as u8;
+        }
+        for b in &mut vc_host {
+            *b = ((lcg_next(&mut seed) * 0.5 + 0.5) * 255.0) as u8;
+        }
+        let mut ks_host = vec![0u16; 2 * k_cap * 4];
+        let mut vs_host = vec![0u16; 2 * k_cap * 4];
+        for s in &mut ks_host {
+            *s = f16::from_f32(0.05 + 0.25 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+        }
+        for s in &mut vs_host {
+            *s = f16::from_f32(0.05 + 0.25 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+        }
+
+        let q_buf = MtlBuffer::from_slice(&ctx.device, &q_host).unwrap();
+        let gate_buf = MtlBuffer::from_slice(&ctx.device, &gate_host).unwrap();
+        let kc_buf = MtlBuffer::from_slice(&ctx.device, &kc_host).unwrap();
+        let ks_buf = MtlBuffer::from_slice(&ctx.device, &ks_host).unwrap();
+        let vc_buf = MtlBuffer::from_slice(&ctx.device, &vc_host).unwrap();
+        let vs_buf = MtlBuffer::from_slice(&ctx.device, &vs_host).unwrap();
+        let sel_buf = MtlBuffer::alloc(&ctx.device, max_t * k_sel * 4).unwrap();
+        let out_pre = MtlBuffer::alloc(&ctx.device, max_t * 4096 * 2).unwrap();
+        let out_dec = MtlBuffer::alloc(&ctx.device, max_t * 4096 * 2).unwrap();
+        let part_o = MtlBuffer::alloc(&ctx.device, 16 * max_t * max_splits * 256 * 4).unwrap();
+        let part_m = MtlBuffer::alloc(&ctx.device, 16 * max_t * max_splits * 4).unwrap();
+        let part_l = MtlBuffer::alloc(&ctx.device, 16 * max_t * max_splits * 4).unwrap();
+
+        // Cover T=4, pos0=512 (dense, splits=4 & splits=1), T=12, pos0=512 (dense, splits=2),
+        // plus sparse causal cases at pos0=2401 (non-4-aligned tail + sparse block list).
+        let cases: &[(usize, usize, u32, u32)] = &[
+            (4, 512, 4, 0),
+            (4, 512, 1, 0),
+            (4, 513, 4, 0),
+            (12, 512, 2, 0),
+            (4, 2401, 4, 1),
+            (12, 2401, 2, 1),
+        ];
+
+        for &(t_len, pos0, splits, has_sparse) in cases {
+            if has_sparse != 0 {
+                let sel = sel_buf.as_mut_slice::<i32>(t_len * k_sel);
+                for qi in 0..t_len {
+                    let complete_blks = (pos0 + qi + 1) / 4;
+                    for bi in 0..k_sel {
+                        // Mix valid causal blocks and one out-of-range block to verify causal mask parity.
+                        let blk = if bi + 1 == k_sel {
+                            (complete_blks + 3) as i32
+                        } else {
+                            ((bi * 17 + qi * 3) % complete_blks) as i32
+                        };
+                        sel[qi * k_sel + bi] = blk;
+                    }
+                }
+            }
+
+            let p_pre = QsaTq4AttnParams {
+                l_q: t_len as u32,
+                k_cap: k_cap as u32,
+                k_sel: k_sel as i32,
+                past_len: pos0 as i32,
+                splits: 1,
+                has_sparse,
+                has_gate: 1,
+                scale: QSA_ATTN_SCALE,
+            };
+            let p_dec = QsaTq4AttnParams {
+                splits,
+                ..p_pre
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_pre,
+                &[
+                    (q_buf.raw(), 0),
+                    (kc_buf.raw(), 0),
+                    (ks_buf.raw(), 0),
+                    (vc_buf.raw(), 0),
+                    (vs_buf.raw(), 0),
+                    (sel_buf.raw(), 0),
+                    (gate_buf.raw(), 0),
+                    (out_pre.raw(), 0),
+                ],
+                &[(8, bytemuck::bytes_of(&p_pre))],
+                (1, 2, t_len),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_gqa8,
+                &[
+                    (q_buf.raw(), 0),
+                    (kc_buf.raw(), 0),
+                    (ks_buf.raw(), 0),
+                    (vc_buf.raw(), 0),
+                    (vs_buf.raw(), 0),
+                    (sel_buf.raw(), 0),
+                    (gate_buf.raw(), 0),
+                    (out_dec.raw(), 0),
+                    (part_o.raw(), 0),
+                    (part_m.raw(), 0),
+                    (part_l.raw(), 0),
+                ],
+                &[(11, bytemuck::bytes_of(&p_dec))],
+                (1, 2, t_len * (splits as usize)),
+                (32, 4, 1),
+            );
+            if splits > 1 {
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_p2,
+                    &[
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                        (gate_buf.raw(), 0),
+                        (out_dec.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&p_dec))],
+                    (1, 16, t_len),
+                    (32, 4, 1),
+                );
+            }
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+
+            let r = out_pre.as_slice::<u16>(t_len * 4096);
+            let o = out_dec.as_slice::<u16>(t_len * 4096);
+            let mut max_diff = 0.0f32;
+            for (&a, &b) in r.iter().zip(o.iter()) {
+                max_diff = max_diff.max((bf16_to_f32(a) - bf16_to_f32(b)).abs());
+            }
+            assert!(
+                max_diff < 2e-3,
+                "QSA prefill vs decode_gqa8 mismatch (T={t_len}, pos0={pos0}, splits={splits}, sparse={has_sparse}): max_diff={max_diff:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn bf16_gemv_smalln_1sg_parity() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_ref_bf16 = ctx.pipeline("bf16_gemv_small").unwrap();
+        let pso_ref_f32 = ctx.pipeline("bf16_gemv_small_f32").unwrap();
+        let pso_new_bf16 = ctx.pipeline("bf16_gemv_smalln_1sg").unwrap();
+        let pso_new_f32 = ctx.pipeline("bf16_gemv_smalln_1sg_f32").unwrap();
+
+        let max_m = 640usize;
+        let max_n = 2048usize;
+        let max_b = 16usize;
+        let mut seed = 0x0286_BF16_1234_5678u64;
+        let mut x_host = vec![0u16; max_b * max_n];
+        for v in &mut x_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.6);
+        }
+        let mut w_host = vec![0u16; max_m * max_n];
+        for v in &mut w_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.4);
+        }
+
+        let x_buf = MtlBuffer::from_slice(&ctx.device, &x_host).unwrap();
+        let w_buf = MtlBuffer::from_slice(&ctx.device, &w_host).unwrap();
+        let y_ref_bf16 = MtlBuffer::alloc(&ctx.device, max_b * max_m * 2).unwrap();
+        let y_new_bf16 = MtlBuffer::alloc(&ctx.device, max_b * max_m * 2).unwrap();
+        let y_ref_f32 = MtlBuffer::alloc(&ctx.device, max_b * max_m * 4).unwrap();
+        let y_new_f32 = MtlBuffer::alloc(&ctx.device, max_b * max_m * 4).unwrap();
+
+        let cases: &[(usize, usize, usize, usize)] = &[
+            (64, 2048, 2, 1),   // GDN ab
+            (64, 2048, 8, 1),
+            (64, 2048, 16, 1),
+            (256, 2048, 2, 4),  // MoE router
+            (256, 2048, 3, 4),
+            (256, 2048, 5, 4),
+            (256, 2048, 8, 4),
+            (256, 2048, 13, 4),
+            (256, 2048, 16, 4),
+            (1, 2048, 7, 1),    // MoE shared_gate
+            (640, 2048, 10, 4), // QSA idx_qk
+            (13, 300, 3, 4),    // unaligned N tail
+            (13, 300, 3, 1),
+        ];
+
+        for &(m, n, b, tile_b) in cases {
+            let p_ref = Bf16MatmulParams { m: m as u32, n: n as u32, b: b as u32, pad: 0 };
+            let p_new = Bf16MatmulParams { m: m as u32, n: n as u32, b: b as u32, pad: tile_b as u32 };
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_ref_bf16,
+                &[(x_buf.raw(), 0), (w_buf.raw(), 0), (y_ref_bf16.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p_ref))],
+                (m.div_ceil(4), 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_new_bf16,
+                &[(x_buf.raw(), 0), (w_buf.raw(), 0), (y_new_bf16.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p_new))],
+                (m, b.div_ceil(tile_b), 1),
+                (32, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_ref_f32,
+                &[(x_buf.raw(), 0), (w_buf.raw(), 0), (y_ref_f32.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p_ref))],
+                (m.div_ceil(4), 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_new_f32,
+                &[(x_buf.raw(), 0), (w_buf.raw(), 0), (y_new_f32.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p_new))],
+                (m, b.div_ceil(tile_b), 1),
+                (32, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+
+            let r_bf = y_ref_bf16.as_slice::<u16>(b * m);
+            let o_bf = y_new_bf16.as_slice::<u16>(b * m);
+            let mut max_bf = 0.0f32;
+            for (&a, &c) in r_bf.iter().zip(o_bf.iter()) {
+                max_bf = max_bf.max((bf16_to_f32(a) - bf16_to_f32(c)).abs());
+            }
+            assert!(
+                max_bf <= 1e-2,
+                "bf16_gemv_smalln_1sg (M={m}, N={n}, B={b}, tile_b={tile_b}) max_bf={max_bf:.3e}"
+            );
+
+            let r_f = y_ref_f32.as_slice::<f32>(b * m);
+            let o_f = y_new_f32.as_slice::<f32>(b * m);
+            let mut max_f = 0.0f32;
+            for (&a, &c) in r_f.iter().zip(o_f.iter()) {
+                max_f = max_f.max((a - c).abs());
+            }
+            assert!(
+                max_f < 1e-4,
+                "bf16_gemv_smalln_1sg_f32 (M={m}, N={n}, B={b}, tile_b={tile_b}) max_f={max_f:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn q8_gemv_1sg_smallb_parity() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_ref = ctx.pipeline("q8_gemv_smallb_16").unwrap();
+        let pso_new = ctx.pipeline("q8_gemv_1sg_smallb").unwrap();
+
+        let max_m = 2048usize;
+        let max_n = 2048usize;
+        let max_b = 10usize;
+        let mut seed = 0x0286_9801_5678_9ABCu64;
+        let mut x_host = vec![0u16; max_b * max_n];
+        for v in &mut x_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.25);
+        }
+        let mut q_host = vec![0u8; max_m * max_n];
+        for q in &mut q_host {
+            *q = ((lcg_next(&mut seed) * 0.5 + 0.5) * 254.0) as u8;
+        }
+        let mut s_host = vec![0u16; max_m * (max_n / 128)];
+        for sc in &mut s_host {
+            *sc = f16::from_f32(0.001 + 0.004 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+        }
+
+        let x_buf = MtlBuffer::from_slice(&ctx.device, &x_host).unwrap();
+        let q_buf = MtlBuffer::from_slice(&ctx.device, &q_host).unwrap();
+        let s_buf = MtlBuffer::from_slice(&ctx.device, &s_host).unwrap();
+        let y_ref = MtlBuffer::alloc(&ctx.device, max_b * max_m * 2).unwrap();
+        let y_new = MtlBuffer::alloc(&ctx.device, max_b * max_m * 2).unwrap();
+
+        let shapes: &[(usize, usize)] = &[
+            (256, 2048),
+            (1024, 2048),
+            (2048, 512),
+            (259, 128), // non-multiple-of-8 M + single 128-group N
+        ];
+        for &(m, n) in shapes {
+            for &b in &[2usize, 3, 4, 5, 6, 7, 8, 10] {
+                let p = Q8GemvParams { m: m as u32, n: n as u32, b: b as u32, out_f32: 0 };
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_ref,
+                    &[(x_buf.raw(), 0), (q_buf.raw(), 0), (s_buf.raw(), 0), (y_ref.raw(), 0)],
+                    &[(4, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(16), 1, 1),
+                    (64, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_new,
+                    &[(x_buf.raw(), 0), (q_buf.raw(), 0), (s_buf.raw(), 0), (y_new.raw(), 0)],
+                    &[(4, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(8), 1, 1),
+                    (32, 1, 1),
+                );
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+
+                let r = y_ref.as_slice::<u16>(b * m);
+                let o = y_new.as_slice::<u16>(b * m);
+                let mut max_diff = 0.0f32;
+                for (&a, &c) in r.iter().zip(o.iter()) {
+                    max_diff = max_diff.max((bf16_to_f32(a) - bf16_to_f32(c)).abs());
+                }
+                assert!(
+                    max_diff < 1e-3,
+                    "q8_gemv_1sg_smallb vs smallb_16 (M={m}, N={n}, B={b}) max_diff={max_diff:.3e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rmsnorm_h2048_single_pass_parity() {
+        #[repr(C)]
+        #[derive(Clone, Copy, Pod, Zeroable)]
+        struct RmsNormParams {
+            t: u32,
+            group_dim: u32,
+            num_groups: u32,
+            share_w: u32,
+            eps: f32,
+        }
+
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_f32 = ctx.pipeline("rmsnorm_f32w").unwrap();
+        let pso_bf16 = ctx.pipeline("rmsnorm_bf16w").unwrap();
+
+        let cases: &[(usize, usize, usize, u32)] = &[
+            (4, 2048, 1, 0), // H == 2048 single-pass fast path (single group)
+            (3, 2048, 4, 0), // H == 2048 single-pass fast path (4-stream HC, distinct weights)
+            (3, 2048, 4, 1), // H == 2048 single-pass fast path (4-stream HC, shared weights)
+            (2, 1024, 1, 0), // generic path regression check
+        ];
+
+        let mut seed = 0x0664_2048_ABCD_EF01u64;
+        for &(t, dim, ng, share_w) in cases {
+            let total_rows = t * ng;
+            let n_elems = total_rows * dim;
+            let w_elems = if share_w != 0 { dim } else { ng * dim };
+
+            let mut x_host = vec![0u16; n_elems];
+            for v in &mut x_host {
+                *v = f32_to_bf16_rne(lcg_next(&mut seed) * 2.5);
+            }
+            let mut wf_host = vec![0.0f32; w_elems];
+            let mut wb_host = vec![0u16; w_elems];
+            for i in 0..w_elems {
+                let v = 0.5 + lcg_next(&mut seed) * 1.5;
+                wf_host[i] = v;
+                wb_host[i] = f32_to_bf16_rne(v);
+            }
+
+            let x_buf = MtlBuffer::from_slice(&ctx.device, &x_host).unwrap();
+            let x_inplace = MtlBuffer::from_slice(&ctx.device, &x_host).unwrap();
+            let wf_buf = MtlBuffer::from_slice(&ctx.device, &wf_host).unwrap();
+            let wb_buf = MtlBuffer::from_slice(&ctx.device, &wb_host).unwrap();
+            let out_f32 = MtlBuffer::alloc(&ctx.device, n_elems * 2).unwrap();
+            let out_bf16 = MtlBuffer::alloc(&ctx.device, n_elems * 2).unwrap();
+
+            let p = RmsNormParams {
+                t: t as u32,
+                group_dim: dim as u32,
+                num_groups: ng as u32,
+                share_w,
+                eps: NORM_EPS,
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_f32,
+                &[(x_buf.raw(), 0), (wf_buf.raw(), 0), (out_f32.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p))],
+                (total_rows, 1, 1),
+                (256, 1, 1),
+            );
+            // Also verify in-place (`out == x`) safety on the single-pass register-resident path.
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_f32,
+                &[(x_inplace.raw(), 0), (wf_buf.raw(), 0), (x_inplace.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p))],
+                (total_rows, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_bf16,
+                &[(x_buf.raw(), 0), (wb_buf.raw(), 0), (out_bf16.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p))],
+                (total_rows, 1, 1),
+                (256, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+
+            let got_f32 = out_f32.as_slice::<u16>(n_elems);
+            let got_inplace = x_inplace.as_slice::<u16>(n_elems);
+            let got_bf16 = out_bf16.as_slice::<u16>(n_elems);
+            assert_eq!(
+                got_f32, got_inplace,
+                "rmsnorm_f32w in-place must be 0-ULP bit-identical (dim={dim}, ng={ng}, share_w={share_w})"
+            );
+
+            // Exact CPU reference matching the 256-lane FMA + 8-SG reduction order.
+            let mut max_ulp_f32 = 0u32;
+            let mut max_ulp_bf16 = 0u32;
+            for row in 0..total_rows {
+                let g = row % ng;
+                let x_base = row * dim;
+                let w_base = if share_w != 0 { 0 } else { g * dim };
+                let mut sg_ss = [0.0f32; 8];
+                for sg in 0..8usize {
+                    let mut s = 0.0f32;
+                    for lane in 0..32usize {
+                        let tid = sg * 32 + lane;
+                        let mut acc = 0.0f32;
+                        let mut c = tid;
+                        while c < dim {
+                            let v = bf16_to_f32(x_host[x_base + c]);
+                            acc = v.mul_add(v, acc);
+                            c += 256;
+                        }
+                        s += acc;
+                    }
+                    sg_ss[sg] = s;
+                }
+                let tot_ss: f32 = sg_ss.iter().copied().sum();
+                let inv_rms = 1.0f32 / (tot_ss / (dim as f32) + NORM_EPS).sqrt();
+                for c in 0..dim {
+                    let v = bf16_to_f32(x_host[x_base + c]);
+                    let ref_f = f32_to_bf16_rne((v * inv_rms) * wf_host[w_base + c]);
+                    let ref_b = f32_to_bf16_rne((v * inv_rms) * bf16_to_f32(wb_host[w_base + c]));
+                    max_ulp_f32 = max_ulp_f32.max((got_f32[x_base + c] as i32 - ref_f as i32).unsigned_abs());
+                    max_ulp_bf16 = max_ulp_bf16.max((got_bf16[x_base + c] as i32 - ref_b as i32).unsigned_abs());
+                }
+            }
+            assert!(
+                max_ulp_f32 <= 1 && max_ulp_bf16 <= 1,
+                "rmsnorm parity failed (dim={dim}, ng={ng}, share_w={share_w}): max_ulp_f32={max_ulp_f32}, max_ulp_bf16={max_ulp_bf16}"
+            );
+        }
     }
 }

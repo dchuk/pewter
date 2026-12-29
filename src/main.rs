@@ -1050,10 +1050,11 @@ impl RuntimeBundle {
         }
     }
 
-    /// Run prefill over a token slice `slice` in tuned chunks; returns last token's sampled ID
-    /// when `emit_last == true`.
+    /// Run prefill over `slice` in tuned chunks, checking `is_cancelled()` at every chunk boundary
+    /// so disconnected HTTP clients abort immediately with KV/GDN/`fed_tokens` cleanly synced to
+    /// the last committed chunk.
     #[allow(clippy::too_many_arguments)]
-    fn prefill_slice(
+    fn prefill_slice_cancellable(
         &mut self,
         slice: &[u32],
         use_dflash: bool,
@@ -1061,7 +1062,12 @@ impl RuntimeBundle {
         sampling: SamplingParams,
         rng: &mut Rng64,
         mut grammar: Option<&mut JsonGrammarState>,
+        is_cancelled: &dyn Fn() -> bool,
     ) -> Result<u32> {
+        if is_cancelled() {
+            let _ = self.engine.flush_pending_gdn(&mut self.state);
+            anyhow::bail!(server::CLIENT_DISCONNECTED_ERR);
+        }
         if use_dflash
             && let Some(ref mut sl) = self.df_shortlist
         {
@@ -1089,6 +1095,12 @@ impl RuntimeBundle {
         let mut pos = 0usize;
         let mut first_tok = 0u32;
         while pos < n {
+            // Chunk-boundary client-disconnect check: abort immediately while preserving
+            // `self.state` + `self.fed_tokens` cleanly at the last committed chunk boundary!
+            if is_cancelled() {
+                let _ = self.engine.flush_pending_gdn(&mut self.state);
+                anyhow::bail!(server::CLIENT_DISCONNECTED_ERR);
+            }
             // Chunk-boundary macOS memory-pressure guard: trim idle checkpoints and release
             // allocator arenas under Warn/Critical pressure, and abort long prefill cleanly
             // before macOS OOM-kills the process under Critical pressure.
@@ -1210,6 +1222,34 @@ impl RuntimeBundle {
         rng: &mut Rng64,
         grammar: Option<&mut JsonGrammarState>,
     ) -> Result<(u32, f64, usize)> {
+        self.prefill_impl_cancellable(
+            prompt_ids,
+            use_dflash,
+            reuse_prefix,
+            sys_prefix_len,
+            sampling,
+            rng,
+            grammar,
+            &|| false,
+        )
+    }
+
+    /// Run prefill with exact-prefix state reuse + chunk-boundary client-disconnect cancellation.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_impl_cancellable(
+        &mut self,
+        prompt_ids: &[u32],
+        use_dflash: bool,
+        reuse_prefix: bool,
+        sys_prefix_len: Option<usize>,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+        grammar: Option<&mut JsonGrammarState>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(u32, f64, usize)> {
+        if is_cancelled() {
+            anyhow::bail!(server::CLIENT_DISCONNECTED_ERR);
+        }
         let t0 = Instant::now();
         // Live macOS memory-pressure defense (inspired by `haseebeqx/mist`): proactively park/trim
         // idle RAM Session Bank checkpoints and release malloc arenas under OS Warn/Critical pressure.
@@ -1302,13 +1342,14 @@ impl RuntimeBundle {
         };
 
         let first_tok = if let Some(sys_n) = split_sys {
-            let _ = self.prefill_slice(
+            let _ = self.prefill_slice_cancellable(
                 &prompt_ids[reused..sys_n],
                 use_dflash,
                 false,
                 sampling,
                 rng,
                 None,
+                is_cancelled,
             )?;
             self.engine.flush_pending_gdn(&mut self.state)?;
             self.checkpoint_bank.capture_and_store(
@@ -1319,9 +1360,25 @@ impl RuntimeBundle {
                 self.df_shortlist.as_ref(),
             );
             self.sync_checkpoint_telemetry();
-            self.prefill_slice(&prompt_ids[sys_n..], use_dflash, true, sampling, rng, grammar)?
+            self.prefill_slice_cancellable(
+                &prompt_ids[sys_n..],
+                use_dflash,
+                true,
+                sampling,
+                rng,
+                grammar,
+                is_cancelled,
+            )?
         } else {
-            self.prefill_slice(&prompt_ids[reused..], use_dflash, true, sampling, rng, grammar)?
+            self.prefill_slice_cancellable(
+                &prompt_ids[reused..],
+                use_dflash,
+                true,
+                sampling,
+                rng,
+                grammar,
+                is_cancelled,
+            )?
         };
 
         let pp_sec = t0.elapsed().as_secs_f64();
@@ -1428,7 +1485,8 @@ impl RuntimeBundle {
 
     /// Run decode with an optional `--think-leash` reasoning-spiral early-stop guard:
     /// when `think_leash` trips inside `<think>`, cleanly injects `\n</think>\n` into the KV/GDN
-    /// state and resumes generating the final answer within the remaining token budget.
+    /// state (prepending any unfed triggering token without re-emitting it) and resumes generating
+    /// the final answer within the remaining token budget.
     #[allow(clippy::too_many_arguments)]
     fn decode_with_sampling_leashed<F>(
         &mut self,
@@ -1446,9 +1504,47 @@ impl RuntimeBundle {
     where
         F: FnMut(u32),
     {
+        self.decode_with_sampling_leashed_stoppable(
+            first_tok,
+            max_tokens,
+            use_dflash,
+            stop_on_eos,
+            sampling,
+            rng,
+            grammar,
+            think_leash,
+            prompt_starts_in_think,
+            &|| false,
+            |tid| {
+                on_token(tid);
+                true
+            },
+        )
+    }
+
+    /// Stoppable variant of [`Self::decode_with_sampling_leashed`] supporting immediate
+    /// client-disconnect cancellation across both Phase 1 (before leash) and Phase 2 (after leash).
+    #[allow(clippy::too_many_arguments)]
+    fn decode_with_sampling_leashed_stoppable<F>(
+        &mut self,
+        first_tok: u32,
+        max_tokens: usize,
+        use_dflash: bool,
+        stop_on_eos: bool,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+        grammar: Option<&mut JsonGrammarState>,
+        think_leash: bool,
+        prompt_starts_in_think: bool,
+        is_cancelled: &dyn Fn() -> bool,
+        mut on_token: F,
+    ) -> Result<DecodeStats>
+    where
+        F: FnMut(u32) -> bool,
+    {
         let leash_cfg = crate::think_leash::ThinkLeashConfig::from_env().with_enabled(think_leash);
         if !leash_cfg.enabled || grammar.is_some() {
-            return self.decode_with_sampling(
+            return self.decode_with_sampling_stoppable(
                 first_tok,
                 max_tokens,
                 use_dflash,
@@ -1465,6 +1561,8 @@ impl RuntimeBundle {
         let mut seen_ids = Vec::with_capacity(max_tokens.min(1024));
         let mut seen_text = String::new();
         let mut tripped: Option<crate::think_leash::ThinkLeashTrip> = None;
+        let mut cancelled = false;
+        let fed_before_phase1 = self.fed_tokens.len();
 
         let mut phase1 = self.decode_with_sampling_stoppable(
             first_tok,
@@ -1475,7 +1573,10 @@ impl RuntimeBundle {
             rng,
             None,
             |tid| {
-                on_token(tid);
+                if !on_token(tid) {
+                    cancelled = true;
+                    return false;
+                }
                 if !tok_ref.is_eos(tid) {
                     seen_ids.push(tid);
                     if leash.is_active()
@@ -1495,6 +1596,10 @@ impl RuntimeBundle {
                 true
             },
         )?;
+
+        if cancelled || is_cancelled() {
+            return Ok(phase1);
+        }
 
         let Some(trip) = tripped else {
             return Ok(phase1);
@@ -1519,6 +1624,11 @@ impl RuntimeBundle {
             return Ok(phase1);
         }
 
+        // Capture `fed_tokens.len()` right after Phase 1 before pushing `\n</think>\n` so any
+        // emitted trigger token left unfed in KV/GDN/DFlash ring is prepended to `prefill_slice`
+        // WITHOUT re-emitting it to `on_token` or duplicating it in `phase1.tokens`!
+        let fed_after_phase1 = self.fed_tokens.len();
+
         // Inject `\n</think>\n` into model state and continue generating the visible answer.
         let close_ids = tok_ref.encode("\n</think>\n", false)?;
         if close_ids.is_empty() {
@@ -1530,24 +1640,39 @@ impl RuntimeBundle {
                 break;
             }
             phase1.tokens.push(cid);
-            on_token(cid);
+            if !on_token(cid) {
+                return Ok(phase1);
+            }
             inject_slice.push(cid);
         }
         let rem_after_close = max_tokens.saturating_sub(phase1.tokens.len());
-        if rem_after_close == 0 || inject_slice.is_empty() {
+        if rem_after_close == 0 || inject_slice.is_empty() || is_cancelled() {
             return Ok(phase1);
         }
 
-        let t_resume = Instant::now();
-        let resume_tok = self.prefill_slice(
+        let phase1_emitted_before_close = phase1.tokens.len().saturating_sub(inject_slice.len());
+        let prefill_tokens = build_think_leash_prefill_tokens(
+            &phase1.tokens[..phase1_emitted_before_close],
+            fed_before_phase1,
+            fed_after_phase1,
             &inject_slice,
+        );
+
+        let t_resume = Instant::now();
+        let resume_tok = match self.prefill_slice_cancellable(
+            &prefill_tokens,
             use_dflash && self.drafter.is_some(),
             true,
             sampling,
             rng,
             None,
-        )?;
-        let phase2 = self.decode_with_sampling(
+            is_cancelled,
+        ) {
+            Ok(tok) => tok,
+            Err(err) if server::is_client_disconnected_error(&err) => return Ok(phase1),
+            Err(err) => return Err(err),
+        };
+        let phase2 = self.decode_with_sampling_stoppable(
             resume_tok,
             rem_after_close,
             use_dflash,
@@ -2181,15 +2306,67 @@ impl RuntimeBundle {
     }
 }
 
+/// Build the exact token slice to feed into `prefill_slice` after `--think-leash` trips in Phase 1:
+/// prepends any unfed emitted tail token(s) from `phase1_tokens` (such as the triggering emitted
+/// token left unfed in KV/GDN/DFlash ring after a mid-burst or T=1 stop) ahead of `close_ids`
+/// (`\n</think>\n`) so KV/GDN, DFlash ring, and `fed_tokens` stay 100% synchronized without
+/// re-emitting the trigger token to the caller.
+fn build_think_leash_prefill_tokens(
+    phase1_tokens: &[u32],
+    fed_before_phase1: usize,
+    fed_after_phase1: usize,
+    close_ids: &[u32],
+) -> Vec<u32> {
+    let fed_during_phase1 = fed_after_phase1.saturating_sub(fed_before_phase1);
+    let unfed_tail = if fed_during_phase1 < phase1_tokens.len() {
+        &phase1_tokens[fed_during_phase1..]
+    } else {
+        &[]
+    };
+    let mut out = Vec::with_capacity(unfed_tail.len() + close_ids.len());
+    out.extend_from_slice(unfed_tail);
+    out.extend_from_slice(close_ids);
+    out
+}
+
 struct PupsServerBackend {
     model_id: String,
     model_fingerprint: String,
+    /// Lock-free clone of the tokenizer so `POST /v1/messages/count_tokens` computes exact
+    /// prompt token counts without acquiring `bundle` or touching GPU state.
+    tokenizer: Arc<PupTokenizer>,
     bundle: Mutex<RuntimeBundle>,
 }
 
 impl InferenceBackend for PupsServerBackend {
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn count_tokens(&self, req: &server::CountTokensInput) -> Result<usize> {
+        let effective_thinking = match req
+            .reasoning_effort
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            Some(ref e) if matches!(e.as_str(), "none" | "off" | "0" | "false") => false,
+            Some(ref e) if matches!(e.as_str(), "low" | "medium" | "high" | "xhigh" | "max") => {
+                true
+            }
+            _ => req.enable_thinking,
+        };
+        let prompt_str = if !req.raw_messages.is_empty() {
+            self.tokenizer.apply_chat_template_json(
+                &req.raw_messages,
+                req.tools.as_deref(),
+                effective_thinking,
+            )?
+        } else {
+            self.tokenizer
+                .apply_chat_template(&req.messages, effective_thinking)?
+        };
+        let ids = self.tokenizer.encode(&prompt_str, false)?;
+        Ok(ids.len())
     }
 
     fn attach_session_dir(
@@ -2239,10 +2416,16 @@ impl InferenceBackend for PupsServerBackend {
         req: GenRequest,
         tx: tokio::sync::mpsc::UnboundedSender<Result<GenChunk>>,
     ) -> Result<()> {
+        if tx.is_closed() {
+            return Ok(());
+        }
         let mut guard = self
             .bundle
             .lock()
             .map_err(|_| anyhow!("Runtime mutex poisoned"))?;
+        if tx.is_closed() {
+            return Ok(());
+        }
         let effective_thinking = match req.reasoning_effort.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
             Some(ref e) if matches!(e.as_str(), "none" | "off" | "0" | "false") => false,
             Some(ref e) if matches!(e.as_str(), "low" | "medium" | "high" | "xhigh" | "max") => true,
@@ -2298,7 +2481,7 @@ impl InferenceBackend for PupsServerBackend {
         };
         let mut rng = Rng64::from_entropy();
 
-        let (first_tok, pp_sec, reused_toks) = guard.prefill_impl(
+        let (first_tok, pp_sec, reused_toks) = match guard.prefill_impl_cancellable(
             &prompt_ids,
             use_df,
             !req.is_aux_request,
@@ -2306,13 +2489,32 @@ impl InferenceBackend for PupsServerBackend {
             sampling,
             &mut rng,
             grammar_st.as_mut(),
-        )?;
+            &|| tx.is_closed(),
+        ) {
+            Ok(v) => v,
+            Err(err) if server::is_client_disconnected_error(&err) => {
+                if !guard.quiet_stderr {
+                    eprintln!(
+                        "[pups-serve] client disconnected during prefill (committed_prefix={} tok) — cancelled cleanly",
+                        guard.fed_tokens.len()
+                    );
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        if tx.is_closed() {
+            let b = &mut *guard;
+            let _ = b.engine.flush_pending_gdn(&mut b.state);
+            return Ok(());
+        }
         let preserve_special =
             req.tools.as_ref().is_some_and(|t| !t.is_empty()) || effective_thinking;
         let mut all_ids = Vec::with_capacity(req.max_tokens);
         let mut prev_text = String::new();
         let t_dec = Instant::now();
         let tok_ref = guard.tokenizer.clone();
+        let mut client_cancelled = false;
 
         let stats = if req.logprobs {
             let mut pending_lps: Vec<TokenLogprob> = Vec::new();
@@ -2326,6 +2528,10 @@ impl InferenceBackend for PupsServerBackend {
                 grammar_st.as_mut(),
                 Some(req.top_logprobs),
                 |tid, lp| {
+                    if tx.is_closed() {
+                        client_cancelled = true;
+                        return false;
+                    }
                     if !tok_ref.is_eos(tid) {
                         all_ids.push(tid);
                         if let Some(entry) = lp {
@@ -2341,22 +2547,28 @@ impl InferenceBackend for PupsServerBackend {
                                 } else {
                                     Some(std::mem::take(&mut pending_lps))
                                 };
-                                let _ = tx.send(Ok(GenChunk {
-                                    text: delta,
-                                    finish_reason: None,
-                                    prompt_tokens: prompt_len,
-                                    completion_tokens: all_ids.len(),
-                                    tok_per_sec: all_ids.len() as f64 / elapsed,
-                                    token_logprobs: emit_lps,
-                                }));
+                                if tx
+                                    .send(Ok(GenChunk {
+                                        text: delta,
+                                        finish_reason: None,
+                                        prompt_tokens: prompt_len,
+                                        completion_tokens: all_ids.len(),
+                                        tok_per_sec: all_ids.len() as f64 / elapsed,
+                                        token_logprobs: emit_lps,
+                                    }))
+                                    .is_err()
+                                {
+                                    client_cancelled = true;
+                                    return false;
+                                }
                             }
                         }
                     }
-                    true
+                    !tx.is_closed()
                 },
             )?
         } else {
-            guard.decode_with_sampling_leashed(
+            guard.decode_with_sampling_leashed_stoppable(
                 first_tok,
                 req.max_tokens,
                 use_df,
@@ -2366,7 +2578,12 @@ impl InferenceBackend for PupsServerBackend {
                 grammar_st.as_mut(),
                 req.think_leash,
                 effective_thinking,
+                &|| tx.is_closed(),
                 |tid| {
+                    if tx.is_closed() {
+                        client_cancelled = true;
+                        return false;
+                    }
                     if !tok_ref.is_eos(tid) {
                         all_ids.push(tid);
                         if let Ok(full) = tok_ref.decode(&all_ids, !preserve_special) {
@@ -2374,20 +2591,39 @@ impl InferenceBackend for PupsServerBackend {
                                 let delta = full[prev_text.len()..].to_string();
                                 prev_text = full;
                                 let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
-                                let _ = tx.send(Ok(GenChunk {
-                                    text: delta,
-                                    finish_reason: None,
-                                    prompt_tokens: prompt_len,
-                                    completion_tokens: all_ids.len(),
-                                    tok_per_sec: all_ids.len() as f64 / elapsed,
-                                    token_logprobs: None,
-                                }));
+                                if tx
+                                    .send(Ok(GenChunk {
+                                        text: delta,
+                                        finish_reason: None,
+                                        prompt_tokens: prompt_len,
+                                        completion_tokens: all_ids.len(),
+                                        tok_per_sec: all_ids.len() as f64 / elapsed,
+                                        token_logprobs: None,
+                                    }))
+                                    .is_err()
+                                {
+                                    client_cancelled = true;
+                                    return false;
+                                }
                             }
                         }
                     }
+                    !tx.is_closed()
                 },
             )?
         };
+        if client_cancelled || tx.is_closed() {
+            let b = &mut *guard;
+            let _ = b.engine.flush_pending_gdn(&mut b.state);
+            if !b.quiet_stderr {
+                eprintln!(
+                    "[pups-serve] client disconnected during decode after {} tokens (prefix={} tok valid)",
+                    stats.tokens.len(),
+                    b.fed_tokens.len()
+                );
+            }
+            return Ok(());
+        }
         let gen_ids = stats.tokens;
         let dec_sec = stats.elapsed_sec;
 
@@ -3781,9 +4017,11 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                         &bundle.build_config_info(&addr, stuck_cfg.mode.as_str()).quant_label,
                         max_seq,
                     );
+                    let tokenizer = bundle.tokenizer.clone();
                     let backend = Arc::new(PupsServerBackend {
                         model_id: "LoyalAI/Pack-of-Pups".to_string(),
                         model_fingerprint,
+                        tokenizer,
                         bundle: Mutex::new(bundle),
                     });
                     (backend, store)
@@ -4123,9 +4361,11 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                         &bundle.build_config_info(&bound_addr, stuck_cfg.mode.as_str()).quant_label,
                         max_seq,
                     );
+                    let tokenizer = bundle.tokenizer.clone();
                     let backend = Arc::new(PupsServerBackend {
                         model_id: "LoyalAI/Pack-of-Pups".to_string(),
                         model_fingerprint,
+                        tokenizer,
                         bundle: Mutex::new(bundle),
                     });
                     (backend, store)
@@ -4440,5 +4680,57 @@ mod launch_tests {
         assert!(oc.env.iter().any(|(k, v)| k == "OPENAI_BASE_URL" && v == "http://127.0.0.1:8080/v1"));
         assert!(oc.env.iter().any(|(k, v)| k == "OLLAMA_HOST" && v == "http://127.0.0.1:8080"));
         assert_eq!(oc.args, vec!["--version"]);
+    }
+}
+
+#[cfg(test)]
+mod pups_think_leash {
+    use super::*;
+
+    #[test]
+    fn unfed_trigger_token_prepended_without_reemit_keeps_kv_gdn_synced() {
+        let close_ids = [198u32, 151668, 198]; // `\n</think>\n`
+
+        // 1. DFlash mid-burst trip:
+        // Prompt fed = [10, 11, 12] (len 3).
+        // first_tok = 20; verify_toks = [20, 21, 22, 23]; emitted = [21, 22, 23, 24].
+        // ThinkLeashDetector trips on emitted[1] == 22 (emitted_kept = 2, final_keep = 2).
+        // Engine rolls back to verify_toks[..2] = [20, 21] -> fed_tokens becomes [10, 11, 12, 20, 21] (len 5).
+        // phase1_tokens emitted to caller = [20, 21, 22] -> token 22 is UNFED!
+        let mut fed_tokens = vec![10u32, 11, 12];
+        let fed_before = fed_tokens.len();
+        let phase1_emitted = vec![20u32, 21, 22];
+        fed_tokens.extend_from_slice(&[20, 21]); // rollback_async(final_keep=2)
+        let fed_after = fed_tokens.len();
+
+        let prefill_tokens =
+            build_think_leash_prefill_tokens(&phase1_emitted, fed_before, fed_after, &close_ids);
+        // Must prepend trigger token 22 before `\n</think>\n`!
+        assert_eq!(prefill_tokens, vec![22, 198, 151668, 198]);
+
+        // Caller stream receives `phase1_emitted` + `close_ids` (trigger token 22 is NOT duplicated!).
+        let mut caller_tokens = phase1_emitted.clone();
+        caller_tokens.extend_from_slice(&close_ids);
+        assert_eq!(caller_tokens, vec![20, 21, 22, 198, 151668, 198]);
+
+        // Feeding `prefill_tokens` into KV/GDN/df_ring appends [22, 198, 151668, 198] to fed_tokens.
+        fed_tokens.extend_from_slice(&prefill_tokens);
+        assert_eq!(
+            fed_tokens,
+            vec![10, 11, 12, 20, 21, 22, 198, 151668, 198],
+            "KV/GDN fed_tokens must match prompt ++ caller_tokens 100%"
+        );
+
+        // 2. First-token trip (T=0 fed during phase 1): first_tok=99 unfed.
+        let pf_first = build_think_leash_prefill_tokens(&[99], 5, 5, &close_ids);
+        assert_eq!(pf_first, vec![99, 198, 151668, 198]);
+
+        // 3. Non-DFlash T=1 trip (3 tokens emitted, 2 fed): last emitted token 303 unfed.
+        let pf_t1 = build_think_leash_prefill_tokens(&[301, 302, 303], 10, 12, &close_ids);
+        assert_eq!(pf_t1, vec![303, 198, 151668, 198]);
+
+        // 4. Already-synced edge case: no duplicate prepended.
+        let pf_synced = build_think_leash_prefill_tokens(&[401, 402], 10, 12, &close_ids);
+        assert_eq!(pf_synced, close_ids.to_vec());
     }
 }

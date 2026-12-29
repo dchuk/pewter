@@ -721,6 +721,23 @@ struct GlimmerDFlashConvParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct GlimmerDFlashConvRmsNormParams {
+    l: u32,
+    h: u32,
+    g: u32,
+    gs: u32,
+    taps: u32,
+    side: u32,
+    has_residual: u32,
+    has_weight: u32,
+    eps: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct GlimmerBf16MatmulParams {
     b: u32,
     m: u32,
@@ -855,6 +872,38 @@ pub fn use_glimmer_attn_1pass(t_len: usize, eff_keys: usize) -> bool {
         .get_or_init(|| parse_env_bool("GLIMMER_ATTN_1PASS"))
         .unwrap_or(true);
     enabled
+}
+
+/// Minimum batch/prompt length `T` to dispatch the `BM=64, BN=32` quantized prefill MMA
+/// tiling (`q4k_gemm_prefill_bm64` / `iq_*_gemm_prefill_bm64`), halving dequant ALU vs
+/// `BM=32, BN=64` with 0 extra SRAM (`ml-explore/mlx` PR #5249).
+pub const GLIMMER_QUANT_PREFILL_BM64_MIN_T: usize = 48;
+
+#[inline]
+pub fn use_quant_prefill_bm64(b: usize) -> bool {
+    b >= GLIMMER_QUANT_PREFILL_BM64_MIN_T
+}
+
+/// Returns `true` when Apple9+ (M3/M4/M5, `arch_gen >= 15`) Q8_0 SWA decode/verify should
+/// dispatch the Direct-L1 4-Q-Head ring attention kernel (`glimmer_gqa_swa_ring4_direct_l1`)
+/// instead of TG-staged `BK=32` MMA (`glimmer_gqa_attn_gated_1pass`) (`AtomicBot-ai/atomic-engine` PR #27).
+/// Strictly gated to `arch_gen >= 15` so Apple7/8 (M1/M2) stay on `glimmer_gqa_attn_gated_1pass`.
+#[inline]
+pub fn use_glimmer_swa_ring4_direct_l1(
+    arch_gen: u32,
+    kv_quant: GlimmerKvQuant,
+    window: u32,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    t_len: usize,
+    eff_keys: usize,
+) -> bool {
+    arch_gen >= 15
+        && kv_quant == GlimmerKvQuant::Q8
+        && window > 0
+        && num_kv_heads > 0
+        && num_q_heads == num_kv_heads * 16
+        && use_glimmer_attn_1pass(t_len, eff_keys)
 }
 
 /// Returns `true` when the final transformer layer (`layer_idx == num_layers - 1`) on a
@@ -4775,6 +4824,16 @@ impl GlimmerEngine {
                     (m.div_ceil(32), 1, 1),
                     (32, 1, 1),
                 );
+            } else if use_quant_prefill_bm64(b) {
+                let pso = self.ctx.pipeline("q4k_gemm_prefill_bm64")?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso,
+                    &bufs,
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(32), b.div_ceil(64), 1),
+                    (128, 1, 1),
+                );
             } else {
                 let pso = self.ctx.pipeline("q4k_gemm_prefill")?;
                 MetalContext::dispatch_2d(
@@ -4846,6 +4905,16 @@ impl GlimmerEngine {
                 &[(4, bytemuck::bytes_of(&p))],
                 (m.div_ceil(sb_rows), 1, 1),
                 (sb_tgs, 1, 1),
+            );
+        } else if use_quant_prefill_bm64(b) {
+            let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemm_prefill_bm64"))?;
+            MetalContext::dispatch_2d(
+                enc,
+                pso,
+                &bufs,
+                &[(4, bytemuck::bytes_of(&p))],
+                (m.div_ceil(32), b.div_ceil(64), 1),
+                (128, 1, 1),
             );
         } else {
             let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemm_prefill"))?;
@@ -5198,7 +5267,34 @@ impl GlimmerEngine {
             tree_depths,
             tree_anc_mask,
         };
-        if use_1pass {
+        if use_glimmer_swa_ring4_direct_l1(
+            self.ctx.metal_arch_gen(),
+            kv.quant,
+            kv.window,
+            hp.n_heads,
+            hp.n_kv_heads,
+            t_len,
+            eff_keys,
+        ) {
+            let pso_swa_l1 = self.ctx.pipeline("glimmer_gqa_swa_ring4_direct_l1")?;
+            MetalContext::dispatch_3d(
+                enc,
+                pso_swa_l1,
+                &[
+                    (sc.q_buf.raw(), 0),
+                    (kv.k_q.raw(), 0),
+                    (kv.k_s.raw(), 0),
+                    (kv.v_q.raw(), 0),
+                    (kv.v_s.raw(), 0),
+                    (sc.gate_buf.raw(), 0),
+                    (sc.attn_out.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&attn_p))],
+                (4, hp.n_kv_heads, t_len),
+                (32, 4, 1),
+            );
+            MetalContext::barrier_all(enc);
+        } else if use_1pass {
             MetalContext::dispatch_3d(
                 enc,
                 pso_attn_1pass,
@@ -8964,6 +9060,16 @@ impl GlimmerDFlashDrafter {
                         (m.div_ceil(32), 1, 1),
                         (32, 1, 1),
                     );
+                } else if use_quant_prefill_bm64(b) {
+                    let pso = ctx.pipeline("q4k_gemm_prefill_bm64")?;
+                    MetalContext::dispatch_2d(
+                        enc,
+                        pso,
+                        &bufs,
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(32), b.div_ceil(64), 1),
+                        (128, 1, 1),
+                    );
                 } else {
                     let pso = ctx.pipeline("q4k_gemm_prefill")?;
                     MetalContext::dispatch_2d(
@@ -9292,6 +9398,7 @@ impl GlimmerDFlashDrafter {
         let pso_bf16 =
             Self::select_dflash_bf16_matmul_pipeline(ctx, blk, conv_proj_dim, self.hidden)?;
         let pso_conv = ctx.pipeline("glimmer_dflash_conv")?;
+        let pso_conv_res_rms = ctx.pipeline("glimmer_dflash_conv_res_rmsnorm")?;
         let pso_rope = ctx.pipeline("glimmer_dflash_qk_rope")?;
         let pso_attn_p1 = ctx.pipeline("glimmer_dflash_ring_attn_p1")?;
         let pso_attn_p2 = ctx.pipeline("glimmer_dflash_ring_attn_p2")?;
@@ -9341,10 +9448,19 @@ impl GlimmerDFlashDrafter {
             has_residual: 0,
             pad: 0,
         };
-        let conv_s1_p = GlimmerDFlashConvParams {
+        let conv_s1_rms_p = GlimmerDFlashConvRmsNormParams {
+            l: blk as u32,
+            h: self.hidden as u32,
+            g: self.conv_groups as u32,
+            gs: self.conv_group_size as u32,
+            taps: self.conv_taps as u32,
             side: 1,
             has_residual: 1,
-            ..conv_s0_p
+            has_weight: 1,
+            eps: self.rms_eps,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
         };
         let rope_p = GlimmerDFlashRopeParams {
             offset: ring.seq_pos as i32,
@@ -9379,15 +9495,17 @@ impl GlimmerDFlashDrafter {
             up_stride: self.inter as u32,
         };
 
-        // 2. 5 DFlash-2 decoder layers
-        for (l, layer) in self.layers.iter().enumerate() {
-            // 2a. attn_norm: hidden -> x_norm
+        // 2. 5 DFlash-2 decoder layers + fused epilogue (conv_stage1 + residual + next_rmsnorm)
+        //    Only layer 0's initial attn_norm runs standalone; every subsequent ffn_norm (5x),
+        //    next layer's attn_norm (4x), and final output_norm (1x) are fused into the preceding
+        //    conv_stage1 epilogue -> eliminates 10 dispatches + 10 full barriers per draft round!
+        if self.layers.is_empty() {
             MetalContext::dispatch_1d(
                 enc,
                 pso_rms,
                 &[
                     (ring.hidden.raw(), 0),
-                    self.body_bind(layer.attn_norm),
+                    self.body_bind(self.output_norm_off),
                     (ring.x_norm.raw(), 0),
                 ],
                 &[(3, bytemuck::bytes_of(&norm_p))],
@@ -9395,7 +9513,25 @@ impl GlimmerDFlashDrafter {
                 (256, 1, 1),
             );
             MetalContext::barrier_all(enc);
+            return Ok(());
+        }
 
+        // Initial layer 0 attn_norm: hidden -> x_norm
+        MetalContext::dispatch_1d(
+            enc,
+            pso_rms,
+            &[
+                (ring.hidden.raw(), 0),
+                self.body_bind(self.layers[0].attn_norm),
+                (ring.x_norm.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&norm_p))],
+            (blk, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(enc);
+
+        for (l, layer) in self.layers.iter().enumerate() {
             // 2b. attn_conv_proj + attn_conv (side=0): x_norm -> conv_out
             MetalContext::dispatch_2d(
                 enc,
@@ -9536,32 +9672,19 @@ impl GlimmerDFlashDrafter {
                 blk,
             )?;
             MetalContext::barrier_all(enc);
-            MetalContext::dispatch_2d(
+            // 2f+2g. Fused attn_conv (side=1) + residual add to hidden + ffn_norm -> x_norm
+            MetalContext::dispatch_1d(
                 enc,
-                pso_conv,
+                pso_conv_res_rms,
                 &[
                     (ring.conv_out.raw(), 0),
                     (ring.conv_proj.raw(), 0),
                     self.body_bind(layer.attn_conv_base_s1),
                     (ring.hidden.raw(), 0),
-                    (ring.hidden.raw(), 0),
-                ],
-                &[(5, bytemuck::bytes_of(&conv_s1_p))],
-                (self.hidden.div_ceil(256), blk, 1),
-                (256, 1, 1),
-            );
-            MetalContext::barrier_all(enc);
-
-            // 2g. ffn_norm -> ffn_conv_proj + ffn_conv (side=0)
-            MetalContext::dispatch_1d(
-                enc,
-                pso_rms,
-                &[
-                    (ring.hidden.raw(), 0),
                     self.body_bind(layer.ffn_norm),
                     (ring.x_norm.raw(), 0),
                 ],
-                &[(3, bytemuck::bytes_of(&norm_p))],
+                &[(6, bytemuck::bytes_of(&conv_s1_rms_p))],
                 (blk, 1, 1),
                 (256, 1, 1),
             );
@@ -9691,38 +9814,31 @@ impl GlimmerDFlashDrafter {
             )?;
             MetalContext::barrier_all(enc);
 
-            // 2i. ffn_conv (side=1, fused residual into hidden)
-            MetalContext::dispatch_2d(
+            // 2i. Fused ffn_conv (side=1) + residual add to hidden + next RMSNorm
+            //     (next layer's attn_norm, or final output_norm on the last layer) -> x_norm
+            let next_norm_off = if l + 1 < self.layers.len() {
+                self.layers[l + 1].attn_norm
+            } else {
+                self.output_norm_off
+            };
+            MetalContext::dispatch_1d(
                 enc,
-                pso_conv,
+                pso_conv_res_rms,
                 &[
                     (ring.mlp_out.raw(), 0),
                     (ring.conv_proj.raw(), 0),
                     self.body_bind(layer.ffn_conv_base_s1),
                     (ring.hidden.raw(), 0),
-                    (ring.hidden.raw(), 0),
+                    self.body_bind(next_norm_off),
+                    (ring.x_norm.raw(), 0),
                 ],
-                &[(5, bytemuck::bytes_of(&conv_s1_p))],
-                (self.hidden.div_ceil(256), blk, 1),
+                &[(6, bytemuck::bytes_of(&conv_s1_rms_p))],
+                (blk, 1, 1),
                 (256, 1, 1),
             );
             MetalContext::barrier_all(enc);
         }
 
-        // 3. Final output_norm: hidden -> x_norm [16, 6656]
-        MetalContext::dispatch_1d(
-            enc,
-            pso_rms,
-            &[
-                (ring.hidden.raw(), 0),
-                self.body_bind(self.output_norm_off),
-                (ring.x_norm.raw(), 0),
-            ],
-            &[(3, bytemuck::bytes_of(&norm_p))],
-            (blk, 1, 1),
-            (256, 1, 1),
-        );
-        MetalContext::barrier_all(enc);
         Ok(())
     }
 
@@ -11641,6 +11757,24 @@ impl InferenceBackend for GlimmerBundle {
         }
     }
 
+    fn count_tokens(&self, req: &crate::server::CountTokensInput) -> Result<usize> {
+        let effort = resolve_glimmer_reasoning_effort(
+            req.reasoning_effort.as_deref(),
+            req.enable_thinking,
+        );
+        let rendered = if !req.raw_messages.is_empty() {
+            self.tokenizer.apply_chat_template_json(
+                &req.raw_messages,
+                effort,
+                req.tools.as_deref(),
+            )?
+        } else {
+            self.tokenizer
+                .apply_chat_template(&req.messages, effort, req.tools.as_deref())?
+        };
+        Ok(self.tokenizer.encode(&rendered, false)?.len())
+    }
+
     fn generate_stream(
         &self,
         req: GenRequest,
@@ -11669,12 +11803,23 @@ impl InferenceBackend for GlimmerBundle {
         let rendered = if let Some(ref raw) = req.raw_prompt {
             raw.clone()
         } else if !req.raw_messages.is_empty() {
-            self.tokenizer
-                .apply_chat_template_json(&req.raw_messages, effort, req.tools.as_deref())?
+            self.tokenizer.apply_chat_template_json_with_response_format(
+                &req.raw_messages,
+                effort,
+                req.tools.as_deref(),
+                req.raw_response_format.as_ref(),
+            )?
         } else {
-            self.tokenizer
-                .apply_chat_template(&req.messages, effort, req.tools.as_deref())?
+            self.tokenizer.apply_chat_template_with_response_format(
+                &req.messages,
+                effort,
+                req.tools.as_deref(),
+                req.raw_response_format.as_ref(),
+            )?
         };
+        if tx.is_closed() {
+            return Err(anyhow!("{}", crate::server::CLIENT_DISCONNECTED_ERR));
+        }
         let prompt_ids = self.tokenizer.encode(&rendered, false)?;
         let prompt_len = prompt_ids.len();
 
@@ -11829,7 +11974,7 @@ impl InferenceBackend for GlimmerBundle {
                         }
                     }
                 }
-                true
+                !tx.is_closed()
             },
         )?;
 
@@ -16357,5 +16502,607 @@ mod tests {
         dn_pool.release_scratch();
         assert_eq!(gu_pool.scratch_bytes(), 0);
         assert_eq!(dn_pool.scratch_bytes(), 0);
+    }
+
+    #[test]
+    fn glimmer_quant_prefill_bm64_gpu_parity() {
+        assert!(!use_quant_prefill_bm64(16));
+        assert!(!use_quant_prefill_bm64(47));
+        assert!(use_quant_prefill_bm64(48));
+        assert!(use_quant_prefill_bm64(65));
+        assert!(use_quant_prefill_bm64(128));
+
+        let mut ctx = MetalContext::new().expect("Metal device required");
+        ctx.compile_library(GLIMMER_SHADER_SOURCES, None)
+            .expect("compile GLIMMER_SHADER_SOURCES");
+        let iq_tables = MtlBuffer::from_slice(&ctx.device, &build_iq_tables_gpu_bytes()).unwrap();
+        ctx.register_resident(&[&iq_tables]);
+
+        let mut rng = Rng64::new(0x5249_BEEF_2026_1229);
+        let next_byte = |r: &mut Rng64| -> u8 { (r.next_u64() >> 40) as u8 };
+
+        // Test non-multiple-of-64 and multiple-of-64 T and non-multiple-of-64/32 M!
+        let shapes: &[(usize, usize, usize)] = &[
+            (65, 83, 512),  // non-multiple-of-64 T, non-multiple-of-32/64 M
+            (128, 96, 512), // multiple-of-64 T, non-multiple-of-64 M
+            (48, 130, 512), // threshold T=48, non-multiple-of-64 M
+        ];
+
+        let dtypes = [
+            GgmlType::Q4_K,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_S,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ4_XS,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+        ];
+
+        for &(b, m, n) in shapes {
+            let x_bf16: Vec<u16> = (0..b * n)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() + rng.next_f32() - 1.0) * 0.4))
+                .collect();
+            let x_buf = MtlBuffer::from_slice(&ctx.device, &x_bf16).unwrap();
+
+            for &dtype in &dtypes {
+                let blk_b = dtype.block_bytes();
+                let n_blks = (n / 256) * m;
+                let mut raw = vec![0u8; n_blks * blk_b];
+                for bi in 0..n_blks {
+                    let blk = &mut raw[bi * blk_b..(bi + 1) * blk_b];
+                    for byte in blk.iter_mut() {
+                        *byte = next_byte(&mut rng);
+                    }
+                    let d_val = 0.004 + rng.next_f32() * 0.012;
+                    let dmin_val = d_val * 15.5;
+                    let d_bytes = f16::from_f32(d_val).to_le_bytes();
+                    let dmin_bytes = f16::from_f32(dmin_val).to_le_bytes();
+                    match dtype {
+                        GgmlType::Q4_K | GgmlType::Q5_K => {
+                            blk[0..2].copy_from_slice(&d_bytes);
+                            blk[2..4].copy_from_slice(&dmin_bytes);
+                        }
+                        GgmlType::Q6_K => {
+                            blk[208..210].copy_from_slice(&d_bytes);
+                        }
+                        _ => {
+                            blk[0..2].copy_from_slice(&d_bytes);
+                        }
+                    }
+                }
+                let row_b = dtype.row_bytes(n);
+                let mut w_f32 = vec![0.0f32; m * n];
+                for row in 0..m {
+                    dequant_row_f32(
+                        dtype,
+                        &raw[row * row_b..(row + 1) * row_b],
+                        &mut w_f32[row * n..(row + 1) * n],
+                    )
+                    .unwrap();
+                }
+
+                let w_buf = MtlBuffer::from_slice(&ctx.device, &raw).unwrap();
+                let y_ref_gpu = MtlBuffer::alloc(&ctx.device, b * m * 2).unwrap();
+                let y_bm64_gpu = MtlBuffer::alloc(&ctx.device, b * m * 2).unwrap();
+
+                let p = Q4kGemvParams {
+                    m: m as u32,
+                    n: n as u32,
+                    b: b as u32,
+                    out_f32: 0,
+                    logit_scale: 0.0,
+                    softcap: 0.0,
+                    pad0: 0,
+                    pad1: 0,
+                };
+
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                if dtype == GgmlType::Q4_K {
+                    let pso_ref = ctx.pipeline("q4k_gemm_prefill").unwrap();
+                    let pso_64 = ctx.pipeline("q4k_gemm_prefill_bm64").unwrap();
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_ref,
+                        &[(x_buf.raw(), 0), (w_buf.raw(), 0), (y_ref_gpu.raw(), 0)],
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(64), b.div_ceil(32), 1),
+                        (128, 1, 1),
+                    );
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_64,
+                        &[(x_buf.raw(), 0), (w_buf.raw(), 0), (y_bm64_gpu.raw(), 0)],
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(32), b.div_ceil(64), 1),
+                        (128, 1, 1),
+                    );
+                } else {
+                    let prefix = iq_kernel_prefix(dtype).unwrap();
+                    let pso_ref = ctx.pipeline(&format!("iq_{prefix}_gemm_prefill")).unwrap();
+                    let pso_64 = ctx
+                        .pipeline(&format!("iq_{prefix}_gemm_prefill_bm64"))
+                        .unwrap();
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_ref,
+                        &[
+                            (x_buf.raw(), 0),
+                            (w_buf.raw(), 0),
+                            (y_ref_gpu.raw(), 0),
+                            (iq_tables.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(64), b.div_ceil(32), 1),
+                        (128, 1, 1),
+                    );
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_64,
+                        &[
+                            (x_buf.raw(), 0),
+                            (w_buf.raw(), 0),
+                            (y_bm64_gpu.raw(), 0),
+                            (iq_tables.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(32), b.div_ceil(64), 1),
+                        (128, 1, 1),
+                    );
+                }
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                assert!(cb.error().is_none(), "Metal error: {:?}", cb.error());
+
+                // 1. Verify exact 0-ULP bit-for-bit equality against BM=32, BN=64
+                let got_ref = y_ref_gpu.as_slice::<u16>(b * m);
+                let got_64 = y_bm64_gpu.as_slice::<u16>(b * m);
+                assert_eq!(
+                    got_64, got_ref,
+                    "{dtype:?} BM=64,BN=32 diverged from BM=32,BN=64 at B={b}, M={m}, N={n}"
+                );
+
+                // 2. Also verify against CPU FP32 reference on the first shape
+                if b == 65 && m == 83 {
+                    let mut num = 0.0f64;
+                    let mut den = 0.0f64;
+                    for bi in 0..b {
+                        for row in 0..m {
+                            let mut acc = 0.0f32;
+                            for col in 0..n {
+                                acc += bf16_to_f32(x_bf16[bi * n + col]) * w_f32[row * n + col];
+                            }
+                            let g = bf16_to_f32(got_64[bi * m + row]) as f64;
+                            let r = acc as f64;
+                            num += (g - r) * (g - r);
+                            den += r * r;
+                        }
+                    }
+                    let rel_l2 = (num / den.max(1e-12)).sqrt();
+                    assert!(
+                        rel_l2 < 3e-3,
+                        "{dtype:?} BM=64,BN=32 vs CPU rel_l2={rel_l2:.6} >= 3e-3"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glimmer_dflash_conv_res_rmsnorm_gpu_parity() {
+        let mut ctx = MetalContext::new().expect("Metal device required");
+        ctx.compile_library(&[("glimmer", include_str!("../shaders/glimmer.metal"))], None)
+            .expect("compile glimmer.metal");
+
+        let pso_conv = ctx.pipeline("glimmer_dflash_conv").unwrap();
+        let pso_rms = ctx.pipeline("glimmer_rmsnorm").unwrap();
+        let pso_fused = ctx.pipeline("glimmer_dflash_conv_res_rmsnorm").unwrap();
+
+        let mut rng = Rng64::new(0x0046_DF1A_5400_2026);
+        let eps = 1e-5f32;
+
+        // Test BOTH:
+        //  1) Production fast path (L=16, H=6656, GS=16, G=416, taps=2 -> 128-bit uint4 cached)
+        //  2) General scalar fallback (L=7, H=200, GS=10, G=20, taps=2 -> GS % 8 != 0)
+        for &(l, h, gs, taps) in &[(16usize, 6656usize, 16usize, 2usize), (7, 200, 10, 2)] {
+            let g = h / gs;
+            let proj_dim = 2 * taps * g;
+
+            let x_bf16: Vec<u16> = (0..l * h)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 0.75))
+                .collect();
+            let proj_bf16: Vec<u16> = (0..l * proj_dim)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 0.2))
+                .collect();
+            let base_w: Vec<f32> = (0..taps * h)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                .collect();
+            let hidden_init: Vec<u16> = (0..l * h)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 1.25))
+                .collect();
+            let w_next: Vec<f32> = (0..h).map(|_| 0.5 + rng.next_f32()).collect();
+
+            let x_buf = MtlBuffer::from_slice(&ctx.device, &x_bf16).unwrap();
+            let proj_buf = MtlBuffer::from_slice(&ctx.device, &proj_bf16).unwrap();
+            let bw_buf = MtlBuffer::from_slice(&ctx.device, &base_w).unwrap();
+            let wn_buf = MtlBuffer::from_slice(&ctx.device, &w_next).unwrap();
+
+            let hidden_ref = MtlBuffer::from_slice(&ctx.device, &hidden_init).unwrap();
+            let xnorm_ref = MtlBuffer::alloc(&ctx.device, l * h * 2).unwrap();
+            let hidden_fused = MtlBuffer::from_slice(&ctx.device, &hidden_init).unwrap();
+            let xnorm_fused = MtlBuffer::alloc(&ctx.device, l * h * 2).unwrap();
+
+            let conv_p = GlimmerDFlashConvParams {
+                l: l as u32,
+                h: h as u32,
+                g: g as u32,
+                gs: gs as u32,
+                taps: taps as u32,
+                side: 1,
+                has_residual: 1,
+                pad: 0,
+            };
+            let rms_p = GlimmerRmsNormParams {
+                t: l as u32,
+                d: h as u32,
+                has_weight: 1,
+                eps,
+            };
+            let fused_p = GlimmerDFlashConvRmsNormParams {
+                l: l as u32,
+                h: h as u32,
+                g: g as u32,
+                gs: gs as u32,
+                taps: taps as u32,
+                side: 1,
+                has_residual: 1,
+                has_weight: 1,
+                eps,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            // Reference: unfused conv(side=1, has_residual=1) -> rmsnorm
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_conv,
+                &[
+                    (x_buf.raw(), 0),
+                    (proj_buf.raw(), 0),
+                    (bw_buf.raw(), 0),
+                    (hidden_ref.raw(), 0),
+                    (hidden_ref.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&conv_p))],
+                (h.div_ceil(256), l, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_rms,
+                &[
+                    (hidden_ref.raw(), 0),
+                    (wn_buf.raw(), 0),
+                    (xnorm_ref.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&rms_p))],
+                (l, 1, 1),
+                (256, 1, 1),
+            );
+            // Fused kernel: single dispatch, zero inter-kernel barrier
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_fused,
+                &[
+                    (x_buf.raw(), 0),
+                    (proj_buf.raw(), 0),
+                    (bw_buf.raw(), 0),
+                    (hidden_fused.raw(), 0),
+                    (wn_buf.raw(), 0),
+                    (xnorm_fused.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&fused_p))],
+                (l, 1, 1),
+                (256, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error: {:?}", cb.error());
+
+            let h_ref = hidden_ref.as_slice::<u16>(l * h);
+            let h_fus = hidden_fused.as_slice::<u16>(l * h);
+            let n_ref = xnorm_ref.as_slice::<u16>(l * h);
+            let n_fus = xnorm_fused.as_slice::<u16>(l * h);
+
+            let max_diff_slice = |a: &[u16], b: &[u16]| -> f32 {
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(&x, &y)| (bf16_to_f32(x) - bf16_to_f32(y)).abs())
+                    .fold(0.0f32, f32::max)
+            };
+            let h_diff = max_diff_slice(h_ref, h_fus);
+            let n_diff = max_diff_slice(n_ref, n_fus);
+            assert!(
+                h_diff <= 1e-4,
+                "fused hidden diverged at L={l}, H={h}, GS={gs}: max_diff={h_diff}"
+            );
+            assert!(
+                n_diff <= 1e-4,
+                "fused x_norm diverged at L={l}, H={h}, GS={gs}: max_diff={n_diff}"
+            );
+            if h == 6656 && gs == 16 {
+                assert_eq!(h_fus, h_ref, "fast path hidden must be 0-ULP bit-exact");
+                assert_eq!(n_fus, n_ref, "fast path x_norm must be 0-ULP bit-exact");
+            }
+        }
+    }
+
+    #[test]
+    fn glimmer_gqa_swa_ring4_direct_l1_gpu_parity() {
+        // 1. Verify strict arch_gen >= 15 (Apple9+) runtime gating
+        assert!(!use_glimmer_swa_ring4_direct_l1(
+            13,
+            GlimmerKvQuant::Q8,
+            2048,
+            32,
+            2,
+            1,
+            2048
+        ));
+        assert!(!use_glimmer_swa_ring4_direct_l1(
+            14,
+            GlimmerKvQuant::Q8,
+            2048,
+            32,
+            2,
+            16,
+            2048
+        ));
+        assert!(use_glimmer_swa_ring4_direct_l1(
+            15,
+            GlimmerKvQuant::Q8,
+            2048,
+            32,
+            2,
+            1,
+            2048
+        ));
+        assert!(use_glimmer_swa_ring4_direct_l1(
+            16,
+            GlimmerKvQuant::Q8,
+            2048,
+            32,
+            2,
+            16,
+            2048
+        ));
+        // Must NOT trigger for global attention (window == 0), TQ4 KV, or prefill T > 16
+        assert!(!use_glimmer_swa_ring4_direct_l1(
+            15,
+            GlimmerKvQuant::Q8,
+            0,
+            32,
+            2,
+            1,
+            2048
+        ));
+        assert!(!use_glimmer_swa_ring4_direct_l1(
+            15,
+            GlimmerKvQuant::Tq4,
+            2048,
+            32,
+            2,
+            1,
+            2048
+        ));
+        assert!(!use_glimmer_swa_ring4_direct_l1(
+            15,
+            GlimmerKvQuant::Q8,
+            2048,
+            32,
+            2,
+            32,
+            2048
+        ));
+
+        // 2. Run glimmer_gqa_swa_ring4_direct_l1 directly on GPU (including M1 Pro!) vs 1pass MMA
+        let mut ctx = MetalContext::new().expect("MetalContext");
+        ctx.compile_library(&[("glimmer", include_str!("../shaders/glimmer.metal"))], None)
+            .expect("compile glimmer.metal");
+
+        let pso_1pass = ctx.pipeline("glimmer_gqa_attn_gated_1pass").unwrap();
+        let pso_ring4 = ctx.pipeline("glimmer_gqa_swa_ring4_direct_l1").unwrap();
+
+        let n_q = 32usize;
+        let n_kv = 2usize;
+        let d = 128usize;
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let mut rng = Rng64::new(0x0027_5AA4_D1EC_7101);
+
+        // Cover: T=1 tiny (3 keys, exercises empty SG slices), T=1 full SWA,
+        //        T=8 circular ring wrap past k_cap=2560, T=16 verify, and T=6 SWA tree verify
+        let cases: &[(usize, usize, usize, u32, bool)] = &[
+            (1, 2, 2560, 2048, false),
+            (1, 2047, 2560, 2048, false),
+            (8, 2555, 2560, 2048, false),
+            (16, 3000, 2560, 2048, false),
+            (6, 2558, 2560, 2048, true),
+        ];
+
+        for &(t_len, pos0, k_cap, window, is_tree) in cases {
+            let q_bf16: Vec<u16> = (0..t_len * n_q * d)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 0.4))
+                .collect();
+            let g_bf16: Vec<u16> = (0..t_len * n_q * d)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 1.5))
+                .collect();
+            let k_q: Vec<i8> = (0..n_kv * k_cap * d)
+                .map(|_| ((rng.next_u64() % 251) as i32 - 125) as i8)
+                .collect();
+            let v_q: Vec<i8> = (0..n_kv * k_cap * d)
+                .map(|_| ((rng.next_u64() % 251) as i32 - 125) as i8)
+                .collect();
+            let k_s: Vec<u16> = (0..n_kv * k_cap * 4)
+                .map(|_| f16::from_f32(0.005 + rng.next_f32() * 0.015).to_bits())
+                .collect();
+            let v_s: Vec<u16> = (0..n_kv * k_cap * 4)
+                .map(|_| f16::from_f32(0.005 + rng.next_f32() * 0.015).to_bits())
+                .collect();
+
+            let q_buf = MtlBuffer::from_slice(&ctx.device, &q_bf16).unwrap();
+            let g_buf = MtlBuffer::from_slice(&ctx.device, &g_bf16).unwrap();
+            let kq_buf = MtlBuffer::from_slice(&ctx.device, &k_q).unwrap();
+            let ks_buf = MtlBuffer::from_slice(&ctx.device, &k_s).unwrap();
+            let vq_buf = MtlBuffer::from_slice(&ctx.device, &v_q).unwrap();
+            let vs_buf = MtlBuffer::from_slice(&ctx.device, &v_s).unwrap();
+            let out_1pass = MtlBuffer::alloc(&ctx.device, t_len * n_q * d * 2).unwrap();
+            let out_ring4 = MtlBuffer::alloc(&ctx.device, t_len * n_q * d * 2).unwrap();
+
+            let (is_tree_u32, tree_depths, tree_anc_mask) = if is_tree {
+                let spec = GlimmerTreeSpec::from_parents_and_depths(
+                    &[-1, 0, 1, 0, 3, 2],
+                    &[0, 1, 2, 1, 2, 3],
+                );
+                (1u32, spec.tree_depths, spec.tree_anc_mask)
+            } else {
+                (0u32, [0u32; 4], [0u32; 8])
+            };
+
+            let p = GlimmerGqaAttnParams {
+                t: t_len as u32,
+                pos0: pos0 as u32,
+                k_cap: k_cap as u32,
+                window,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                splits: 1,
+                has_gate: 1,
+                scale,
+                is_tree: is_tree_u32,
+                pad1: 0,
+                pad2: 0,
+                tree_depths,
+                tree_anc_mask,
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_1pass,
+                &[
+                    (q_buf.raw(), 0),
+                    (kq_buf.raw(), 0),
+                    (ks_buf.raw(), 0),
+                    (vq_buf.raw(), 0),
+                    (vs_buf.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_1pass.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&p))],
+                (1, n_kv, t_len),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_ring4,
+                &[
+                    (q_buf.raw(), 0),
+                    (kq_buf.raw(), 0),
+                    (ks_buf.raw(), 0),
+                    (vq_buf.raw(), 0),
+                    (vs_buf.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_ring4.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&p))],
+                (4, n_kv, t_len),
+                (32, 4, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error: {:?}", cb.error());
+
+            let got_1p = out_1pass.as_slice::<u16>(t_len * n_q * d);
+            let got_r4 = out_ring4.as_slice::<u16>(t_len * n_q * d);
+            let mut max_diff = 0.0f32;
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for (&a, &b) in got_1p.iter().zip(got_r4.iter()) {
+                let fa = bf16_to_f32(a);
+                let fb = bf16_to_f32(b);
+                assert!(fa.is_finite() && fb.is_finite());
+                max_diff = max_diff.max((fa - fb).abs());
+                num += ((fa - fb) as f64).powi(2);
+                den += (fa as f64).powi(2);
+            }
+            let rel_l2 = (num / den.max(1e-12)).sqrt();
+            eprintln!(
+                "[swa_ring4_direct_l1] T={t_len} pos0={pos0} tree={is_tree}: max_diff={max_diff:.6} rel_l2={rel_l2:.3e}"
+            );
+            assert!(
+                rel_l2 < 3e-3,
+                "glimmer_gqa_swa_ring4_direct_l1 rel_l2 diverged (T={t_len}, pos0={pos0}, tree={is_tree}): max_diff={max_diff:.6} rel_l2={rel_l2:.3e}"
+            );
+            if pos0 >= 64 {
+                assert!(
+                    max_diff < 1e-3,
+                    "glimmer_gqa_swa_ring4_direct_l1 max_diff >= 1e-3 (T={t_len}, pos0={pos0}, tree={is_tree}): max_diff={max_diff:.6}"
+                );
+            } else {
+                // At 3 keys, output magnitudes reach ~0.5..1.5 where 1 BF16 ULP = 2^-8 = 0.00390625;
+                // verify FP32 ring4 matches exact CPU FP32 reference even tighter than FP16 MMA 1pass!
+                let mut cpu_max_diff = 0.0f32;
+                for q_h in 0..n_q {
+                    let kv_h = q_h / 16;
+                    let mut scores = Vec::with_capacity(pos0 + 1);
+                    let mut m_max = f32::NEG_INFINITY;
+                    for k in 0..=pos0 {
+                        let slot = k % k_cap;
+                        let mut dot = 0.0f32;
+                        for dim in 0..d {
+                            let qv = bf16_to_f32(q_bf16[q_h * d + dim]);
+                            let ks = f16::from_bits(k_s[(kv_h * k_cap + slot) * 4 + (dim / 32)])
+                                .to_f32();
+                            let kv = k_q[(kv_h * k_cap + slot) * d + dim] as f32 * ks;
+                            dot += qv * kv;
+                        }
+                        let s = dot * scale;
+                        m_max = m_max.max(s);
+                        scores.push(s);
+                    }
+                    let exps: Vec<f32> = scores.iter().map(|&s| (s - m_max).exp()).collect();
+                    let l_sum: f32 = exps.iter().sum();
+                    for dim in 0..d {
+                        let mut o = 0.0f32;
+                        for (k, &p_w) in exps.iter().enumerate() {
+                            let slot = k % k_cap;
+                            let vs = f16::from_bits(v_s[(kv_h * k_cap + slot) * 4 + (dim / 32)])
+                                .to_f32();
+                            let vv = v_q[(kv_h * k_cap + slot) * d + dim] as f32 * vs;
+                            o += p_w * vv;
+                        }
+                        let g = bf16_to_f32(g_bf16[q_h * d + dim]);
+                        let sig = 1.0f32 / (1.0f32 + (-g).exp());
+                        let expected = bf16_to_f32(f32_to_bf16_rne((o / l_sum) * sig));
+                        let got = bf16_to_f32(got_r4[q_h * d + dim]);
+                        cpu_max_diff = cpu_max_diff.max((got - expected).abs());
+                    }
+                }
+                eprintln!(
+                    "[swa_ring4_direct_l1] T={t_len} pos0={pos0} vs CPU FP32 ref: cpu_max_diff={cpu_max_diff:.6}"
+                );
+                assert!(
+                    cpu_max_diff < 1e-3,
+                    "glimmer_gqa_swa_ring4_direct_l1 vs CPU FP32 ref failed at pos0={pos0}: cpu_max_diff={cpu_max_diff:.6}"
+                );
+            }
+        }
     }
 }

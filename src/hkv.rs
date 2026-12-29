@@ -11,7 +11,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use bytemuck::{Pod, Zeroable};
 use half::f16;
 use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder};
+use rayon::prelude::*;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::cell::RefCell;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -45,6 +47,18 @@ pub type ColdBlockKey = (u16, u16, u32);
 /// Magic header for serialized `EncodedColdBlock` payloads.
 const COLD_PAYLOAD_MAGIC: [u8; 4] = *b"HKV1";
 
+/// Magic header for disk-backed `.mbox` serialized `MomentBox` records.
+const MBOX_RECORD_MAGIC: [u8; 4] = *b"MBX1";
+
+/// Minimum non-contiguous page batch size to fan out parallel rayon `pread`s.
+const PARALLEL_READ_BATCH_MIN: usize = 8;
+
+/// Maximum per-thread retained capacity in the reusable 4 KiB-aligned direct-I/O buffer pool.
+const MAX_POOLED_ALIGNED_4K_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum coalesced single `pread` span in bytes (`16 MiB`).
+const MAX_COALESCED_READ_BYTES: usize = 16 * 1024 * 1024;
+
 /// Maximum number of pre-fetched decoded-ready payloads buffered in the async staging cache.
 const PREFETCH_STAGING_CAP: usize = 64;
 
@@ -71,6 +85,28 @@ pub fn build_block_aad(layer: u16, kv_head: u16, block_id: u32) -> [u8; 8] {
     aad[2..4].copy_from_slice(&kv_head.to_le_bytes());
     aad[4..8].copy_from_slice(&block_id.to_le_bytes());
     aad
+}
+
+/// Build a domain-separated 12-byte AAD binding `(layer, kv_head, block_id)` to a spilled `.mbox` record.
+#[inline]
+pub fn build_mbox_aad(layer: u16, kv_head: u16, block_id: u32) -> [u8; 12] {
+    let mut aad = [0u8; 12];
+    aad[0..4].copy_from_slice(&MBOX_RECORD_MAGIC);
+    aad[4..6].copy_from_slice(&layer.to_le_bytes());
+    aad[6..8].copy_from_slice(&kv_head.to_le_bytes());
+    aad[8..12].copy_from_slice(&block_id.to_le_bytes());
+    aad
+}
+
+/// Read `PEWTER_HKV_MBOX_SPILL` environment flag (default `false`).
+pub fn hkv_mbox_spill_from_env() -> bool {
+    match std::env::var("PEWTER_HKV_MBOX_SPILL") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
 }
 
 /// Cryptographically zeroize a byte buffer via volatile writes + compiler fence.
@@ -753,6 +789,67 @@ impl MomentBox {
         self.dim * 4 + std::mem::size_of::<Self>()
     }
 
+    /// Serialize this `MomentBox` into a compact bit-exact binary record (`MBX1`) for `.mbox` spilling.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(28 + self.dim * 4);
+        out.extend_from_slice(&MBOX_RECORD_MAGIC);
+        out.extend_from_slice(&(self.dim as u32).to_le_bytes());
+        out.extend_from_slice(&self.n_tok.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&self.k_scale.to_le_bytes());
+        out.extend_from_slice(&self.v_scale.to_le_bytes());
+        out.extend_from_slice(&self.r_k.to_le_bytes());
+        out.extend_from_slice(&self.rho_v.to_le_bytes());
+        out.extend(self.k_min.iter().map(|&v| v as u8));
+        out.extend(self.k_max.iter().map(|&v| v as u8));
+        out.extend(self.k_mu.iter().map(|&v| v as u8));
+        out.extend(self.v_bar.iter().map(|&v| v as u8));
+        out
+    }
+
+    /// Deserialize a bit-exact `MomentBox` from a `.mbox` binary record (`MBX1`).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 28 || bytes[0..4] != MBOX_RECORD_MAGIC {
+            bail!("invalid HKV .mbox MomentBox header");
+        }
+        let dim = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let n_tok = u16::from_le_bytes([bytes[8], bytes[9]]);
+        let expected_len = 28 + dim * 4;
+        if bytes.len() != expected_len {
+            bail!(
+                "HKV .mbox record length mismatch: got {}, expected {}",
+                bytes.len(),
+                expected_len
+            );
+        }
+        let k_scale = f32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let v_scale = f32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let r_k = f32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let rho_v = f32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+
+        let mut off = 28usize;
+        let k_min = bytes[off..off + dim].iter().map(|&b| b as i8).collect();
+        off += dim;
+        let k_max = bytes[off..off + dim].iter().map(|&b| b as i8).collect();
+        off += dim;
+        let k_mu = bytes[off..off + dim].iter().map(|&b| b as i8).collect();
+        off += dim;
+        let v_bar = bytes[off..off + dim].iter().map(|&b| b as i8).collect();
+
+        Ok(Self {
+            dim,
+            n_tok,
+            k_min,
+            k_max,
+            k_mu,
+            v_bar,
+            k_scale,
+            v_scale,
+            r_k,
+            rho_v,
+        })
+    }
+
     /// Build a strictly certified `MomentBox` from a contiguous block of `n_tok` keys and values
     /// (`[n_tok, dim]`).
     pub fn from_block(k: &[f32], v: &[f32], n_tok: usize, dim: usize) -> Self {
@@ -1179,10 +1276,53 @@ impl Drop for Aligned4kBuf {
     }
 }
 
-/// 4 KiB sector-aligned `F_NOCACHE` NVMe backing file that unlinks itself on `Drop`.
+// Thread-local reusable 4 KiB-aligned direct-I/O buffer pool eliminating per-call
+// `alloc_zeroed`/`dealloc` heap churn on `F_NOCACHE` NVMe `pread`/`pwrite` paths.
+thread_local! {
+    static ALIGNED_4K_POOL: RefCell<Option<Aligned4kBuf>> = const { RefCell::new(None) };
+}
+
+static ALIGNED_4K_POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static ALIGNED_4K_POOL_ALLOCS: AtomicU64 = AtomicU64::new(0);
+
+/// Borrow a thread-local 4 KiB-aligned direct-I/O buffer of at least `min_len` bytes, growing
+/// only when needed and returning buffers up to `MAX_POOLED_ALIGNED_4K_BYTES` back to the pool.
+fn with_aligned_4k_buf<R>(
+    min_len: usize,
+    f: impl FnOnce(&mut Aligned4kBuf) -> Result<R>,
+) -> Result<R> {
+    let needed = align_up_4k(min_len);
+    let mut buf = ALIGNED_4K_POOL.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(existing) = slot.take() {
+            if existing.len >= needed {
+                ALIGNED_4K_POOL_HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(existing);
+            }
+        }
+        ALIGNED_4K_POOL_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        Aligned4kBuf::new(needed)
+    })?;
+    let res = f(&mut buf);
+    if buf.len <= MAX_POOLED_ALIGNED_4K_BYTES {
+        ALIGNED_4K_POOL.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let keep_new = slot.as_ref().is_none_or(|cur| buf.len >= cur.len);
+            if keep_new {
+                *slot = Some(buf);
+            }
+        });
+    }
+    res
+}
+
+/// 4 KiB sector-aligned `F_NOCACHE` NVMe backing file with a dedicated `O_RDONLY + F_NOCACHE`
+/// read fd alongside the `O_RDWR + F_NOCACHE` write fd (eliminating APFS RW vnode lock contention
+/// on concurrent reads), unlinking itself cleanly on `Drop`.
 struct NvmeBackingFile {
     path: PathBuf,
-    file: File,
+    write_file: File,
+    read_file: File,
     next_offset: AtomicU64,
 }
 
@@ -1190,57 +1330,73 @@ static NVME_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl NvmeBackingFile {
     fn create(dir: &Path) -> Result<Self> {
+        Self::create_with_ext(dir, "bin")
+    }
+
+    fn create_with_ext(dir: &Path, ext: &str) -> Result<Self> {
         fs::create_dir_all(dir)
             .with_context(|| format!("failed to create HorizonKV NVMe dir {}", dir.display()))?;
         let seq = NVME_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = dir.join(format!("hkv_l4_{pid}_{seq}.bin"));
-        let file = OpenOptions::new()
+        let path = dir.join(format!("hkv_l4_{pid}_{seq}.{ext}"));
+        let write_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&path)
             .with_context(|| format!("failed to create HorizonKV NVMe file {}", path.display()))?;
 
+        // Open a dedicated `O_RDONLY` fd on the same inode so concurrent `pread`s never contend
+        // on APFS's RW vnode lock (`NakliTechie/mlx-nvme` 4a3fd29b73 / c65ab128ad).
+        let read_file = match OpenOptions::new().read(true).open(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                let _ = fs::remove_file(&path);
+                return Err(err).with_context(|| {
+                    format!("failed to open O_RDONLY fd on HorizonKV file {}", path.display())
+                });
+            }
+        };
+
         #[cfg(target_os = "macos")]
         {
-            // Bypass macOS unified buffer cache so cold KV traffic never pressures GPU/host RAM.
-            // SAFETY: `file.as_raw_fd()` is an open file descriptor owned by `file`.
-            let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
-            if rc == -1 {
-                let err = std::io::Error::last_os_error();
-                let _ = fs::remove_file(&path);
-                return Err(err).context("fcntl(F_NOCACHE, 1) failed on HorizonKV NVMe backing file");
+            // Bypass macOS unified buffer cache on BOTH write and read fds so cold KV traffic
+            // never pressures GPU/host RAM.
+            for (label, fd) in [
+                ("write", write_file.as_raw_fd()),
+                ("read", read_file.as_raw_fd()),
+            ] {
+                // SAFETY: `fd` is an open file descriptor owned by `write_file`/`read_file`.
+                let rc = unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) };
+                if rc == -1 {
+                    let err = std::io::Error::last_os_error();
+                    let _ = fs::remove_file(&path);
+                    return Err(err).with_context(|| {
+                        format!("fcntl(F_NOCACHE, 1) failed on HorizonKV {label} fd")
+                    });
+                }
             }
         }
 
         Ok(Self {
             path,
-            file,
+            write_file,
+            read_file,
             next_offset: AtomicU64::new(0),
         })
     }
 
-    /// Write `data` padded to a 4 KiB sector boundary at the next aligned offset via `pwrite`.
-    /// Returns `(file_offset, aligned_len)`.
-    fn write_aligned(&self, data: &[u8]) -> Result<(u64, usize)> {
-        let aligned_len = align_up_4k(data.len());
-        let mut buf = Aligned4kBuf::new(aligned_len)?;
-        buf.as_mut_slice()[..data.len()].copy_from_slice(data);
-
-        let file_offset = self
-            .next_offset
-            .fetch_add(aligned_len as u64, Ordering::Relaxed);
-        let fd = self.file.as_raw_fd();
-        let slice = buf.as_slice();
+    fn pwrite_all(&self, file_offset: u64, slice: &[u8]) -> Result<()> {
+        let fd = self.write_file.as_raw_fd();
+        let total = slice.len();
         let mut written = 0usize;
-        while written < aligned_len {
-            // SAFETY: `fd` is open and `slice[written..]` is valid for `aligned_len - written` bytes.
+        while written < total {
+            // SAFETY: `fd` is open and `slice[written..]` is valid for `total - written` bytes.
             let n = unsafe {
                 libc::pwrite(
                     fd,
                     slice.as_ptr().add(written).cast(),
-                    aligned_len - written,
+                    total - written,
                     (file_offset + written as u64) as libc::off_t,
                 )
             };
@@ -1256,30 +1412,20 @@ impl NvmeBackingFile {
             }
             written += n as usize;
         }
-        Ok((file_offset, aligned_len))
+        Ok(())
     }
 
-    /// Read `aligned_len` bytes from `file_offset` via thread-safe `pread` into a 4 KiB-aligned
-    /// buffer and return the leading `payload_len` bytes.
-    fn read_aligned(
-        &self,
-        file_offset: u64,
-        payload_len: usize,
-        aligned_len: usize,
-    ) -> Result<Vec<u8>> {
-        debug_assert!(payload_len <= aligned_len);
-        let _prio_guard = crate::expert_cache::enter_high_prio_nvme_io();
-        let mut buf = Aligned4kBuf::new(aligned_len)?;
-        let fd = self.file.as_raw_fd();
-        let slice = buf.as_mut_slice();
+    fn pread_exact_into(&self, file_offset: u64, dst: &mut [u8]) -> Result<()> {
+        let fd = self.read_file.as_raw_fd();
+        let total = dst.len();
         let mut read_so_far = 0usize;
-        while read_so_far < aligned_len {
-            // SAFETY: `fd` is open and `slice[read_so_far..]` is valid for `aligned_len - read_so_far`.
+        while read_so_far < total {
+            // SAFETY: `fd` is open and `dst[read_so_far..]` is valid for `total - read_so_far`.
             let n = unsafe {
                 libc::pread(
                     fd,
-                    slice.as_mut_ptr().add(read_so_far).cast(),
-                    aligned_len - read_so_far,
+                    dst.as_mut_ptr().add(read_so_far).cast(),
+                    total - read_so_far,
                     (file_offset + read_so_far as u64) as libc::off_t,
                 )
             };
@@ -1295,7 +1441,138 @@ impl NvmeBackingFile {
             }
             read_so_far += n as usize;
         }
-        Ok(buf.as_slice()[..payload_len].to_vec())
+        Ok(())
+    }
+
+    /// Write `data` padded to a 4 KiB sector boundary at the next aligned offset via `pwrite`
+    /// using the thread-local 4 KiB-aligned direct-I/O buffer pool.
+    /// Returns `(file_offset, aligned_len)`.
+    fn write_aligned(&self, data: &[u8]) -> Result<(u64, usize)> {
+        let aligned_len = align_up_4k(data.len());
+        let file_offset = self
+            .next_offset
+            .fetch_add(aligned_len as u64, Ordering::Relaxed);
+        with_aligned_4k_buf(aligned_len, |buf| {
+            let dst = &mut buf.as_mut_slice()[..aligned_len];
+            dst[..data.len()].copy_from_slice(data);
+            dst[data.len()..aligned_len].fill(0);
+            self.pwrite_all(file_offset, dst)
+        })?;
+        Ok((file_offset, aligned_len))
+    }
+
+    /// Coalesce a contiguous batch of block payloads into a single 4 KiB-aligned `pwrite()`.
+    /// Each payload is individually 4 KiB sector-aligned inside the coalesced run so subsequent
+    /// single-block `read_aligned()` calls work identically without extra framing.
+    fn write_aligned_batch(&self, payloads: &[&[u8]]) -> Result<Vec<(u64, usize)>> {
+        if payloads.is_empty() {
+            return Ok(Vec::new());
+        }
+        if payloads.len() == 1 {
+            return Ok(vec![self.write_aligned(payloads[0])?]);
+        }
+        let mut total_aligned = 0usize;
+        let mut metas = Vec::with_capacity(payloads.len());
+        for p in payloads {
+            let alen = align_up_4k(p.len());
+            metas.push((total_aligned as u64, alen));
+            total_aligned = total_aligned
+                .checked_add(alen)
+                .ok_or_else(|| anyhow!("HorizonKV coalesced batch size overflow"))?;
+        }
+        let base_offset = self
+            .next_offset
+            .fetch_add(total_aligned as u64, Ordering::Relaxed);
+        with_aligned_4k_buf(total_aligned, |buf| {
+            let dst = &mut buf.as_mut_slice()[..total_aligned];
+            for (p, &(rel_off, alen)) in payloads.iter().zip(metas.iter()) {
+                let start = rel_off as usize;
+                dst[start..start + p.len()].copy_from_slice(p);
+                dst[start + p.len()..start + alen].fill(0);
+            }
+            self.pwrite_all(base_offset, dst)
+        })?;
+        for (off, _) in &mut metas {
+            *off += base_offset;
+        }
+        Ok(metas)
+    }
+
+    fn read_aligned_no_guard(
+        &self,
+        file_offset: u64,
+        payload_len: usize,
+        aligned_len: usize,
+    ) -> Result<Vec<u8>> {
+        debug_assert!(payload_len <= aligned_len);
+        with_aligned_4k_buf(aligned_len, |buf| {
+            let dst = &mut buf.as_mut_slice()[..aligned_len];
+            self.pread_exact_into(file_offset, dst)?;
+            Ok(dst[..payload_len].to_vec())
+        })
+    }
+
+    /// Read `aligned_len` bytes from `file_offset` via thread-safe `O_RDONLY + F_NOCACHE` `pread`
+    /// using the thread-local 4 KiB-aligned buffer pool and return the leading `payload_len` bytes.
+    fn read_aligned(
+        &self,
+        file_offset: u64,
+        payload_len: usize,
+        aligned_len: usize,
+    ) -> Result<Vec<u8>> {
+        let _prio_guard = crate::expert_cache::enter_high_prio_nvme_io();
+        self.read_aligned_no_guard(file_offset, payload_len, aligned_len)
+    }
+
+    /// Batch read `(file_offset, payload_len, aligned_len)` entries:
+    /// - Coalesces contiguous runs (`<= 16 MiB`) into a single `O_RDONLY + F_NOCACHE` `pread`.
+    /// - Parallelizes non-contiguous multi-page batches (`>= 8` blocks) across rayon workers.
+    fn read_aligned_batch(&self, requests: &[(u64, usize, usize)]) -> Result<Vec<Vec<u8>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _prio_guard = crate::expert_cache::enter_high_prio_nvme_io();
+        if requests.len() == 1 {
+            let (off, plen, alen) = requests[0];
+            return Ok(vec![self.read_aligned_no_guard(off, plen, alen)?]);
+        }
+
+        // Check whether the entire batch is a single contiguous sector-aligned extent.
+        let mut is_contiguous = true;
+        let mut total_aligned = 0usize;
+        for (i, &(off, _, alen)) in requests.iter().enumerate() {
+            total_aligned = total_aligned.saturating_add(alen);
+            if i + 1 < requests.len() && off.saturating_add(alen as u64) != requests[i + 1].0 {
+                is_contiguous = false;
+                break;
+            }
+        }
+        if is_contiguous && total_aligned <= MAX_COALESCED_READ_BYTES {
+            let base_off = requests[0].0;
+            return with_aligned_4k_buf(total_aligned, |buf| {
+                let dst = &mut buf.as_mut_slice()[..total_aligned];
+                self.pread_exact_into(base_off, dst)?;
+                let mut out = Vec::with_capacity(requests.len());
+                let mut rel = 0usize;
+                for &(_, plen, alen) in requests {
+                    out.push(dst[rel..rel + plen].to_vec());
+                    rel += alen;
+                }
+                Ok(out)
+            });
+        }
+
+        if requests.len() >= PARALLEL_READ_BATCH_MIN {
+            requests
+                .par_iter()
+                .map(|&(off, plen, alen)| self.read_aligned_no_guard(off, plen, alen))
+                .collect()
+        } else {
+            requests
+                .iter()
+                .map(|&(off, plen, alen)| self.read_aligned_no_guard(off, plen, alen))
+                .collect()
+        }
     }
 }
 
@@ -1359,8 +1636,13 @@ enum BlockLocation {
     Nvme(NvmeSlotMeta),
 }
 
+enum MomentBoxStorage {
+    Resident(MomentBox),
+    Spilled(NvmeSlotMeta),
+}
+
 struct ColdBlockSlot {
-    moment_box: MomentBox,
+    moment_box: MomentBoxStorage,
     location: BlockLocation,
 }
 
@@ -1377,15 +1659,19 @@ struct PrefetchShared {
 }
 
 /// Adaptive Tiered Host-RAM / 4 KiB-Aligned `F_NOCACHE` NVMe L4 Cold Store with
-/// resident `MomentBox` index, optional per-session AES-256-GCM AEAD + crypto-shredding,
-/// and staggered 1-step-ahead async NVMe prefetching.
+/// resident or `.mbox`-spilled `MomentBox` index, optional per-session AES-256-GCM AEAD +
+/// crypto-shredding, coalesced batch spills, and staggered 1-step-ahead async NVMe prefetching.
 pub struct HorizonKvStore {
     config: HorizonKvConfig,
+    nvme_dir: PathBuf,
     slots: HashMap<ColdBlockKey, ColdBlockSlot>,
     lru_tick: u64,
     ram_tier_bytes: usize,
     nvme_bytes: usize,
     moment_box_bytes: usize,
+    mbox_spill_enabled: bool,
+    mbox_file: Option<Arc<NvmeBackingFile>>,
+    mbox_nvme_bytes: usize,
     prefetch_hits: u64,
     shared: Arc<PrefetchShared>,
     prefetch_tx: Option<Sender<PrefetchMsg>>,
@@ -1423,41 +1709,73 @@ impl HorizonKvStore {
                     match msg {
                         PrefetchMsg::Shutdown => break,
                         PrefetchMsg::Prefetch(keys) => {
-                            for key in keys {
-                                // Skip if already staged.
-                                {
-                                    let st = worker_shared.staging.lock().unwrap();
-                                    if st.contains_key(&key) {
-                                        continue;
-                                    }
-                                }
-                                let meta = {
-                                    let idx = worker_shared.nvme_index.read().unwrap();
-                                    idx.get(&key).copied()
+                            // Filter to keys not already staged and present on NVMe.
+                            let work: Vec<(ColdBlockKey, NvmeSlotMeta)> = {
+                                let st = worker_shared.staging.lock().unwrap();
+                                let idx = worker_shared.nvme_index.read().unwrap();
+                                keys.into_iter()
+                                    .filter(|k| !st.contains_key(k))
+                                    .filter_map(|k| idx.get(&k).copied().map(|m| (k, m)))
+                                    .collect()
+                            };
+                            if work.is_empty() {
+                                continue;
+                            }
+                            let reqs: Vec<(u64, usize, usize)> = work
+                                .iter()
+                                .map(|&(_, m)| (m.file_offset, m.payload_len, m.aligned_len))
+                                .collect();
+                            let raw_results: Vec<Option<Vec<u8>>> =
+                                match worker_shared.nvme.read_aligned_batch(&reqs) {
+                                    Ok(v) => v.into_iter().map(Some).collect(),
+                                    Err(_) => work
+                                        .iter()
+                                        .map(|&(_, m)| {
+                                            worker_shared
+                                                .nvme
+                                                .read_aligned(
+                                                    m.file_offset,
+                                                    m.payload_len,
+                                                    m.aligned_len,
+                                                )
+                                                .ok()
+                                        })
+                                        .collect(),
                                 };
-                                let Some(meta) = meta else {
-                                    continue;
-                                };
-                                let Ok(raw) = worker_shared.nvme.read_aligned(
-                                    meta.file_offset,
-                                    meta.payload_len,
-                                    meta.aligned_len,
-                                ) else {
-                                    continue;
-                                };
-                                let plaintext = if meta.encrypted {
-                                    let Some(ref aead_key) = worker_shared.aead else {
-                                        continue;
-                                    };
-                                    let aad = build_block_aad(key.0, key.1, key.2);
-                                    let Ok(dec) = aead_key.decrypt_block(&aad, &raw) else {
-                                        continue;
-                                    };
-                                    dec
+                            let decoded: Vec<(ColdBlockKey, Vec<u8>)> =
+                                if work.len() >= PARALLEL_READ_BATCH_MIN {
+                                    work.par_iter()
+                                        .zip(raw_results.into_par_iter())
+                                        .filter_map(|(&(key, meta), raw_opt)| {
+                                            let raw = raw_opt?;
+                                            let pt = if meta.encrypted {
+                                                let aead_key = worker_shared.aead.as_ref()?;
+                                                let aad = build_block_aad(key.0, key.1, key.2);
+                                                aead_key.decrypt_block(&aad, &raw).ok()?
+                                            } else {
+                                                raw
+                                            };
+                                            Some((key, pt))
+                                        })
+                                        .collect()
                                 } else {
-                                    raw
+                                    work.iter()
+                                        .zip(raw_results.into_iter())
+                                        .filter_map(|(&(key, meta), raw_opt)| {
+                                            let raw = raw_opt?;
+                                            let pt = if meta.encrypted {
+                                                let aead_key = worker_shared.aead.as_ref()?;
+                                                let aad = build_block_aad(key.0, key.1, key.2);
+                                                aead_key.decrypt_block(&aad, &raw).ok()?
+                                            } else {
+                                                raw
+                                            };
+                                            Some((key, pt))
+                                        })
+                                        .collect()
                                 };
-                                let mut st = worker_shared.staging.lock().unwrap();
+                            let mut st = worker_shared.staging.lock().unwrap();
+                            for (key, plaintext) in decoded {
                                 if st.len() >= PREFETCH_STAGING_CAP {
                                     if let Some(evict_k) = st.keys().next().copied() {
                                         st.remove(&evict_k);
@@ -1473,15 +1791,86 @@ impl HorizonKvStore {
 
         Ok(Self {
             config,
+            nvme_dir,
             slots: HashMap::new(),
             lru_tick: 0,
             ram_tier_bytes: 0,
             nvme_bytes: 0,
             moment_box_bytes: 0,
+            mbox_spill_enabled: hkv_mbox_spill_from_env(),
+            mbox_file: None,
+            mbox_nvme_bytes: 0,
             prefetch_hits: 0,
             shared,
             prefetch_tx: Some(tx),
             prefetch_worker: Some(worker),
+        })
+    }
+
+    /// Enable or disable automatic disk-backed `.mbox` MomentBox spilling.
+    pub fn set_mbox_spill(&mut self, enabled: bool) {
+        self.mbox_spill_enabled = enabled;
+    }
+
+    /// Builder-style toggle for disk-backed `.mbox` MomentBox spilling.
+    pub fn with_mbox_spill(mut self, enabled: bool) -> Self {
+        self.mbox_spill_enabled = enabled;
+        self
+    }
+
+    /// Total NVMe bytes currently stored in the sidecar `.mbox` MomentBox spill file.
+    pub fn mbox_nvme_bytes(&self) -> usize {
+        self.mbox_nvme_bytes
+    }
+
+    fn ensure_mbox_file(&mut self) -> Result<Arc<NvmeBackingFile>> {
+        if let Some(ref f) = self.mbox_file {
+            return Ok(Arc::clone(f));
+        }
+        let f = Arc::new(NvmeBackingFile::create_with_ext(&self.nvme_dir, "mbox")?);
+        self.mbox_file = Some(Arc::clone(&f));
+        Ok(f)
+    }
+
+    fn remove_prior_slot(&mut self, key: ColdBlockKey) {
+        if let Some(prev) = self.slots.remove(&key) {
+            match prev.moment_box {
+                MomentBoxStorage::Resident(mb) => {
+                    self.moment_box_bytes = self.moment_box_bytes.saturating_sub(mb.heap_bytes());
+                }
+                MomentBoxStorage::Spilled(m) => {
+                    self.mbox_nvme_bytes = self.mbox_nvme_bytes.saturating_sub(m.aligned_len);
+                }
+            }
+            match prev.location {
+                BlockLocation::Ram { payload: p, .. } => {
+                    self.ram_tier_bytes = self.ram_tier_bytes.saturating_sub(p.len());
+                }
+                BlockLocation::Nvme(m) => {
+                    self.nvme_bytes = self.nvme_bytes.saturating_sub(m.aligned_len);
+                    self.shared.nvme_index.write().unwrap().remove(&key);
+                }
+            }
+            self.shared.staging.lock().unwrap().remove(&key);
+        }
+    }
+
+    fn spill_single_mbox(&mut self, key: ColdBlockKey, mb: &MomentBox) -> Result<NvmeSlotMeta> {
+        let raw = mb.to_bytes();
+        let (wire, encrypted) = if let Some(ref aead) = self.shared.aead {
+            let aad = build_mbox_aad(key.0, key.1, key.2);
+            (aead.encrypt_block(&aad, &raw)?, true)
+        } else {
+            (raw, false)
+        };
+        let mbox_file = self.ensure_mbox_file()?;
+        let (file_offset, aligned_len) = mbox_file.write_aligned(&wire)?;
+        self.mbox_nvme_bytes += aligned_len;
+        Ok(NvmeSlotMeta {
+            file_offset,
+            payload_len: wire.len(),
+            aligned_len,
+            encrypted,
         })
     }
 
@@ -1499,22 +1888,8 @@ impl HorizonKvStore {
         let key: ColdBlockKey = (layer, kv_head, block_id);
         let enc = encode_block(k_f32, v_f32, n_tok, self.config.head_dim, self.config.quant);
         let payload = enc.to_payload_bytes();
-        let mb_bytes = enc.moment_box.heap_bytes();
 
-        // Remove any prior version of this key cleanly from accounting & staging.
-        if let Some(prev) = self.slots.remove(&key) {
-            self.moment_box_bytes = self.moment_box_bytes.saturating_sub(prev.moment_box.heap_bytes());
-            match prev.location {
-                BlockLocation::Ram { payload: p, .. } => {
-                    self.ram_tier_bytes = self.ram_tier_bytes.saturating_sub(p.len());
-                }
-                BlockLocation::Nvme(m) => {
-                    self.nvme_bytes = self.nvme_bytes.saturating_sub(m.aligned_len);
-                    self.shared.nvme_index.write().unwrap().remove(&key);
-                }
-            }
-            self.shared.staging.lock().unwrap().remove(&key);
-        }
+        self.remove_prior_slot(key);
 
         let location = if self.config.ram_budget_bytes > 0
             && payload.len() <= self.config.ram_budget_bytes
@@ -1535,15 +1910,409 @@ impl HorizonKvStore {
             BlockLocation::Nvme(meta)
         };
 
-        self.moment_box_bytes += mb_bytes;
+        let moment_box = if self.mbox_spill_enabled {
+            let meta = self.spill_single_mbox(key, &enc.moment_box)?;
+            MomentBoxStorage::Spilled(meta)
+        } else {
+            self.moment_box_bytes += enc.moment_box.heap_bytes();
+            MomentBoxStorage::Resident(enc.moment_box)
+        };
+
         self.slots.insert(
             key,
             ColdBlockSlot {
-                moment_box: enc.moment_box,
+                moment_box,
                 location,
             },
         );
         Ok(())
+    }
+
+    /// Batch-encode and spill multiple cold KV blocks with coalesced single-`pwrite()` NVMe I/O
+    /// and parallel rayon AES-256-GCM encryption when `--encrypt-cache` is enabled.
+    pub fn spill_blocks_batch(
+        &mut self,
+        blocks: &[(u16, u16, u32, &[f32], &[f32], usize)],
+    ) -> Result<()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        if blocks.len() == 1 {
+            let (l, h, b, k, v, nt) = blocks[0];
+            return self.spill_block(l, h, b, k, v, nt);
+        }
+
+        let head_dim = self.config.head_dim;
+        let quant = self.config.quant;
+        let encoded: Vec<(ColdBlockKey, Vec<u8>, MomentBox)> = blocks
+            .par_iter()
+            .map(|&(l, h, b, k, v, nt)| {
+                let enc = encode_block(k, v, nt, head_dim, quant);
+                let payload = enc.to_payload_bytes();
+                ((l, h, b), payload, enc.moment_box)
+            })
+            .collect();
+
+        for &(key, _, _) in &encoded {
+            self.remove_prior_slot(key);
+        }
+
+        // Split into RAM-resident vs NVMe-bound blocks.
+        let mut ram_items: Vec<(ColdBlockKey, Vec<u8>, MomentBox)> = Vec::new();
+        let mut nvme_items: Vec<(ColdBlockKey, Vec<u8>, MomentBox)> = Vec::new();
+        if self.config.ram_budget_bytes == 0 {
+            nvme_items = encoded;
+        } else {
+            for item in encoded {
+                if item.1.len() <= self.config.ram_budget_bytes {
+                    ram_items.push(item);
+                } else {
+                    nvme_items.push(item);
+                }
+            }
+        }
+
+        // Spill all NVMe-bound blocks with parallel rayon AEAD encryption + one coalesced pwrite().
+        let mut pending_mboxes: Vec<(ColdBlockKey, MomentBox, BlockLocation)> =
+            Vec::with_capacity(ram_items.len() + nvme_items.len());
+
+        if !nvme_items.is_empty() {
+            let aead_opt = self.shared.aead.as_ref();
+            let encrypted = aead_opt.is_some();
+            let wire_payloads: Vec<Vec<u8>> = if let Some(aead) = aead_opt {
+                nvme_items
+                    .par_iter()
+                    .map(|(key, payload, _)| {
+                        let aad = build_block_aad(key.0, key.1, key.2);
+                        aead.encrypt_block(&aad, payload)
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                nvme_items.iter().map(|(_, p, _)| p.clone()).collect()
+            };
+            let slices: Vec<&[u8]> = wire_payloads.iter().map(|v| v.as_slice()).collect();
+            let locs = self.shared.nvme.write_aligned_batch(&slices)?;
+            let mut idx_w = self.shared.nvme_index.write().unwrap();
+            for (((key, _payload, mb), wire), (file_offset, aligned_len)) in
+                nvme_items.into_iter().zip(wire_payloads.iter()).zip(locs)
+            {
+                let meta = NvmeSlotMeta {
+                    file_offset,
+                    payload_len: wire.len(),
+                    aligned_len,
+                    encrypted,
+                };
+                self.nvme_bytes += aligned_len;
+                idx_w.insert(key, meta);
+                pending_mboxes.push((key, mb, BlockLocation::Nvme(meta)));
+            }
+        }
+
+        for (key, payload, mb) in ram_items {
+            while self.ram_tier_bytes + payload.len() > self.config.ram_budget_bytes {
+                if !self.evict_oldest_ram_block_to_nvme()? {
+                    break;
+                }
+            }
+            self.lru_tick += 1;
+            self.ram_tier_bytes += payload.len();
+            pending_mboxes.push((
+                key,
+                mb,
+                BlockLocation::Ram {
+                    payload,
+                    lru_tick: self.lru_tick,
+                },
+            ));
+        }
+
+        if self.mbox_spill_enabled && !pending_mboxes.is_empty() {
+            let aead_opt = self.shared.aead.as_ref();
+            let encrypted = aead_opt.is_some();
+            let wire_mboxes: Vec<Vec<u8>> = if let Some(aead) = aead_opt {
+                pending_mboxes
+                    .par_iter()
+                    .map(|(key, mb, _)| {
+                        let aad = build_mbox_aad(key.0, key.1, key.2);
+                        aead.encrypt_block(&aad, &mb.to_bytes())
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                pending_mboxes.iter().map(|(_, mb, _)| mb.to_bytes()).collect()
+            };
+            let slices: Vec<&[u8]> = wire_mboxes.iter().map(|v| v.as_slice()).collect();
+            let mbox_file = self.ensure_mbox_file()?;
+            let locs = mbox_file.write_aligned_batch(&slices)?;
+            for (((key, _mb, loc), wire), (file_offset, aligned_len)) in
+                pending_mboxes.into_iter().zip(wire_mboxes.iter()).zip(locs)
+            {
+                self.mbox_nvme_bytes += aligned_len;
+                let meta = NvmeSlotMeta {
+                    file_offset,
+                    payload_len: wire.len(),
+                    aligned_len,
+                    encrypted,
+                };
+                self.slots.insert(
+                    key,
+                    ColdBlockSlot {
+                        moment_box: MomentBoxStorage::Spilled(meta),
+                        location: loc,
+                    },
+                );
+            }
+        } else {
+            for (key, mb, loc) in pending_mboxes {
+                self.moment_box_bytes += mb.heap_bytes();
+                self.slots.insert(
+                    key,
+                    ColdBlockSlot {
+                        moment_box: MomentBoxStorage::Resident(mb),
+                        location: loc,
+                    },
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Spill all currently resident `MomentBox`es to the disk-backed `.mbox` sidecar file
+    /// in a single coalesced `pwrite()` (with parallel rayon AEAD encryption if enabled),
+    /// freeing host RAM. Returns the number of spilled `MomentBox` records.
+    pub fn spill_moment_boxes_to_disk(&mut self) -> Result<usize> {
+        let keys_and_bytes: Vec<(ColdBlockKey, Vec<u8>, usize)> = self
+            .slots
+            .iter()
+            .filter_map(|(&key, slot)| match slot.moment_box {
+                MomentBoxStorage::Resident(ref mb) => Some((key, mb.to_bytes(), mb.heap_bytes())),
+                MomentBoxStorage::Spilled(_) => None,
+            })
+            .collect();
+        if keys_and_bytes.is_empty() {
+            return Ok(0);
+        }
+        let aead_opt = self.shared.aead.as_ref();
+        let encrypted = aead_opt.is_some();
+        let wire_records: Vec<Vec<u8>> = if let Some(aead) = aead_opt {
+            keys_and_bytes
+                .par_iter()
+                .map(|(key, raw, _)| {
+                    let aad = build_mbox_aad(key.0, key.1, key.2);
+                    aead.encrypt_block(&aad, raw)
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            keys_and_bytes.iter().map(|(_, raw, _)| raw.clone()).collect()
+        };
+        let slices: Vec<&[u8]> = wire_records.iter().map(|v| v.as_slice()).collect();
+        let mbox_file = self.ensure_mbox_file()?;
+        let locs = mbox_file.write_aligned_batch(&slices)?;
+        let count = keys_and_bytes.len();
+        for (((key, _, heap_b), wire), (file_offset, aligned_len)) in
+            keys_and_bytes.into_iter().zip(wire_records.iter()).zip(locs)
+        {
+            self.moment_box_bytes = self.moment_box_bytes.saturating_sub(heap_b);
+            self.mbox_nvme_bytes += aligned_len;
+            if let Some(slot) = self.slots.get_mut(&key) {
+                slot.moment_box = MomentBoxStorage::Spilled(NvmeSlotMeta {
+                    file_offset,
+                    payload_len: wire.len(),
+                    aligned_len,
+                    encrypted,
+                });
+            }
+        }
+        Ok(count)
+    }
+
+    /// Load a bit-exact `MomentBox` for `(layer, kv_head, block_id)` whether currently resident in
+    /// host RAM or spilled to the `.mbox` sidecar file.
+    pub fn load_moment_box(
+        &self,
+        layer: u16,
+        kv_head: u16,
+        block_id: u32,
+    ) -> Result<Option<MomentBox>> {
+        let key: ColdBlockKey = (layer, kv_head, block_id);
+        let Some(slot) = self.slots.get(&key) else {
+            return Ok(None);
+        };
+        match slot.moment_box {
+            MomentBoxStorage::Resident(ref mb) => Ok(Some(mb.clone())),
+            MomentBoxStorage::Spilled(meta) => {
+                let mbox_file = self
+                    .mbox_file
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("missing .mbox backing file for spilled MomentBox"))?;
+                let raw = mbox_file.read_aligned(
+                    meta.file_offset,
+                    meta.payload_len,
+                    meta.aligned_len,
+                )?;
+                let plaintext = if meta.encrypted {
+                    let aead = self
+                        .shared
+                        .aead
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("missing SessionAeadKey for encrypted .mbox"))?;
+                    let aad = build_mbox_aad(layer, kv_head, block_id);
+                    aead.decrypt_block(&aad, &raw)?
+                } else {
+                    raw
+                };
+                Ok(Some(MomentBox::from_bytes(&plaintext)?))
+            }
+        }
+    }
+
+    /// Restore all disk-spilled `.mbox` records back into resident host RAM.
+    pub fn restore_moment_boxes_from_disk(&mut self) -> Result<usize> {
+        let spilled: Vec<(ColdBlockKey, NvmeSlotMeta)> = self
+            .slots
+            .iter()
+            .filter_map(|(&key, slot)| match slot.moment_box {
+                MomentBoxStorage::Spilled(meta) => Some((key, meta)),
+                MomentBoxStorage::Resident(_) => None,
+            })
+            .collect();
+        if spilled.is_empty() {
+            return Ok(0);
+        }
+        let mbox_file = self
+            .mbox_file
+            .as_ref()
+            .ok_or_else(|| anyhow!("missing .mbox backing file"))?;
+        let reqs: Vec<(u64, usize, usize)> = spilled
+            .iter()
+            .map(|&(_, m)| (m.file_offset, m.payload_len, m.aligned_len))
+            .collect();
+        let raw_vec = mbox_file.read_aligned_batch(&reqs)?;
+        let aead_opt = self.shared.aead.as_ref();
+        let decoded: Vec<(ColdBlockKey, MomentBox, usize)> = spilled
+            .par_iter()
+            .zip(raw_vec.into_par_iter())
+            .map(|(&(key, meta), raw)| -> Result<(ColdBlockKey, MomentBox, usize)> {
+                let pt = if meta.encrypted {
+                    let aead = aead_opt
+                        .ok_or_else(|| anyhow!("missing SessionAeadKey for encrypted .mbox"))?;
+                    let aad = build_mbox_aad(key.0, key.1, key.2);
+                    aead.decrypt_block(&aad, &raw)?
+                } else {
+                    raw
+                };
+                let mb = MomentBox::from_bytes(&pt)?;
+                Ok((key, mb, meta.aligned_len))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let count = decoded.len();
+        for (key, mb, aligned_len) in decoded {
+            self.mbox_nvme_bytes = self.mbox_nvme_bytes.saturating_sub(aligned_len);
+            self.moment_box_bytes += mb.heap_bytes();
+            if let Some(slot) = self.slots.get_mut(&key) {
+                slot.moment_box = MomentBoxStorage::Resident(mb);
+            }
+        }
+        Ok(count)
+    }
+
+    /// Batch-fetch and decode multiple cold KV blocks, coalescing contiguous NVMe reads and
+    /// parallelizing non-contiguous multi-page batches (`>= 8` blocks) + AEAD decryption via rayon.
+    pub fn fetch_blocks_batch(
+        &mut self,
+        keys: &[ColdBlockKey],
+    ) -> Result<Vec<(usize, Vec<f32>, Vec<f32>)>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dim = self.config.head_dim;
+        let mut results: Vec<Option<(usize, Vec<f32>, Vec<f32>)>> = vec![None; keys.len()];
+        let mut nvme_misses: Vec<(usize, ColdBlockKey, NvmeSlotMeta)> = Vec::new();
+
+        {
+            let mut staging = self.shared.staging.lock().unwrap();
+            for (idx, &key) in keys.iter().enumerate() {
+                if let Some(staged_payload) = staging.remove(&key) {
+                    self.prefetch_hits += 1;
+                    let mut k_out = vec![0.0f32; HKV_BLOCK_TOKENS * dim];
+                    let mut v_out = vec![0.0f32; HKV_BLOCK_TOKENS * dim];
+                    let (n_tok, _) = decode_payload_bytes(&staged_payload, &mut k_out, &mut v_out)?;
+                    k_out.truncate(n_tok * dim);
+                    v_out.truncate(n_tok * dim);
+                    results[idx] = Some((n_tok, k_out, v_out));
+                    continue;
+                }
+                let slot = self
+                    .slots
+                    .get_mut(&key)
+                    .ok_or_else(|| anyhow!("HorizonKV cold block {:?} not found", key))?;
+                match slot.location {
+                    BlockLocation::Ram {
+                        ref payload,
+                        ref mut lru_tick,
+                    } => {
+                        self.lru_tick += 1;
+                        *lru_tick = self.lru_tick;
+                        let mut k_out = vec![0.0f32; HKV_BLOCK_TOKENS * dim];
+                        let mut v_out = vec![0.0f32; HKV_BLOCK_TOKENS * dim];
+                        let (n_tok, _) = decode_payload_bytes(payload, &mut k_out, &mut v_out)?;
+                        k_out.truncate(n_tok * dim);
+                        v_out.truncate(n_tok * dim);
+                        results[idx] = Some((n_tok, k_out, v_out));
+                    }
+                    BlockLocation::Nvme(meta) => {
+                        nvme_misses.push((idx, key, meta));
+                    }
+                }
+            }
+        }
+
+        if !nvme_misses.is_empty() {
+            let reqs: Vec<(u64, usize, usize)> = nvme_misses
+                .iter()
+                .map(|&(_, _, m)| (m.file_offset, m.payload_len, m.aligned_len))
+                .collect();
+            let raw_blocks = self.shared.nvme.read_aligned_batch(&reqs)?;
+            let aead_opt = self.shared.aead.as_ref();
+            let decode_one = |(&(idx, key, meta), raw): (&(usize, ColdBlockKey, NvmeSlotMeta), Vec<u8>)|
+             -> Result<(usize, usize, Vec<f32>, Vec<f32>)> {
+                let pt = if meta.encrypted {
+                    let aead = aead_opt
+                        .ok_or_else(|| anyhow!("missing SessionAeadKey for encrypted NVMe block"))?;
+                    let aad = build_block_aad(key.0, key.1, key.2);
+                    aead.decrypt_block(&aad, &raw)?
+                } else {
+                    raw
+                };
+                let mut k_out = vec![0.0f32; HKV_BLOCK_TOKENS * dim];
+                let mut v_out = vec![0.0f32; HKV_BLOCK_TOKENS * dim];
+                let (n_tok, _) = decode_payload_bytes(&pt, &mut k_out, &mut v_out)?;
+                k_out.truncate(n_tok * dim);
+                v_out.truncate(n_tok * dim);
+                Ok((idx, n_tok, k_out, v_out))
+            };
+            let decoded = if nvme_misses.len() >= PARALLEL_READ_BATCH_MIN {
+                nvme_misses
+                    .par_iter()
+                    .zip(raw_blocks.into_par_iter())
+                    .map(decode_one)
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                nvme_misses
+                    .iter()
+                    .zip(raw_blocks.into_iter())
+                    .map(decode_one)
+                    .collect::<Result<Vec<_>>>()?
+            };
+            for (idx, n_tok, k_out, v_out) in decoded {
+                results[idx] = Some((n_tok, k_out, v_out));
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|r| r.ok_or_else(|| anyhow!("missing decoded batch entry")))
+            .collect()
     }
 
     fn write_payload_to_nvme(&mut self, key: ColdBlockKey, payload: &[u8]) -> Result<NvmeSlotMeta> {
@@ -1667,7 +2436,12 @@ impl HorizonKvStore {
 
     /// Look up the resident certified `MomentBox` for a cold block.
     pub fn moment_box(&self, layer: u16, kv_head: u16, block_id: u32) -> Option<&MomentBox> {
-        self.slots.get(&(layer, kv_head, block_id)).map(|s| &s.moment_box)
+        self.slots
+            .get(&(layer, kv_head, block_id))
+            .and_then(|s| match s.moment_box {
+                MomentBoxStorage::Resident(ref mb) => Some(mb),
+                MomentBoxStorage::Spilled(_) => None,
+            })
     }
 
     /// Return all resident `(block_id, &MomentBox)` entries for `(layer, kv_head)` sorted by `block_id`.
@@ -1677,7 +2451,10 @@ impl HorizonKvStore {
             .iter()
             .filter_map(|(&(l, h, b), slot)| {
                 if l == layer && h == kv_head {
-                    Some((b, &slot.moment_box))
+                    match slot.moment_box {
+                        MomentBoxStorage::Resident(ref mb) => Some((b, mb)),
+                        MomentBoxStorage::Spilled(_) => None,
+                    }
                 } else {
                     None
                 }
@@ -4358,5 +5135,192 @@ mod tests {
             max_err < 1e-3,
             "Multi-head GPU vs CPU max abs err {max_err} >= 1e-3"
         );
+    }
+
+    #[test]
+    fn nvme_dual_fd_pool_coalesced_batch_and_parallel_noncontiguous_reads() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("scratch")
+            .join(format!("hkv_io_v08_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dim = 64usize;
+        let n_blocks = 12usize;
+        let mut rng = SplitMix64(0xBADC_0FFE_E000_0008);
+        let mut ks = Vec::with_capacity(n_blocks);
+        let mut vs = Vec::with_capacity(n_blocks);
+        for _ in 0..n_blocks {
+            ks.push((0..HKV_BLOCK_TOKENS * dim).map(|_| rng.next_normal()).collect::<Vec<_>>());
+            vs.push((0..HKV_BLOCK_TOKENS * dim).map(|_| rng.next_normal()).collect::<Vec<_>>());
+        }
+
+        // Test both plaintext and AES-256-GCM encrypted coalesced batch spills + parallel reads.
+        for &encrypt in &[false, true] {
+            let hits_before = ALIGNED_4K_POOL_HITS.load(Ordering::Relaxed);
+            let mut store = HorizonKvStore::new(HorizonKvConfig {
+                head_dim: dim,
+                quant: ColdQuant::Wht4,
+                ram_budget_bytes: 0, // pure NVMe L4
+                nvme_dir: Some(dir.clone()),
+                encrypt,
+                gpu_kv_bytes: 0,
+            })
+            .unwrap();
+
+            // Verify dedicated O_RDONLY read fd != O_RDWR write fd on the same backing file.
+            assert_ne!(
+                store.shared.nvme.read_file.as_raw_fd(),
+                store.shared.nvme.write_file.as_raw_fd(),
+                "O_RDONLY read fd must be distinct from O_RDWR write fd"
+            );
+
+            let batch: Vec<(u16, u16, u32, &[f32], &[f32], usize)> = (0..n_blocks)
+                .map(|b| (0u16, 0u16, b as u32, ks[b].as_slice(), vs[b].as_slice(), HKV_BLOCK_TOKENS))
+                .collect();
+            store.spill_blocks_batch(&batch).unwrap();
+            assert_eq!(store.stats().total_cold_blocks, n_blocks);
+            assert!(store.stats().nvme_bytes >= n_blocks * NVME_SECTOR_BYTES);
+
+            // 1. Contiguous coalesced read batch
+            let keys_contig: Vec<ColdBlockKey> = (0..n_blocks).map(|b| (0, 0, b as u32)).collect();
+            let got_contig = store.fetch_blocks_batch(&keys_contig).unwrap();
+            assert_eq!(got_contig.len(), n_blocks);
+
+            // 2. Non-contiguous multi-page batch (>= 8 blocks, reversed/strided order) via rayon
+            let keys_noncontig: Vec<ColdBlockKey> = (0..n_blocks)
+                .rev()
+                .map(|b| (0, 0, b as u32))
+                .collect();
+            let got_noncontig = store.fetch_blocks_batch(&keys_noncontig).unwrap();
+            assert_eq!(got_noncontig.len(), n_blocks);
+
+            // Verify bit-exact parity between coalesced contiguous read, parallel non-contiguous
+            // read, and single-block fetch_block().
+            for b in 0..n_blocks {
+                let mut k_ref = vec![0.0f32; HKV_BLOCK_TOKENS * dim];
+                let mut v_ref = vec![0.0f32; HKV_BLOCK_TOKENS * dim];
+                let nt = store.fetch_block(0, 0, b as u32, &mut k_ref, &mut v_ref).unwrap();
+                assert_eq!(nt, HKV_BLOCK_TOKENS);
+                assert_eq!(got_contig[b].0, HKV_BLOCK_TOKENS);
+                assert_eq!(got_contig[b].1, k_ref);
+                assert_eq!(got_contig[b].2, v_ref);
+                let rev_idx = n_blocks - 1 - b;
+                assert_eq!(got_noncontig[rev_idx].1, k_ref);
+                assert_eq!(got_noncontig[rev_idx].2, v_ref);
+            }
+
+            let hits_after = ALIGNED_4K_POOL_HITS.load(Ordering::Relaxed);
+            assert!(
+                hits_after > hits_before,
+                "expected thread-local 4 KiB direct-I/O buffer pool reuse (hits {hits_before} -> {hits_after})"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mbox_sidecar_spilling_bit_exact_roundtrip_plain_and_encrypted() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("scratch")
+            .join(format!("hkv_mbox_spill_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dim = 128usize;
+        let n_blocks = 10usize;
+        let mut rng = SplitMix64(0xABCD_EF01_2345_6789);
+        let mut ks = Vec::with_capacity(n_blocks);
+        let mut vs = Vec::with_capacity(n_blocks);
+        for _ in 0..n_blocks {
+            ks.push((0..HKV_BLOCK_TOKENS * dim).map(|_| rng.next_normal() * 1.7).collect::<Vec<_>>());
+            vs.push((0..HKV_BLOCK_TOKENS * dim).map(|_| rng.next_normal() * 0.9).collect::<Vec<_>>());
+        }
+
+        for &encrypt in &[false, true] {
+            let mut store = HorizonKvStore::new(HorizonKvConfig {
+                head_dim: dim,
+                quant: ColdQuant::Wht4,
+                ram_budget_bytes: 0,
+                nvme_dir: Some(dir.clone()),
+                encrypt,
+                gpu_kv_bytes: 0,
+            })
+            .unwrap();
+
+            for b in 0..n_blocks {
+                store
+                    .spill_block(1, 2, b as u32, &ks[b], &vs[b], HKV_BLOCK_TOKENS)
+                    .unwrap();
+            }
+            let expected_boxes: Vec<MomentBox> = (0..n_blocks)
+                .map(|b| store.moment_box(1, 2, b as u32).unwrap().clone())
+                .collect();
+            assert!(store.stats().moment_box_bytes > 0);
+            assert_eq!(store.mbox_nvme_bytes(), 0);
+
+            // Spill all MomentBoxes to the `.mbox` sidecar file and verify host RAM drops to 0.
+            let spilled_n = store.spill_moment_boxes_to_disk().unwrap();
+            assert_eq!(spilled_n, n_blocks);
+            assert_eq!(store.stats().moment_box_bytes, 0);
+            assert!(store.mbox_nvme_bytes() >= n_blocks * NVME_SECTOR_BYTES);
+            assert!(store.moment_box(1, 2, 0).is_none());
+
+            // Verify bit-exact roundtrip from disk-backed `.mbox` sidecar!
+            for b in 0..n_blocks {
+                let loaded = store.load_moment_box(1, 2, b as u32).unwrap().unwrap();
+                let exp = &expected_boxes[b];
+                assert_eq!(loaded.dim, exp.dim);
+                assert_eq!(loaded.n_tok, exp.n_tok);
+                assert_eq!(loaded.k_min, exp.k_min);
+                assert_eq!(loaded.k_max, exp.k_max);
+                assert_eq!(loaded.k_mu, exp.k_mu);
+                assert_eq!(loaded.v_bar, exp.v_bar);
+                assert_eq!(loaded.k_scale.to_bits(), exp.k_scale.to_bits());
+                assert_eq!(loaded.v_scale.to_bits(), exp.v_scale.to_bits());
+                assert_eq!(loaded.r_k.to_bits(), exp.r_k.to_bits());
+                assert_eq!(loaded.rho_v.to_bits(), exp.rho_v.to_bits());
+            }
+
+            // Rehydrate back into RAM and confirm resident APIs are bit-exact too.
+            let restored_n = store.restore_moment_boxes_from_disk().unwrap();
+            assert_eq!(restored_n, n_blocks);
+            assert!(store.stats().moment_box_bytes > 0);
+            assert_eq!(store.mbox_nvme_bytes(), 0);
+            for b in 0..n_blocks {
+                let res = store.moment_box(1, 2, b as u32).unwrap();
+                assert_eq!(res.k_min, expected_boxes[b].k_min);
+                assert_eq!(res.k_max, expected_boxes[b].k_max);
+                assert_eq!(res.r_k.to_bits(), expected_boxes[b].r_k.to_bits());
+            }
+
+            // Also verify direct `with_mbox_spill(true)` mode on `spill_blocks_batch`.
+            let mut auto_store = HorizonKvStore::new(HorizonKvConfig {
+                head_dim: dim,
+                quant: ColdQuant::Int8,
+                ram_budget_bytes: 0,
+                nvme_dir: Some(dir.clone()),
+                encrypt,
+                gpu_kv_bytes: 0,
+            })
+            .unwrap()
+            .with_mbox_spill(true);
+            let batch: Vec<(u16, u16, u32, &[f32], &[f32], usize)> = (0..4)
+                .map(|b| (0u16, 0u16, b as u32, ks[b].as_slice(), vs[b].as_slice(), HKV_BLOCK_TOKENS))
+                .collect();
+            auto_store.spill_blocks_batch(&batch).unwrap();
+            assert_eq!(auto_store.stats().moment_box_bytes, 0);
+            assert!(auto_store.mbox_nvme_bytes() >= 4 * NVME_SECTOR_BYTES);
+            for b in 0..4 {
+                let loaded = auto_store.load_moment_box(0, 0, b as u32).unwrap().unwrap();
+                assert_eq!(loaded.k_min, expected_boxes[b].k_min);
+                assert_eq!(loaded.rho_v.to_bits(), expected_boxes[b].rho_v.to_bits());
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

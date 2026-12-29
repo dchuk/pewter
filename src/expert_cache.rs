@@ -131,6 +131,105 @@ const DEFAULT_PREFETCH_MAX: usize = 16;
 /// (overridable via `PUPS_EXPERT_QD`).
 const PREFETCH_QD: usize = 4;
 
+/// Cache TTL (`2 s`) for `NSProcessInfo.processInfo.thermalState` polling so hot per-layer
+/// prefetch dispatches never pay Objective-C bridge overhead on every step.
+const THERMAL_POLL_TTL: Duration = Duration::from_secs(2);
+
+/// macOS thermal pressure state mapped from `NSProcessInfoThermalState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThermalState {
+    Nominal,
+    Fair,
+    Serious,
+    Critical,
+}
+
+/// Scale effective NVMe prefetch queue depth under thermal pressure:
+/// - `Nominal` / `Fair` -> unchanged `base_qd`
+/// - `Serious` -> `max(2, base_qd / 2)` (clamped to `<= base_qd` if user configured `base_qd == 1`)
+/// - `Critical` -> `1`
+#[inline]
+pub(crate) fn scale_qd_for_thermal(base_qd: usize, state: ThermalState) -> usize {
+    let qd = base_qd.max(1);
+    match state {
+        ThermalState::Nominal | ThermalState::Fair => qd,
+        ThermalState::Serious => (qd / 2).max(2).min(qd),
+        ThermalState::Critical => 1,
+    }
+}
+
+fn thermal_qd_backoff_enabled() -> bool {
+    std::env::var("PEWTER_THERMAL_QD_BACKOFF")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true)
+}
+
+#[cfg(target_os = "macos")]
+fn query_os_thermal_state() -> ThermalState {
+    use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
+    let info = NSProcessInfo::processInfo();
+    match info.thermalState() {
+        NSProcessInfoThermalState::Nominal => ThermalState::Nominal,
+        NSProcessInfoThermalState::Fair => ThermalState::Fair,
+        NSProcessInfoThermalState::Serious => ThermalState::Serious,
+        NSProcessInfoThermalState::Critical => ThermalState::Critical,
+        _ => ThermalState::Nominal,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_os_thermal_state() -> ThermalState {
+    ThermalState::Nominal
+}
+
+/// TTL-cached thermal state sampler (`2 s` TTL by default).
+pub(crate) struct ThermalStateCache {
+    ttl: Duration,
+    last_polled: Option<Instant>,
+    cached: ThermalState,
+}
+
+impl ThermalStateCache {
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            last_polled: None,
+            cached: ThermalState::Nominal,
+        }
+    }
+
+    pub(crate) fn get_or_poll(&mut self, now: Instant, poll_fn: impl FnOnce() -> ThermalState) -> ThermalState {
+        if let Some(ts) = self.last_polled
+            && now.saturating_duration_since(ts) < self.ttl
+        {
+            return self.cached;
+        }
+        let fresh = poll_fn();
+        self.cached = fresh;
+        self.last_polled = Some(now);
+        fresh
+    }
+}
+
+pub(crate) fn cached_thermal_state() -> ThermalState {
+    static CACHE: std::sync::OnceLock<Mutex<ThermalStateCache>> = std::sync::OnceLock::new();
+    let mu = CACHE.get_or_init(|| Mutex::new(ThermalStateCache::new(THERMAL_POLL_TTL)));
+    if let Ok(mut guard) = mu.lock() {
+        guard.get_or_poll(Instant::now(), query_os_thermal_state)
+    } else {
+        ThermalState::Nominal
+    }
+}
+
+/// Return the effective prefetch queue depth scaled by cached `NSProcessInfo.thermalState` (2 s TTL).
+#[inline]
+pub(crate) fn thermal_adjusted_prefetch_qd(base_qd: usize) -> usize {
+    if !thermal_qd_backoff_enabled() {
+        return base_qd.max(1);
+    }
+    scale_qd_for_thermal(base_qd, cached_thermal_state())
+}
+
 fn effective_prefetch_qd() -> usize {
     std::env::var("PUPS_EXPERT_QD")
         .ok()
@@ -2192,7 +2291,8 @@ impl PrefetchEngine {
                     let bank = &worker_shared.banks[bank_idx];
                     let bank_base = worker_shared.bank_bases[bank_idx];
                     let next_idx = AtomicUsize::new(0);
-                    let n_workers = to_fetch.len().min(PREFETCH_QD);
+                    let active_qd = thermal_adjusted_prefetch_qd(io_pool.current_num_threads());
+                    let n_workers = to_fetch.len().min(active_qd);
                     let base_addr = worker_shared.slab.base_ptr() as usize;
 
                     io_pool.install(|| {
@@ -3967,17 +4067,29 @@ impl BoundedExpertCache {
                 }
                 let _demand_guard = DemandIoGuard::enter(&demand_io);
                 let base_addr = slab.base_ptr() as usize;
+                let active_qd = thermal_adjusted_prefetch_qd(io_pool.current_num_threads());
+                let n_workers = runs.len().min(active_qd).max(1);
+                let next_run = AtomicUsize::new(0);
                 io_pool.install(|| {
-                    runs.par_iter()
-                        .try_for_each(|&(start_e, start_slot, cnt)| -> Result<()> {
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (base_addr + (start_slot as usize) * EXPERT_STRIDE_BYTES)
-                                        as *mut u8,
-                                    cnt * EXPERT_STRIDE_BYTES,
-                                )
-                            };
-                            pread_expert_run(fd, experts_base, layer, start_e, cnt, dst)
+                    (0..n_workers)
+                        .into_par_iter()
+                        .try_for_each(|_| -> Result<()> {
+                            loop {
+                                let i = next_run.fetch_add(1, Ordering::Relaxed);
+                                if i >= runs.len() {
+                                    break;
+                                }
+                                let (start_e, start_slot, cnt) = runs[i];
+                                let dst = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (base_addr + (start_slot as usize) * EXPERT_STRIDE_BYTES)
+                                            as *mut u8,
+                                        cnt * EXPERT_STRIDE_BYTES,
+                                    )
+                                };
+                                pread_expert_run(fd, experts_base, layer, start_e, cnt, dst)?;
+                            }
+                            Ok(())
                         })
                 })
             })
@@ -5382,5 +5494,62 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn thermal_qd_backoff_scales_and_caches_with_2s_ttl() {
+        // 1. Scaling rules across Nominal / Fair / Serious / Critical
+        assert_eq!(scale_qd_for_thermal(4, ThermalState::Nominal), 4);
+        assert_eq!(scale_qd_for_thermal(4, ThermalState::Fair), 4);
+        assert_eq!(scale_qd_for_thermal(4, ThermalState::Serious), 2);
+        assert_eq!(scale_qd_for_thermal(4, ThermalState::Critical), 1);
+
+        assert_eq!(scale_qd_for_thermal(8, ThermalState::Nominal), 8);
+        assert_eq!(scale_qd_for_thermal(8, ThermalState::Serious), 4);
+        assert_eq!(scale_qd_for_thermal(8, ThermalState::Critical), 1);
+
+        assert_eq!(scale_qd_for_thermal(3, ThermalState::Serious), 2);
+        assert_eq!(scale_qd_for_thermal(2, ThermalState::Serious), 2);
+        assert_eq!(scale_qd_for_thermal(1, ThermalState::Serious), 1);
+        assert_eq!(scale_qd_for_thermal(1, ThermalState::Critical), 1);
+
+        // 2. 2-second TTL cache avoids redundant OS polling within TTL and refreshes after TTL
+        let mut cache = ThermalStateCache::new(THERMAL_POLL_TTL);
+        let t0 = Instant::now();
+        let mut polls = 0usize;
+
+        let s0 = cache.get_or_poll(t0, || {
+            polls += 1;
+            ThermalState::Nominal
+        });
+        assert_eq!(s0, ThermalState::Nominal);
+        assert_eq!(polls, 1);
+
+        // Within 2s TTL: must return cached value without invoking poll_fn
+        let s1 = cache.get_or_poll(t0 + Duration::from_millis(1500), || {
+            polls += 1;
+            ThermalState::Serious
+        });
+        assert_eq!(s1, ThermalState::Nominal);
+        assert_eq!(polls, 1);
+
+        // At/after 2s TTL: must refresh from poll_fn
+        let s2 = cache.get_or_poll(t0 + Duration::from_secs(2), || {
+            polls += 1;
+            ThermalState::Serious
+        });
+        assert_eq!(s2, ThermalState::Serious);
+        assert_eq!(polls, 2);
+
+        let s3 = cache.get_or_poll(t0 + Duration::from_secs(5), || {
+            polls += 1;
+            ThermalState::Critical
+        });
+        assert_eq!(s3, ThermalState::Critical);
+        assert_eq!(polls, 3);
+
+        // 3. Smoke-test live OS thermal state poll (never panics and returns valid QD >= 1)
+        let live_qd = thermal_adjusted_prefetch_qd(PREFETCH_QD);
+        assert!((1..=PREFETCH_QD).contains(&live_qd));
     }
 }

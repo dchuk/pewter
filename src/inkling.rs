@@ -86,8 +86,21 @@ const INKLING_MAX_VERIFY_T: usize = 16;
 /// Maximum Split-K partitions for long-context decode attention.
 const INKLING_MAX_ATTN_SPLITS: usize = 16;
 
-/// Token tile width for grouped MoE Apple7 MMA prefill GEMM (`32x32`).
+/// Token tile widths for grouped MoE Apple7 MMA prefill GEMM (`32x32` fallback + `64x32` for `cnt >= 48`).
 const INKLING_MOE_GROUP_BT: usize = 32;
+const INKLING_MOE_GROUP_BT_64: usize = 64;
+
+/// Token batch threshold for `BM=64, BN=32` prefill MMA tiling (falls back to `32x32` when `< 48`).
+const INKLING_MMA_64X32_THRESHOLD: usize = 48;
+
+/// Returns `true` when BF16 prefill activation storage is enabled (`t_len > 8`).
+/// Set `INKLING_PREFILL_FP32=1` to opt out for instant FP32 A/B verification.
+fn inkling_prefill_bf16_enabled() -> bool {
+    match std::env::var("INKLING_PREFILL_FP32") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => true,
+    }
+}
 
 /// Embedded 2-way hot-token cache geometry for SSD-streamed BF16 `token_embd.weight`.
 const EMBED_CACHE_SETS: usize = 256; // 512 rows (~2.3 MiB for H=2304 BF16)
@@ -1020,7 +1033,7 @@ struct InkMoeParams {
     n_expert: u32,
     situ_beta: f32,
     situ_lb: f32,
-    pad0: u32,
+    act_bf16: u32,
 }
 
 #[repr(C)]
@@ -1269,21 +1282,22 @@ impl InklingSlotState {
 
 struct InklingScratch {
     max_t: usize,
+    act_elem_bytes: usize,       // 2 (BF16 prefill activations) or 4 (FP32 decode / opt-out)
     emb_bf16: MtlBuffer,         // [T, H] BF16
-    cur: MtlBuffer,              // [T, H] F32
-    prelude: MtlBuffer,          // [T, H] F32
-    norm_blocks: MtlBuffer,      // [6, T, H] F32 (completed block states, normalized)
-    bank_norm_blocks: MtlBuffer, // [4, T, H] F32 (previous pass bank normalized blocks)
-    bank_out: MtlBuffer,         // [T, H] F32 (previous pass output)
-    messages: MtlBuffer,         // [4, T, H] F32 (Q, K, V, FFN cross-pass messages)
-    mixed: MtlBuffer,            // [3, T, H] F32 (attn_res outputs)
-    ctrl_cat: MtlBuffer,         // [T, 2*H] F32
-    ctrl_mid: MtlBuffer,         // [T, gate_rank] F32
-    ctrl_gain: MtlBuffer,        // [T, H] F32
-    ctrl_forget: MtlBuffer,      // [T, H] F32
-    inp_q_f32: MtlBuffer,        // [T, H] F32
-    inp_k_f32: MtlBuffer,        // [T, H] F32
-    inp_v_f32: MtlBuffer,        // [T, H] F32
+    cur: MtlBuffer,              // [T, H] F32 or BF16
+    prelude: MtlBuffer,          // [T, H] F32 or BF16
+    norm_blocks: MtlBuffer,      // [6, T, H] F32 or BF16 (completed block states, normalized)
+    bank_norm_blocks: MtlBuffer, // [4, T, H] F32 or BF16 (previous pass bank normalized blocks)
+    bank_out: MtlBuffer,         // [T, H] F32 or BF16 (previous pass output)
+    messages: MtlBuffer,         // [4, T, H] F32 or BF16 (Q, K, V, FFN cross-pass messages)
+    mixed: MtlBuffer,            // [3, T, H] F32 or BF16 (attn_res outputs)
+    ctrl_cat: MtlBuffer,         // [3, T, 2*H] F32 or BF16
+    ctrl_mid: MtlBuffer,         // [3, T, gate_rank] F32 or BF16
+    ctrl_gain: MtlBuffer,        // [3, T, H] F32 or BF16
+    ctrl_forget: MtlBuffer,      // [3, T, H] F32 or BF16
+    inp_q_f32: MtlBuffer,        // [T, H] F32 or BF16
+    inp_k_f32: MtlBuffer,        // [T, H] F32 or BF16
+    inp_v_f32: MtlBuffer,        // [T, H] F32 or BF16
     inp_q_bf16: MtlBuffer,       // [T, H] BF16
     inp_k_bf16: MtlBuffer,       // [T, H] BF16
     inp_v_bf16: MtlBuffer,       // [T, H] BF16
@@ -1300,13 +1314,13 @@ struct InklingScratch {
     gate_bf16: MtlBuffer,        // [T, q_dim] BF16
     attn_gated_bf16: MtlBuffer,  // [T, q_dim] BF16
     attn_o_bf16: MtlBuffer,      // [T, H] BF16
-    ffn_inp: MtlBuffer,          // [T, H] F32
+    ffn_inp: MtlBuffer,          // [T, H] F32 or BF16
     ffn_norm_bf16: MtlBuffer,    // [T, H] BF16
     router_logits: MtlBuffer,    // [T, n_expert] F32
     topk_ids: MtlBuffer,         // [T, k_used] u32
     topk_w: MtlBuffer,           // [T, k_used] F32
-    moe_h: MtlBuffer,            // [T, k_used, n_ff_exp] F32
-    moe_out: MtlBuffer,          // [T, H] F32
+    moe_h: MtlBuffer,            // [T, k_used, n_ff_exp] F32 or BF16
+    moe_out: MtlBuffer,          // [T, H] F32 or BF16
     // Grouped prefill MoE buffers (allocated when max_t >= 16)
     grp_sorted_slots: MtlBuffer, // [T * k_used] u32
     grp_sorted_toks: MtlBuffer,  // [T * k_used] u32
@@ -1314,7 +1328,7 @@ struct InklingScratch {
     grp_tile_start: MtlBuffer,   // [max_tiles] u32
     grp_tile_count: MtlBuffer,   // [max_tiles] u32
     grp_meta: MtlBuffer,         // [4] u32
-    moe_y_slot: MtlBuffer,       // [T * k_used, H] F32
+    moe_y_slot: MtlBuffer,       // [T * k_used, H] F32 or BF16
     // Split-K attention buffers (for decode/verify T <= 16)
     part_o: MtlBuffer,  // [16, n_head, MAX_SPLITS, 128] F32
     part_ml: MtlBuffer, // [16, n_head, MAX_SPLITS, 2] F32
@@ -1330,6 +1344,7 @@ impl InklingScratch {
         device: &ProtocolObject<dyn MTLDevice>,
         hp: &InklingHyperParams,
         max_t: usize,
+        bf16_act: bool,
     ) -> Result<Self> {
         let h = hp.hidden;
         let qd = hp.q_dim;
@@ -1337,24 +1352,30 @@ impl InklingScratch {
         let total_slots = max_t * hp.n_expert_used;
         let max_tiles = hp.n_expert + total_slots.div_ceil(INKLING_MOE_GROUP_BT);
         let logit_rows = INKLING_MAX_VERIFY_T;
+        let eb = if bf16_act && max_t > INKLING_MAX_VERIFY_T {
+            2usize
+        } else {
+            4usize
+        };
 
         Ok(Self {
             max_t,
+            act_elem_bytes: eb,
             emb_bf16: MtlBuffer::alloc(device, max_t * h * 2)?,
-            cur: MtlBuffer::alloc(device, max_t * h * 4)?,
-            prelude: MtlBuffer::alloc(device, max_t * h * 4)?,
-            norm_blocks: MtlBuffer::alloc(device, 6 * max_t * h * 4)?,
-            bank_norm_blocks: MtlBuffer::alloc(device, 4 * max_t * h * 4)?,
-            bank_out: MtlBuffer::alloc(device, max_t * h * 4)?,
-            messages: MtlBuffer::alloc(device, 4 * max_t * h * 4)?,
-            mixed: MtlBuffer::alloc(device, 3 * max_t * h * 4)?,
-            ctrl_cat: MtlBuffer::alloc(device, 3 * max_t * 2 * h * 4)?,
-            ctrl_mid: MtlBuffer::alloc(device, 3 * max_t * hp.gate_rank * 4)?,
-            ctrl_gain: MtlBuffer::alloc(device, 3 * max_t * h * 4)?,
-            ctrl_forget: MtlBuffer::alloc(device, 3 * max_t * h * 4)?,
-            inp_q_f32: MtlBuffer::alloc(device, max_t * h * 4)?,
-            inp_k_f32: MtlBuffer::alloc(device, max_t * h * 4)?,
-            inp_v_f32: MtlBuffer::alloc(device, max_t * h * 4)?,
+            cur: MtlBuffer::alloc(device, max_t * h * eb)?,
+            prelude: MtlBuffer::alloc(device, max_t * h * eb)?,
+            norm_blocks: MtlBuffer::alloc(device, 6 * max_t * h * eb)?,
+            bank_norm_blocks: MtlBuffer::alloc(device, 4 * max_t * h * eb)?,
+            bank_out: MtlBuffer::alloc(device, max_t * h * eb)?,
+            messages: MtlBuffer::alloc(device, 4 * max_t * h * eb)?,
+            mixed: MtlBuffer::alloc(device, 3 * max_t * h * eb)?,
+            ctrl_cat: MtlBuffer::alloc(device, 3 * max_t * 2 * h * eb)?,
+            ctrl_mid: MtlBuffer::alloc(device, 3 * max_t * hp.gate_rank * eb)?,
+            ctrl_gain: MtlBuffer::alloc(device, 3 * max_t * h * eb)?,
+            ctrl_forget: MtlBuffer::alloc(device, 3 * max_t * h * eb)?,
+            inp_q_f32: MtlBuffer::alloc(device, max_t * h * eb)?,
+            inp_k_f32: MtlBuffer::alloc(device, max_t * h * eb)?,
+            inp_v_f32: MtlBuffer::alloc(device, max_t * h * eb)?,
             inp_q_bf16: MtlBuffer::alloc(device, max_t * h * 2)?,
             inp_k_bf16: MtlBuffer::alloc(device, max_t * h * 2)?,
             inp_v_bf16: MtlBuffer::alloc(device, max_t * h * 2)?,
@@ -1371,20 +1392,20 @@ impl InklingScratch {
             gate_bf16: MtlBuffer::alloc(device, max_t * qd * 2)?,
             attn_gated_bf16: MtlBuffer::alloc(device, max_t * qd * 2)?,
             attn_o_bf16: MtlBuffer::alloc(device, max_t * h * 2)?,
-            ffn_inp: MtlBuffer::alloc(device, max_t * h * 4)?,
+            ffn_inp: MtlBuffer::alloc(device, max_t * h * eb)?,
             ffn_norm_bf16: MtlBuffer::alloc(device, max_t * h * 2)?,
             router_logits: MtlBuffer::alloc(device, max_t * hp.n_expert * 4)?,
             topk_ids: MtlBuffer::alloc(device, total_slots * 4)?,
             topk_w: MtlBuffer::alloc(device, total_slots * 4)?,
-            moe_h: MtlBuffer::alloc(device, total_slots * hp.n_ff_exp * 4)?,
-            moe_out: MtlBuffer::alloc(device, max_t * h * 4)?,
+            moe_h: MtlBuffer::alloc(device, total_slots * hp.n_ff_exp * eb)?,
+            moe_out: MtlBuffer::alloc(device, max_t * h * eb)?,
             grp_sorted_slots: MtlBuffer::alloc(device, total_slots.max(1) * 4)?,
             grp_sorted_toks: MtlBuffer::alloc(device, total_slots.max(1) * 4)?,
             grp_tile_expert: MtlBuffer::alloc(device, max_tiles.max(1) * 4)?,
             grp_tile_start: MtlBuffer::alloc(device, max_tiles.max(1) * 4)?,
             grp_tile_count: MtlBuffer::alloc(device, max_tiles.max(1) * 4)?,
             grp_meta: MtlBuffer::alloc(device, 16)?,
-            moe_y_slot: MtlBuffer::alloc(device, (if max_t >= 16 { total_slots * h } else { 64 }) * 4)?,
+            moe_y_slot: MtlBuffer::alloc(device, (if max_t >= 16 { total_slots * h } else { 64 }) * eb)?,
             part_o: MtlBuffer::alloc(
                 device,
                 INKLING_MAX_VERIFY_T * hp.n_head * INKLING_MAX_ATTN_SPLITS * hp.head_dim * 4,
@@ -1509,7 +1530,7 @@ impl InklingState {
                 max_seq,
             )?);
         }
-        let scratch = InklingScratch::alloc(device, hp, INKLING_MAX_VERIFY_T)?;
+        let scratch = InklingScratch::alloc(device, hp, INKLING_MAX_VERIFY_T, false)?;
         Ok(Self {
             max_seq,
             seq_pos: 0,
@@ -1531,9 +1552,16 @@ impl InklingState {
         device: &ProtocolObject<dyn MTLDevice>,
         hp: &InklingHyperParams,
         need_t: usize,
+        use_bf16_act: bool,
     ) -> Result<()> {
-        if self.scratch.max_t < need_t {
-            self.scratch = InklingScratch::alloc(device, hp, need_t)?;
+        let want_bf16_alloc = use_bf16_act && need_t > INKLING_MAX_VERIFY_T;
+        if self.scratch.max_t < need_t || (!use_bf16_act && self.scratch.act_elem_bytes < 4) {
+            let alloc_t = if !use_bf16_act && need_t <= INKLING_MAX_VERIFY_T {
+                INKLING_MAX_VERIFY_T
+            } else {
+                need_t
+            };
+            self.scratch = InklingScratch::alloc(device, hp, alloc_t, want_bf16_alloc)?;
         }
         Ok(())
     }
@@ -1543,8 +1571,8 @@ impl InklingState {
         device: &ProtocolObject<dyn MTLDevice>,
         hp: &InklingHyperParams,
     ) -> Result<()> {
-        if self.scratch.max_t > INKLING_MAX_VERIFY_T {
-            self.scratch = InklingScratch::alloc(device, hp, INKLING_MAX_VERIFY_T)?;
+        if self.scratch.max_t > INKLING_MAX_VERIFY_T || self.scratch.act_elem_bytes < 4 {
+            self.scratch = InklingScratch::alloc(device, hp, INKLING_MAX_VERIFY_T, false)?;
         }
         Ok(())
     }
@@ -1862,7 +1890,17 @@ impl InklingEngine {
                 t: t_len as u32,
                 pad0: 0,
             };
-            if t_len >= 8 {
+            if t_len >= INKLING_MMA_64X32_THRESHOLD {
+                let pso = self.ctx.pipeline("ink_q8_0_gemm_bf16_64x32")?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso,
+                    &[(x_buf, x_off), (w_buf, w_loc.off), (y_buf, y_off)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(32), t_len.div_ceil(64), 1),
+                    (128, 1, 1),
+                );
+            } else if t_len >= 8 {
                 let pso = self.ctx.pipeline("ink_q8_0_gemm_bf16")?;
                 MetalContext::dispatch_2d(
                     enc,
@@ -2024,7 +2062,17 @@ impl InklingEngine {
             t: t_len as u32,
             pad0: 0,
         };
-        if t_len >= 8 {
+        if t_len >= INKLING_MMA_64X32_THRESHOLD {
+            let pso = self.ctx.pipeline("ink_bf16_gemm_f32_64x32")?;
+            MetalContext::dispatch_2d(
+                enc,
+                pso,
+                &[(x_buf, 0), (w_buf, w_loc.off), (y_buf, 0)],
+                &[(3, bytemuck::bytes_of(&p))],
+                (m.div_ceil(32), t_len.div_ceil(64), 1),
+                (128, 1, 1),
+            );
+        } else if t_len >= 8 {
             let pso = self.ctx.pipeline("ink_bf16_gemm_f32")?;
             MetalContext::dispatch_2d(
                 enc,
@@ -2049,7 +2097,7 @@ impl InklingEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_f32_mat_f32_off(
+    fn encode_f32_mat_act_off(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         x_buf: &ProtocolObject<dyn MTLBuffer>,
@@ -2061,6 +2109,7 @@ impl InklingEngine {
         m: usize,
         k: usize,
         t_len: usize,
+        use_bf16_act: bool,
     ) -> Result<()> {
         let p = InkMatParams {
             m: m as u32,
@@ -2068,7 +2117,39 @@ impl InklingEngine {
             t: t_len as u32,
             pad0: 0,
         };
-        if t_len >= 8 {
+        if use_bf16_act {
+            if t_len >= INKLING_MMA_64X32_THRESHOLD {
+                let pso = self.ctx.pipeline("ink_f32_gemm_bf16_to_bf16_64x32")?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso,
+                    &[(x_buf, x_off), (w_buf, w_loc.off), (y_buf, y_off)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(32), t_len.div_ceil(64), 1),
+                    (128, 1, 1),
+                );
+            } else {
+                let pso = self.ctx.pipeline("ink_f32_gemm_bf16_to_bf16")?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso,
+                    &[(x_buf, x_off), (w_buf, w_loc.off), (y_buf, y_off)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(32), t_len.div_ceil(32), 1),
+                    (128, 1, 1),
+                );
+            }
+        } else if t_len >= INKLING_MMA_64X32_THRESHOLD {
+            let pso = self.ctx.pipeline("ink_f32_gemm_f32_in_64x32")?;
+            MetalContext::dispatch_2d(
+                enc,
+                pso,
+                &[(x_buf, x_off), (w_buf, w_loc.off), (y_buf, y_off)],
+                &[(3, bytemuck::bytes_of(&p))],
+                (m.div_ceil(32), t_len.div_ceil(64), 1),
+                (128, 1, 1),
+            );
+        } else if t_len >= 8 {
             let pso = self.ctx.pipeline("ink_f32_gemm_f32_in")?;
             MetalContext::dispatch_2d(
                 enc,
@@ -2093,7 +2174,7 @@ impl InklingEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_f32_mat_f32(
+    fn encode_f32_mat_act(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         x_buf: &ProtocolObject<dyn MTLBuffer>,
@@ -2103,8 +2184,21 @@ impl InklingEngine {
         m: usize,
         k: usize,
         t_len: usize,
+        use_bf16_act: bool,
     ) -> Result<()> {
-        self.encode_f32_mat_f32_off(enc, x_buf, 0, w_buf, w_loc, y_buf, 0, m, k, t_len)
+        self.encode_f32_mat_act_off(
+            enc,
+            x_buf,
+            0,
+            w_buf,
+            w_loc,
+            y_buf,
+            0,
+            m,
+            k,
+            t_len,
+            use_bf16_act,
+        )
     }
 
     /// Run Q, K, V cross-pass loop controllers concurrently in 4 barriered stages instead of 12!
@@ -2117,25 +2211,31 @@ impl InklingEngine {
         loop_w: &InklingLoopWeights,
         cur_srcs: [(&ProtocolObject<dyn MTLBuffer>, usize); 3],
         t_len: usize,
+        use_bf16_act: bool,
     ) -> Result<()> {
         let hp = &self.hp;
-        let tok_f32_bytes = t_len * hp.hidden * 4;
-        let cat_stride = 2 * tok_f32_bytes;
-        let mid_stride = t_len * hp.gate_rank * 4;
+        let eb = if use_bf16_act { 2usize } else { 4usize };
+        let tok_act_bytes = t_len * hp.hidden * eb;
+        let cat_stride = 2 * tok_act_bytes;
+        let mid_stride = t_len * hp.gate_rank * eb;
         let cp = InkLoopCtrlParams {
             t: t_len as u32,
             h: hp.hidden as u32,
             pad0: 0,
             pad1: 0,
         };
-        let pso_cat = self.ctx.pipeline("ink_loop_ctrl_concat_norm")?;
+        let pso_cat = self.ctx.pipeline(if use_bf16_act {
+            "ink_loop_ctrl_concat_norm_bf16"
+        } else {
+            "ink_loop_ctrl_concat_norm"
+        })?;
         for j in 0..3 {
             MetalContext::dispatch_1d(
                 enc,
                 pso_cat,
                 &[
                     cur_srcs[j],
-                    (sc.messages.raw(), j * tok_f32_bytes),
+                    (sc.messages.raw(), j * tok_act_bytes),
                     (sc.ctrl_cat.raw(), j * cat_stride),
                 ],
                 &[(3, bytemuck::bytes_of(&cp))],
@@ -2146,7 +2246,7 @@ impl InklingEngine {
         MetalContext::barrier_all(enc);
 
         for j in 0..3 {
-            self.encode_f32_mat_f32_off(
+            self.encode_f32_mat_act_off(
                 enc,
                 sc.ctrl_cat.raw(),
                 j * cat_stride,
@@ -2157,39 +2257,46 @@ impl InklingEngine {
                 hp.gate_rank,
                 2 * hp.hidden,
                 t_len,
+                use_bf16_act,
             )?;
         }
         MetalContext::barrier_all(enc);
 
         for j in 0..3 {
-            self.encode_f32_mat_f32_off(
+            self.encode_f32_mat_act_off(
                 enc,
                 sc.ctrl_mid.raw(),
                 j * mid_stride,
                 w_buf,
                 loop_w.ctrl_gain[j],
                 sc.ctrl_gain.raw(),
-                j * tok_f32_bytes,
+                j * tok_act_bytes,
                 hp.hidden,
                 hp.gate_rank,
                 t_len,
+                use_bf16_act,
             )?;
-            self.encode_f32_mat_f32_off(
+            self.encode_f32_mat_act_off(
                 enc,
                 sc.ctrl_mid.raw(),
                 j * mid_stride,
                 w_buf,
                 loop_w.ctrl_forget[j],
                 sc.ctrl_forget.raw(),
-                j * tok_f32_bytes,
+                j * tok_act_bytes,
                 hp.hidden,
                 hp.gate_rank,
                 t_len,
+                use_bf16_act,
             )?;
         }
         MetalContext::barrier_all(enc);
 
-        let pso_app = self.ctx.pipeline("ink_loop_ctrl_apply")?;
+        let pso_app = self.ctx.pipeline(if use_bf16_act {
+            "ink_loop_ctrl_apply_bf16"
+        } else {
+            "ink_loop_ctrl_apply"
+        })?;
         let total = t_len * hp.hidden;
         let outs = [sc.inp_q_f32.raw(), sc.inp_k_f32.raw(), sc.inp_v_f32.raw()];
         for j in 0..3 {
@@ -2198,9 +2305,9 @@ impl InklingEngine {
                 pso_app,
                 &[
                     cur_srcs[j],
-                    (sc.messages.raw(), j * tok_f32_bytes),
-                    (sc.ctrl_gain.raw(), j * tok_f32_bytes),
-                    (sc.ctrl_forget.raw(), j * tok_f32_bytes),
+                    (sc.messages.raw(), j * tok_act_bytes),
+                    (sc.ctrl_gain.raw(), j * tok_act_bytes),
+                    (sc.ctrl_forget.raw(), j * tok_act_bytes),
                     (outs[j], 0),
                 ],
                 &[(5, bytemuck::bytes_of(&cp))],
@@ -2225,6 +2332,7 @@ impl InklingEngine {
         msg_off: usize,
         out_buf: &ProtocolObject<dyn MTLBuffer>,
         t_len: usize,
+        use_bf16_act: bool,
     ) -> Result<()> {
         let hp = &self.hp;
         let cp = InkLoopCtrlParams {
@@ -2233,7 +2341,11 @@ impl InklingEngine {
             pad0: 0,
             pad1: 0,
         };
-        let pso_cat = self.ctx.pipeline("ink_loop_ctrl_concat_norm")?;
+        let pso_cat = self.ctx.pipeline(if use_bf16_act {
+            "ink_loop_ctrl_concat_norm_bf16"
+        } else {
+            "ink_loop_ctrl_concat_norm"
+        })?;
         MetalContext::dispatch_1d(
             enc,
             pso_cat,
@@ -2248,7 +2360,7 @@ impl InklingEngine {
         );
         MetalContext::barrier_all(enc);
 
-        self.encode_f32_mat_f32(
+        self.encode_f32_mat_act(
             enc,
             sc.ctrl_cat.raw(),
             w_buf,
@@ -2257,10 +2369,11 @@ impl InklingEngine {
             hp.gate_rank,
             2 * hp.hidden,
             t_len,
+            use_bf16_act,
         )?;
         MetalContext::barrier_all(enc);
 
-        self.encode_f32_mat_f32(
+        self.encode_f32_mat_act(
             enc,
             sc.ctrl_mid.raw(),
             w_buf,
@@ -2269,8 +2382,9 @@ impl InklingEngine {
             hp.hidden,
             hp.gate_rank,
             t_len,
+            use_bf16_act,
         )?;
-        self.encode_f32_mat_f32(
+        self.encode_f32_mat_act(
             enc,
             sc.ctrl_mid.raw(),
             w_buf,
@@ -2279,10 +2393,15 @@ impl InklingEngine {
             hp.hidden,
             hp.gate_rank,
             t_len,
+            use_bf16_act,
         )?;
         MetalContext::barrier_all(enc);
 
-        let pso_app = self.ctx.pipeline("ink_loop_ctrl_apply")?;
+        let pso_app = self.ctx.pipeline(if use_bf16_act {
+            "ink_loop_ctrl_apply_bf16"
+        } else {
+            "ink_loop_ctrl_apply"
+        })?;
         let total = t_len * hp.hidden;
         MetalContext::dispatch_1d(
             enc,
@@ -2303,7 +2422,7 @@ impl InklingEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_rms_norm_f32_to_bf16(
+    fn encode_rms_norm_act_to_bf16(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         x_buf: &ProtocolObject<dyn MTLBuffer>,
@@ -2312,6 +2431,7 @@ impl InklingEngine {
         w_off: usize,
         y_buf: &ProtocolObject<dyn MTLBuffer>,
         t_len: usize,
+        use_bf16_act: bool,
     ) -> Result<()> {
         let p = InkNormParams {
             t: t_len as u32,
@@ -2319,7 +2439,11 @@ impl InklingEngine {
             eps: self.hp.rms_eps,
             pad0: 0,
         };
-        let pso = self.ctx.pipeline("ink_rms_norm_f32_to_bf16")?;
+        let pso = self.ctx.pipeline(if use_bf16_act {
+            "ink_rms_norm_bf16_to_bf16"
+        } else {
+            "ink_rms_norm_f32_to_bf16"
+        })?;
         MetalContext::dispatch_1d(
             enc,
             pso,
@@ -2343,6 +2467,7 @@ impl InklingEngine {
         n_blocks: usize,
         n_queries: usize,
         t_len: usize,
+        use_bf16_act: bool,
     ) -> Result<()> {
         let p = InkMixParams {
             t: t_len as u32,
@@ -2354,7 +2479,11 @@ impl InklingEngine {
             pad1: 0,
             pad2: 0,
         };
-        let pso = self.ctx.pipeline("ink_attn_res_mix")?;
+        let pso = self.ctx.pipeline(if use_bf16_act {
+            "ink_attn_res_mix_bf16"
+        } else {
+            "ink_attn_res_mix"
+        })?;
         MetalContext::dispatch_1d(
             enc,
             pso,
@@ -2427,7 +2556,8 @@ impl InklingEngine {
             bail!("verify_mode supports at most {INKLING_MAX_VERIFY_T} tokens (got {t_len})");
         }
 
-        state.ensure_scratch(&self.ctx.device, &self.hp, t_len)?;
+        let use_bf16_act = t_len > 8 && inkling_prefill_bf16_enabled();
+        state.ensure_scratch(&self.ctx.device, &self.hp, t_len, use_bf16_act)?;
         if verify_mode {
             state.ensure_verify_conv(&self.ctx.device, &self.hp)?;
         }
@@ -2445,7 +2575,8 @@ impl InklingEngine {
         let pos_start = state.seq_pos;
         let hp = &self.hp;
         let h = hp.hidden;
-        let tok_f32_bytes = t_len * h * 4;
+        let act_elem_bytes = if use_bf16_act { 2usize } else { 4usize };
+        let tok_act_bytes = t_len * h * act_elem_bytes;
         let sched = hp.execution_schedule();
 
         // Check if Hybrid GPU || ANE Prefill is eligible for this chunk
@@ -2478,7 +2609,11 @@ impl InklingEngine {
                 eps: hp.rms_eps,
                 pad0: 0,
             };
-            let pso = self.ctx.pipeline("ink_rms_norm_bf16_to_f32")?;
+            let pso = self.ctx.pipeline(if use_bf16_act {
+                "ink_rms_norm_bf16_to_bf16"
+            } else {
+                "ink_rms_norm_bf16_to_f32"
+            })?;
             MetalContext::dispatch_1d(
                 &enc,
                 pso,
@@ -2494,8 +2629,13 @@ impl InklingEngine {
             MetalContext::barrier_all(&enc);
         }
 
-        let pso_unit_norm = self.ctx.pipeline("ink_rms_norm_unit_f32")?;
+        let pso_unit_norm = self.ctx.pipeline(if use_bf16_act {
+            "ink_rms_norm_unit_bf16"
+        } else {
+            "ink_rms_norm_unit_f32"
+        })?;
         let pso_conv_bf16 = self.ctx.pipeline("ink_short_conv_bf16")?;
+        let pso_conv_bf16_to_bf16 = self.ctx.pipeline("ink_short_conv_bf16_to_bf16")?;
         let pso_conv_f32 = self.ctx.pipeline("ink_short_conv_f32")?;
         let pso_hist_bf16 = self.ctx.pipeline("ink_short_conv_update_hist_bf16")?;
         let pso_hist_f32 = self.ctx.pipeline("ink_short_conv_update_hist_f32")?;
@@ -2509,6 +2649,7 @@ impl InklingEngine {
         let pso_attn_red = self.ctx.pipeline("ink_attn_splitk_reduce")?;
         let pso_router_mat = self.ctx.pipeline("ink_f32_gemv_bf16_in")?;
         let pso_router_gemm = self.ctx.pipeline("ink_f32_gemm_bf16_in")?;
+        let pso_router_gemm_64 = self.ctx.pipeline("ink_f32_gemm_bf16_in_64x32")?;
         let pso_router_topk = self.ctx.pipeline("ink_moe_router_topk8")?;
         let pso_grp_build = self.ctx.pipeline("ink_moe_build_groups")?;
         let pso_moe_wsum = self.ctx.pipeline("ink_moe_weighted_sum")?;
@@ -2522,7 +2663,7 @@ impl InklingEngine {
                 entered_core = true;
                 prelude_n_blocks = n_blocks;
                 enc.endEncoding();
-                Self::encode_copy_f32(&cb, sc.cur.raw(), 0, sc.prelude.raw(), 0, tok_f32_bytes);
+                Self::encode_copy_f32(&cb, sc.cur.raw(), 0, sc.prelude.raw(), 0, tok_act_bytes);
                 enc = MetalContext::new_concurrent_encoder(&cb);
             } else if pass > prev_pass {
                 // Previous pass just finished:
@@ -2536,14 +2677,14 @@ impl InklingEngine {
                     Self::encode_copy_f32(
                         &cb,
                         sc.norm_blocks.raw(),
-                        (prelude_n_blocks + 1) * tok_f32_bytes,
+                        (prelude_n_blocks + 1) * tok_act_bytes,
                         sc.bank_norm_blocks.raw(),
                         0,
-                        bank_n_blocks * tok_f32_bytes,
+                        bank_n_blocks * tok_act_bytes,
                     );
                 }
-                Self::encode_copy_f32(&cb, sc.cur.raw(), 0, sc.bank_out.raw(), 0, tok_f32_bytes);
-                Self::encode_copy_f32(&cb, sc.prelude.raw(), 0, sc.cur.raw(), 0, tok_f32_bytes);
+                Self::encode_copy_f32(&cb, sc.cur.raw(), 0, sc.bank_out.raw(), 0, tok_act_bytes);
+                Self::encode_copy_f32(&cb, sc.prelude.raw(), 0, sc.cur.raw(), 0, tok_act_bytes);
                 enc = MetalContext::new_concurrent_encoder(&cb);
                 n_blocks = prelude_n_blocks;
                 prev_pass = pass;
@@ -2572,6 +2713,7 @@ impl InklingEngine {
                     bank_n_blocks,
                     4,
                     t_len,
+                    use_bf16_act,
                 )?;
                 MetalContext::barrier_all(&enc);
             }
@@ -2596,6 +2738,7 @@ impl InklingEngine {
                     n_blocks,
                     n_q,
                     t_len,
+                    use_bf16_act,
                 )?;
                 MetalContext::barrier_all(&enc);
                 q_src_raw = sc.mixed.raw();
@@ -2607,9 +2750,9 @@ impl InklingEngine {
                     v_src_off = 0;
                 } else {
                     k_src_raw = sc.mixed.raw();
-                    k_src_off = tok_f32_bytes;
+                    k_src_off = tok_act_bytes;
                     v_src_raw = sc.mixed.raw();
-                    v_src_off = 2 * tok_f32_bytes;
+                    v_src_off = 2 * tok_act_bytes;
                 }
             }
 
@@ -2625,6 +2768,7 @@ impl InklingEngine {
                         (v_src_raw, v_src_off),
                     ],
                     t_len,
+                    use_bf16_act,
                 )?;
                 q_src_raw = sc.inp_q_f32.raw();
                 q_src_off = 0;
@@ -2637,21 +2781,21 @@ impl InklingEngine {
             // RMSNorm -> BF16 inputs for Q/K/V projections
             let (q_bf_raw, k_bf_raw, v_bf_raw) = if is_swa && has_loop {
                 let nw = layer.attn_norm.expect("SWA attn_norm");
-                self.encode_rms_norm_f32_to_bf16(&enc, q_src_raw, q_src_off, w_raw, nw.off, sc.inp_q_bf16.raw(), t_len)?;
-                self.encode_rms_norm_f32_to_bf16(&enc, k_src_raw, k_src_off, w_raw, nw.off, sc.inp_k_bf16.raw(), t_len)?;
-                self.encode_rms_norm_f32_to_bf16(&enc, v_src_raw, v_src_off, w_raw, nw.off, sc.inp_v_bf16.raw(), t_len)?;
+                self.encode_rms_norm_act_to_bf16(&enc, q_src_raw, q_src_off, w_raw, nw.off, sc.inp_q_bf16.raw(), t_len, use_bf16_act)?;
+                self.encode_rms_norm_act_to_bf16(&enc, k_src_raw, k_src_off, w_raw, nw.off, sc.inp_k_bf16.raw(), t_len, use_bf16_act)?;
+                self.encode_rms_norm_act_to_bf16(&enc, v_src_raw, v_src_off, w_raw, nw.off, sc.inp_v_bf16.raw(), t_len, use_bf16_act)?;
                 (sc.inp_q_bf16.raw(), sc.inp_k_bf16.raw(), sc.inp_v_bf16.raw())
             } else if is_swa {
                 let nw = layer.attn_norm.expect("SWA attn_norm");
-                self.encode_rms_norm_f32_to_bf16(&enc, q_src_raw, q_src_off, w_raw, nw.off, sc.inp_q_bf16.raw(), t_len)?;
+                self.encode_rms_norm_act_to_bf16(&enc, q_src_raw, q_src_off, w_raw, nw.off, sc.inp_q_bf16.raw(), t_len, use_bf16_act)?;
                 (sc.inp_q_bf16.raw(), sc.inp_q_bf16.raw(), sc.inp_q_bf16.raw())
             } else {
                 let nq = layer.attn_q_inp_norm.expect("full attn_q_inp_norm");
                 let nk = layer.attn_k_inp_norm.expect("full attn_k_inp_norm");
                 let nv = layer.attn_v_inp_norm.expect("full attn_v_inp_norm");
-                self.encode_rms_norm_f32_to_bf16(&enc, q_src_raw, q_src_off, w_raw, nq.off, sc.inp_q_bf16.raw(), t_len)?;
-                self.encode_rms_norm_f32_to_bf16(&enc, k_src_raw, k_src_off, w_raw, nk.off, sc.inp_k_bf16.raw(), t_len)?;
-                self.encode_rms_norm_f32_to_bf16(&enc, v_src_raw, v_src_off, w_raw, nv.off, sc.inp_v_bf16.raw(), t_len)?;
+                self.encode_rms_norm_act_to_bf16(&enc, q_src_raw, q_src_off, w_raw, nq.off, sc.inp_q_bf16.raw(), t_len, use_bf16_act)?;
+                self.encode_rms_norm_act_to_bf16(&enc, k_src_raw, k_src_off, w_raw, nk.off, sc.inp_k_bf16.raw(), t_len, use_bf16_act)?;
+                self.encode_rms_norm_act_to_bf16(&enc, v_src_raw, v_src_off, w_raw, nv.off, sc.inp_v_bf16.raw(), t_len, use_bf16_act)?;
                 (sc.inp_q_bf16.raw(), sc.inp_k_bf16.raw(), sc.inp_v_bf16.raw())
             };
             MetalContext::barrier_all(&enc);
@@ -2846,6 +2990,9 @@ impl InklingEngine {
                     (32, gqa_ratio, 1),
                 );
             } else {
+                let gqa_ratio = hp.n_head / hp.n_head_kv;
+                let max_t_tile = (12 / gqa_ratio.max(1)).clamp(1, 4);
+                let t_tile = t_len.min(max_t_tile);
                 MetalContext::dispatch_3d(
                     &enc,
                     pso_attn_part,
@@ -2860,8 +3007,8 @@ impl InklingEngine {
                         (sc.part_ml.raw(), 0),
                     ],
                     &[(8, bytemuck::bytes_of(&attn_p))],
-                    (hp.n_head, n_splits, t_len),
-                    (32, 1, 1),
+                    (hp.n_head_kv, n_splits, t_len.div_ceil(t_tile)),
+                    (32, gqa_ratio, t_tile),
                 );
                 MetalContext::barrier_all(&enc);
                 MetalContext::dispatch_2d(
@@ -2909,7 +3056,7 @@ impl InklingEngine {
                     pso_unit_norm,
                     &[
                         (sc.cur.raw(), 0),
-                        (sc.norm_blocks.raw(), n_blocks * tok_f32_bytes),
+                        (sc.norm_blocks.raw(), n_blocks * tok_act_bytes),
                     ],
                     &[(2, bytemuck::bytes_of(&norm_p))],
                     (t_len, 1, 1),
@@ -2930,21 +3077,38 @@ impl InklingEngine {
                 pad0: 0,
                 pad1: 0,
             };
-            MetalContext::dispatch_2d(
-                &enc,
-                pso_conv_bf16,
-                &[
-                    (sc.attn_o_bf16.raw(), 0),
-                    (w_raw, layer.attn_post_conv.off),
-                    (sc.k_dyn_f32.raw(), 0), // unused when has_dynamic==0
-                    (slot.attn_post_hist.raw(), 0),
-                    (sc.cur.raw(), 0),
-                    (sc.ffn_inp.raw(), 0),
-                ],
-                &[(6, bytemuck::bytes_of(&post_p))],
-                (h.div_ceil(32), t_len.div_ceil(4), 1),
-                (32, 4, 1),
-            );
+            if use_bf16_act {
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_conv_bf16_to_bf16,
+                    &[
+                        (sc.attn_o_bf16.raw(), 0),
+                        (w_raw, layer.attn_post_conv.off),
+                        (slot.attn_post_hist.raw(), 0),
+                        (sc.cur.raw(), 0),
+                        (sc.ffn_inp.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&post_p))],
+                    (h.div_ceil(32), t_len.div_ceil(4), 1),
+                    (32, 4, 1),
+                );
+            } else {
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_conv_bf16,
+                    &[
+                        (sc.attn_o_bf16.raw(), 0),
+                        (w_raw, layer.attn_post_conv.off),
+                        (sc.k_dyn_f32.raw(), 0), // unused when has_dynamic==0
+                        (slot.attn_post_hist.raw(), 0),
+                        (sc.cur.raw(), 0),
+                        (sc.ffn_inp.raw(), 0),
+                    ],
+                    &[(6, bytemuck::bytes_of(&post_p))],
+                    (h.div_ceil(32), t_len.div_ceil(4), 1),
+                    (32, 4, 1),
+                );
+            }
             MetalContext::barrier_all(&enc);
 
             if verify_mode {
@@ -2981,6 +3145,7 @@ impl InklingEngine {
                 n_blocks,
                 1,
                 t_len,
+                use_bf16_act,
             )?;
             MetalContext::barrier_all(&enc);
 
@@ -2993,16 +3158,17 @@ impl InklingEngine {
                     3,
                     sc.mixed.raw(),
                     0,
-                    3 * tok_f32_bytes,
+                    3 * tok_act_bytes,
                     sc.inp_q_f32.raw(),
                     t_len,
+                    use_bf16_act,
                 )?;
                 sc.inp_q_f32.raw()
             } else {
                 sc.mixed.raw()
             };
 
-            self.encode_rms_norm_f32_to_bf16(
+            self.encode_rms_norm_act_to_bf16(
                 &enc,
                 ffn_ctrl_raw,
                 0,
@@ -3010,6 +3176,7 @@ impl InklingEngine {
                 layer.ffn_norm.off,
                 sc.ffn_norm_bf16.raw(),
                 t_len,
+                use_bf16_act,
             )?;
             MetalContext::barrier_all(&enc);
 
@@ -3020,7 +3187,20 @@ impl InklingEngine {
                 t: t_len as u32,
                 pad0: 0,
             };
-            if t_len >= 8 {
+            if t_len >= INKLING_MMA_64X32_THRESHOLD {
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_router_gemm_64,
+                    &[
+                        (sc.ffn_norm_bf16.raw(), 0),
+                        (w_raw, layer.ffn_gate_inp.off),
+                        (sc.router_logits.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&rmat_p))],
+                    (hp.n_expert.div_ceil(32), t_len.div_ceil(64), 1),
+                    (128, 1, 1),
+                );
+            } else if t_len >= 8 {
                 MetalContext::dispatch_2d(
                     &enc,
                     pso_router_gemm,
@@ -3094,7 +3274,7 @@ impl InklingEngine {
                 n_expert: hp.n_expert as u32,
                 situ_beta: hp.situ_beta,
                 situ_lb: hp.situ_linear_beta,
-                pad0: 0,
+                act_bf16: u32::from(use_bf16_act),
             };
             let dn_p = InkMoeParams {
                 t: t_len as u32,
@@ -3104,17 +3284,19 @@ impl InklingEngine {
                 n_expert: hp.n_expert as u32,
                 situ_beta: hp.situ_beta,
                 situ_lb: hp.situ_linear_beta,
-                pad0: 0,
+                act_bf16: u32::from(use_bf16_act),
             };
 
             if t_len >= 16 {
-                // Prefill BT=8 Grouped Batched MoE GEMM (up to 8x fewer expert weight reads!)
+                // Prefill Grouped Batched MoE MMA GEMM:
+                // Dual `BM=64, BN=32` (`cnt >= 48`) + `32x32` fallback (`rem < 48`), concurrent!
                 let total_slots = t_len * hp.n_expert_used;
-                let max_tiles = hp.n_expert + total_slots.div_ceil(INKLING_MOE_GROUP_BT);
+                let max_tiles_32 = hp.n_expert + total_slots.div_ceil(INKLING_MOE_GROUP_BT);
+                let max_tiles_64 = total_slots / INKLING_MMA_64X32_THRESHOLD;
                 let grp_p = InkGroupBuildParams {
                     total_slots: total_slots as u32,
                     n_expert: hp.n_expert as u32,
-                    tile_bt: INKLING_MOE_GROUP_BT as u32,
+                    tile_bt: INKLING_MOE_GROUP_BT_64 as u32,
                     k_used: hp.n_expert_used as u32,
                 };
                 MetalContext::dispatch_1d(
@@ -3135,50 +3317,78 @@ impl InklingEngine {
                 );
                 MetalContext::barrier_all(&enc);
 
+                let gu_bufs = [
+                    (sc.ffn_norm_bf16.raw(), 0),
+                    (w_raw, layer.ffn_gate_up_exps.off),
+                    (self.iq_tables.raw(), 0),
+                    (sc.grp_sorted_slots.raw(), 0),
+                    (sc.grp_sorted_toks.raw(), 0),
+                    (sc.grp_tile_expert.raw(), 0),
+                    (sc.grp_tile_start.raw(), 0),
+                    (sc.grp_tile_count.raw(), 0),
+                    (sc.grp_meta.raw(), 0),
+                    (sc.moe_h.raw(), 0),
+                ];
                 let pso_gu = self
                     .ctx
                     .pipeline(&format!("ink_moe_gu_situ_{gu_prefix}_grouped"))?;
                 MetalContext::dispatch_2d(
                     &enc,
                     pso_gu,
-                    &[
-                        (sc.ffn_norm_bf16.raw(), 0),
-                        (w_raw, layer.ffn_gate_up_exps.off),
-                        (self.iq_tables.raw(), 0),
-                        (sc.grp_sorted_slots.raw(), 0),
-                        (sc.grp_sorted_toks.raw(), 0),
-                        (sc.grp_tile_expert.raw(), 0),
-                        (sc.grp_tile_start.raw(), 0),
-                        (sc.grp_tile_count.raw(), 0),
-                        (sc.grp_meta.raw(), 0),
-                        (sc.moe_h.raw(), 0),
-                    ],
+                    &gu_bufs,
                     &[(10, bytemuck::bytes_of(&gu_p))],
-                    (hp.n_ff_exp.div_ceil(16), max_tiles, 1),
+                    (hp.n_ff_exp.div_ceil(16), max_tiles_32, 1),
                     (128, 1, 1),
                 );
+                if max_tiles_64 > 0 {
+                    let pso_gu_64 = self
+                        .ctx
+                        .pipeline(&format!("ink_moe_gu_situ_{gu_prefix}_grouped_64x32"))?;
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_gu_64,
+                        &gu_bufs,
+                        &[(10, bytemuck::bytes_of(&gu_p))],
+                        (hp.n_ff_exp.div_ceil(16), max_tiles_64, 1),
+                        (128, 1, 1),
+                    );
+                }
                 MetalContext::barrier_all(&enc);
 
+                let dn_bufs = [
+                    (sc.moe_h.raw(), 0),
+                    (w_raw, layer.ffn_down_exps.off),
+                    (sc.grp_sorted_slots.raw(), 0),
+                    (sc.grp_tile_expert.raw(), 0),
+                    (sc.grp_tile_start.raw(), 0),
+                    (sc.grp_tile_count.raw(), 0),
+                    (sc.grp_meta.raw(), 0),
+                    (sc.moe_y_slot.raw(), 0),
+                ];
                 let pso_dn = self
                     .ctx
                     .pipeline(&format!("ink_moe_down_{dn_prefix}_grouped"))?;
                 MetalContext::dispatch_2d(
                     &enc,
                     pso_dn,
-                    &[
-                        (sc.moe_h.raw(), 0),
-                        (w_raw, layer.ffn_down_exps.off),
-                        (sc.grp_sorted_slots.raw(), 0),
-                        (sc.grp_tile_expert.raw(), 0),
-                        (sc.grp_tile_start.raw(), 0),
-                        (sc.grp_tile_count.raw(), 0),
-                        (sc.grp_meta.raw(), 0),
-                        (sc.moe_y_slot.raw(), 0),
-                    ],
+                    &dn_bufs,
                     &[(8, bytemuck::bytes_of(&dn_p))],
-                    (h.div_ceil(32), max_tiles, 1),
+                    (h.div_ceil(32), max_tiles_32, 1),
                     (128, 1, 1),
                 );
+                if max_tiles_64 > 0 {
+                    let pso_dn_64 = self
+                        .ctx
+                        .pipeline(&format!("ink_moe_down_{dn_prefix}_grouped_64x32"))?;
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_dn_64,
+                        &dn_bufs,
+                        &[(8, bytemuck::bytes_of(&dn_p))],
+                        (h.div_ceil(32), max_tiles_64, 1),
+                        (128, 1, 1),
+                    );
+                }
                 MetalContext::barrier_all(&enc);
 
                 MetalContext::dispatch_2d(
@@ -3248,7 +3458,11 @@ impl InklingEngine {
             };
             MetalContext::dispatch_2d(
                 &enc,
-                pso_conv_f32,
+                if use_bf16_act {
+                    pso_conv_bf16_to_bf16
+                } else {
+                    pso_conv_f32
+                },
                 &[
                     (sc.moe_out.raw(), 0),
                     (w_raw, layer.ffn_post_conv.off),
@@ -3264,20 +3478,37 @@ impl InklingEngine {
 
             if verify_mode {
                 let vc = verify_conv.expect("verify_conv allocated");
-                enc.endEncoding();
-                Self::encode_copy_f32(
-                    &cb,
-                    sc.moe_out.raw(),
-                    0,
-                    vc.ffn_post_raw[slot_idx].raw(),
-                    0,
-                    tok_f32_bytes,
-                );
-                enc = MetalContext::new_concurrent_encoder(&cb);
+                if use_bf16_act {
+                    let n_el = (t_len * h) as u32;
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        pso_bf16_to_f32,
+                        &[(sc.moe_out.raw(), 0), (vc.ffn_post_raw[slot_idx].raw(), 0)],
+                        &[(2, bytemuck::bytes_of(&n_el))],
+                        ((n_el as usize).div_ceil(256), 1, 1),
+                        (256, 1, 1),
+                    );
+                    MetalContext::barrier_all(&enc);
+                } else {
+                    enc.endEncoding();
+                    Self::encode_copy_f32(
+                        &cb,
+                        sc.moe_out.raw(),
+                        0,
+                        vc.ffn_post_raw[slot_idx].raw(),
+                        0,
+                        tok_act_bytes,
+                    );
+                    enc = MetalContext::new_concurrent_encoder(&cb);
+                }
             } else {
                 MetalContext::dispatch_1d(
                     &enc,
-                    pso_hist_f32,
+                    if use_bf16_act {
+                        pso_hist_bf16
+                    } else {
+                        pso_hist_f32
+                    },
                     &[(sc.moe_out.raw(), 0), (slot.ffn_post_hist.raw(), 0)],
                     &[(2, bytemuck::bytes_of(&fpost_p))],
                     (h.div_ceil(256), 1, 1),
@@ -3315,16 +3546,17 @@ impl InklingEngine {
                 n_blocks,
                 1,
                 t_len,
+                use_bf16_act,
             )?;
             MetalContext::barrier_all(&enc);
 
             let (logit_rows, src_off_bytes) = if compute_logits == 1 {
-                (1usize, (t_len - 1) * h * 4)
+                (1usize, (t_len - 1) * h * act_elem_bytes)
             } else {
                 (compute_logits.min(t_len), 0usize)
             };
 
-            self.encode_rms_norm_f32_to_bf16(
+            self.encode_rms_norm_act_to_bf16(
                 &enc,
                 sc.mixed.raw(),
                 src_off_bytes,
@@ -3332,6 +3564,7 @@ impl InklingEngine {
                 self.output_norm.inner_offset,
                 sc.ffn_norm_bf16.raw(),
                 logit_rows,
+                use_bf16_act,
             )?;
             MetalContext::barrier_all(&enc);
 
@@ -4212,6 +4445,24 @@ impl InferenceBackend for InklingBundle {
         }
     }
 
+    fn count_tokens(&self, req: &crate::server::CountTokensInput) -> Result<usize> {
+        let effort = InklingTokenizer::resolve_effort_str(
+            req.reasoning_effort.as_deref(),
+            req.enable_thinking,
+        );
+        let rendered = if !req.raw_messages.is_empty() {
+            self.tokenizer.apply_chat_template_json(
+                &req.raw_messages,
+                effort,
+                req.tools.as_deref(),
+            )
+        } else {
+            self.tokenizer
+                .apply_chat_template(&req.messages, effort, req.tools.as_deref())
+        };
+        Ok(self.tokenizer.encode(&rendered)?.len())
+    }
+
     fn generate_stream(
         &self,
         req: GenRequest,
@@ -4251,6 +4502,9 @@ impl InferenceBackend for InklingBundle {
         };
         let prompt_ids = self.tokenizer.encode(&rendered)?;
         let prompt_len = prompt_ids.len();
+        if tx.is_closed() {
+            return Err(anyhow!("{}", crate::server::CLIENT_DISCONNECTED_ERR));
+        }
 
         let sampling = SamplingParams {
             temperature: req.temperature,
@@ -4349,7 +4603,7 @@ impl InferenceBackend for InklingBundle {
                         }));
                     }
                 }
-                true
+                !tx.is_closed()
             },
         )?;
 
@@ -4774,7 +5028,7 @@ mod tests {
             n_expert: 4,
             situ_beta: 4.0,
             situ_lb: 25.0,
-            pad0: 0,
+            act_bf16: 0,
         };
         run_cb(&ctx, |enc| {
             MetalContext::dispatch_3d(
@@ -4830,7 +5084,7 @@ mod tests {
             n_expert: 4,
             situ_beta: 4.0,
             situ_lb: 25.0,
-            pad0: 0,
+            act_bf16: 0,
         };
         for &(ty, kname) in &[
             (GgmlType::Q2_0, "ink_moe_down_q2_0_decode"),
@@ -5222,7 +5476,7 @@ mod tests {
             n_expert: n_exp as u32,
             situ_beta: 4.0,
             situ_lb: 25.0,
-            pad0: 0,
+            act_bf16: 0,
         };
         run_cb(&ctx, |enc| {
             MetalContext::dispatch_1d(
@@ -5285,6 +5539,960 @@ mod tests {
                 g_out[i],
                 d_out[i]
             );
+        }
+    }
+
+    #[test]
+    fn test_inkling_mma_64x32_dense_and_grouped_moe_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let iq_tbl = MtlBuffer::from_slice(dev, &build_iq_tables_gpu_bytes()).unwrap();
+
+        let mut seed = 0xD00D_F00D_CAFE_1234u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        };
+
+        // 1. Dense BM=64, BN=32 GEMMs with non-multiple T=73 (>= 48), M=48, K=64 (and K=256 for Q8_0)
+        let (m, k, t) = (48usize, 64usize, 73usize);
+        let x_f32: Vec<f32> = (0..t * k).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+        let x_bf16: Vec<u16> = x_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let w_f32: Vec<f32> = (0..m * k).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+        let w_bf16: Vec<u16> = w_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+
+        let xb_f = MtlBuffer::from_slice(dev, &x_f32).unwrap();
+        let xb_b = MtlBuffer::from_slice(dev, &x_bf16).unwrap();
+        let wb_f = MtlBuffer::from_slice(dev, &w_f32).unwrap();
+        let wb_b = MtlBuffer::from_slice(dev, &w_bf16).unwrap();
+        let y_f32_buf = MtlBuffer::alloc(dev, t * m * 4).unwrap();
+        let y_bf_w_buf = MtlBuffer::alloc(dev, t * m * 4).unwrap();
+        let y_bf_in_buf = MtlBuffer::alloc(dev, t * m * 4).unwrap();
+        let y_bf_out_buf = MtlBuffer::alloc(dev, t * m * 2).unwrap();
+        let mp = InkMatParams { m: m as u32, k: k as u32, t: t as u32, pad0: 0 };
+
+        run_cb(&ctx, |enc| {
+            let grid = (m.div_ceil(32), t.div_ceil(64), 1);
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ink_f32_gemm_f32_in_64x32").unwrap(),
+                &[(xb_f.raw(), 0), (wb_f.raw(), 0), (y_f32_buf.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&mp))],
+                grid,
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ink_bf16_gemm_f32_64x32").unwrap(),
+                &[(xb_b.raw(), 0), (wb_b.raw(), 0), (y_bf_w_buf.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&mp))],
+                grid,
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ink_f32_gemm_bf16_in_64x32").unwrap(),
+                &[(xb_b.raw(), 0), (wb_f.raw(), 0), (y_bf_in_buf.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&mp))],
+                grid,
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ink_f32_gemm_bf16_to_bf16_64x32").unwrap(),
+                &[(xb_b.raw(), 0), (wb_f.raw(), 0), (y_bf_out_buf.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&mp))],
+                grid,
+                (128, 1, 1),
+            );
+        });
+
+        let g_f32 = y_f32_buf.as_slice::<f32>(t * m);
+        let g_bf_w = y_bf_w_buf.as_slice::<f32>(t * m);
+        let g_bf_in = y_bf_in_buf.as_slice::<f32>(t * m);
+        let g_bf_out = y_bf_out_buf.as_slice::<u16>(t * m);
+        for ti in 0..t {
+            for r in 0..m {
+                let exp_f: f32 = (0..k).map(|c| x_f32[ti * k + c] * w_f32[r * k + c]).sum();
+                let exp_b: f32 = (0..k)
+                    .map(|c| bf16_to_f32(x_bf16[ti * k + c]) * bf16_to_f32(w_bf16[r * k + c]))
+                    .sum();
+                let exp_bi: f32 = (0..k)
+                    .map(|c| bf16_to_f32(x_bf16[ti * k + c]) * w_f32[r * k + c])
+                    .sum();
+                assert!((g_f32[ti * m + r] - exp_f).abs() < 2e-3, "f32_64x32 mismatch ({ti},{r})");
+                assert!((g_bf_w[ti * m + r] - exp_b).abs() < 2e-3, "bf16_64x32 mismatch ({ti},{r})");
+                assert!((g_bf_in[ti * m + r] - exp_bi).abs() < 2e-3, "f32_bf16in_64x32 mismatch ({ti},{r})");
+                let got_bo = bf16_to_f32(g_bf_out[ti * m + r]);
+                assert!(
+                    (got_bo - exp_bi).abs() <= 0.02 * exp_bi.abs().max(0.5),
+                    "f32_bf16_to_bf16_64x32 mismatch ({ti},{r}): got={got_bo} exp={exp_bi}"
+                );
+            }
+        }
+
+        // 2. Q8_0 BM=64, BN=32 GEMM (`ink_q8_0_gemm_bf16_64x32`)
+        let (mq, kq, tq) = (48usize, 256usize, 73usize);
+        let rb_q8 = GgmlType::Q8_0.row_bytes(kq);
+        let mut w_q8 = vec![0u8; mq * rb_q8];
+        for r in 0..mq {
+            for b in 0..(kq / 32) {
+                let off = r * rb_q8 + b * 34;
+                w_q8[off..off + 2].copy_from_slice(&f16::from_f32(0.02 + 0.001 * r as f32).to_le_bytes());
+                for j in 0..32 {
+                    w_q8[off + 2 + j] = next_u8();
+                }
+            }
+        }
+        let xq_bf16: Vec<u16> = (0..tq * kq)
+            .map(|i| f32_to_bf16_rne(((i % 19) as f32 - 9.0) * 0.1))
+            .collect();
+        let xq_b = MtlBuffer::from_slice(dev, &xq_bf16).unwrap();
+        let wq_b = MtlBuffer::from_slice(dev, &w_q8).unwrap();
+        let yq_b = MtlBuffer::alloc(dev, tq * mq * 2).unwrap();
+        let mpq = InkMatParams { m: mq as u32, k: kq as u32, t: tq as u32, pad0: 0 };
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ink_q8_0_gemm_bf16_64x32").unwrap(),
+                &[(xq_b.raw(), 0), (wq_b.raw(), 0), (yq_b.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&mpq))],
+                (mq.div_ceil(32), tq.div_ceil(64), 1),
+                (128, 1, 1),
+            );
+        });
+        let yq_got = yq_b.as_slice::<u16>(tq * mq);
+        let mut row_f = vec![0.0f32; kq];
+        for r in 0..mq {
+            dequant_row_f32(GgmlType::Q8_0, &w_q8[r * rb_q8..(r + 1) * rb_q8], &mut row_f).unwrap();
+            for ti in 0..tq {
+                let exp: f32 = (0..kq).map(|c| row_f[c] * bf16_to_f32(xq_bf16[ti * kq + c])).sum();
+                let got = bf16_to_f32(yq_got[ti * mq + r]);
+                assert!(
+                    (got - exp).abs() <= 0.05 * exp.abs().max(1.0),
+                    "q8_0_64x32 mismatch t={ti} r={r}: got={got} exp={exp}"
+                );
+            }
+        }
+
+        // 3. Dual 64x32 (`cnt >= 48`) + 32x32 (`rem < 48`) Grouped MoE (`gate_up` + `down` Q2_0 & IQ4_NL)
+        // Construct expert counts [112 (64+48), 75 (64+11), 47 (32+15), 22 (22)] => total_slots = 256 (T=128, k_used=2)
+        // Expected tiles: n64 = 2 + 1 + 0 + 0 = 3; n32 = 0 + 1 + 2 + 1 = 4!
+        let (t_m, k_gu, n_ff, k_used, n_exp) = (128usize, 256usize, 32usize, 2usize, 4usize);
+        let total_slots = t_m * k_used;
+        let mut topk_ids = Vec::with_capacity(total_slots);
+        topk_ids.extend(std::iter::repeat_n(0u32, 112));
+        topk_ids.extend(std::iter::repeat_n(1u32, 75));
+        topk_ids.extend(std::iter::repeat_n(2u32, 47));
+        topk_ids.extend(std::iter::repeat_n(3u32, 22));
+        assert_eq!(topk_ids.len(), total_slots);
+
+        let max_tiles_32 = n_exp + total_slots.div_ceil(INKLING_MOE_GROUP_BT);
+        let max_tiles_64 = total_slots / INKLING_MMA_64X32_THRESHOLD;
+        let x_m_bf16: Vec<u16> = (0..t_m * k_gu)
+            .map(|i| f32_to_bf16_rne(((i % 15) as f32 - 7.0) * 0.08))
+            .collect();
+        let rb_iq1s = GgmlType::IQ1_S.row_bytes(k_gu);
+        let eb_gu = 2 * n_ff * rb_iq1s;
+        let mut w_gu = vec![0u8; n_exp * eb_gu];
+        for e in 0..n_exp {
+            for r in 0..(2 * n_ff) {
+                let off = e * eb_gu + r * rb_iq1s;
+                w_gu[off..off + 2].copy_from_slice(&f16::from_f32(0.02 + 0.003 * e as f32).to_le_bytes());
+                for j in 2..rb_iq1s {
+                    w_gu[off + j] = next_u8();
+                }
+            }
+        }
+        let xb_m = MtlBuffer::from_slice(dev, &x_m_bf16).unwrap();
+        let wg_m = MtlBuffer::from_slice(dev, &w_gu).unwrap();
+        let ids_m = MtlBuffer::from_slice(dev, &topk_ids).unwrap();
+        let s_slots = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+        let s_toks = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+        let t_exp = MtlBuffer::alloc(dev, max_tiles_32 * 4).unwrap();
+        let t_st = MtlBuffer::alloc(dev, max_tiles_32 * 4).unwrap();
+        let t_cnt = MtlBuffer::alloc(dev, max_tiles_32 * 4).unwrap();
+        let meta = MtlBuffer::alloc(dev, 16).unwrap();
+        let h_grp = MtlBuffer::alloc(dev, total_slots * n_ff * 4).unwrap();
+        let h_dec = MtlBuffer::alloc(dev, total_slots * n_ff * 4).unwrap();
+
+        let grp_p = InkGroupBuildParams {
+            total_slots: total_slots as u32,
+            n_expert: n_exp as u32,
+            tile_bt: INKLING_MOE_GROUP_BT_64 as u32,
+            k_used: k_used as u32,
+        };
+        let gu_p = InkMoeParams {
+            t: t_m as u32,
+            k: k_gu as u32,
+            n_out: n_ff as u32,
+            k_used: k_used as u32,
+            n_expert: n_exp as u32,
+            situ_beta: 4.0,
+            situ_lb: 25.0,
+            act_bf16: 0,
+        };
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_moe_build_groups").unwrap(),
+                &[
+                    (ids_m.raw(), 0),
+                    (s_slots.raw(), 0),
+                    (s_toks.raw(), 0),
+                    (t_exp.raw(), 0),
+                    (t_st.raw(), 0),
+                    (t_cnt.raw(), 0),
+                    (meta.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&grp_p))],
+                (1, 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            let gu_bufs = [
+                (xb_m.raw(), 0),
+                (wg_m.raw(), 0),
+                (iq_tbl.raw(), 0),
+                (s_slots.raw(), 0),
+                (s_toks.raw(), 0),
+                (t_exp.raw(), 0),
+                (t_st.raw(), 0),
+                (t_cnt.raw(), 0),
+                (meta.raw(), 0),
+                (h_grp.raw(), 0),
+            ];
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ink_moe_gu_situ_iq1s_grouped").unwrap(),
+                &gu_bufs,
+                &[(10, bytemuck::bytes_of(&gu_p))],
+                (n_ff.div_ceil(16), max_tiles_32, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ink_moe_gu_situ_iq1s_grouped_64x32").unwrap(),
+                &gu_bufs,
+                &[(10, bytemuck::bytes_of(&gu_p))],
+                (n_ff.div_ceil(16), max_tiles_64, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_3d(
+                enc,
+                ctx.pipeline("ink_moe_gu_situ_iq1s_decode").unwrap(),
+                &[
+                    (xb_m.raw(), 0),
+                    (wg_m.raw(), 0),
+                    (iq_tbl.raw(), 0),
+                    (ids_m.raw(), 0),
+                    (h_dec.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&gu_p))],
+                (n_ff.div_ceil(8), k_used, t_m),
+                (64, 1, 1),
+            );
+        });
+        let m_slice = meta.as_slice::<u32>(2);
+        assert_eq!(m_slice[0], 4, "expected 4 32-tiles for counts [112,75,47,22]");
+        assert_eq!(m_slice[1], 3, "expected 3 64-tiles for counts [112,75,47,22]");
+        let g_out = h_grp.as_slice::<f32>(total_slots * n_ff);
+        let d_out = h_dec.as_slice::<f32>(total_slots * n_ff);
+        for i in 0..(total_slots * n_ff) {
+            assert!(
+                (g_out[i] - d_out[i]).abs() < 5e-3 * d_out[i].abs().max(1.0),
+                "Dual 64x32+32x32 IQ1_S+SiTU mismatch at {i}: grp={} dec={}",
+                g_out[i],
+                d_out[i]
+            );
+        }
+
+        // Verify both Q2_0 and IQ4_NL dual 64x32+32x32 grouped down vs BOTH pure 32x32 grouped (near 0-ULP) and FP32 decode
+        let (k_dn, n_dn) = (128usize, 48usize);
+        let h_in_dn: Vec<f32> = (0..total_slots * k_dn)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.15)
+            .collect();
+        let topk_w: Vec<f32> = (0..total_slots).map(|i| 0.5 + 0.25 * (i % 5) as f32).collect();
+        let h_dn_b = MtlBuffer::from_slice(dev, &h_in_dn).unwrap();
+        let tw_b = MtlBuffer::from_slice(dev, &topk_w).unwrap();
+        let y_slot_b = MtlBuffer::alloc(dev, total_slots * n_dn * 4).unwrap();
+        let y_slot_32_b = MtlBuffer::alloc(dev, total_slots * n_dn * 4).unwrap();
+        let y_grp_b = MtlBuffer::alloc(dev, t_m * n_dn * 4).unwrap();
+        let y_grp32_b = MtlBuffer::alloc(dev, t_m * n_dn * 4).unwrap();
+        let y_dec_b = MtlBuffer::alloc(dev, t_m * n_dn * 4).unwrap();
+        let s_slots32 = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+        let s_toks32 = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+        let t_exp32 = MtlBuffer::alloc(dev, max_tiles_32 * 4).unwrap();
+        let t_st32 = MtlBuffer::alloc(dev, max_tiles_32 * 4).unwrap();
+        let t_cnt32 = MtlBuffer::alloc(dev, max_tiles_32 * 4).unwrap();
+        let meta32 = MtlBuffer::alloc(dev, 16).unwrap();
+        let grp32_p = InkGroupBuildParams {
+            total_slots: total_slots as u32,
+            n_expert: n_exp as u32,
+            tile_bt: INKLING_MOE_GROUP_BT as u32,
+            k_used: k_used as u32,
+        };
+        let dn_p = InkMoeParams {
+            t: t_m as u32,
+            k: k_dn as u32,
+            n_out: n_dn as u32,
+            k_used: k_used as u32,
+            n_expert: n_exp as u32,
+            situ_beta: 4.0,
+            situ_lb: 25.0,
+            act_bf16: 0,
+        };
+        for &(ty, prefix) in &[(GgmlType::Q2_0, "q2_0"), (GgmlType::IQ4_NL, "iq4nl")] {
+            let rb = ty.row_bytes(k_dn);
+            let eb = n_dn * rb;
+            let blks = k_dn / ty.block_elems();
+            let bb = ty.block_bytes();
+            let mut w_dn = vec![0u8; n_exp * eb];
+            for e in 0..n_exp {
+                for r in 0..n_dn {
+                    for b in 0..blks {
+                        let off = e * eb + r * rb + b * bb;
+                        w_dn[off..off + 2].copy_from_slice(&f16::from_f32(0.03 + 0.005 * e as f32).to_le_bytes());
+                        for j in 2..bb {
+                            w_dn[off + j] = next_u8();
+                        }
+                    }
+                }
+            }
+            let w_dn_b = MtlBuffer::from_slice(dev, &w_dn).unwrap();
+            run_cb(&ctx, |enc| {
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ink_moe_build_groups").unwrap(),
+                    &[
+                        (ids_m.raw(), 0),
+                        (s_slots32.raw(), 0),
+                        (s_toks32.raw(), 0),
+                        (t_exp32.raw(), 0),
+                        (t_st32.raw(), 0),
+                        (t_cnt32.raw(), 0),
+                        (meta32.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&grp32_p))],
+                    (1, 1, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                let dn_bufs = [
+                    (h_dn_b.raw(), 0),
+                    (w_dn_b.raw(), 0),
+                    (s_slots.raw(), 0),
+                    (t_exp.raw(), 0),
+                    (t_st.raw(), 0),
+                    (t_cnt.raw(), 0),
+                    (meta.raw(), 0),
+                    (y_slot_b.raw(), 0),
+                ];
+                let dn32_bufs = [
+                    (h_dn_b.raw(), 0),
+                    (w_dn_b.raw(), 0),
+                    (s_slots32.raw(), 0),
+                    (t_exp32.raw(), 0),
+                    (t_st32.raw(), 0),
+                    (t_cnt32.raw(), 0),
+                    (meta32.raw(), 0),
+                    (y_slot_32_b.raw(), 0),
+                ];
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline(&format!("ink_moe_down_{prefix}_grouped")).unwrap(),
+                    &dn_bufs,
+                    &[(8, bytemuck::bytes_of(&dn_p))],
+                    (n_dn.div_ceil(32), max_tiles_32, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline(&format!("ink_moe_down_{prefix}_grouped_64x32")).unwrap(),
+                    &dn_bufs,
+                    &[(8, bytemuck::bytes_of(&dn_p))],
+                    (n_dn.div_ceil(32), max_tiles_64, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline(&format!("ink_moe_down_{prefix}_grouped")).unwrap(),
+                    &dn32_bufs,
+                    &[(8, bytemuck::bytes_of(&dn_p))],
+                    (n_dn.div_ceil(32), max_tiles_32, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ink_moe_weighted_sum").unwrap(),
+                    &[(y_slot_b.raw(), 0), (tw_b.raw(), 0), (y_grp_b.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&dn_p))],
+                    (n_dn.div_ceil(32), t_m.div_ceil(4), 1),
+                    (32, 4, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ink_moe_weighted_sum").unwrap(),
+                    &[(y_slot_32_b.raw(), 0), (tw_b.raw(), 0), (y_grp32_b.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&dn_p))],
+                    (n_dn.div_ceil(32), t_m.div_ceil(4), 1),
+                    (32, 4, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline(&format!("ink_moe_down_{prefix}_decode")).unwrap(),
+                    &[
+                        (h_dn_b.raw(), 0),
+                        (w_dn_b.raw(), 0),
+                        (ids_m.raw(), 0),
+                        (tw_b.raw(), 0),
+                        (y_dec_b.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&dn_p))],
+                    (n_dn.div_ceil(8), t_m, 1),
+                    (64, 1, 1),
+                );
+            });
+            let g_dn = y_grp_b.as_slice::<f32>(t_m * n_dn);
+            let g32_dn = y_grp32_b.as_slice::<f32>(t_m * n_dn);
+            let d_dn = y_dec_b.as_slice::<f32>(t_m * n_dn);
+            for i in 0..(t_m * n_dn) {
+                assert!(
+                    (g_dn[i] - g32_dn[i]).abs() < 1e-5,
+                    "Dual 64x32+32x32 vs pure 32x32 {ty:?} down mismatch at {i}: grp64={} grp32={}",
+                    g_dn[i],
+                    g32_dn[i]
+                );
+                assert!(
+                    (g_dn[i] - d_dn[i]).abs() < 2.5e-2 * d_dn[i].abs().max(1.0),
+                    "Dual 64x32+32x32 {ty:?} down vs FP32 decode mismatch at {i}: grp={} dec={}",
+                    g_dn[i],
+                    d_dn[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_inkling_bf16_prefill_activations_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let iq_tbl = MtlBuffer::from_slice(dev, &build_iq_tables_gpu_bytes()).unwrap();
+
+        // 1. Verify BF16 prefill scratch RAM is substantially smaller (~45%+ savings) than FP32 scratch
+        let hp_mock = InklingHyperParams {
+            n_phys: 24,
+            core_start: 6,
+            core_end: 18,
+            n_passes: 3,
+            n_slots: 48,
+            gate_rank: 64,
+            hidden: 2304,
+            n_head: 24,
+            n_head_kv: 8,
+            head_dim: 128,
+            q_dim: 3072,
+            kv_dim: 1024,
+            n_expert: 128,
+            n_expert_used: 8,
+            n_ff_exp: 1152,
+            vocab_padded: 201_024,
+            vocab_unpadded: 200_058,
+            rms_eps: 1e-6,
+            qk_clip: 22.627_417,
+            rel_len: 16,
+            rel_extent: 1024,
+            rel_clip: 8.0,
+            log_scale_floor: 8192,
+            log_scale_alpha: 0.1,
+            swa_window: 1024,
+            is_swa_phys: vec![true; 24],
+            l_cache: 4,
+            attn_res_block_size: 6,
+            situ_beta: 4.0,
+            situ_linear_beta: 25.0,
+            expert_weights_scale: 8.0,
+            expert_weights_norm_eps: 1e-20,
+            final_logit_softcapping: 30.0,
+        };
+        let sc_bf16 = InklingScratch::alloc(dev, &hp_mock, 128, true).unwrap();
+        let sc_f32 = InklingScratch::alloc(dev, &hp_mock, 128, false).unwrap();
+        assert_eq!(sc_bf16.act_elem_bytes, 2);
+        assert_eq!(sc_f32.act_elem_bytes, 4);
+        assert!(
+            sc_bf16.total_bytes() * 100 < sc_f32.total_bytes() * 68,
+            "BF16 prefill scratch {} should save >32% vs FP32 {}",
+            sc_bf16.total_bytes(),
+            sc_f32.total_bytes()
+        );
+
+        // 2. Compare BF16 vs FP32 `attn_res_mix`, `loop_ctrl_concat_norm`, `loop_ctrl_apply`, `short_conv_bf16_to_bf16` at H=2304, T=12
+        let (t, h, n_blocks, n_q) = (12usize, 2304usize, 2usize, 3usize);
+        let cur_f: Vec<f32> = (0..t * h).map(|i| ((i % 23) as f32 - 11.0) * 0.125).collect();
+        let cur_b: Vec<u16> = cur_f.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let nb_f: Vec<f32> = (0..n_blocks * t * h).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+        let nb_b: Vec<u16> = nb_f.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let q_w: Vec<f32> = (0..n_q * h).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+
+        let cur_fb = MtlBuffer::from_slice(dev, &cur_f).unwrap();
+        let cur_bb = MtlBuffer::from_slice(dev, &cur_b).unwrap();
+        let nb_fb = MtlBuffer::from_slice(dev, &nb_f).unwrap();
+        let nb_bb = MtlBuffer::from_slice(dev, &nb_b).unwrap();
+        let qw_b = MtlBuffer::from_slice(dev, &q_w).unwrap();
+        let mix_f_out = MtlBuffer::alloc(dev, n_q * t * h * 4).unwrap();
+        let mix_b_out = MtlBuffer::alloc(dev, n_q * t * h * 2).unwrap();
+        let cat_f_out = MtlBuffer::alloc(dev, t * 2 * h * 4).unwrap();
+        let cat_b_out = MtlBuffer::alloc(dev, t * 2 * h * 2).unwrap();
+        let app_f_out = MtlBuffer::alloc(dev, t * h * 4).unwrap();
+        let app_b_out = MtlBuffer::alloc(dev, t * h * 2).unwrap();
+
+        let mix_p = InkMixParams {
+            t: t as u32,
+            h: h as u32,
+            n_blocks: n_blocks as u32,
+            n_queries: n_q as u32,
+            inv_sqrt_h: 1.0 / (h as f32).sqrt(),
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        let lcp = InkLoopCtrlParams { t: t as u32, h: h as u32, pad0: 0, pad1: 0 };
+
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_attn_res_mix").unwrap(),
+                &[(nb_fb.raw(), 0), (cur_fb.raw(), 0), (qw_b.raw(), 0), (mix_f_out.raw(), 0)],
+                &[(4, bytemuck::bytes_of(&mix_p))],
+                (t, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_attn_res_mix_bf16").unwrap(),
+                &[(nb_bb.raw(), 0), (cur_bb.raw(), 0), (qw_b.raw(), 0), (mix_b_out.raw(), 0)],
+                &[(4, bytemuck::bytes_of(&mix_p))],
+                (t, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_loop_ctrl_concat_norm").unwrap(),
+                &[(cur_fb.raw(), 0), (nb_fb.raw(), 0), (cat_f_out.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&lcp))],
+                (t, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_loop_ctrl_concat_norm_bf16").unwrap(),
+                &[(cur_bb.raw(), 0), (nb_bb.raw(), 0), (cat_b_out.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&lcp))],
+                (t, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_loop_ctrl_apply").unwrap(),
+                &[
+                    (cur_fb.raw(), 0),
+                    (nb_fb.raw(), 0),
+                    (cur_fb.raw(), 0),
+                    (nb_fb.raw(), 0),
+                    (app_f_out.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&lcp))],
+                ((t * h).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_loop_ctrl_apply_bf16").unwrap(),
+                &[
+                    (cur_bb.raw(), 0),
+                    (nb_bb.raw(), 0),
+                    (cur_bb.raw(), 0),
+                    (nb_bb.raw(), 0),
+                    (app_b_out.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&lcp))],
+                ((t * h).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            );
+        });
+        let mf = mix_f_out.as_slice::<f32>(n_q * t * h);
+        let mb = mix_b_out.as_slice::<u16>(n_q * t * h);
+        for i in 0..(n_q * t * h) {
+            let b = bf16_to_f32(mb[i]);
+            assert!(
+                (b - mf[i]).abs() <= 0.02 * mf[i].abs().max(0.25),
+                "attn_res_mix_bf16 mismatch at {i}: bf16={b} f32={}",
+                mf[i]
+            );
+        }
+        let cf = cat_f_out.as_slice::<f32>(t * 2 * h);
+        let cb_out = cat_b_out.as_slice::<u16>(t * 2 * h);
+        for i in 0..(t * 2 * h) {
+            let b = bf16_to_f32(cb_out[i]);
+            assert!(
+                (b - cf[i]).abs() <= 0.02 * cf[i].abs().max(0.25),
+                "loop_ctrl_concat_norm_bf16 mismatch at {i}: bf16={b} f32={}",
+                cf[i]
+            );
+        }
+        let af = app_f_out.as_slice::<f32>(t * h);
+        let ab = app_b_out.as_slice::<u16>(t * h);
+        for i in 0..(t * h) {
+            let b = bf16_to_f32(ab[i]);
+            assert!(
+                (b - af[i]).abs() <= 0.02 * af[i].abs().max(0.25),
+                "loop_ctrl_apply_bf16 mismatch at {i}: bf16={b} f32={}",
+                af[i]
+            );
+        }
+
+        // 3. MoE SiTU + down + weighted_sum with `act_bf16 = 1` vs `act_bf16 = 0`
+        let (tm, km, nff, ku, nexp) = (64usize, 256usize, 64usize, 2usize, 4usize);
+        let total_slots = tm * ku;
+        let max_t32 = nexp + total_slots.div_ceil(INKLING_MOE_GROUP_BT);
+        let max_t64 = total_slots / INKLING_MMA_64X32_THRESHOLD;
+        let mut seed = 0x9988_7766_5544_3322u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        };
+        let x_bf: Vec<u16> = (0..tm * km).map(|i| f32_to_bf16_rne(((i % 13) as f32 - 6.0) * 0.1)).collect();
+        let ids: Vec<u32> = (0..total_slots).map(|i| if i < 60 { 0 } else { (i % nexp) as u32 }).collect();
+        let tw: Vec<f32> = (0..total_slots).map(|i| 1.0 + 0.2 * (i % 4) as f32).collect();
+
+        let rb_gu = GgmlType::IQ1_S.row_bytes(km);
+        let eb_gu = 2 * nff * rb_gu;
+        let mut w_gu = vec![0u8; nexp * eb_gu];
+        for e in 0..nexp {
+            for r in 0..(2 * nff) {
+                let off = e * eb_gu + r * rb_gu;
+                w_gu[off..off + 2].copy_from_slice(&f16::from_f32(0.025).to_le_bytes());
+                for j in 2..rb_gu { w_gu[off + j] = next_u8(); }
+            }
+        }
+        let rb_dn = GgmlType::Q2_0.row_bytes(nff);
+        let eb_dn = 64 * rb_dn;
+        let mut w_dn = vec![0u8; nexp * eb_dn];
+        for e in 0..nexp {
+            for r in 0..64 {
+                let off = e * eb_dn + r * rb_dn;
+                w_dn[off..off + 2].copy_from_slice(&f16::from_f32(0.03).to_le_bytes());
+                for j in 2..rb_dn { w_dn[off + j] = next_u8(); }
+            }
+        }
+
+        let xb = MtlBuffer::from_slice(dev, &x_bf).unwrap();
+        let wgb = MtlBuffer::from_slice(dev, &w_gu).unwrap();
+        let wdb = MtlBuffer::from_slice(dev, &w_dn).unwrap();
+        let idb = MtlBuffer::from_slice(dev, &ids).unwrap();
+        let twb = MtlBuffer::from_slice(dev, &tw).unwrap();
+        let s_slots = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+        let s_toks = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+        let t_exp = MtlBuffer::alloc(dev, max_t32 * 4).unwrap();
+        let t_st = MtlBuffer::alloc(dev, max_t32 * 4).unwrap();
+        let t_cnt = MtlBuffer::alloc(dev, max_t32 * 4).unwrap();
+        let meta = MtlBuffer::alloc(dev, 16).unwrap();
+
+        let h_f32 = MtlBuffer::alloc(dev, total_slots * nff * 4).unwrap();
+        let h_bf16 = MtlBuffer::alloc(dev, total_slots * nff * 2).unwrap();
+        let ys_f32 = MtlBuffer::alloc(dev, total_slots * 64 * 4).unwrap();
+        let ys_bf16 = MtlBuffer::alloc(dev, total_slots * 64 * 2).unwrap();
+        let out_f32 = MtlBuffer::alloc(dev, tm * 64 * 4).unwrap();
+        let out_bf16 = MtlBuffer::alloc(dev, tm * 64 * 2).unwrap();
+
+        let grp_p = InkGroupBuildParams {
+            total_slots: total_slots as u32,
+            n_expert: nexp as u32,
+            tile_bt: INKLING_MOE_GROUP_BT_64 as u32,
+            k_used: ku as u32,
+        };
+        let gu_f = InkMoeParams { t: tm as u32, k: km as u32, n_out: nff as u32, k_used: ku as u32, n_expert: nexp as u32, situ_beta: 4.0, situ_lb: 25.0, act_bf16: 0 };
+        let gu_b = InkMoeParams { act_bf16: 1, ..gu_f };
+        let dn_f = InkMoeParams { t: tm as u32, k: nff as u32, n_out: 64, k_used: ku as u32, n_expert: nexp as u32, situ_beta: 4.0, situ_lb: 25.0, act_bf16: 0 };
+        let dn_b = InkMoeParams { act_bf16: 1, ..dn_f };
+
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_moe_build_groups").unwrap(),
+                &[(idb.raw(), 0), (s_slots.raw(), 0), (s_toks.raw(), 0), (t_exp.raw(), 0), (t_st.raw(), 0), (t_cnt.raw(), 0), (meta.raw(), 0)],
+                &[(7, bytemuck::bytes_of(&grp_p))],
+                (1, 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            for (gp, dp, hb, ysb, ob) in [
+                (&gu_f, &dn_f, &h_f32, &ys_f32, &out_f32),
+                (&gu_b, &dn_b, &h_bf16, &ys_bf16, &out_bf16),
+            ] {
+                let gbufs = [(xb.raw(), 0), (wgb.raw(), 0), (iq_tbl.raw(), 0), (s_slots.raw(), 0), (s_toks.raw(), 0), (t_exp.raw(), 0), (t_st.raw(), 0), (t_cnt.raw(), 0), (meta.raw(), 0), (hb.raw(), 0)];
+                MetalContext::dispatch_2d(enc, ctx.pipeline("ink_moe_gu_situ_iq1s_grouped").unwrap(), &gbufs, &[(10, bytemuck::bytes_of(gp))], (nff.div_ceil(16), max_t32, 1), (128, 1, 1));
+                MetalContext::dispatch_2d(enc, ctx.pipeline("ink_moe_gu_situ_iq1s_grouped_64x32").unwrap(), &gbufs, &[(10, bytemuck::bytes_of(gp))], (nff.div_ceil(16), max_t64, 1), (128, 1, 1));
+                MetalContext::barrier_all(enc);
+                let dbufs = [(hb.raw(), 0), (wdb.raw(), 0), (s_slots.raw(), 0), (t_exp.raw(), 0), (t_st.raw(), 0), (t_cnt.raw(), 0), (meta.raw(), 0), (ysb.raw(), 0)];
+                MetalContext::dispatch_2d(enc, ctx.pipeline("ink_moe_down_q2_0_grouped").unwrap(), &dbufs, &[(8, bytemuck::bytes_of(dp))], (64usize.div_ceil(32), max_t32, 1), (128, 1, 1));
+                MetalContext::dispatch_2d(enc, ctx.pipeline("ink_moe_down_q2_0_grouped_64x32").unwrap(), &dbufs, &[(8, bytemuck::bytes_of(dp))], (64usize.div_ceil(32), max_t64, 1), (128, 1, 1));
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_2d(enc, ctx.pipeline("ink_moe_weighted_sum").unwrap(), &[(ysb.raw(), 0), (twb.raw(), 0), (ob.raw(), 0)], &[(3, bytemuck::bytes_of(dp))], (64usize.div_ceil(32), tm.div_ceil(4), 1), (32, 4, 1));
+                MetalContext::barrier_all(enc);
+            }
+        });
+        let of = out_f32.as_slice::<f32>(tm * 64);
+        let ob = out_bf16.as_slice::<u16>(tm * 64);
+        for i in 0..(tm * 64) {
+            let bv = bf16_to_f32(ob[i]);
+            assert!(
+                (bv - of[i]).abs() <= 0.03 * of[i].abs().max(0.25),
+                "BF16 MoE pipeline mismatch at {i}: bf16={bv} f32={}",
+                of[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_inkling_shared_kv_splitk_attention_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+
+        let (n_h, n_kv, d_h, rel_len, rel_ext) = (24usize, 8usize, 128usize, 16usize, 32usize);
+        let gqa_ratio = n_h / n_kv;
+        let max_t_tile = (12 / gqa_ratio).clamp(1, 4);
+
+        // Test both global (T=1, T=5, T=10) and SWA ring-wrapped (T=6, pos_start=60, k_cap=48, swa_window=32)!
+        let cases: &[(usize, usize, usize, u32, usize, usize)] = &[
+            (1, 40, 80, 0, 1024, 4),
+            (5, 40, 80, 0, 1024, 4),
+            (10, 35, 80, 0, 1024, 3),
+            (6, 60, 48, 1, 32, 3),
+        ];
+
+        for &(t_len, pos_start, k_cap, is_swa, swa_window, n_splits) in cases {
+            let q: Vec<f32> = (0..t_len * n_h * d_h).map(|i| ((i % 11) as f32 - 5.0) * 0.09).collect();
+            let k_h16: Vec<u16> = (0..k_cap * n_kv * d_h)
+                .map(|i| f16::from_f32(((i % 13) as f32 - 6.0) * 0.08).to_bits())
+                .collect();
+            let v_h16: Vec<u16> = (0..k_cap * n_kv * d_h)
+                .map(|i| f16::from_f32(((i % 7) as f32 - 3.0) * 0.18).to_bits())
+                .collect();
+            let r_vec: Vec<f32> = (0..t_len * n_h * rel_len).map(|i| ((i % 5) as f32 - 2.0) * 0.15).collect();
+            let rel_bias: Vec<f32> = (0..rel_ext * rel_len).map(|i| ((i % 9) as f32 - 4.0) * 0.08).collect();
+            let sinks: Vec<f32> = (0..t_len * n_h).map(|i| ((i % 7) as f32 - 3.0) * 0.35).collect();
+            let gate_bf16: Vec<u16> = (0..t_len * n_h * d_h)
+                .map(|i| f32_to_bf16_rne(((i % 9) as f32 - 4.0) * 0.25))
+                .collect();
+
+            let q_b = MtlBuffer::from_slice(dev, &q).unwrap();
+            let k_b = MtlBuffer::from_slice(dev, &k_h16).unwrap();
+            let v_b = MtlBuffer::from_slice(dev, &v_h16).unwrap();
+            let r_b = MtlBuffer::from_slice(dev, &r_vec).unwrap();
+            let rb_b = MtlBuffer::from_slice(dev, &rel_bias).unwrap();
+            let s_b = MtlBuffer::from_slice(dev, &sinks).unwrap();
+            let g_b = MtlBuffer::from_slice(dev, &gate_bf16).unwrap();
+            let part_o = MtlBuffer::alloc(dev, t_len * n_h * n_splits * d_h * 4).unwrap();
+            let part_ml = MtlBuffer::alloc(dev, t_len * n_h * n_splits * 8).unwrap();
+            let out_split = MtlBuffer::alloc(dev, t_len * n_h * d_h * 2).unwrap();
+            let out_1pass = MtlBuffer::alloc(dev, t_len * n_h * d_h * 2).unwrap();
+
+            let ap = InkAttnParams {
+                t: t_len as u32,
+                n_head: n_h as u32,
+                n_head_kv: n_kv as u32,
+                head_dim: d_h as u32,
+                pos_start: pos_start as u32,
+                k_cap: k_cap as u32,
+                is_swa,
+                swa_window: swa_window as u32,
+                rel_len: rel_len as u32,
+                rel_extent: rel_ext as u32,
+                n_splits: n_splits as u32,
+                scale: 1.0 / (d_h as f32).sqrt(),
+                gate_is_fp16: 0,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            let t_tile = t_len.min(max_t_tile);
+            run_cb(&ctx, |enc| {
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline("ink_attn_splitk_part").unwrap(),
+                    &[
+                        (q_b.raw(), 0),
+                        (k_b.raw(), 0),
+                        (v_b.raw(), 0),
+                        (r_b.raw(), 0),
+                        (rb_b.raw(), 0),
+                        (s_b.raw(), 0),
+                        (part_o.raw(), 0),
+                        (part_ml.raw(), 0),
+                    ],
+                    &[(8, bytemuck::bytes_of(&ap))],
+                    (n_kv, n_splits, t_len.div_ceil(t_tile)),
+                    (32, gqa_ratio, t_tile),
+                );
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ink_attn_splitk_reduce").unwrap(),
+                    &[
+                        (part_o.raw(), 0),
+                        (part_ml.raw(), 0),
+                        (g_b.raw(), 0),
+                        (out_split.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&ap))],
+                    (n_h, t_len, 1),
+                    (32, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ink_attn_single_pass").unwrap(),
+                    &[
+                        (q_b.raw(), 0),
+                        (k_b.raw(), 0),
+                        (v_b.raw(), 0),
+                        (r_b.raw(), 0),
+                        (rb_b.raw(), 0),
+                        (s_b.raw(), 0),
+                        (g_b.raw(), 0),
+                        (out_1pass.raw(), 0),
+                    ],
+                    &[(8, bytemuck::bytes_of(&ap))],
+                    (n_kv, t_len, 1),
+                    (32, gqa_ratio, 1),
+                );
+            });
+            let got_s = out_split.as_slice::<u16>(t_len * n_h * d_h);
+            let got_1 = out_1pass.as_slice::<u16>(t_len * n_h * d_h);
+            for i in 0..(t_len * n_h * d_h) {
+                let vs = bf16_to_f32(got_s[i]);
+                let v1 = bf16_to_f32(got_1[i]);
+                assert!(
+                    (vs - v1).abs() <= 5e-3 * v1.abs().max(0.25),
+                    "Shared-KV Split-K mismatch (T={t_len}, is_swa={is_swa}) at {i}: splitk={vs} single_pass={v1}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_inkling_rmsnorm_h2304_register_resident_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let (t, h, eps) = (17usize, 2304usize, 1e-6f32);
+
+        let x_f32: Vec<f32> = (0..t * h)
+            .map(|i| (((i * 7 + 3) % 31) as f32 - 15.0) * 0.125)
+            .collect();
+        let x_bf16: Vec<u16> = x_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let w_f32: Vec<f32> = (0..h).map(|i| 0.5 + ((i % 17) as f32) * 0.0625).collect();
+
+        let xf_b = MtlBuffer::from_slice(dev, &x_f32).unwrap();
+        let xb_b = MtlBuffer::from_slice(dev, &x_bf16).unwrap();
+        let w_b = MtlBuffer::from_slice(dev, &w_f32).unwrap();
+
+        let y_b2f = MtlBuffer::alloc(dev, t * h * 4).unwrap();
+        let y_b2b = MtlBuffer::alloc(dev, t * h * 2).unwrap();
+        let y_f2b = MtlBuffer::alloc(dev, t * h * 2).unwrap();
+        let y_uf = MtlBuffer::alloc(dev, t * h * 4).unwrap();
+        let y_ub = MtlBuffer::alloc(dev, t * h * 2).unwrap();
+
+        let np = InkNormParams { t: t as u32, h: h as u32, eps, pad0: 0 };
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_rms_norm_bf16_to_f32").unwrap(),
+                &[(xb_b.raw(), 0), (w_b.raw(), 0), (y_b2f.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&np))],
+                (t, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_rms_norm_bf16_to_bf16").unwrap(),
+                &[(xb_b.raw(), 0), (w_b.raw(), 0), (y_b2b.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&np))],
+                (t, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_rms_norm_f32_to_bf16").unwrap(),
+                &[(xf_b.raw(), 0), (w_b.raw(), 0), (y_f2b.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&np))],
+                (t, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_rms_norm_unit_f32").unwrap(),
+                &[(xf_b.raw(), 0), (y_uf.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&np))],
+                (t, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_rms_norm_unit_bf16").unwrap(),
+                &[(xb_b.raw(), 0), (y_ub.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&np))],
+                (t, 1, 1),
+                (256, 1, 1),
+            );
+        });
+
+        let g_b2f = y_b2f.as_slice::<f32>(t * h);
+        let g_b2b = y_b2b.as_slice::<u16>(t * h);
+        let g_f2b = y_f2b.as_slice::<u16>(t * h);
+        let g_uf = y_uf.as_slice::<f32>(t * h);
+        let g_ub = y_ub.as_slice::<u16>(t * h);
+
+        for ti in 0..t {
+            let ss_f: f64 = (0..h).map(|d| (x_f32[ti * h + d] as f64).powi(2)).sum();
+            let inv_f = 1.0f32 / ((ss_f / h as f64) as f32 + eps).sqrt();
+            let ss_b: f64 = (0..h).map(|d| (bf16_to_f32(x_bf16[ti * h + d]) as f64).powi(2)).sum();
+            let inv_b = 1.0f32 / ((ss_b / h as f64) as f32 + eps).sqrt();
+
+            for d in 0..h {
+                let idx = ti * h + d;
+                let xf = x_f32[idx];
+                let xb = bf16_to_f32(x_bf16[idx]);
+                let wd = w_f32[d];
+
+                let exp_b2f = xb * inv_b * wd;
+                assert!(
+                    (g_b2f[idx] - exp_b2f).abs() < 1e-5,
+                    "rms_norm_bf16_to_f32 H=2304 mismatch ({ti},{d}): got={} exp={exp_b2f}",
+                    g_b2f[idx]
+                );
+                assert_eq!(
+                    g_b2b[idx],
+                    f32_to_bf16_rne(g_b2f[idx]),
+                    "rms_norm_bf16_to_bf16 H=2304 not bit-exact with bf16(bf16_to_f32) at ({ti},{d})"
+                );
+                let exp_f2b = f32_to_bf16_rne(xf * inv_f * wd);
+                assert!(
+                    (bf16_to_f32(g_f2b[idx]) - bf16_to_f32(exp_f2b)).abs() <= 1e-2 * exp_b2f.abs().max(0.1),
+                    "rms_norm_f32_to_bf16 H=2304 mismatch ({ti},{d})"
+                );
+                let exp_uf = xf * inv_f;
+                assert!(
+                    (g_uf[idx] - exp_uf).abs() < 1e-5,
+                    "rms_norm_unit_f32 H=2304 mismatch ({ti},{d}): got={} exp={exp_uf}",
+                    g_uf[idx]
+                );
+                assert_eq!(
+                    g_ub[idx],
+                    f32_to_bf16_rne(xb * inv_b),
+                    "rms_norm_unit_bf16 H=2304 not 0-ULP bit-exact at ({ti},{d})"
+                );
+            }
         }
     }
 }

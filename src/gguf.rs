@@ -3551,11 +3551,16 @@ impl GlimmerTokenizer {
     }
 
     /// Render a Jinja2 chat template from raw source (also exposed for deterministic unit tests).
+    ///
+    /// When `response_format` is `Some(rf)` (e.g., OpenAI `{"type": "json_schema", ...}`), it is
+    /// exposed to the `minijinja` context as `response_format`; when `None`, it is passed as Jinja
+    /// `none` so templates without or ignoring `response_format` behave identically.
     pub fn render_chat_template_src(
         tmpl_src: &str,
         messages: &[JsonValue],
         reasoning_effort: &str,
         tools: Option<&[JsonValue]>,
+        response_format: Option<&JsonValue>,
         bos_token: &str,
         eos_token: &str,
     ) -> Result<String> {
@@ -3569,6 +3574,10 @@ impl GlimmerTokenizer {
             Some(ts) if !ts.is_empty() => Value::from_serialize(ts),
             _ => Value::from(()),
         };
+        let response_format_val = match response_format {
+            Some(rf) if !rf.is_null() => Value::from_serialize(rf),
+            _ => Value::from(()),
+        };
         let effort_val = if reasoning_effort.is_empty() {
             Value::from("")
         } else {
@@ -3579,6 +3588,7 @@ impl GlimmerTokenizer {
             .render(context! {
                 messages => msg_vals,
                 tools => tools_val,
+                response_format => response_format_val,
                 add_generation_prompt => true,
                 reasoning_effort => effort_val,
                 bos_token => bos_token,
@@ -3641,6 +3651,18 @@ impl GlimmerTokenizer {
         reasoning_effort: &str,
         tools: Option<&[JsonValue]>,
     ) -> Result<String> {
+        self.apply_chat_template_with_response_format(messages, reasoning_effort, tools, None)
+    }
+
+    /// Variant of [`Self::apply_chat_template`] that also forwards an optional OpenAI
+    /// `response_format` JSON schema into the Jinja2 `chat_template` context.
+    pub fn apply_chat_template_with_response_format(
+        &self,
+        messages: &[(String, String)],
+        reasoning_effort: &str,
+        tools: Option<&[JsonValue]>,
+        response_format: Option<&JsonValue>,
+    ) -> Result<String> {
         if let Some(ref tmpl_src) = self.chat_template {
             let json_msgs: Vec<JsonValue> = messages
                 .iter()
@@ -3656,6 +3678,7 @@ impl GlimmerTokenizer {
                 &json_msgs,
                 reasoning_effort,
                 tools,
+                response_format,
                 &self.bos_token,
                 &self.eos_token,
             ) {
@@ -3677,12 +3700,25 @@ impl GlimmerTokenizer {
         reasoning_effort: &str,
         tools: Option<&[JsonValue]>,
     ) -> Result<String> {
+        self.apply_chat_template_json_with_response_format(messages, reasoning_effort, tools, None)
+    }
+
+    /// Variant of [`Self::apply_chat_template_json`] that also forwards an optional OpenAI
+    /// `response_format` JSON schema into the Jinja2 `chat_template` context.
+    pub fn apply_chat_template_json_with_response_format(
+        &self,
+        messages: &[JsonValue],
+        reasoning_effort: &str,
+        tools: Option<&[JsonValue]>,
+        response_format: Option<&JsonValue>,
+    ) -> Result<String> {
         if let Some(ref tmpl_src) = self.chat_template {
             if let Ok(rendered) = Self::render_chat_template_src(
                 tmpl_src,
                 messages,
                 reasoning_effort,
                 tools,
+                response_format,
                 &self.bos_token,
                 &self.eos_token,
             ) {
@@ -4227,6 +4263,7 @@ mod tests {
             &json_msgs,
             "high",
             Some(&tools),
+            None,
             "<|begin_of_text|>",
             "<|end_of_text|>",
         )
@@ -4237,6 +4274,75 @@ mod tests {
         assert!(rendered.contains(r#"Tools: ["alpha", "zeta"]"#));
         assert!(rendered.contains("<|start|>assistant to=user<|message|>Hello!<|eot|>"));
         assert!(rendered.ends_with("<|start|>user<|message|>2+2?<|eot|><|start|>assistant"));
+    }
+
+    #[test]
+    fn glimmer_chat_template_renders_response_format_schema_and_noop_when_absent() {
+        let tmpl = r#"
+{{- bos_token -}}
+{{- '<|start|>system<|message|>You are helpful.' -}}
+{%- if response_format is defined and response_format -%}
+    {{- '\nRespond strictly matching schema: ' ~ (response_format | tojson) -}}
+{%- endif -%}
+{{- '<|eot|>' -}}
+{%- for m in messages -%}
+    {{- '<|start|>' ~ m['role'] ~ '<|message|>' ~ m['content'] ~ '<|eot|>' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant' -}}
+{%- endif -%}
+"#;
+        let msgs = vec![serde_json::json!({"role": "user", "content": "Return weather JSON."})];
+        let rf = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "weather_report",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "temp_c": {"type": "number"}
+                    },
+                    "required": ["city", "temp_c"]
+                }
+            }
+        });
+
+        let with_rf = GlimmerTokenizer::render_chat_template_src(
+            tmpl,
+            &msgs,
+            "medium",
+            None,
+            Some(&rf),
+            "<|begin_of_text|>",
+            "<|end_of_text|>",
+        )
+        .unwrap();
+        assert!(
+            with_rf.contains("Respond strictly matching schema:"),
+            "expected response_format block in rendered prompt: {with_rf}"
+        );
+        assert!(with_rf.contains("\"weather_report\""));
+        assert!(with_rf.contains("\"temp_c\""));
+
+        let without_rf = GlimmerTokenizer::render_chat_template_src(
+            tmpl,
+            &msgs,
+            "medium",
+            None,
+            None,
+            "<|begin_of_text|>",
+            "<|end_of_text|>",
+        )
+        .unwrap();
+        assert!(
+            !without_rf.contains("Respond strictly matching schema:"),
+            "response_format=None must be a no-op: {without_rf}"
+        );
+        assert_eq!(
+            without_rf,
+            "<|begin_of_text|><|start|>system<|message|>You are helpful.<|eot|><|start|>user<|message|>Return weather JSON.<|eot|><|start|>assistant"
+        );
     }
 
     #[test]

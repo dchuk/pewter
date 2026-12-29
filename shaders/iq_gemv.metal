@@ -2289,6 +2289,143 @@ static inline void iq_gemm_prefill_impl(
 }
 
 // =============================================================================
+// 6b. High-Throughput Prefill MMA GEMM (BM = 64, BN = 32, BK = 32, 2D L2 Swizzle)
+//     Halves quantized weight dequantization ALU for T >= 48 (2x token reuse per
+//     dequantized weight tile) at identical 6.9 KB TG SRAM (0 extra RAM, 4 TGs/core)
+//     and identical K-reduction order (0-ULP bit-exact with BM=32, BN=64).
+//     Grid: ((M + 31) / 32, (B + 63) / 64, 1), TG: (128, 1, 1)
+// =============================================================================
+
+template <uint FMT>
+static inline void iq_gemm_prefill_bm64_impl(
+    const device bfloat*    x,
+    const device uchar*     w,
+    device bfloat*          y,
+    const device IqTables*  tbl,
+    constant IqGemvParams&  p,
+    threadgroup half*       sX,
+    threadgroup half*       sW,
+    threadgroup float*      c_out,
+    uint2 tgid, uint2 ntg, uint tid, uint sg, uint lane)
+{
+    // 2D L2 panel swizzle (GROUP_N = 8 -> 256 weight rows/panel, matching 4*64).
+    const uint linear     = tgid.y * ntg.x + tgid.x;
+    const uint panel_size = 8u * ntg.y;
+    const uint panel      = linear / panel_size;
+    const uint in_panel   = linear % panel_size;
+    const uint n_start    = panel * 8u;
+    const uint group_w    = metal::min(8u, ntg.x - n_start);
+    const uint m_blk      = in_panel / group_w;
+    const uint n_blk      = n_start + (in_panel % group_w);
+
+    const uint t0 = m_blk * 64u;
+    const uint r0 = n_blk * 32u;
+    if (t0 >= p.B || r0 >= p.M) {
+        return;
+    }
+
+    simdgroup_float8x8 C[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    const uint  n_blocks = p.N >> 8u;
+    const uint  n_sub32  = p.N >> 5u;
+    const ulong blk_b    = ulong(iq_block_bytes(FMT));
+    const ulong row_b    = ulong(n_blocks) * blk_b;
+    const ulong x_row_u4 = ulong(p.N >> 3u);
+
+    // Warp-specialized cooperative tile load (100% simdgroup-uniform, zero divergence):
+    //   sg 0..1 (tid  0..63): dequantize 32 weight rows x 32 K into sW[32 * 36] (half the ALU!)
+    //   sg 2..3 (tid 64..127): load 64 token rows x 32 K (2x32 coalesced passes) into sX[64 * 36]
+    const uint w_loc     = (tid & 63u) >> 1u; // 0..31
+    const uint w_hlf     = tid & 1u;          // 0..1
+    const uint w_row_idx = metal::min(r0 + w_loc, p.M - 1u);
+    const device uchar* w_row_ptr = w + ulong(w_row_idx) * row_b;
+    threadgroup half* sw_col = sW + (w_hlf * 16u) * 36u + w_loc;
+
+    const uint x_loc  = (tid & 63u) >> 1u; // 0..31
+    const uint x_hlf  = tid & 1u;          // 0..1 (16 BF16 = 2x uint4)
+    const uint x_row0 = metal::min(t0 + x_loc, p.B - 1u);
+    const uint x_row1 = metal::min(t0 + x_loc + 32u, p.B - 1u);
+    const device uint4* x4_row0 = reinterpret_cast<const device uint4*>(x)
+        + ulong(x_row0) * x_row_u4 + ulong(x_hlf * 2u);
+    const device uint4* x4_row1 = reinterpret_cast<const device uint4*>(x)
+        + ulong(x_row1) * x_row_u4 + ulong(x_hlf * 2u);
+    threadgroup half4* sx_dst4_0 = reinterpret_cast<threadgroup half4*>(sX + x_loc * 36u + x_hlf * 16u);
+    threadgroup half4* sx_dst4_1 = reinterpret_cast<threadgroup half4*>(sX + (x_loc + 32u) * 36u + x_hlf * 16u);
+
+    const uint sg_m      = sg >> 1u;          // 0 -> rows 0..31,  1 -> rows 32..63
+    const uint sg_n      = sg & 1u;           // 0 -> cols 0..15,  1 -> cols 16..31
+    const uint x_sg_base = sg_m * 32u * 36u;
+    const uint w_sg_col  = sg_n * 16u;
+
+    for (uint sub = 0u; sub < n_sub32; ++sub) {
+        if (sg < 2u) {
+            iq_dequant16_col_dev<FMT>(w_row_ptr + ulong(sub >> 3u) * blk_b, sub & 7u, w_hlf, tbl, sw_col, 36u);
+        } else {
+            const ulong s_off = ulong(sub) * 4ul;
+            const uint4 xv00 = x4_row0[s_off + 0ul];
+            const uint4 xv01 = x4_row0[s_off + 1ul];
+            sx_dst4_0[0] = iq_bf4_u2_to_half4(xv00.xy);
+            sx_dst4_0[1] = iq_bf4_u2_to_half4(xv00.zw);
+            sx_dst4_0[2] = iq_bf4_u2_to_half4(xv01.xy);
+            sx_dst4_0[3] = iq_bf4_u2_to_half4(xv01.zw);
+
+            const uint4 xv10 = x4_row1[s_off + 0ul];
+            const uint4 xv11 = x4_row1[s_off + 1ul];
+            sx_dst4_1[0] = iq_bf4_u2_to_half4(xv10.xy);
+            sx_dst4_1[1] = iq_bf4_u2_to_half4(xv10.zw);
+            sx_dst4_1[2] = iq_bf4_u2_to_half4(xv11.xy);
+            sx_dst4_1[3] = iq_bf4_u2_to_half4(xv11.zw);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 B0, B1, A0, A1;
+            simdgroup_load(B0, sW + ks * 36u + w_sg_col + 0u, 36ul);
+            simdgroup_load(B1, sW + ks * 36u + w_sg_col + 8u, 36ul);
+            simdgroup_load(A0, sX + x_sg_base +  0u * 36u + ks, 36ul);
+            simdgroup_load(A1, sX + x_sg_base +  8u * 36u + ks, 36ul);
+            simdgroup_multiply_accumulate(C[0][0], A0, B0, C[0][0]);
+            simdgroup_multiply_accumulate(C[0][1], A0, B1, C[0][1]);
+            simdgroup_multiply_accumulate(C[1][0], A1, B0, C[1][0]);
+            simdgroup_multiply_accumulate(C[1][1], A1, B1, C[1][1]);
+            simdgroup_load(A0, sX + x_sg_base + 16u * 36u + ks, 36ul);
+            simdgroup_load(A1, sX + x_sg_base + 24u * 36u + ks, 36ul);
+            simdgroup_multiply_accumulate(C[2][0], A0, B0, C[2][0]);
+            simdgroup_multiply_accumulate(C[2][1], A0, B1, C[2][1]);
+            simdgroup_multiply_accumulate(C[3][0], A1, B0, C[3][0]);
+            simdgroup_multiply_accumulate(C[3][1], A1, B1, C[3][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint y_stride = (p.pad0 != 0u) ? p.pad0 : p.M;
+    threadgroup float* myC = c_out + sg * 128u;
+    const uint cb = r0 + sg_n * 16u;
+    for (uint bi = 0u; bi < 4u; ++bi) {
+        const uint t_base = t0 + sg_m * 32u + bi * 8u;
+        simdgroup_store(C[bi][0], myC + 0u, 16ul);
+        simdgroup_store(C[bi][1], myC + 8u, 16ul);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0u; r < 8u; r += 2u) {
+            const uint lr = r + (lane >> 4u);
+            const uint lc = lane & 15u;
+            if ((t_base + lr) < p.B && (cb + lc) < p.M) {
+                y[ulong(t_base + lr) * ulong(y_stride) + ulong(cb + lc)] = bfloat(myC[lr * 16u + lc]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// =============================================================================
 // 7. 4-SG TG-LUT LM Head Shortlist (16-row tiles, DFlash-2) -> FP32 Logits
 //    BN = 64 rows/TG (4 tiles/TG), BK = 32, TG = 128, column-major sW[32*72]
 //    Grid: ((m_active * 16 + 63) / 64, 1, 1), TG: (128, 1, 1)
@@ -2780,6 +2917,29 @@ kernel void iq_##NAME##_gemm_prefill(                                           
         alignas(16) float c_out[4 * 128];                                         \
     } smem;                                                                       \
     iq_gemm_prefill_impl<FMT>(x, w, y, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tgid, ntg, tid, sg, lane); \
+}                                                                                 \
+                                                                                  \
+[[max_total_threads_per_threadgroup(128)]]                                        \
+kernel void iq_##NAME##_gemm_prefill_bm64(                                        \
+    const device bfloat*    x   [[buffer(0)]],                                    \
+    const device uchar*     w   [[buffer(1)]],                                    \
+    device bfloat*          y   [[buffer(2)]],                                    \
+    const device IqTables*  tbl [[buffer(3)]],                                    \
+    constant IqGemvParams&  p   [[buffer(4)]],                                    \
+    uint2 tgid [[threadgroup_position_in_grid]],                                  \
+    uint2 ntg  [[threadgroups_per_grid]],                                         \
+    uint  tid  [[thread_index_in_threadgroup]],                                   \
+    uint  sg   [[simdgroup_index_in_threadgroup]],                                \
+    uint  lane [[thread_index_in_simdgroup]])                                     \
+{                                                                                 \
+    alignas(16) threadgroup union {                                               \
+        struct {                                                                  \
+            alignas(16) half sX[64 * 36];                                         \
+            alignas(16) half sW[32 * 36];                                         \
+        } tiles;                                                                  \
+        alignas(16) float c_out[4 * 128];                                         \
+    } smem;                                                                       \
+    iq_gemm_prefill_bm64_impl<FMT>(x, w, y, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tgid, ntg, tid, sg, lane); \
 }                                                                                 \
                                                                                   \
 kernel void iq_##NAME##_lm_head_t1(                                               \

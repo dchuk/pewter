@@ -2,11 +2,13 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytemuck::Pod;
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::{ProtocolObject, ProtocolObject as Proto};
 use objc2_foundation::{NSArray, NSRange, NSString, NSURL};
@@ -168,42 +170,272 @@ pub fn wait_awake_for_resident(is_resident: bool) -> bool {
     wait_awake_env_override().unwrap_or(cfg!(target_os = "macos") && is_resident)
 }
 
+/// Default GPU command-buffer wait timeout in seconds (`PEWTER_GPU_TIMEOUT_SECS`, `0` disables).
+pub const DEFAULT_GPU_TIMEOUT_SECS: u64 = 60;
+
+/// Small-buffer threshold (`1 MiB`): buffers `<= 1 MiB` route into the dedicated small-buffer
+/// `MTLResidencySet` partition instead of static weight or dynamic KV/scratch partitions.
+pub const SMALL_BUFFER_RESIDENCY_THRESHOLD_BYTES: usize = 1024 * 1024;
+
+/// Static weight partition seal threshold (`1 GiB`): once a static weight `MTLResidencySet`
+/// reaches `>= 1 GiB`, it is sealed and subsequent static weights spill into a new balanced
+/// static partition (`ashhart/TensorFold` PR #10424).
+pub const STATIC_PARTITION_SEAL_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Logical partition kind inside Pewter's partitioned `MTLResidencySet` pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResidencyPartitionKind {
+    StaticWeight,
+    Dynamic,
+    Small,
+}
+
+/// Result of waiting on a Metal command buffer under bounded timeout protection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuWaitOutcome {
+    Completed,
+    Error,
+    TimedOut,
+}
+
+/// Process-wide atomic flag flipped to `true` when a Metal 4 command buffer times out and is
+/// quarantined (`zach0028/oxil` PR #90); subsequent command buffers route to the independent
+/// Metal 3 fallback `MTLCommandQueue`.
+static METAL4_DEMOTED: AtomicBool = AtomicBool::new(false);
+
+/// Total number of Metal command buffer waits that tripped `PEWTER_GPU_TIMEOUT_SECS`.
+static GPU_TIMEOUT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Process-lifetime quarantine holding timed-out `MTLCommandBuffer` handles so Metal / GPU
+/// hardware never hits a use-after-free if an unresponsive command buffer finishes late.
+struct QuarantinedCommandBuffer {
+    _cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+}
+
+unsafe impl Send for QuarantinedCommandBuffer {}
+unsafe impl Sync for QuarantinedCommandBuffer {}
+
+static QUARANTINED_CBS: OnceLock<Mutex<Vec<QuarantinedCommandBuffer>>> = OnceLock::new();
+
+/// Parse `PEWTER_GPU_TIMEOUT_SECS` (`"0"` -> `Some(None)` disabled; positive integer -> `Some(Some(Duration))`).
+pub(crate) fn parse_gpu_timeout_secs(raw: &str) -> Option<Option<Duration>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let secs = trimmed.parse::<u64>().ok()?;
+    if secs == 0 {
+        Some(None)
+    } else {
+        Some(Some(Duration::from_secs(secs)))
+    }
+}
+
+/// Configured GPU wait timeout (`PEWTER_GPU_TIMEOUT_SECS`, default `60` s, `0` disables).
+pub fn gpu_timeout_duration() -> Option<Duration> {
+    static TIMEOUT: OnceLock<Option<Duration>> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        std::env::var("PEWTER_GPU_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| parse_gpu_timeout_secs(&v))
+            .unwrap_or(Some(Duration::from_secs(DEFAULT_GPU_TIMEOUT_SECS)))
+    })
+}
+
+/// Returns `true` if Metal 4 has been demoted to the independent Metal 3 fallback queue after
+/// a command-buffer timeout/quarantine event.
+#[inline]
+pub fn is_metal4_demoted() -> bool {
+    METAL4_DEMOTED.load(Ordering::Acquire)
+}
+
+/// Total number of quarantined GPU timeouts observed in this process.
+#[inline]
+pub fn gpu_timeout_count() -> u64 {
+    GPU_TIMEOUT_COUNT.load(Ordering::Relaxed)
+}
+
+fn quarantine_and_demote_cb(cb: &ProtocolObject<dyn MTLCommandBuffer>, waited: Duration) {
+    let retained = cb.retain();
+    let quarantine = QUARANTINED_CBS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut vec) = quarantine.lock() {
+        vec.push(QuarantinedCommandBuffer { _cb: retained });
+    }
+    let count = GPU_TIMEOUT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let was_demoted = METAL4_DEMOTED.swap(true, Ordering::AcqRel);
+    eprintln!(
+        "[pewter] WARNING: Metal command buffer timed out after {:.1}s (status={:?}, count={count}); \
+         quarantined handle for process lifetime{}",
+        waited.as_secs_f64(),
+        cb.status(),
+        if was_demoted {
+            " (Metal 3 fallback already active)"
+        } else {
+            " and demoted to independent Metal 3 command queue"
+        }
+    );
+}
+
+/// Deterministic, lock-free-compatible state machine modeling GPU timeout detection,
+/// process-lifetime handle quarantine, and atomic Metal 4 -> Metal 3 fallback demotion.
+#[derive(Debug)]
+pub(crate) struct GpuTimeoutDemotionMachine<H> {
+    demoted: AtomicBool,
+    timeout_count: AtomicU64,
+    quarantine: Mutex<Vec<H>>,
+}
+
+impl<H> GpuTimeoutDemotionMachine<H> {
+    pub(crate) fn new() -> Self {
+        Self {
+            demoted: AtomicBool::new(false),
+            timeout_count: AtomicU64::new(0),
+            quarantine: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_demoted(&self) -> bool {
+        self.demoted.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn timeout_count(&self) -> u64 {
+        self.timeout_count.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn quarantined_len(&self) -> usize {
+        self.quarantine.lock().map(|v| v.len()).unwrap_or(0)
+    }
+
+    /// Select which queue generation should issue the next command buffer (`3` after demotion,
+    /// `4` while Metal 4 is healthy).
+    #[inline]
+    pub(crate) fn active_queue_gen(&self, metal4_supported: bool) -> u8 {
+        if metal4_supported && !self.is_demoted() {
+            4
+        } else {
+            3
+        }
+    }
+
+    /// Record completion or timeout for a handle `h`; on timeout, moves `h` into the
+    /// process-lifetime quarantine vector and atomically marks Metal 4 demoted.
+    pub(crate) fn record_wait_outcome(&self, outcome: GpuWaitOutcome, handle: H) -> GpuWaitOutcome {
+        if outcome == GpuWaitOutcome::TimedOut {
+            if let Ok(mut vec) = self.quarantine.lock() {
+                vec.push(handle);
+            }
+            self.timeout_count.fetch_add(1, Ordering::Relaxed);
+            self.demoted.store(true, Ordering::Release);
+        }
+        outcome
+    }
+}
+
 /// Wait for `cb` using awake-CPU polling when `wait_awake_for_resident(is_resident)` is true,
-/// else blocking `waitUntilCompleted()`.
+/// else sleep-polling under the bounded `PEWTER_GPU_TIMEOUT_SECS` watchdog (or blocking
+/// `waitUntilCompleted()` when `PEWTER_GPU_TIMEOUT_SECS=0`).
 #[inline]
 pub fn wait_command_buffer_if(cb: &ProtocolObject<dyn MTLCommandBuffer>, is_resident: bool) {
-    wait_command_buffer_with_mode(cb, wait_awake_for_resident(is_resident));
+    let _ = wait_command_buffer_with_mode_and_timeout(
+        cb,
+        wait_awake_for_resident(is_resident),
+        gpu_timeout_duration(),
+    );
 }
 
 #[inline]
 fn wait_command_buffer_with_mode(cb: &ProtocolObject<dyn MTLCommandBuffer>, awake: bool) {
+    let _ = wait_command_buffer_with_mode_and_timeout(cb, awake, gpu_timeout_duration());
+}
+
+fn wait_command_buffer_with_mode_and_timeout(
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    awake: bool,
+    timeout: Option<Duration>,
+) -> GpuWaitOutcome {
+    let initial = cb.status();
+    if matches!(
+        initial,
+        MTLCommandBufferStatus::NotEnqueued
+            | MTLCommandBufferStatus::Completed
+            | MTLCommandBufferStatus::Error
+    ) {
+        cb.waitUntilCompleted();
+        return if initial == MTLCommandBufferStatus::Error {
+            GpuWaitOutcome::Error
+        } else {
+            GpuWaitOutcome::Completed
+        };
+    }
+
+    let start = Instant::now();
     if awake {
-        let initial = cb.status();
-        if !matches!(
-            initial,
-            MTLCommandBufferStatus::NotEnqueued
-                | MTLCommandBufferStatus::Completed
-                | MTLCommandBufferStatus::Error
-        ) {
-            let start = Instant::now();
-            let mut spins: u32 = 0;
-            loop {
-                let status = cb.status();
-                if matches!(
-                    status,
-                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-                ) {
-                    break;
-                }
-                spins = spins.wrapping_add(1);
-                if (spins & 0x3FF) == 0 && start.elapsed() >= WAIT_AWAKE_SPIN_CAP {
-                    break;
-                }
-                std::hint::spin_loop();
+        let spin_cap = match timeout {
+            Some(limit) => WAIT_AWAKE_SPIN_CAP.min(limit),
+            None => WAIT_AWAKE_SPIN_CAP,
+        };
+        let mut spins: u32 = 0;
+        loop {
+            let status = cb.status();
+            if matches!(
+                status,
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            ) {
+                cb.waitUntilCompleted();
+                return if status == MTLCommandBufferStatus::Error {
+                    GpuWaitOutcome::Error
+                } else {
+                    GpuWaitOutcome::Completed
+                };
             }
+            spins = spins.wrapping_add(1);
+            if (spins & 0x3FF) == 0 && start.elapsed() >= spin_cap {
+                break;
+            }
+            std::hint::spin_loop();
         }
     }
-    cb.waitUntilCompleted();
+
+    let Some(max_wait) = timeout else {
+        cb.waitUntilCompleted();
+        return if cb.status() == MTLCommandBufferStatus::Error {
+            GpuWaitOutcome::Error
+        } else {
+            GpuWaitOutcome::Completed
+        };
+    };
+
+    // Bounded sleep-polling watchdog after the awake spin threshold: guarantees we never hang
+    // indefinitely on a wedged Metal 4 command buffer, quarantining it and demoting to Metal 3.
+    let mut poll_sleep = Duration::from_micros(100);
+    let max_poll_sleep = Duration::from_millis(2);
+    loop {
+        let status = cb.status();
+        if matches!(
+            status,
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+        ) {
+            cb.waitUntilCompleted();
+            return if status == MTLCommandBufferStatus::Error {
+                GpuWaitOutcome::Error
+            } else {
+                GpuWaitOutcome::Completed
+            };
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= max_wait {
+            quarantine_and_demote_cb(cb, elapsed);
+            return GpuWaitOutcome::TimedOut;
+        }
+        let rem = max_wait.saturating_sub(elapsed);
+        std::thread::sleep(poll_sleep.min(rem));
+        if poll_sleep < max_poll_sleep {
+            poll_sleep = (poll_sleep * 2).min(max_poll_sleep);
+        }
+    }
 }
 
 /// Wait for a committed Metal command buffer to complete.
@@ -471,35 +703,296 @@ impl MtlBuffer {
     }
 }
 
-struct ResidencySetHandle {
-    inner: std::sync::Mutex<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+/// Accounting metadata for one `MTLResidencySet` partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartitionAccounting {
+    pub(crate) bytes: usize,
+    pub(crate) count: usize,
+    pub(crate) sealed: bool,
+    pub(crate) dirty: bool,
 }
 
-// `MTLResidencySet` is serialized by `self.inner` mutex on mutations and safe to keep alive
-// alongside the queue that references it across threads.
+impl PartitionAccounting {
+    fn new() -> Self {
+        Self {
+            bytes: 0,
+            count: 0,
+            sealed: false,
+            dirty: false,
+        }
+    }
+}
+
+/// Pure-Rust partition planner for Pewter's partitioned `MTLResidencySet` pool
+/// (`ashhart/TensorFold` PR #10424):
+/// - Buffers `<= SMALL_BUFFER_RESIDENCY_THRESHOLD_BYTES` (1 MiB) -> `Small` partition.
+/// - Dynamic buffers (KV/scratch `> 1 MiB`) -> `Dynamic` partition.
+/// - Static weight buffers (`> 1 MiB`) -> balanced across unsealed `StaticWeight` partitions,
+///   sealing any static partition once it reaches `>= STATIC_PARTITION_SEAL_BYTES` (1 GiB).
+/// - Tracks per-partition `dirty` flags so only mutated partitions are committed.
+#[derive(Debug, Clone)]
+pub(crate) struct ResidencyPartitionPlanner {
+    pub(crate) small_threshold: usize,
+    pub(crate) static_seal_bytes: usize,
+    pub(crate) static_partitions: Vec<PartitionAccounting>,
+    pub(crate) dynamic_partition: PartitionAccounting,
+    pub(crate) small_partition: PartitionAccounting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartitionTarget {
+    Static(usize),
+    Dynamic,
+    Small,
+}
+
+impl ResidencyPartitionPlanner {
+    pub(crate) fn new(small_threshold: usize, static_seal_bytes: usize) -> Self {
+        Self {
+            small_threshold,
+            static_seal_bytes,
+            static_partitions: vec![PartitionAccounting::new()],
+            dynamic_partition: PartitionAccounting::new(),
+            small_partition: PartitionAccounting::new(),
+        }
+    }
+
+    pub(crate) fn default_policy() -> Self {
+        Self::new(
+            SMALL_BUFFER_RESIDENCY_THRESHOLD_BYTES,
+            STATIC_PARTITION_SEAL_BYTES,
+        )
+    }
+
+    /// Assign a buffer of `byte_len` with requested `kind` to its target partition, updating
+    /// byte/count accounting, sealing static partitions at `>= static_seal_bytes`, and marking
+    /// only the target partition dirty.
+    pub(crate) fn assign(&mut self, byte_len: usize, kind: ResidencyPartitionKind) -> PartitionTarget {
+        if byte_len <= self.small_threshold || kind == ResidencyPartitionKind::Small {
+            self.small_partition.bytes = self.small_partition.bytes.saturating_add(byte_len);
+            self.small_partition.count += 1;
+            self.small_partition.dirty = true;
+            return PartitionTarget::Small;
+        }
+        if kind == ResidencyPartitionKind::Dynamic {
+            self.dynamic_partition.bytes = self.dynamic_partition.bytes.saturating_add(byte_len);
+            self.dynamic_partition.count += 1;
+            self.dynamic_partition.dirty = true;
+            return PartitionTarget::Dynamic;
+        }
+
+        // Balanced static weight placement: prefer an unsealed static partition with the fewest
+        // bytes that still fits under `static_seal_bytes`, else the lightest unsealed partition;
+        // if all static partitions are sealed, open a new static partition.
+        let chosen = self
+            .static_partitions
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.sealed && p.bytes.saturating_add(byte_len) <= self.static_seal_bytes)
+            .min_by_key(|(_, p)| p.bytes)
+            .map(|(i, _)| i)
+            .or_else(|| {
+                // If an empty unsealed partition exists, place the oversized buffer there.
+                self.static_partitions
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| !p.sealed && p.count == 0)
+                    .map(|(i, _)| i)
+            })
+            .or_else(|| {
+                // If all unsealed partitions already hold data and adding `byte_len` would
+                // overflow the 1 GiB cap, open a fresh partition to stay balanced.
+                let has_unsealed = self.static_partitions.iter().any(|p| !p.sealed);
+                if has_unsealed {
+                    // Only spill into a new partition if existing unsealed ones are non-empty.
+                    let idx = self.static_partitions.len();
+                    self.static_partitions.push(PartitionAccounting::new());
+                    Some(idx)
+                } else {
+                    let idx = self.static_partitions.len();
+                    self.static_partitions.push(PartitionAccounting::new());
+                    Some(idx)
+                }
+            })
+            .unwrap();
+
+        let part = &mut self.static_partitions[chosen];
+        part.bytes = part.bytes.saturating_add(byte_len);
+        part.count += 1;
+        part.dirty = true;
+        if part.bytes >= self.static_seal_bytes {
+            part.sealed = true;
+        }
+        PartitionTarget::Static(chosen)
+    }
+
+    /// Collect all currently dirty partitions and clear their `dirty` flags.
+    pub(crate) fn take_dirty(&mut self) -> Vec<PartitionTarget> {
+        let mut dirty = Vec::new();
+        for (i, p) in self.static_partitions.iter_mut().enumerate() {
+            if p.dirty {
+                p.dirty = false;
+                dirty.push(PartitionTarget::Static(i));
+            }
+        }
+        if self.dynamic_partition.dirty {
+            self.dynamic_partition.dirty = false;
+            dirty.push(PartitionTarget::Dynamic);
+        }
+        if self.small_partition.dirty {
+            self.small_partition.dirty = false;
+            dirty.push(PartitionTarget::Small);
+        }
+        dirty
+    }
+}
+
+struct ResidencyPoolInner {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queues: [Retained<ProtocolObject<dyn MTLCommandQueue>>; 2],
+    planner: ResidencyPartitionPlanner,
+    static_sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+    dynamic_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    small_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+}
+
+impl ResidencyPoolInner {
+    fn create_set(
+        device: &ProtocolObject<dyn MTLDevice>,
+        queues: &[Retained<ProtocolObject<dyn MTLCommandQueue>>; 2],
+        label: &str,
+        initial_capacity: usize,
+    ) -> Option<Retained<ProtocolObject<dyn MTLResidencySet>>> {
+        let desc = MTLResidencySetDescriptor::new();
+        unsafe {
+            desc.setInitialCapacity(initial_capacity);
+        }
+        desc.setLabel(Some(&NSString::from_str(label)));
+        let rs = device.newResidencySetWithDescriptor_error(&desc).ok()?;
+        rs.requestResidency();
+        for q in queues {
+            q.addResidencySet(&rs);
+        }
+        Some(rs)
+    }
+
+    fn new(
+        device: Retained<ProtocolObject<dyn MTLDevice>>,
+        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+        aux_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    ) -> Option<Self> {
+        let queues = [queue, aux_queue];
+        let static0 = Self::create_set(&device, &queues, "pewter.residency.static.0", 128)?;
+        let dynamic_set = Self::create_set(&device, &queues, "pewter.residency.dynamic", 128)?;
+        let small_set = Self::create_set(&device, &queues, "pewter.residency.small", 256)?;
+        Some(Self {
+            device,
+            queues,
+            planner: ResidencyPartitionPlanner::default_policy(),
+            static_sets: vec![static0],
+            dynamic_set,
+            small_set,
+        })
+    }
+
+    fn ensure_static_set(&mut self, idx: usize) -> Option<&ProtocolObject<dyn MTLResidencySet>> {
+        while self.static_sets.len() <= idx {
+            let label = format!("pewter.residency.static.{}", self.static_sets.len());
+            let rs = Self::create_set(&self.device, &self.queues, &label, 128)?;
+            self.static_sets.push(rs);
+        }
+        self.static_sets.get(idx).map(|r| r.as_ref())
+    }
+
+    fn register_batch(&mut self, bufs: &[&MtlBuffer], default_kind: ResidencyPartitionKind) {
+        if bufs.is_empty() {
+            return;
+        }
+        for buf in bufs {
+            let target = self.planner.assign(buf.len(), default_kind);
+            let alloc: &ProtocolObject<dyn MTLAllocation> = Proto::from_ref(buf.raw());
+            match target {
+                PartitionTarget::Static(idx) => {
+                    if let Some(rs) = self.ensure_static_set(idx) {
+                        rs.addAllocation(alloc);
+                    }
+                }
+                PartitionTarget::Dynamic => {
+                    self.dynamic_set.addAllocation(alloc);
+                }
+                PartitionTarget::Small => {
+                    self.small_set.addAllocation(alloc);
+                }
+            }
+        }
+        for target in self.planner.take_dirty() {
+            match target {
+                PartitionTarget::Static(idx) => {
+                    if let Some(rs) = self.static_sets.get(idx) {
+                        rs.commit();
+                        rs.requestResidency();
+                    }
+                }
+                PartitionTarget::Dynamic => {
+                    self.dynamic_set.commit();
+                    self.dynamic_set.requestResidency();
+                }
+                PartitionTarget::Small => {
+                    self.small_set.commit();
+                    self.small_set.requestResidency();
+                }
+            }
+        }
+    }
+
+    /// Anti-eviction 1000 ms heartbeat across active static weight partitions (plus active
+    /// dynamic/small partitions) so macOS never demotes resident pages on Apple7/8 M1/M2.
+    fn heartbeat_request_residency(&self) {
+        for (i, part) in self.planner.static_partitions.iter().enumerate() {
+            if part.count > 0
+                && let Some(rs) = self.static_sets.get(i)
+            {
+                rs.requestResidency();
+            }
+        }
+        if self.planner.dynamic_partition.count > 0 {
+            self.dynamic_set.requestResidency();
+        }
+        if self.planner.small_partition.count > 0 {
+            self.small_set.requestResidency();
+        }
+    }
+}
+
+struct ResidencySetHandle {
+    inner: Mutex<ResidencyPoolInner>,
+}
+
+// `ResidencyPoolInner` is serialized by `self.inner` mutex on mutations and safe to keep alive
+// alongside the queues that reference its `MTLResidencySet`s across threads.
 unsafe impl Send for ResidencySetHandle {}
 unsafe impl Sync for ResidencySetHandle {}
 
 struct ResidencySetGuard {
-    handle: std::sync::Arc<ResidencySetHandle>,
-    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    handle: Arc<ResidencySetHandle>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     heartbeat: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ResidencySetGuard {
-    fn new(rs: Retained<ProtocolObject<dyn MTLResidencySet>>) -> Self {
-        let handle = std::sync::Arc::new(ResidencySetHandle {
-            inner: std::sync::Mutex::new(rs),
+    fn new(pool: ResidencyPoolInner) -> Self {
+        let handle = Arc::new(ResidencySetHandle {
+            inner: Mutex::new(pool),
         });
-        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let interval_ms = residency_heartbeat_ms();
         let heartbeat = if interval_ms > 0 {
-            let h_bg = std::sync::Arc::clone(&handle);
-            let s_bg = std::sync::Arc::clone(&stop);
+            let h_bg = Arc::clone(&handle);
+            let s_bg = Arc::clone(&stop);
             std::thread::Builder::new()
                 .name("pewter-residency-hb".to_string())
                 .spawn(move || {
-                    let wait_dur = std::time::Duration::from_millis(interval_ms.clamp(100, 30_000));
+                    let wait_dur = Duration::from_millis(interval_ms.clamp(100, 30_000));
                     let (mu, cv) = &*s_bg;
                     let mut stopped = mu.lock().unwrap();
                     while !*stopped {
@@ -508,10 +1001,13 @@ impl ResidencySetGuard {
                         if *stopped {
                             break;
                         }
-                        // Non-blocking heartbeat: keep calling `requestResidency()` even while
-                        // GPU commands run so macOS doesn't demote resident pages on Apple7/8.
-                        if let Ok(rs) = h_bg.inner.try_lock() {
-                            rs.requestResidency();
+                        if is_metal4_demoted() {
+                            continue;
+                        }
+                        // Non-blocking heartbeat: keep calling `requestResidency()` across active
+                        // static partitions so macOS doesn't demote resident pages on Apple7/8.
+                        if let Ok(pool) = h_bg.inner.try_lock() {
+                            pool.heartbeat_request_residency();
                         }
                     }
                 })
@@ -541,11 +1037,14 @@ impl Drop for ResidencySetGuard {
 }
 
 /// Core Metal runtime context holding device, primary + auxiliary command queues,
-/// optional Metal 3.2/4.0 `MTLResidencySet`, and compiled pipelines.
+/// independent Metal 3 fallback queues (activated automatically on Metal 4 timeout/quarantine),
+/// partitioned Metal 3.2/4.0 `MTLResidencySet` pool, and compiled pipelines.
 pub struct MetalContext {
     pub device: Retained<ProtocolObject<dyn MTLDevice>>,
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pub aux_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    fallback_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    fallback_aux_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     residency_set: Option<ResidencySetGuard>,
     pub lang_version: MTLLanguageVersion,
     pub lang_version_str: &'static str,
@@ -566,6 +1065,14 @@ impl MetalContext {
         let aux_queue = device
             .newCommandQueue()
             .context("Failed to create auxiliary Metal command queue")?;
+        // Independent Metal 3 fallback queues with zero residency sets attached so timeout
+        // demotion can escape a wedged Metal 4 queue cleanly without UAF.
+        let fallback_queue = device
+            .newCommandQueue()
+            .context("Failed to create Metal 3 fallback command queue")?;
+        let fallback_aux_queue = device
+            .newCommandQueue()
+            .context("Failed to create Metal 3 fallback auxiliary command queue")?;
 
         let metal4_supported = device.supportsFamily(MTLGPUFamily::Metal4);
         let apple10_mpp_supported = supports_apple10_mpp_for_device(&device);
@@ -573,21 +1080,9 @@ impl MetalContext {
         let (lang_version, lang_version_str) = select_metal_language_version(&device);
         let unretained_cb = unretained_cb_enabled();
 
-        let residency_set = if residency_set_enabled() {
-            let desc = MTLResidencySetDescriptor::new();
-            unsafe {
-                desc.setInitialCapacity(256);
-            }
-            desc.setLabel(Some(&NSString::from_str("pewter.residency")));
-            match device.newResidencySetWithDescriptor_error(&desc) {
-                Ok(rs) => {
-                    rs.requestResidency();
-                    queue.addResidencySet(&rs);
-                    aux_queue.addResidencySet(&rs);
-                    Some(ResidencySetGuard::new(rs))
-                }
-                Err(_) => None,
-            }
+        let residency_set = if residency_set_enabled() && !is_metal4_demoted() {
+            ResidencyPoolInner::new(device.clone(), queue.clone(), aux_queue.clone())
+                .map(ResidencySetGuard::new)
         } else {
             None
         };
@@ -596,6 +1091,8 @@ impl MetalContext {
             device,
             queue,
             aux_queue,
+            fallback_queue,
+            fallback_aux_queue,
             residency_set,
             lang_version,
             lang_version_str,
@@ -619,31 +1116,50 @@ impl MetalContext {
         self.apple10_mpp_supported
     }
 
-    /// Short display tag for active Metal target (e.g. `4.0+res` or `3.1`).
+    /// Whether Metal 4 has been demoted to the independent Metal 3 fallback queue.
+    #[inline]
+    pub fn metal4_demoted(&self) -> bool {
+        is_metal4_demoted()
+    }
+
+    /// Short display tag for active Metal target (e.g. `4.0+res`, `3.1`, or `3.1-fallback`).
     pub fn metal_target_tag(&self) -> String {
-        if self.residency_set.is_some() {
+        if is_metal4_demoted() {
+            "3.1-fallback".to_string()
+        } else if self.residency_set.is_some() {
             format!("{}+res", self.lang_version_str)
         } else {
             self.lang_version_str.to_string()
         }
     }
 
-    /// Register long-lived Metal buffers into the queue-attached `MTLResidencySet` (Metal 3.2/4.0)
-    /// so the GPU pins residency once instead of re-tracking them on every command buffer commit.
+    /// Register long-lived static Metal buffers into the partitioned `MTLResidencySet` pool:
+    /// buffers `<= 1 MiB` route to the small-buffer partition; buffers `> 1 MiB` balance across
+    /// static weight partitions sealed at `>= 1 GiB`. Only dirty partitions are committed.
     pub fn register_resident(&self, bufs: &[&MtlBuffer]) {
+        self.register_resident_with_kind(bufs, ResidencyPartitionKind::StaticWeight);
+    }
+
+    /// Register dynamic KV/scratch Metal buffers into the dynamic (`> 1 MiB`) or small (`<= 1 MiB`)
+    /// `MTLResidencySet` partition, leaving static weight partitions untouched.
+    pub fn register_dynamic_resident(&self, bufs: &[&MtlBuffer]) {
+        self.register_resident_with_kind(bufs, ResidencyPartitionKind::Dynamic);
+    }
+
+    /// Register Metal buffers with an explicit [`ResidencyPartitionKind`] hint.
+    pub fn register_resident_with_kind(
+        &self,
+        bufs: &[&MtlBuffer],
+        kind: ResidencyPartitionKind,
+    ) {
+        if bufs.is_empty() || is_metal4_demoted() {
+            return;
+        }
         let Some(ref rs_guard) = self.residency_set else {
             return;
         };
-        if bufs.is_empty() {
-            return;
-        }
-        if let Ok(rs) = rs_guard.handle.inner.lock() {
-            for buf in bufs {
-                let alloc: &ProtocolObject<dyn MTLAllocation> = Proto::from_ref(buf.raw());
-                rs.addAllocation(alloc);
-            }
-            rs.commit();
-            rs.requestResidency();
+        if let Ok(mut pool) = rs_guard.handle.inner.lock() {
+            pool.register_batch(bufs, kind);
         }
     }
 
@@ -816,8 +1332,15 @@ impl MetalContext {
             .ok_or_else(|| anyhow!("Metal compute pipeline '{name}' not found"))
     }
 
-    /// Allocate a new command buffer on this context's primary command queue.
+    /// Allocate a new command buffer on this context's primary command queue (automatically
+    /// routing to the independent Metal 3 fallback queue after a Metal 4 timeout/quarantine).
     pub fn new_command_buffer(&self) -> Retained<ProtocolObject<dyn MTLCommandBuffer>> {
+        if is_metal4_demoted() {
+            return self
+                .fallback_queue
+                .commandBuffer()
+                .expect("Metal 3 fallback commandQueue.commandBuffer() returned nil");
+        }
         if self.unretained_cb {
             self.queue
                 .commandBufferWithUnretainedReferences()
@@ -830,8 +1353,15 @@ impl MetalContext {
     }
 
     /// Allocate a new command buffer on the auxiliary command queue (used to overlap
-    /// DFlash2 `append_and_propose` concurrently with target `rollback_async` on idle GPU cores).
+    /// DFlash2 `append_and_propose` concurrently with target `rollback_async` on idle GPU cores),
+    /// routing to the independent Metal 3 fallback aux queue after Metal 4 demotion.
     pub fn new_aux_command_buffer(&self) -> Retained<ProtocolObject<dyn MTLCommandBuffer>> {
+        if is_metal4_demoted() {
+            return self
+                .fallback_aux_queue
+                .commandBuffer()
+                .expect("Metal 3 fallback aux commandQueue.commandBuffer() returned nil");
+        }
         if self.unretained_cb {
             self.aux_queue
                 .commandBufferWithUnretainedReferences()
@@ -874,7 +1404,7 @@ impl MetalContext {
         if bufs.is_empty() {
             return;
         }
-        self.register_resident(bufs);
+        self.register_dynamic_resident(bufs);
         let cb = self.new_command_buffer();
         if let Some(blit) = cb.blitCommandEncoder() {
             for buf in bufs {
@@ -1211,5 +1741,165 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn residency_partition_planner_routes_balances_seals_and_commits_dirty_only() {
+        let mut planner = ResidencyPartitionPlanner::default_policy();
+        let mib = 1024 * 1024;
+        let gib = 1024 * mib;
+
+        // 1. Small buffers (<= 1 MiB) always route to Small regardless of hint.
+        assert_eq!(
+            planner.assign(64 * 1024, ResidencyPartitionKind::StaticWeight),
+            PartitionTarget::Small
+        );
+        assert_eq!(
+            planner.assign(mib, ResidencyPartitionKind::Dynamic),
+            PartitionTarget::Small
+        );
+        assert_eq!(planner.small_partition.count, 2);
+        assert_eq!(planner.small_partition.bytes, 64 * 1024 + mib);
+        assert_eq!(planner.take_dirty(), vec![PartitionTarget::Small]);
+        assert!(planner.take_dirty().is_empty(), "clean partitions must not re-commit");
+
+        // 2. Dynamic buffers (> 1 MiB) route exclusively to Dynamic partition.
+        assert_eq!(
+            planner.assign(16 * mib, ResidencyPartitionKind::Dynamic),
+            PartitionTarget::Dynamic
+        );
+        assert_eq!(planner.dynamic_partition.count, 1);
+        assert_eq!(planner.take_dirty(), vec![PartitionTarget::Dynamic]);
+
+        // 3. Static buffers (> 1 MiB) fill static partition 0 and seal once >= 1 GiB.
+        assert_eq!(
+            planner.assign(600 * mib, ResidencyPartitionKind::StaticWeight),
+            PartitionTarget::Static(0)
+        );
+        assert!(!planner.static_partitions[0].sealed);
+        assert_eq!(planner.take_dirty(), vec![PartitionTarget::Static(0)]);
+
+        // Adding another 500 MiB overflows 1 GiB -> spills to a fresh balanced partition 1!
+        assert_eq!(
+            planner.assign(500 * mib, ResidencyPartitionKind::StaticWeight),
+            PartitionTarget::Static(1)
+        );
+        assert!(!planner.static_partitions[1].sealed);
+        // Only partition 1 is dirty; partition 0 stays clean.
+        assert_eq!(planner.take_dirty(), vec![PartitionTarget::Static(1)]);
+
+        // Adding 424 MiB fits in partition 0 (600 + 424 = 1024 MiB == 1 GiB) and seals it,
+        // wait: partition 1 has fewer bytes (500 < 600) and 500 + 424 = 924 <= 1024, so balanced
+        // placement picks the lighter partition 1 first!
+        assert_eq!(
+            planner.assign(424 * mib, ResidencyPartitionKind::StaticWeight),
+            PartitionTarget::Static(1)
+        );
+        assert_eq!(planner.static_partitions[1].bytes, 924 * mib);
+
+        // Next 424 MiB fits in partition 0 (600 + 424 = 1024 MiB == 1 GiB) and seals partition 0!
+        assert_eq!(
+            planner.assign(424 * mib, ResidencyPartitionKind::StaticWeight),
+            PartitionTarget::Static(0)
+        );
+        assert_eq!(planner.static_partitions[0].bytes, gib);
+        assert!(planner.static_partitions[0].sealed);
+
+        // Adding 100 MiB fills partition 1 to 1024 MiB == 1 GiB and seals partition 1!
+        assert_eq!(
+            planner.assign(100 * mib, ResidencyPartitionKind::StaticWeight),
+            PartitionTarget::Static(1)
+        );
+        assert_eq!(planner.static_partitions[1].bytes, gib);
+        assert!(planner.static_partitions[1].sealed);
+
+        // Both static partitions 0 and 1 are sealed -> next static weight opens partition 2!
+        let _ = planner.take_dirty();
+        assert_eq!(
+            planner.assign(2 * mib, ResidencyPartitionKind::StaticWeight),
+            PartitionTarget::Static(2)
+        );
+        assert_eq!(planner.static_partitions.len(), 3);
+        assert_eq!(planner.take_dirty(), vec![PartitionTarget::Static(2)]);
+        assert!(!planner.dynamic_partition.dirty);
+        assert!(!planner.small_partition.dirty);
+    }
+
+    #[test]
+    fn gpu_timeout_parser_and_demotion_quarantine_state_machine() {
+        assert_eq!(parse_gpu_timeout_secs("0"), Some(None));
+        assert_eq!(parse_gpu_timeout_secs(" 0 "), Some(None));
+        assert_eq!(
+            parse_gpu_timeout_secs("60"),
+            Some(Some(Duration::from_secs(60)))
+        );
+        assert_eq!(
+            parse_gpu_timeout_secs("15"),
+            Some(Some(Duration::from_secs(15)))
+        );
+        assert_eq!(parse_gpu_timeout_secs(""), None);
+        assert_eq!(parse_gpu_timeout_secs("-5"), None);
+        assert_eq!(parse_gpu_timeout_secs("abc"), None);
+
+        let machine: GpuTimeoutDemotionMachine<u64> = GpuTimeoutDemotionMachine::new();
+        assert!(!machine.is_demoted());
+        assert_eq!(machine.active_queue_gen(true), 4);
+        assert_eq!(machine.active_queue_gen(false), 3);
+        assert_eq!(machine.quarantined_len(), 0);
+        assert_eq!(machine.timeout_count(), 0);
+
+        // Healthy completions and non-timeout errors never demote or quarantine.
+        assert_eq!(
+            machine.record_wait_outcome(GpuWaitOutcome::Completed, 101),
+            GpuWaitOutcome::Completed
+        );
+        assert_eq!(
+            machine.record_wait_outcome(GpuWaitOutcome::Error, 102),
+            GpuWaitOutcome::Error
+        );
+        assert!(!machine.is_demoted());
+        assert_eq!(machine.active_queue_gen(true), 4);
+        assert_eq!(machine.quarantined_len(), 0);
+
+        // First timeout quarantines handle, increments count, and atomically demotes to Metal 3.
+        assert_eq!(
+            machine.record_wait_outcome(GpuWaitOutcome::TimedOut, 999),
+            GpuWaitOutcome::TimedOut
+        );
+        assert!(machine.is_demoted());
+        assert_eq!(machine.active_queue_gen(true), 3);
+        assert_eq!(machine.timeout_count(), 1);
+        assert_eq!(machine.quarantined_len(), 1);
+
+        // Subsequent timeout stays demoted and preserves all quarantined handles without drop.
+        assert_eq!(
+            machine.record_wait_outcome(GpuWaitOutcome::TimedOut, 1000),
+            GpuWaitOutcome::TimedOut
+        );
+        assert!(machine.is_demoted());
+        assert_eq!(machine.timeout_count(), 2);
+        assert_eq!(machine.quarantined_len(), 2);
+    }
+
+    #[test]
+    fn metal_context_partitioned_residency_registration_smoke() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let small_buf = MtlBuffer::alloc(&ctx.device, 64 * 1024).expect("alloc 64 KiB");
+        let dyn_buf = MtlBuffer::alloc(&ctx.device, 2 * 1024 * 1024).expect("alloc 2 MiB dyn");
+        let static_buf =
+            MtlBuffer::alloc(&ctx.device, 2 * 1024 * 1024).expect("alloc 2 MiB static");
+        ctx.register_resident(&[&small_buf, &static_buf]);
+        ctx.register_dynamic_resident(&[&dyn_buf]);
+        let cb = ctx.new_command_buffer();
+        cb.commit();
+        let outcome = wait_command_buffer_with_mode_and_timeout(
+            &cb,
+            true,
+            Some(Duration::from_secs(10)),
+        );
+        assert_eq!(outcome, GpuWaitOutcome::Completed);
+        assert!(!ctx.metal4_demoted());
     }
 }

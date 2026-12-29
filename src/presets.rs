@@ -99,7 +99,7 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Pack-of-Pups 35B MoE",
         mode_tag: "Fast · Resident Q8 + DFlash-2",
         ram_summary: "~12.0 GB Metal / 0.3 GB Phys",
-        speed_summary: "65.4–66.5 tok/s · 399–417 pp (ANE)",
+        speed_summary: "71.4 tok/s · 424 pp (ANE)",
         description: "Lossless Q8 dense + ternary MoE resident in unified memory. Best coding accuracy & top speed on 24–32+ GB Macs.",
         min_system_ram_gb: 24,
         hf_repo: "LoyalAI/Pack-of-Pups",
@@ -191,7 +191,7 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Muse Glimmer 1.5-30B",
         mode_tag: "Fast · Resident Ora-2.5bpw / Q4_K + DFlash-2",
         ram_summary: "~10.2 GB Metal (Ora-2.5bpw)",
-        speed_summary: "12.5 tok/s · 59–83 pp (ANE) · 14.2–14.7 (Q4_K)",
+        speed_summary: "13.0 tok/s · 62–87 pp (ANE) · 14.2–14.7 (Q4_K)",
         description: "All 52 dense layers pinned zero-copy (~10.2 GB Ora-2.5bpw or ~16.8 GB Q4_K) with Spine-First DFlash-2 draft-tree verification. Fits 16–32+ GB Macs.",
         min_system_ram_gb: 16,
         hf_repo: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
@@ -237,7 +237,7 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         title: "Inkling-2-Mini 26.4B",
         mode_tag: "Fast · GSQ-RCO IQ2_S + Hybrid ANE (Apache-2.0)",
         ram_summary: "~8.5 GB Metal / 0.15 GB Phys",
-        speed_summary: "18.2 tok/s · 142 pp (ANE 3× loop reuse)",
+        speed_summary: "19.7 tok/s · 164 pp (ANE + BM64 + BF16)",
         description: "Open Apache-2.0 looped 26.4B MoE (24 phys / 48 logical layers) in pure Rust + Metal + Hybrid GPU||ANE prefill with SSD-streamed BF16 embeddings and zero-RAM ContextCopy speculation.",
         min_system_ram_gb: 16,
         hf_repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
@@ -722,7 +722,7 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
     let eff_scale = 1.0 / (0.85 / bw_scale + 0.15);
 
     match spec.id {
-        PresetId::PupsFast => format!("~{:.0} tok/s", 66.5 * eff_scale),
+        PresetId::PupsFast => format!("~{:.0} tok/s", 71.4 * eff_scale),
         PresetId::PupsBalanced | PresetId::PupsLowRam | PresetId::PupsUltraLow => {
             let mib = spec.expert_cache_mib.unwrap_or(1536);
             let total_slots = (mib * 1024 * 1024) / crate::format::EXPERT_STRIDE_BYTES;
@@ -748,7 +748,7 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
                         lo.contains("2.5bpw") || lo.contains("3.1bpw") || lo.contains("ora-")
                     })
                     .unwrap_or(false);
-            let base = if is_ora_iq { 12.5 } else { 14.2 };
+            let base = if is_ora_iq { 13.0 } else { 14.2 };
             format!("~{:.1} tok/s", base * eff_scale)
         }
         PresetId::GlimmerLowRam => {
@@ -758,7 +758,7 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
             format!("~{:.1} tok/s", 1000.0 / t_ms)
         }
         PresetId::InklingFast => {
-            format!("~{:.1} tok/s", 18.2 * eff_scale)
+            format!("~{:.1} tok/s", 19.7 * eff_scale)
         }
         PresetId::NeutrinoFast | PresetId::NeutrinoCompact => {
             format!("~{:.0} tok/s", 27.0 * eff_scale)

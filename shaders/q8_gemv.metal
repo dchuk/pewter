@@ -3048,6 +3048,143 @@ kernel void q8_lm_head_skinny_m4_r1(
     }
 }
 
+// 12o. Single-Simdgroup Register-Prefetched Zero-Barrier Q8 AMX GEMV (B=2..8, annul PR #286).
+//      1 SG/TG (TG=32), 8 output rows/TG, BK=64, 2,304 B (2.25 KB) TG SRAM,
+//      ZERO cross-SG threadgroup_barrier (simdgroup_barrier only!), FP16-pipe SWAR
+//      Q8 dequant + register-prefetched K-loop overlapping device loads with AMX.
+// Grid: threadgroups = ((M + 7) / 8, 1, 1), threadsPerThreadgroup = (32, 1, 1)
+[[max_total_threads_per_threadgroup(32)]]
+kernel void q8_gemv_1sg_smallb(
+    const device bfloat* x  [[buffer(0)]],
+    const device uchar*  q  [[buffer(1)]],
+    const device half*   s  [[buffer(2)]],
+    device bfloat*       y  [[buffer(3)]],
+    constant Q8GemvParams& p [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint B  = p.B;
+    const uint r0 = tg_id * 8u;
+    if (r0 >= p.M || B == 0u || p.N == 0u) {
+        return;
+    }
+
+    // 2,304 B total TG SRAM (1,152 B sX + 1,152 B sW; disjoint 256 B c_out epilogue).
+    // Stride 72 halfs = 144 B (odd multiple of 16 B -> 0 bank conflicts on Apple G13+).
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half sX[8 * 72]; // 1,152 B ([8 tokens][64 K])
+            alignas(16) half sW[8 * 72]; // 1,152 B ([8 rows][64 K])
+        } tiles;
+        alignas(16) float c_out[64];     //   256 B (disjoint epilogue staging)
+    } smem;
+    threadgroup half* sX = smem.tiles.sX;
+    threadgroup half* sW = smem.tiles.sW;
+
+    const uint n_groups = p.N >> 7;
+    const uint row_u4   = p.N >> 4;
+    const uint x_row_u4 = p.N >> 3;
+
+    // 32 lanes = 8 rows x 4 chunks of 16 elements = 64 K per step.
+    const uint loc_r = lane >> 2;  // 0..7 (token for sX, output row for sW)
+    const uint loc_c = lane & 3u;  // 0..3 (16 elems each -> 64 K)
+    const uint out_r = r0 + loc_r;
+    const bool w_ok  = (out_r < p.M);
+
+    const device uint4* q4_row = reinterpret_cast<const device uint4*>(q)
+        + ulong(w_ok ? out_r : 0u) * ulong(row_u4) + ulong(loc_c);
+    const device half* s_row = s + ulong(w_ok ? out_r : 0u) * ulong(n_groups);
+    const device uint4* x4_base = reinterpret_cast<const device uint4*>(x);
+
+    threadgroup half4* sx_dst = reinterpret_cast<threadgroup half4*>(sX + loc_r * 72u + loc_c * 16u);
+    threadgroup half4* sw_dst = reinterpret_cast<threadgroup half4*>(sW + loc_r * 72u + loc_c * 16u);
+
+    for (uint b0 = 0u; b0 < B; b0 += 8u) {
+        const uint nb   = metal::min(8u, B - b0);
+        const bool x_ok = (loc_r < nb);
+        const device uint4* x4_row = x4_base
+            + ulong(b0 + (x_ok ? loc_r : 0u)) * ulong(x_row_u4) + ulong(loc_c * 2u);
+
+        simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        // Zero OOB rows once per b0 chunk (never overwritten inside the K-loop).
+        if (!x_ok) {
+            sx_dst[0] = half4(0.0h);
+            sx_dst[1] = half4(0.0h);
+            sx_dst[2] = half4(0.0h);
+            sx_dst[3] = half4(0.0h);
+        }
+        if (!w_ok) {
+            sw_dst[0] = half4(0.0h);
+            sw_dst[1] = half4(0.0h);
+            sw_dst[2] = half4(0.0h);
+            sw_dst[3] = half4(0.0h);
+        }
+
+        // Register prefetch k0 = 0 before entering the K-loop.
+        uint4 pf_x0 = x_ok ? x4_row[0] : uint4(0u);
+        uint4 pf_x1 = x_ok ? x4_row[1] : uint4(0u);
+        uint4 pf_q  = w_ok ? q4_row[0] : uint4(0u);
+        half  pf_s  = w_ok ? s_row[0]  : half(0.0h);
+
+        for (uint k0 = 0u; k0 < p.N; k0 += 64u) {
+            // Stage current tile from prefetch registers -> TG SRAM (all 64-bit half4 stores).
+            if (x_ok) {
+                sx_dst[0] = bf4_u2_to_half4_fast(pf_x0.xy);
+                sx_dst[1] = bf4_u2_to_half4_fast(pf_x0.zw);
+                sx_dst[2] = bf4_u2_to_half4_fast(pf_x1.xy);
+                sx_dst[3] = bf4_u2_to_half4_fast(pf_x1.zw);
+            }
+            if (w_ok) {
+                q8_dequant16_row_swar(pf_q, half2(pf_s), sw_dst);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Issue next K-tile device loads into registers BEFORE AMX MMA so DRAM/L2
+            // latency overlaps with the 8 simdgroup_multiply_accumulate instructions.
+            const uint k_next = k0 + 64u;
+            if (k_next < p.N) {
+                if (x_ok) {
+                    const uint xi = k_next >> 3;
+                    pf_x0 = x4_row[xi + 0u];
+                    pf_x1 = x4_row[xi + 1u];
+                }
+                if (w_ok) {
+                    pf_q = q4_row[k_next >> 4];
+                    pf_s = s_row[k_next >> 7];
+                }
+            }
+
+            #pragma unroll
+            for (uint c = 0u; c < 8u; ++c) {
+                simdgroup_half8x8 A, Bmat;
+                simdgroup_load(A, sX + c * 8u, 72ul);
+                simdgroup_load(Bmat, sW + c * 8u, 72ul, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(C, A, Bmat, C);
+            }
+            if (k_next < p.N) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(C, smem.c_out, 8ul);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint i = 0u; i < 2u; ++i) {
+            const uint idx = i * 32u + lane;
+            const uint b = idx >> 3;
+            const uint r = idx & 7u;
+            if (b < nb && (r0 + r) < p.M) {
+                y[ulong(b0 + b) * ulong(p.M) + ulong(r0 + r)] = bfloat(smem.c_out[idx]);
+            }
+        }
+        if (b0 + 8u < B) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
 #if __METAL_VERSION__ >= 320
 // =============================================================================
 // 13. Apple9+ / M4+ (arch_gen >= 16) 0-ULP FP16-Pipe Q8 Unpack + BF16 HW MMA

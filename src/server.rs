@@ -49,6 +49,16 @@ static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(1);
 // Backend-Agnostic Inference Interface
 // =============================================================================
 
+/// Sentinel error message emitted when an inference backend aborts early because the HTTP/SSE
+/// client disconnected (`tx.is_closed()` / `tx.send().is_err()`).
+pub const CLIENT_DISCONNECTED_ERR: &str = "client_disconnected";
+
+/// Returns `true` when `err` represents an expected client-disconnect cancellation.
+pub fn is_client_disconnected_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.to_string().contains(CLIENT_DISCONNECTED_ERR))
+}
+
 /// Normalized generation request handed from the HTTP layer to an [`InferenceBackend`].
 #[derive(Debug, Clone)]
 pub struct GenRequest {
@@ -70,6 +80,20 @@ pub struct GenRequest {
     pub is_aux_request: bool,
     pub use_dflash: bool,
     pub response_format: Option<ResponseFormatSpec>,
+    /// Optional raw JSON `response_format` object forwarded to Jinja chat templates
+    /// (e.g., Muse Glimmer `render_chat_template_src` structured-output schema injection).
+    pub raw_response_format: Option<Value>,
+}
+
+/// Normalized prompt-token counting request handed to [`InferenceBackend::count_tokens`]
+/// (used by Anthropic `POST /v1/messages/count_tokens` without touching GPU/KV state).
+#[derive(Debug, Clone)]
+pub struct CountTokensInput {
+    pub messages: Vec<(String, String)>,
+    pub raw_messages: Vec<Value>,
+    pub tools: Option<Vec<Value>>,
+    pub enable_thinking: bool,
+    pub reasoning_effort: Option<String>,
 }
 
 /// One candidate entry inside OpenAI `logprobs.content[i].top_logprobs`.
@@ -227,6 +251,30 @@ pub trait InferenceBackend: Send + Sync + 'static {
     /// Optional hook invoked on server startup to attach the server's opt-in cross-request
     /// [`GlobalSamCache`] (`PEWTER_GLOBAL_SAM=1`, default OFF for strict per-request isolation).
     fn attach_global_sam(&self, _sam: Arc<GlobalSamCache>) {}
+
+    /// Count exact input tokens for a formatted chat request (chat template + tools + tokenizer)
+    /// without touching GPU state or KV caches (`POST /v1/messages/count_tokens`).
+    ///
+    /// Default implementation provides a deterministic lightweight UTF-8 heuristic fallback
+    /// (`ceil(chars / 4)`) for backends that have not overridden exact tokenization.
+    fn count_tokens(&self, req: &CountTokensInput) -> Result<usize> {
+        let mut total_chars = 0usize;
+        if !req.raw_messages.is_empty() {
+            for msg in &req.raw_messages {
+                total_chars += msg.to_string().len();
+            }
+        } else {
+            for (role, content) in &req.messages {
+                total_chars += role.len() + content.len() + 8;
+            }
+        }
+        if let Some(ref tools) = req.tools {
+            for t in tools {
+                total_chars += t.to_string().len();
+            }
+        }
+        Ok(total_chars.div_ceil(4).max(1))
+    }
 }
 
 /// Consolidated runtime configuration for [`serve_openai_with_server_config`] and
@@ -3097,6 +3145,7 @@ pub fn build_router_with_server_config(
         .route("/v1/completions", post(handle_completions))
         .route("/v1/responses", post(handle_responses))
         .route("/v1/messages", post(handle_anthropic_messages))
+        .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
         .route("/api/version", get(handle_ollama_version))
         .route("/api/tags", get(handle_ollama_tags))
         .route("/api/chat", post(handle_ollama_chat))
@@ -3512,6 +3561,7 @@ async fn handle_chat_completions(
         is_aux_request,
         use_dflash: req.use_dflash.unwrap_or(true),
         response_format: ResponseFormatSpec::from_openai_value(raw_response_format.as_ref()),
+        raw_response_format: raw_response_format.clone(),
     };
 
     let cache_key = if !want_logprobs
@@ -3920,6 +3970,7 @@ async fn handle_completions(
         is_aux_request: false,
         use_dflash: req.use_dflash.unwrap_or(true),
         response_format: None,
+        raw_response_format: None,
     };
 
     let req_id = format!(
@@ -4740,6 +4791,7 @@ async fn handle_responses(
         is_aux_request,
         use_dflash: req.use_dflash.unwrap_or(true),
         response_format: None,
+        raw_response_format: None,
     };
 
     let resp_id = next_response_id();
@@ -4921,6 +4973,26 @@ struct AnthropicMessagesRequest {
     output_config: Option<AnthropicOutputConfig>,
     #[serde(default)]
     pub cache_salt: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicCountTokensRequest {
+    #[serde(default)]
+    #[allow(dead_code)]
+    model: Option<String>,
+    #[serde(default)]
+    system: Option<Value>,
+    messages: Vec<AnthropicMessageIn>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    thinking: Option<AnthropicThinkingCfg>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    output_config: Option<AnthropicOutputConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5220,6 +5292,69 @@ fn anthropic_sse_event(ev_type: &str, payload: Value) -> Event {
         .data(payload.to_string())
 }
 
+/// Anthropic Messages API `POST /v1/messages/count_tokens`:
+/// computes exact `{"input_tokens": N}` using the backend's chat template + tools + tokenizer
+/// without touching GPU/KV state.
+async fn handle_anthropic_count_tokens(
+    State(state): State<ServerState>,
+    Json(req): Json<AnthropicCountTokensRequest>,
+) -> Response {
+    if req.messages.is_empty() {
+        return anthropic_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "messages must not be empty",
+        );
+    }
+
+    let (enable_thinking, reasoning_effort) = anthropic_thinking_to_reasoning_effort(
+        req.thinking.as_ref().map(|t| t.kind.as_str()),
+        req.thinking.as_ref().and_then(|t| t.effort.as_deref()),
+        req.thinking.as_ref().and_then(|t| t.budget_tokens),
+        req.reasoning_effort.as_deref(),
+        req.output_config.as_ref().and_then(|o| o.effort.as_deref()),
+    );
+
+    let mut effective_tools = convert_anthropic_tools(req.tools.as_deref());
+    let tools_active = effective_tools.is_some()
+        && !is_tool_choice_none(req.tool_choice.as_ref())
+        && req
+            .tool_choice
+            .as_ref()
+            .and_then(|v| v.get("type"))
+            .and_then(|v| v.as_str())
+            != Some("none");
+    if !tools_active {
+        effective_tools = None;
+    }
+
+    let (raw_messages, messages) = convert_anthropic_messages(req.system.as_ref(), &req.messages);
+    let input = CountTokensInput {
+        messages,
+        raw_messages,
+        tools: effective_tools,
+        enable_thinking,
+        reasoning_effort,
+    };
+
+    let backend = Arc::clone(&state.backend);
+    match tokio::task::spawn_blocking(move || backend.count_tokens(&input)).await {
+        Ok(Ok(input_tokens)) => {
+            (StatusCode::OK, Json(json!({ "input_tokens": input_tokens }))).into_response()
+        }
+        Ok(Err(err)) => anthropic_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "api_error",
+            format!("{err:#}"),
+        ),
+        Err(join_err) => anthropic_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "api_error",
+            format!("token counting task failed: {join_err}"),
+        ),
+    }
+}
+
 async fn handle_anthropic_messages(
     State(state): State<ServerState>,
     Json(req): Json<AnthropicMessagesRequest>,
@@ -5336,6 +5471,7 @@ async fn handle_anthropic_messages(
         is_aux_request,
         use_dflash: true,
         response_format: None,
+        raw_response_format: None,
     };
 
     let cache_key = if is_result_cache_eligible(
@@ -5998,6 +6134,20 @@ fn ollama_response_format(fmt: Option<&Value>) -> Option<ResponseFormatSpec> {
     None
 }
 
+fn ollama_raw_response_format(fmt: Option<&Value>) -> Option<Value> {
+    let val = fmt?;
+    if val.as_str() == Some("json") {
+        return Some(json!({ "type": "json_object" }));
+    }
+    if val.is_object() {
+        return Some(json!({
+            "type": "json_schema",
+            "json_schema": { "schema": val }
+        }));
+    }
+    None
+}
+
 fn ollama_tool_calls_value(calls: &[ParsedToolCall]) -> Value {
     let arr: Vec<Value> = calls
         .iter()
@@ -6159,6 +6309,7 @@ async fn handle_ollama_chat(
         is_aux_request,
         use_dflash: true,
         response_format: ollama_response_format(req.format.as_ref()),
+        raw_response_format: ollama_raw_response_format(req.format.as_ref()),
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Result<GenChunk>>();
@@ -6615,6 +6766,7 @@ async fn handle_ollama_generate(
         is_aux_request,
         use_dflash: true,
         response_format: ollama_response_format(req.format.as_ref()),
+        raw_response_format: ollama_raw_response_format(req.format.as_ref()),
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Result<GenChunk>>();
@@ -9370,6 +9522,7 @@ mod tests {
             is_aux_request: false,
             use_dflash: true,
             response_format: None,
+            raw_response_format: None,
         };
 
         // Multi-turn chat request: allowed under Normal, marked as completed turn.
@@ -9513,5 +9666,205 @@ mod tests {
         assert!(attached.is_empty());
         assert_eq!(attached.propose_suffix(&[100, 101, 102, 103], 7), None);
         assert_eq!(attached.stats().resets, 1);
+    }
+
+    #[tokio::test]
+    async fn anthropic_count_tokens_endpoint_uses_exact_backend_without_gpu() {
+        struct ExactCountBackend {
+            generate_calls: Arc<std::sync::atomic::AtomicUsize>,
+            captured: Arc<std::sync::Mutex<Option<CountTokensInput>>>,
+        }
+
+        impl InferenceBackend for ExactCountBackend {
+            fn model_id(&self) -> &str {
+                "test-count"
+            }
+            fn generate_stream(
+                &self,
+                _req: GenRequest,
+                _tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                self.generate_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn count_tokens(&self, req: &CountTokensInput) -> Result<usize> {
+                *self.captured.lock().unwrap() = Some(req.clone());
+                let base = req.raw_messages.len() * 10;
+                let tool_bonus = req.tools.as_ref().map(|t| t.len() * 25).unwrap_or(0);
+                let think_bonus = usize::from(req.enable_thinking) * 3;
+                Ok(base + tool_bonus + think_bonus)
+            }
+        }
+
+        let generate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let backend: Arc<dyn InferenceBackend> = Arc::new(ExactCountBackend {
+            generate_calls: Arc::clone(&generate_calls),
+            captured: Arc::clone(&captured),
+        });
+        // Ensure the router wires `/v1/messages/count_tokens` without panicking.
+        let _router = build_router(Arc::clone(&backend));
+
+        let state = ServerState {
+            backend,
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
+            think_leash_default: false,
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        let payload = json!({
+            "model": "test-count",
+            "system": "You are a precise assistant.",
+            "messages": [{"role": "user", "content": "Count these tokens."}],
+            "tools": [{
+                "name": "get_weather",
+                "description": "Lookup weather",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }],
+            "thinking": {"type": "enabled", "budget_tokens": 1024}
+        });
+        let resp = handle_anthropic_count_tokens(
+            State(state.clone()),
+            Json(serde_json::from_value(payload).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        // 2 raw_messages (system + user) * 10 + 1 tool * 25 + thinking * 3 = 48
+        assert_eq!(val, json!({"input_tokens": 48}));
+        assert_eq!(
+            generate_calls.load(Ordering::Relaxed),
+            0,
+            "count_tokens must not invoke generate_stream / touch GPU state"
+        );
+        let cap = captured.lock().unwrap().clone().expect("captured CountTokensInput");
+        assert_eq!(cap.raw_messages.len(), 2);
+        assert_eq!(cap.tools.as_ref().map(|t| t.len()), Some(1));
+        assert!(cap.enable_thinking);
+
+        // Empty messages must return 400 invalid_request_error.
+        let bad_resp = handle_anthropic_count_tokens(
+            State(state),
+            Json(serde_json::from_value(json!({"messages": []})).unwrap()),
+        )
+        .await;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Default `InferenceBackend::count_tokens` heuristic returns a sensible non-zero count.
+        let mock = MockBackend { chunks: Vec::new() };
+        let est = mock.count_tokens(&cap).unwrap();
+        assert!(est > 0);
+    }
+
+    #[tokio::test]
+    async fn chat_completions_wires_raw_response_format_and_cancels_on_disconnect() {
+        struct DisconnectCaptureBackend {
+            captured_rf: Arc<std::sync::Mutex<Option<Value>>>,
+            observed_closed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl InferenceBackend for DisconnectCaptureBackend {
+            fn model_id(&self) -> &str {
+                "test-rf-cancel"
+            }
+            fn generate_stream(
+                &self,
+                req: GenRequest,
+                tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                *self.captured_rf.lock().unwrap() = req.raw_response_format.clone();
+                // Stream chunks until the client drops `rx` (simulating disconnect).
+                for i in 0..200 {
+                    if tx.is_closed() {
+                        self.observed_closed.store(true, Ordering::Release);
+                        return Ok(());
+                    }
+                    let res = tx.send(Ok(GenChunk {
+                        text: format!("tok{i} "),
+                        finish_reason: None,
+                        prompt_tokens: 8,
+                        completion_tokens: i + 1,
+                        tok_per_sec: 100.0,
+                        token_logprobs: None,
+                    }));
+                    if res.is_err() {
+                        self.observed_closed.store(true, Ordering::Release);
+                        return Ok(());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(())
+            }
+        }
+
+        let captured_rf = Arc::new(std::sync::Mutex::new(None));
+        let observed_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = ServerState {
+            backend: Arc::new(DisconnectCaptureBackend {
+                captured_rf: Arc::clone(&captured_rf),
+                observed_closed: Arc::clone(&observed_closed),
+            }),
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
+            think_leash_default: false,
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        let rf = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"]
+                }
+            }
+        });
+        let req_body = json!({
+            "model": "test-rf-cancel",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": rf
+        });
+
+        let resp = handle_chat_completions(
+            State(state),
+            Json(serde_json::from_value(req_body).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Simulate immediate client disconnect by dropping the streaming response body!
+        drop(resp);
+
+        for _ in 0..100 {
+            if observed_closed.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            observed_closed.load(Ordering::Acquire),
+            "backend must observe tx.is_closed()/send Err when streaming client disconnects"
+        );
+        assert_eq!(
+            captured_rf.lock().unwrap().as_ref(),
+            Some(&rf),
+            "raw_response_format must be forwarded intact onto GenRequest"
+        );
     }
 }

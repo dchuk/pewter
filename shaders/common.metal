@@ -23,11 +23,11 @@ static inline float pups_sigmoid_f32(float x) {
     return (x < 0.0f) ? y : (1.0f - y);
 }
 
-static inline float pups_silu_f32(float x) {
+[[maybe_unused]] static inline float pups_silu_f32(float x) {
     return x * pups_sigmoid_f32(x);
 }
 
-static inline float pups_softplus_f32(float x) {
+[[maybe_unused]] static inline float pups_softplus_f32(float x) {
     if (x > 20.0f) {
         return x;
     }
@@ -37,7 +37,7 @@ static inline float pups_softplus_f32(float x) {
     return metal::log(1.0f + metal::exp(x));
 }
 
-static inline half pups_to_half_clamped(float v) {
+[[maybe_unused]] static inline half pups_to_half_clamped(float v) {
     return half(metal::clamp(v, -65504.0f, 65504.0f));
 }
 
@@ -55,7 +55,7 @@ static inline half pups_to_half_clamped(float v) {
     }                                                                        \
 }
 
-static inline void fwht_512_unscaled(thread float v[16], uint lane) {
+[[maybe_unused]] static inline void fwht_512_unscaled(thread float v[16], uint lane) {
     #pragma unroll
     for (uint b = 0u; b < 16u; b += 2u) {
         float a = v[b], c = v[b + 1u];
@@ -100,21 +100,21 @@ static inline void fwht_512_unscaled(thread float v[16], uint lane) {
 // Exact port from tq4.py
 // -----------------------------------------------------------------------------
 
-constant float kTq4Centroids[16] = {
+[[maybe_unused]] constant float kTq4Centroids[16] = {
     -2.7325896f, -2.0690172f, -1.6180464f, -1.2562312f,
     -0.9423405f, -0.6567591f, -0.3880483f, -0.1283950f,
      0.1283950f,  0.3880483f,  0.6567591f,  0.9423405f,
      1.2562312f,  1.6180464f,  2.0690172f,  2.7325896f
 };
 
-constant half kTq4CentroidsH[16] = {
+[[maybe_unused]] constant half kTq4CentroidsH[16] = {
     half(-2.7325896f), half(-2.0690172f), half(-1.6180464f), half(-1.2562312f),
     half(-0.9423405f), half(-0.6567591f), half(-0.3880483f), half(-0.1283950f),
     half( 0.1283950f), half( 0.3880483f), half( 0.6567591f), half( 0.9423405f),
     half( 1.2562312f), half( 1.6180464f), half( 2.0690172f), half( 2.7325896f)
 };
 
-static inline float tq4_sign(uint g) {
+[[maybe_unused]] static inline float tq4_sign(uint g) {
     uint h = g * 0x9E3779B9u + 0x7F4A7C15u;
     h ^= h >> 16;
     h *= 0x85EBCA6Bu;
@@ -122,7 +122,7 @@ static inline float tq4_sign(uint g) {
     return ((h & 1u) != 0u) ? 1.0f : -1.0f;
 }
 
-static inline uchar tq4_quantize_scalar(float w) {
+[[maybe_unused]] static inline uchar tq4_quantize_scalar(float w) {
     const float a = metal::abs(w);
     const uint mag = uint(a >= 0.2582217f) + uint(a >= 0.5224037f) + uint(a >= 0.7995498f)
                    + uint(a >= 1.0992858f) + uint(a >= 1.4371388f) + uint(a >= 1.8435318f)
@@ -131,7 +131,7 @@ static inline uchar tq4_quantize_scalar(float w) {
 }
 
 // Orthonormal involutory 64-dim Walsh-Hadamard transform: H_64 = (1/8) * H_{2^6}.
-static inline void fwht_64_scaled(thread float& a, thread float& b, uint lane) {
+[[maybe_unused]] static inline void fwht_64_scaled(thread float& a, thread float& b, uint lane) {
     const float t0 = a + b;
     const float t1 = a - b;
     a = t0;
@@ -236,10 +236,11 @@ kernel void rmsnorm_f32w(
     const device float*  w   [[buffer(1)]],
     device bfloat*       out [[buffer(2)]],
     constant RmsNormParams& p [[buffer(3)]],
-    uint tg_id [[threadgroup_position_in_grid]],
-    uint tid   [[thread_position_in_threadgroup]],
-    uint sg    [[simdgroup_index_in_threadgroup]],
-    uint lane  [[thread_index_in_simdgroup]])
+    uint tg_id   [[threadgroup_position_in_grid]],
+    uint tid     [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint sg      [[simdgroup_index_in_threadgroup]],
+    uint lane    [[thread_index_in_simdgroup]])
 {
     const uint total_rows = p.T * p.num_groups;
     if (tg_id >= total_rows) {
@@ -249,6 +250,46 @@ kernel void rmsnorm_f32w(
     const ulong x_base = ulong(tg_id) * ulong(p.group_dim);
     const ulong w_base = (p.share_w != 0u) ? 0ul : (ulong(g) * ulong(p.group_dim));
 
+    threadgroup float sg_ss[8];
+
+    // Single-pass register-resident fast path for H == 2048, tg_size == 256 (0-ULP bit-exact):
+    // holds all 8 elements/thread in registers, eliminating the 2nd device-memory read pass.
+    if (p.group_dim == 2048u && tg_size == 256u) {
+        float vals[8];
+        float ss = 0.0f;
+        const device bfloat* xr = x + x_base;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const float v = float(xr[tid + i * 256u]);
+            vals[i] = v;
+            ss = metal::fma(v, v, ss);
+        }
+        ss = metal::simd_sum(ss);
+
+        if (lane == 0u) {
+            sg_ss[sg] = ss;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            const float tot_ss = metal::simd_sum((lane < 8u) ? sg_ss[lane] : 0.0f);
+            if (lane == 0u) {
+                sg_ss[0] = metal::rsqrt(tot_ss / 2048.0f + p.eps);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float inv_rms = sg_ss[0];
+        const device float* wr = w + w_base;
+        device bfloat* orow = out + x_base;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint c = tid + i * 256u;
+            orow[c] = bfloat((vals[i] * inv_rms) * wr[c]);
+        }
+        return;
+    }
+
     float ss = 0.0f;
     for (uint c = tid; c < p.group_dim; c += 256u) {
         const float v = float(x[x_base + ulong(c)]);
@@ -256,7 +297,6 @@ kernel void rmsnorm_f32w(
     }
     ss = metal::simd_sum(ss);
 
-    threadgroup float sg_ss[8];
     if (lane == 0u) {
         sg_ss[sg] = ss;
     }
@@ -282,10 +322,11 @@ kernel void rmsnorm_bf16w(
     const device bfloat* w   [[buffer(1)]],
     device bfloat*       out [[buffer(2)]],
     constant RmsNormParams& p [[buffer(3)]],
-    uint tg_id [[threadgroup_position_in_grid]],
-    uint tid   [[thread_position_in_threadgroup]],
-    uint sg    [[simdgroup_index_in_threadgroup]],
-    uint lane  [[thread_index_in_simdgroup]])
+    uint tg_id   [[threadgroup_position_in_grid]],
+    uint tid     [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint sg      [[simdgroup_index_in_threadgroup]],
+    uint lane    [[thread_index_in_simdgroup]])
 {
     const uint total_rows = p.T * p.num_groups;
     if (tg_id >= total_rows) {
@@ -295,6 +336,45 @@ kernel void rmsnorm_bf16w(
     const ulong x_base = ulong(tg_id) * ulong(p.group_dim);
     const ulong w_base = (p.share_w != 0u) ? 0ul : (ulong(g) * ulong(p.group_dim));
 
+    threadgroup float sg_ss[8];
+
+    // Single-pass register-resident fast path for H == 2048, tg_size == 256 (0-ULP bit-exact).
+    if (p.group_dim == 2048u && tg_size == 256u) {
+        float vals[8];
+        float ss = 0.0f;
+        const device bfloat* xr = x + x_base;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const float v = float(xr[tid + i * 256u]);
+            vals[i] = v;
+            ss = metal::fma(v, v, ss);
+        }
+        ss = metal::simd_sum(ss);
+
+        if (lane == 0u) {
+            sg_ss[sg] = ss;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            const float tot_ss = metal::simd_sum((lane < 8u) ? sg_ss[lane] : 0.0f);
+            if (lane == 0u) {
+                sg_ss[0] = metal::rsqrt(tot_ss / 2048.0f + p.eps);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float inv_rms = sg_ss[0];
+        const device bfloat* wr = w + w_base;
+        device bfloat* orow = out + x_base;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint c = tid + i * 256u;
+            orow[c] = bfloat((vals[i] * inv_rms) * float(wr[c]));
+        }
+        return;
+    }
+
     float ss = 0.0f;
     for (uint c = tid; c < p.group_dim; c += 256u) {
         const float v = float(x[x_base + ulong(c)]);
@@ -302,7 +382,6 @@ kernel void rmsnorm_bf16w(
     }
     ss = metal::simd_sum(ss);
 
-    threadgroup float sg_ss[8];
     if (lane == 0u) {
         sg_ss[sg] = ss;
     }
@@ -555,5 +634,367 @@ kernel void argmax_vocab_f32_p2(
     }
     if (lane == 0u) {
         out_ids[row] = (best_i == 0xFFFFFFFFu) ? 0u : best_i;
+    }
+}
+
+// =============================================================================
+// 5. Zero-Barrier 1-Row/SG Small-N BF16 GEMV (Router / GDN ab / Shared Gate)
+//    Zero barriers, 0 B TG SRAM, 128-bit coalesced uint4 loads (256 BF16/iter).
+//    Layout matches `Bf16MatmulParams` (`tile_b` in 4th u32: 1 -> grid=(M, B),
+//    4 -> grid=(M, ceil(B/4))). Saturates all GPU cores at T=2..16!
+// =============================================================================
+// Grid:  threadgroups = (M, (B + tile_b - 1) / tile_b, 1), threadsPerThreadgroup = (32, 1, 1)
+
+struct Bf16SmallNGemvParams {
+    uint M;      // output rows
+    uint N;      // input cols
+    uint B;      // batch / tokens
+    uint tile_b; // 1 -> 1 token/SG (M<=64), 0 or 4 -> 4 tokens/SG (router/idx_qk)
+};
+
+static inline float4 pups_bf4_to_f4(uint2 u2) {
+    return float4(
+        as_type<float>(u2.x << 16),
+        as_type<float>(u2.x & 0xFFFF0000u),
+        as_type<float>(u2.y << 16),
+        as_type<float>(u2.y & 0xFFFF0000u)
+    );
+}
+
+static inline float pups_bf4_dot_w4_u2(float4 w, uint2 u2, float acc) {
+    acc = metal::fma(w.x, as_type<float>(u2.x << 16), acc);
+    acc = metal::fma(w.y, as_type<float>(u2.x & 0xFFFF0000u), acc);
+    acc = metal::fma(w.z, as_type<float>(u2.y << 16), acc);
+    acc = metal::fma(w.w, as_type<float>(u2.y & 0xFFFF0000u), acc);
+    return acc;
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void bf16_gemv_smalln_1sg(
+    const device bfloat* x  [[buffer(0)]],
+    const device bfloat* w  [[buffer(1)]],
+    device bfloat*       y  [[buffer(2)]],
+    constant Bf16SmallNGemvParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint row    = tgid.x;
+    const uint B      = p.B;
+    const uint tile_b = (p.tile_b == 1u) ? 1u : 4u;
+    const uint b0     = tgid.y * tile_b;
+    if (row >= p.M || b0 >= B) {
+        return;
+    }
+
+    const uint nb = metal::min(tile_b, B - b0);
+    const ulong ns = ulong(p.N);
+    const ulong ys = ulong(p.M);
+    const device bfloat* w_row = w + ulong(row) * ns;
+    const device bfloat* xb    = x + ulong(b0) * ns;
+    const uint n256 = p.N & ~255u;
+    const bool aligned16 = ((p.N & 7u) == 0u)
+        && (((reinterpret_cast<ulong>(x) | reinterpret_cast<ulong>(w)) & 15ul) == 0ul);
+
+    if (nb == 1u) {
+        float acc0 = 0.0f;
+        if (aligned16) {
+            const device uint4* w4 = reinterpret_cast<const device uint4*>(w_row);
+            const device uint4* x4 = reinterpret_cast<const device uint4*>(xb);
+            for (uint c0 = 0u; c0 < n256; c0 += 256u) {
+                const uint idx = (c0 >> 3) + lane;
+                const uint4 wv = w4[idx];
+                const uint4 xv = x4[idx];
+                acc0 = pups_bf4_dot_w4_u2(pups_bf4_to_f4(wv.xy), xv.xy, acc0);
+                acc0 = pups_bf4_dot_w4_u2(pups_bf4_to_f4(wv.zw), xv.zw, acc0);
+            }
+            for (uint c = n256 + lane; c < p.N; c += 32u) {
+                acc0 = metal::fma(float(w_row[c]), float(xb[c]), acc0);
+            }
+        } else {
+            for (uint c = lane; c < p.N; c += 32u) {
+                acc0 = metal::fma(float(w_row[c]), float(xb[c]), acc0);
+            }
+        }
+        acc0 = metal::simd_sum(acc0);
+        if (lane == 0u) {
+            y[ulong(b0) * ys + ulong(row)] = bfloat(acc0);
+        }
+        return;
+    }
+
+    if (nb == 4u) {
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        if (aligned16) {
+            const device uint4* w4 = reinterpret_cast<const device uint4*>(w_row);
+            const ulong x_u4_stride = ns >> 3;
+            const device uint4* x4_0 = reinterpret_cast<const device uint4*>(xb);
+            const device uint4* x4_1 = x4_0 + x_u4_stride;
+            const device uint4* x4_2 = x4_1 + x_u4_stride;
+            const device uint4* x4_3 = x4_2 + x_u4_stride;
+            for (uint c0 = 0u; c0 < n256; c0 += 256u) {
+                const uint idx = (c0 >> 3) + lane;
+                const uint4 wv = w4[idx];
+                const float4 wf0 = pups_bf4_to_f4(wv.xy);
+                const float4 wf1 = pups_bf4_to_f4(wv.zw);
+                const uint4 xv0 = x4_0[idx];
+                const uint4 xv1 = x4_1[idx];
+                const uint4 xv2 = x4_2[idx];
+                const uint4 xv3 = x4_3[idx];
+                acc0 = pups_bf4_dot_w4_u2(wf0, xv0.xy, acc0);
+                acc0 = pups_bf4_dot_w4_u2(wf1, xv0.zw, acc0);
+                acc1 = pups_bf4_dot_w4_u2(wf0, xv1.xy, acc1);
+                acc1 = pups_bf4_dot_w4_u2(wf1, xv1.zw, acc1);
+                acc2 = pups_bf4_dot_w4_u2(wf0, xv2.xy, acc2);
+                acc2 = pups_bf4_dot_w4_u2(wf1, xv2.zw, acc2);
+                acc3 = pups_bf4_dot_w4_u2(wf0, xv3.xy, acc3);
+                acc3 = pups_bf4_dot_w4_u2(wf1, xv3.zw, acc3);
+            }
+            for (uint c = n256 + lane; c < p.N; c += 32u) {
+                const float wv = float(w_row[c]);
+                const device bfloat* xc = xb + ulong(c);
+                acc0 = metal::fma(wv, float(xc[0ul * ns]), acc0);
+                acc1 = metal::fma(wv, float(xc[1ul * ns]), acc1);
+                acc2 = metal::fma(wv, float(xc[2ul * ns]), acc2);
+                acc3 = metal::fma(wv, float(xc[3ul * ns]), acc3);
+            }
+        } else {
+            for (uint c = lane; c < p.N; c += 32u) {
+                const float wv = float(w_row[c]);
+                const device bfloat* xc = xb + ulong(c);
+                acc0 = metal::fma(wv, float(xc[0ul * ns]), acc0);
+                acc1 = metal::fma(wv, float(xc[1ul * ns]), acc1);
+                acc2 = metal::fma(wv, float(xc[2ul * ns]), acc2);
+                acc3 = metal::fma(wv, float(xc[3ul * ns]), acc3);
+            }
+        }
+        acc0 = metal::simd_sum(acc0);
+        acc1 = metal::simd_sum(acc1);
+        acc2 = metal::simd_sum(acc2);
+        acc3 = metal::simd_sum(acc3);
+        if (lane == 0u) {
+            device bfloat* yd = y + ulong(b0) * ys + ulong(row);
+            yd[0ul * ys] = bfloat(acc0);
+            yd[1ul * ys] = bfloat(acc1);
+            yd[2ul * ys] = bfloat(acc2);
+            yd[3ul * ys] = bfloat(acc3);
+        }
+        return;
+    }
+
+    // nb == 2 or nb == 3
+    const bool has_b2 = (nb > 2u);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+    if (aligned16) {
+        const device uint4* w4 = reinterpret_cast<const device uint4*>(w_row);
+        const ulong x_u4_stride = ns >> 3;
+        const device uint4* x4_0 = reinterpret_cast<const device uint4*>(xb);
+        const device uint4* x4_1 = x4_0 + x_u4_stride;
+        const device uint4* x4_2 = x4_1 + x_u4_stride;
+        for (uint c0 = 0u; c0 < n256; c0 += 256u) {
+            const uint idx = (c0 >> 3) + lane;
+            const uint4 wv = w4[idx];
+            const float4 wf0 = pups_bf4_to_f4(wv.xy);
+            const float4 wf1 = pups_bf4_to_f4(wv.zw);
+            const uint4 xv0 = x4_0[idx];
+            const uint4 xv1 = x4_1[idx];
+            acc0 = pups_bf4_dot_w4_u2(wf0, xv0.xy, acc0);
+            acc0 = pups_bf4_dot_w4_u2(wf1, xv0.zw, acc0);
+            acc1 = pups_bf4_dot_w4_u2(wf0, xv1.xy, acc1);
+            acc1 = pups_bf4_dot_w4_u2(wf1, xv1.zw, acc1);
+            if (has_b2) {
+                const uint4 xv2 = x4_2[idx];
+                acc2 = pups_bf4_dot_w4_u2(wf0, xv2.xy, acc2);
+                acc2 = pups_bf4_dot_w4_u2(wf1, xv2.zw, acc2);
+            }
+        }
+        for (uint c = n256 + lane; c < p.N; c += 32u) {
+            const float wv = float(w_row[c]);
+            const device bfloat* xc = xb + ulong(c);
+            acc0 = metal::fma(wv, float(xc[0ul * ns]), acc0);
+            acc1 = metal::fma(wv, float(xc[1ul * ns]), acc1);
+            if (has_b2) acc2 = metal::fma(wv, float(xc[2ul * ns]), acc2);
+        }
+    } else {
+        for (uint c = lane; c < p.N; c += 32u) {
+            const float wv = float(w_row[c]);
+            const device bfloat* xc = xb + ulong(c);
+            acc0 = metal::fma(wv, float(xc[0ul * ns]), acc0);
+            acc1 = metal::fma(wv, float(xc[1ul * ns]), acc1);
+            if (has_b2) acc2 = metal::fma(wv, float(xc[2ul * ns]), acc2);
+        }
+    }
+    acc0 = metal::simd_sum(acc0);
+    acc1 = metal::simd_sum(acc1);
+    if (has_b2) acc2 = metal::simd_sum(acc2);
+    if (lane == 0u) {
+        device bfloat* yd = y + ulong(b0) * ys + ulong(row);
+        yd[0ul * ys] = bfloat(acc0);
+        yd[1ul * ys] = bfloat(acc1);
+        if (has_b2) yd[2ul * ys] = bfloat(acc2);
+    }
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void bf16_gemv_smalln_1sg_f32(
+    const device bfloat* x  [[buffer(0)]],
+    const device bfloat* w  [[buffer(1)]],
+    device float*        y  [[buffer(2)]],
+    constant Bf16SmallNGemvParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint row    = tgid.x;
+    const uint B      = p.B;
+    const uint tile_b = (p.tile_b == 1u) ? 1u : 4u;
+    const uint b0     = tgid.y * tile_b;
+    if (row >= p.M || b0 >= B) {
+        return;
+    }
+
+    const uint nb = metal::min(tile_b, B - b0);
+    const ulong ns = ulong(p.N);
+    const ulong ys = ulong(p.M);
+    const device bfloat* w_row = w + ulong(row) * ns;
+    const device bfloat* xb    = x + ulong(b0) * ns;
+    const uint n256 = p.N & ~255u;
+    const bool aligned16 = ((p.N & 7u) == 0u)
+        && (((reinterpret_cast<ulong>(x) | reinterpret_cast<ulong>(w)) & 15ul) == 0ul);
+
+    if (nb == 1u) {
+        float acc0 = 0.0f;
+        if (aligned16) {
+            const device uint4* w4 = reinterpret_cast<const device uint4*>(w_row);
+            const device uint4* x4 = reinterpret_cast<const device uint4*>(xb);
+            for (uint c0 = 0u; c0 < n256; c0 += 256u) {
+                const uint idx = (c0 >> 3) + lane;
+                const uint4 wv = w4[idx];
+                const uint4 xv = x4[idx];
+                acc0 = pups_bf4_dot_w4_u2(pups_bf4_to_f4(wv.xy), xv.xy, acc0);
+                acc0 = pups_bf4_dot_w4_u2(pups_bf4_to_f4(wv.zw), xv.zw, acc0);
+            }
+            for (uint c = n256 + lane; c < p.N; c += 32u) {
+                acc0 = metal::fma(float(w_row[c]), float(xb[c]), acc0);
+            }
+        } else {
+            for (uint c = lane; c < p.N; c += 32u) {
+                acc0 = metal::fma(float(w_row[c]), float(xb[c]), acc0);
+            }
+        }
+        acc0 = metal::simd_sum(acc0);
+        if (lane == 0u) {
+            y[ulong(b0) * ys + ulong(row)] = acc0;
+        }
+        return;
+    }
+
+    if (nb == 4u) {
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        if (aligned16) {
+            const device uint4* w4 = reinterpret_cast<const device uint4*>(w_row);
+            const ulong x_u4_stride = ns >> 3;
+            const device uint4* x4_0 = reinterpret_cast<const device uint4*>(xb);
+            const device uint4* x4_1 = x4_0 + x_u4_stride;
+            const device uint4* x4_2 = x4_1 + x_u4_stride;
+            const device uint4* x4_3 = x4_2 + x_u4_stride;
+            for (uint c0 = 0u; c0 < n256; c0 += 256u) {
+                const uint idx = (c0 >> 3) + lane;
+                const uint4 wv = w4[idx];
+                const float4 wf0 = pups_bf4_to_f4(wv.xy);
+                const float4 wf1 = pups_bf4_to_f4(wv.zw);
+                const uint4 xv0 = x4_0[idx];
+                const uint4 xv1 = x4_1[idx];
+                const uint4 xv2 = x4_2[idx];
+                const uint4 xv3 = x4_3[idx];
+                acc0 = pups_bf4_dot_w4_u2(wf0, xv0.xy, acc0);
+                acc0 = pups_bf4_dot_w4_u2(wf1, xv0.zw, acc0);
+                acc1 = pups_bf4_dot_w4_u2(wf0, xv1.xy, acc1);
+                acc1 = pups_bf4_dot_w4_u2(wf1, xv1.zw, acc1);
+                acc2 = pups_bf4_dot_w4_u2(wf0, xv2.xy, acc2);
+                acc2 = pups_bf4_dot_w4_u2(wf1, xv2.zw, acc2);
+                acc3 = pups_bf4_dot_w4_u2(wf0, xv3.xy, acc3);
+                acc3 = pups_bf4_dot_w4_u2(wf1, xv3.zw, acc3);
+            }
+            for (uint c = n256 + lane; c < p.N; c += 32u) {
+                const float wv = float(w_row[c]);
+                const device bfloat* xc = xb + ulong(c);
+                acc0 = metal::fma(wv, float(xc[0ul * ns]), acc0);
+                acc1 = metal::fma(wv, float(xc[1ul * ns]), acc1);
+                acc2 = metal::fma(wv, float(xc[2ul * ns]), acc2);
+                acc3 = metal::fma(wv, float(xc[3ul * ns]), acc3);
+            }
+        } else {
+            for (uint c = lane; c < p.N; c += 32u) {
+                const float wv = float(w_row[c]);
+                const device bfloat* xc = xb + ulong(c);
+                acc0 = metal::fma(wv, float(xc[0ul * ns]), acc0);
+                acc1 = metal::fma(wv, float(xc[1ul * ns]), acc1);
+                acc2 = metal::fma(wv, float(xc[2ul * ns]), acc2);
+                acc3 = metal::fma(wv, float(xc[3ul * ns]), acc3);
+            }
+        }
+        acc0 = metal::simd_sum(acc0);
+        acc1 = metal::simd_sum(acc1);
+        acc2 = metal::simd_sum(acc2);
+        acc3 = metal::simd_sum(acc3);
+        if (lane == 0u) {
+            device float* yd = y + ulong(b0) * ys + ulong(row);
+            yd[0ul * ys] = acc0;
+            yd[1ul * ys] = acc1;
+            yd[2ul * ys] = acc2;
+            yd[3ul * ys] = acc3;
+        }
+        return;
+    }
+
+    // nb == 2 or nb == 3
+    const bool has_b2 = (nb > 2u);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+    if (aligned16) {
+        const device uint4* w4 = reinterpret_cast<const device uint4*>(w_row);
+        const ulong x_u4_stride = ns >> 3;
+        const device uint4* x4_0 = reinterpret_cast<const device uint4*>(xb);
+        const device uint4* x4_1 = x4_0 + x_u4_stride;
+        const device uint4* x4_2 = x4_1 + x_u4_stride;
+        for (uint c0 = 0u; c0 < n256; c0 += 256u) {
+            const uint idx = (c0 >> 3) + lane;
+            const uint4 wv = w4[idx];
+            const float4 wf0 = pups_bf4_to_f4(wv.xy);
+            const float4 wf1 = pups_bf4_to_f4(wv.zw);
+            const uint4 xv0 = x4_0[idx];
+            const uint4 xv1 = x4_1[idx];
+            acc0 = pups_bf4_dot_w4_u2(wf0, xv0.xy, acc0);
+            acc0 = pups_bf4_dot_w4_u2(wf1, xv0.zw, acc0);
+            acc1 = pups_bf4_dot_w4_u2(wf0, xv1.xy, acc1);
+            acc1 = pups_bf4_dot_w4_u2(wf1, xv1.zw, acc1);
+            if (has_b2) {
+                const uint4 xv2 = x4_2[idx];
+                acc2 = pups_bf4_dot_w4_u2(wf0, xv2.xy, acc2);
+                acc2 = pups_bf4_dot_w4_u2(wf1, xv2.zw, acc2);
+            }
+        }
+        for (uint c = n256 + lane; c < p.N; c += 32u) {
+            const float wv = float(w_row[c]);
+            const device bfloat* xc = xb + ulong(c);
+            acc0 = metal::fma(wv, float(xc[0ul * ns]), acc0);
+            acc1 = metal::fma(wv, float(xc[1ul * ns]), acc1);
+            if (has_b2) acc2 = metal::fma(wv, float(xc[2ul * ns]), acc2);
+        }
+    } else {
+        for (uint c = lane; c < p.N; c += 32u) {
+            const float wv = float(w_row[c]);
+            const device bfloat* xc = xb + ulong(c);
+            acc0 = metal::fma(wv, float(xc[0ul * ns]), acc0);
+            acc1 = metal::fma(wv, float(xc[1ul * ns]), acc1);
+            if (has_b2) acc2 = metal::fma(wv, float(xc[2ul * ns]), acc2);
+        }
+    }
+    acc0 = metal::simd_sum(acc0);
+    acc1 = metal::simd_sum(acc1);
+    if (has_b2) acc2 = metal::simd_sum(acc2);
+    if (lane == 0u) {
+        device float* yd = y + ulong(b0) * ys + ulong(row);
+        yd[0ul * ys] = acc0;
+        yd[1ul * ys] = acc1;
+        if (has_b2) yd[2ul * ys] = acc2;
     }
 }
