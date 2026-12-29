@@ -58,7 +58,9 @@ use crate::gguf::{
 use crate::metal::{MetalContext, MtlBuffer};
 use crate::model::LogitsMode;
 use crate::pack::{bf16_to_f32, f32_to_bf16_rne};
-use crate::prompt_lookup::{MAX_PROMPT_LOOKUP_DRAFT, propose_prompt_lookup};
+use crate::prompt_lookup::{
+    MAX_PROMPT_LOOKUP_DRAFT, SuffixAutomatonDrafter, propose_prompt_lookup,
+};
 use crate::sampling::{
     Rng64, SamplingParams, compute_probs_top_p, sample_categorical, sample_from_logits,
 };
@@ -132,6 +134,13 @@ pub const GLIMMER_DEFAULT_TREE_TEMP: f32 = 1.0;
 pub const GLIMMER_DEFAULT_TREE_REST_CHANCE: f32 = 0.0;
 /// Stage-1 lazy scoring depth boundary (depths `0..7` scored first, `7..15` lazily scored if needed).
 const GLIMMER_TREE_STAGE1_DEPTH: usize = 7;
+/// Early top-1 vs top-2 margin threshold (`orochi` #2) above which (with `unary[0] == sel[0]`)
+/// the 16-node draft tree collapses to a pure depth-15 linear chain with zero fork overhead.
+pub const GLIMMER_HIGH_CONF_MARGIN: f32 = 4.0;
+/// Initial global-layer KV capacity when dynamic KV growth (`GLIMMER_DYNAMIC_KV`) is active.
+pub const GLIMMER_DYNAMIC_KV_INITIAL_CTX: usize = 4096;
+/// Default number of transformer layers per Metal command buffer during long prefills (`t_len >= 128`).
+pub const GLIMMER_DEFAULT_PREFILL_CB_LAYERS: usize = 8;
 /// Greedy argmax-match inverse-temperature multiplier relative to `target.hp.logit_scale`.
 /// Under greedy decoding, `P(argmax(target) == argmax(draft))` is sharper than temperature-1.0
 /// softmax (`logit_scale / sigma_noise` with `sigma_noise ~= 0.36` -> `~2.8x logit_scale ~= 0.55`).
@@ -149,6 +158,7 @@ const GLIMMER_SHADER_SOURCES: &[(&str, &str)] = &[
     ("iq_gemv", include_str!("../shaders/iq_gemv.metal")),
     ("glimmer", include_str!("../shaders/glimmer.metal")),
     ("nvfp_dual", include_str!("../shaders/nvfp_dual.metal")),
+    ("s3_gemv", crate::s3_pack::S3_SHADER_SOURCE),
 ];
 
 /// Returns `true` if `path` refers to a target GGUF model file (verifies `"GGUF"` magic
@@ -396,6 +406,28 @@ pub fn glimmer_tree_temp() -> f32 {
 /// default `0.25`; values `<= 0.0` always score all 15 proposal depths).
 pub fn glimmer_tree_rest_chance() -> f32 {
     parse_env_f32("GLIMMER_TREE_REST_CHANCE").unwrap_or(GLIMMER_DEFAULT_TREE_REST_CHANCE)
+}
+
+/// Resolve FuseSpec Appendix D.1 online latency-calibrated DP verify-width selector
+/// (`GLIMMER_DP_BUDGET=1|0`, default `1`).
+pub fn glimmer_dp_budget_enabled() -> bool {
+    parse_env_bool("GLIMMER_DP_BUDGET").unwrap_or(true)
+}
+
+/// Resolve dynamic growing global KV cache (`GLIMMER_DYNAMIC_KV=1|0`, default `1`).
+/// When enabled and `max_seq > 4096`, global layers start at `alloc_ctx = 4096` and double
+/// smoothly on demand (`4096 -> 8192 -> 16384 -> 32768 -> max_seq`).
+pub fn glimmer_dynamic_kv_enabled() -> bool {
+    parse_env_bool("GLIMMER_DYNAMIC_KV").unwrap_or(true)
+}
+
+/// Resolve prefill command-buffer slicing cadence (`GLIMMER_PREFILL_CB_LAYERS`, default `8`,
+/// `0` disables slicing) for long Muse Glimmer prefills (`n_tokens >= 128`).
+pub fn glimmer_prefill_cb_layers() -> usize {
+    std::env::var("GLIMMER_PREFILL_CB_LAYERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(GLIMMER_DEFAULT_PREFILL_CB_LAYERS)
 }
 
 // =============================================================================
@@ -1263,20 +1295,228 @@ impl GlimmerDraftTree {
     pub fn spec(&self) -> GlimmerTreeSpec {
         GlimmerTreeSpec::from_parents_and_depths(&self.parents, &self.depths)
     }
+
+    /// Find an existing child of `parent` carrying `tok`, if any.
+    #[inline]
+    pub fn has_child(&self, parent: usize, tok: u32) -> Option<usize> {
+        let p = parent as i32;
+        ((parent + 1)..self.tokens.len()).find(|&c| self.parents[c] == p && self.tokens[c] == tok)
+    }
+
+    /// Validate all structural invariants of a topologically-ordered draft tree:
+    /// - Root `0` has `parent == -1`, `depth == 0`
+    /// - Every node `i > 0` has `0 <= parents[i] < i` and `depths[i] == depths[parents[i]] + 1`
+    /// - No duplicate sibling tokens under the same parent
+    /// - `len <= GLIMMER_MAX_VERIFY_T` (16)
+    pub fn validate_invariants(&self) -> Result<()> {
+        let m = self.tokens.len();
+        if m == 0 || m > GLIMMER_MAX_VERIFY_T {
+            bail!("Invalid draft tree size {m} (expected 1..={GLIMMER_MAX_VERIFY_T})");
+        }
+        if self.parents.len() != m
+            || self.depths.len() != m
+            || self.cum_probs.len() != m
+            || self.step_probs.len() != m
+        {
+            bail!("Draft tree parallel vector length mismatch");
+        }
+        if self.parents[0] != -1 || self.depths[0] != 0 {
+            bail!(
+                "Invalid draft tree root: parent={}, depth={}",
+                self.parents[0],
+                self.depths[0]
+            );
+        }
+        for i in 1..m {
+            let p = self.parents[i];
+            if p < 0 || (p as usize) >= i {
+                bail!("Topological violation at node {i}: parent={p}");
+            }
+            let expected_depth = self.depths[p as usize].saturating_add(1);
+            if self.depths[i] != expected_depth {
+                bail!(
+                    "Depth mismatch at node {i}: got {}, expected {}",
+                    self.depths[i],
+                    expected_depth
+                );
+            }
+            for j in 1..i {
+                if self.parents[j] == p && self.tokens[j] == self.tokens[i] {
+                    bail!(
+                        "Duplicate sibling token {} under parent {p} at nodes {j} and {i}",
+                        self.tokens[i]
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove a single leaf node `rm_idx` (`> 0`) from the tree, remapping parent indices
+    /// and returning the updated index of a tracked node `tracked`.
+    fn remove_leaf(&mut self, rm_idx: usize, tracked: usize) -> usize {
+        let m = self.tokens.len();
+        debug_assert!(rm_idx > 0 && rm_idx < m);
+        self.tokens.remove(rm_idx);
+        self.parents.remove(rm_idx);
+        self.depths.remove(rm_idx);
+        self.cum_probs.remove(rm_idx);
+        self.step_probs.remove(rm_idx);
+        for p in &mut self.parents {
+            if *p > (rm_idx as i32) {
+                *p -= 1;
+            }
+        }
+        if tracked > rm_idx {
+            tracked - 1
+        } else {
+            tracked
+        }
+    }
+
+    /// Prefix-merge a deterministic suffix proposal (e.g. from the SAM prompt-lookup drafter)
+    /// into this draft tree within `max_nodes` (`<= 16`) and `max_depth`, deduplicating all
+    /// shared prefix nodes for free and evicting at most `max_evict` lowest-reach off-path leaf
+    /// nodes when the tree is already at capacity.
+    ///
+    /// Returns `(prefix_matched, nodes_added)`.
+    pub fn merge_suffix_branch(
+        &mut self,
+        suffix: &[u32],
+        max_nodes: usize,
+        max_depth: usize,
+        max_evict: usize,
+        step_prob: f32,
+    ) -> (usize, usize) {
+        let max_nodes = max_nodes.clamp(1, GLIMMER_MAX_VERIFY_T);
+        if self.tokens.is_empty() || suffix.is_empty() || max_nodes <= 1 || max_depth == 0 {
+            return (0, 0);
+        }
+
+        // 1. Walk existing tree from root `0` to deduplicate any shared prefix for free.
+        let mut attach = 0usize;
+        let mut matched = 0usize;
+        while matched < suffix.len() {
+            let tok = suffix[matched];
+            if let Some(child) = self.has_child(attach, tok) {
+                attach = child;
+                matched += 1;
+            } else {
+                break;
+            }
+        }
+
+        let attach_depth = self.depths[attach] as usize;
+        let rem_depth_room = max_depth.saturating_sub(attach_depth);
+        let rem = &suffix[matched..suffix.len().min(matched + rem_depth_room)];
+        if rem.is_empty() {
+            return (matched, 0);
+        }
+
+        let free = max_nodes.saturating_sub(self.len());
+        let target_add = rem.len().min(free + max_evict).min(max_nodes - 1);
+        if target_add == 0 {
+            return (matched, 0);
+        }
+
+        // 2. If `self.len() + target_add > max_nodes`, evict lowest-reach unprotected leaf nodes.
+        let need_evict = (self.len() + target_add).saturating_sub(max_nodes);
+        for _ in 0..need_evict {
+            let m = self.len();
+            let mut protected = vec![false; m];
+            // Protect root, all depth-1 anchors (CandidateSelector primary + Unary rescue),
+            // each depth-1 anchor's primary depth-2 continuation, and the ancestor chain of `attach`.
+            protected[0] = true;
+            for i in 1..m {
+                if self.depths[i] <= 1 {
+                    protected[i] = true;
+                }
+            }
+            for anchor_idx in 1..m {
+                if self.depths[anchor_idx] == 1 {
+                    if let Some(best_c) = ((anchor_idx + 1)..m)
+                        .filter(|&c| self.parents[c] == anchor_idx as i32)
+                        .max_by(|&a, &b| self.cum_probs[a].total_cmp(&self.cum_probs[b]))
+                    {
+                        protected[best_c] = true;
+                    }
+                }
+            }
+            let mut anc = attach as i32;
+            while anc >= 0 {
+                protected[anc as usize] = true;
+                anc = self.parents[anc as usize];
+            }
+
+            let mut has_children = vec![false; m];
+            for i in 1..m {
+                let p = self.parents[i];
+                if p >= 0 && (p as usize) < m {
+                    has_children[p as usize] = true;
+                }
+            }
+
+            let mut victim: Option<usize> = None;
+            for i in 1..m {
+                if protected[i] || has_children[i] {
+                    continue;
+                }
+                let worse = match victim {
+                    None => true,
+                    Some(v) => {
+                        self.cum_probs[i] < self.cum_probs[v]
+                            || (self.cum_probs[i] == self.cum_probs[v]
+                                && (self.depths[i] > self.depths[v]
+                                    || (self.depths[i] == self.depths[v] && i > v)))
+                    }
+                };
+                if worse {
+                    victim = Some(i);
+                }
+            }
+
+            let Some(rm) = victim else {
+                break;
+            };
+            attach = self.remove_leaf(rm, attach);
+        }
+
+        // 3. Append the diverging suffix chain under `attach` within remaining capacity.
+        let avail = max_nodes.saturating_sub(self.len()).min(rem.len());
+        let sp = step_prob.clamp(0.05, 0.95);
+        let mut cur = attach;
+        let mut added = 0usize;
+        for &tok in &rem[..avail] {
+            if let Some(existing) = self.has_child(cur, tok) {
+                cur = existing;
+                continue;
+            }
+            let next_depth = self.depths[cur].saturating_add(1);
+            if (next_depth as usize) > max_depth {
+                break;
+            }
+            let cum_p = self.cum_probs[cur] * sp;
+            let new_idx = self.tokens.len();
+            self.tokens.push(tok);
+            self.parents.push(cur as i32);
+            self.depths.push(next_depth);
+            self.cum_probs.push(cum_p);
+            self.step_probs.push(sp);
+            cur = new_idx;
+            added += 1;
+        }
+
+        if added > 0 {
+            self.reorder_likeliest_first();
+        }
+        (matched, added)
+    }
 }
 
 /// Pure CPU calibrated greedy-reach DFlash-2 draft-tree builder with likeliest-first spine
-/// ordering and optional 2-stage lazy depth-7+8 evaluation (`rest_chance`).
-///
-/// - Applies temperature calibration (`tree_temp`, default `1.5f32`) to raw selector logits
-///   (`cand_logits + bilinear_dot`) before softmax and path reach (`reach * p_child`).
-/// - Grows the `max_nodes` tree greedily by highest path reach probability across all frontier nodes.
-/// - When `lazy_stage1_depth < max_depth`, scores depths `0..lazy_stage1_depth` first and only
-///   invokes `score_stage2` to score depths `lazy_stage1_depth..max_depth` if the greedy-reach
-///   frontier pops a depth-`lazy_stage1_depth` node with `cum_p >= rest_chance` (or always if
-///   `rest_chance <= 0.0`).
-/// - Reorders the resulting tree **likeliest-first** so the primary highest-probability spine
-///   occupies rows `0..L` (zero KV compaction move when the primary spine commits!).
+/// ordering, optional 2-stage lazy depth-7+8 evaluation (`rest_chance`), high-confidence linear
+/// fast-path (`orochi` #2), CandidateSelector divergence unary-rescue branch, and optional SAM
+/// suffix prefix-merging into the same `<= 16`-node verification tree.
 #[allow(clippy::too_many_arguments)]
 pub fn build_draft_tree_from_rows<FP, FS, FStage2>(
     cand_ids: &mut [u32],
@@ -1289,6 +1529,57 @@ pub fn build_draft_tree_from_rows<FP, FS, FStage2>(
     max_nodes: usize,
     lazy_stage1_depth: usize,
     rest_chance: f32,
+    load_pred_bf16: FP,
+    load_succ_bf16: FS,
+    score_stage2: FStage2,
+) -> Result<(GlimmerDraftTree, bool)>
+where
+    FP: FnMut(u32, &mut [u16]) -> Result<()>,
+    FS: FnMut(u32, &mut [u16]) -> Result<()>,
+    FStage2: FnMut(&mut [u32], &mut [f32], &mut [u16]) -> Result<()>,
+{
+    build_unified_draft_tree_from_rows(
+        cand_ids,
+        cand_logits,
+        h_proj_bf16,
+        rank,
+        anchor_id,
+        tree_temp,
+        max_depth,
+        max_nodes,
+        lazy_stage1_depth,
+        rest_chance,
+        None,
+        load_pred_bf16,
+        load_succ_bf16,
+        score_stage2,
+    )
+}
+
+/// Unified adaptive 16-node DFlash-2 + Unary Rescue + SAM Merged Verification Tree builder
+/// (`orochi` #2):
+/// - **High confidence** (early top-1 vs top-2 margins `> 4.0` AND `unary[0] == sel[0]`):
+///   pure depth-15 linear chain with zero fork overhead.
+/// - **CandidateSelector divergence** (`unary[0] != sel[0]`):
+///   immediately injects a DFlash-2 unary argmax rescue branch (`unary[0]` + continuation)
+///   under root `0` alongside the CandidateSelector chain.
+/// - **SAM suffix merge** (`sam_suffix: Some(tokens)`):
+///   prefix-merges the SAM suffix proposal into the same `<= 16`-node tree (deduplicating shared
+///   prefix nodes) so DFlash-2 + unary rescue + SAM suffix verify in ONE target forward pass!
+/// - Reorders likeliest-first so primary spine occupies rows `0..L` with zero KV compaction move.
+#[allow(clippy::too_many_arguments)]
+pub fn build_unified_draft_tree_from_rows<FP, FS, FStage2>(
+    cand_ids: &mut [u32],
+    cand_logits: &mut [f32],
+    h_proj_bf16: &mut [u16],
+    rank: usize,
+    anchor_id: u32,
+    tree_temp: f32,
+    max_depth: usize,
+    max_nodes: usize,
+    lazy_stage1_depth: usize,
+    rest_chance: f32,
+    sam_suffix: Option<&[u32]>,
     mut load_pred_bf16: FP,
     mut load_succ_bf16: FS,
     mut score_stage2: FStage2,
@@ -1330,6 +1621,7 @@ where
     let mut succ_row = [0u16; SELECTOR_MAX_RANK];
     let mut scaled = [0.0f32; SELECTOR_MAX_RANK];
 
+    #[derive(Clone, Copy)]
     struct FrontierItem {
         cum_p: f32,
         step_p: f32,
@@ -1338,6 +1630,14 @@ where
         tok: u32,
         cand_rank: u8,
     }
+    struct ExpandSummary {
+        top1_tok: Option<u32>,
+        top1_step_p: f32,
+        top1_margin: f32,
+        unary_tok: Option<u32>,
+        unary_p: f32,
+    }
+
     let mut frontier: Vec<FrontierItem> = Vec::with_capacity(max_nodes * GLIMMER_DFLASH_TOPK);
 
     let mut stage2_scored = lazy_stage1_depth >= max_depth;
@@ -1351,16 +1651,23 @@ where
                            cand_logits_s: &[f32],
                            h_proj_s: &[u16],
                            frontier: &mut Vec<FrontierItem>|
-     -> Result<()> {
+     -> Result<ExpandSummary> {
+        let empty = ExpandSummary {
+            top1_tok: None,
+            top1_step_p: 0.0,
+            top1_margin: 0.0,
+            unary_tok: None,
+            unary_p: 0.0,
+        };
         if node_depth >= max_depth {
-            return Ok(());
+            return Ok(empty);
         }
         let s = node_depth;
         if (s + 1) * GLIMMER_DFLASH_TOPK > cand_ids_s.len()
             || (s + 1) * GLIMMER_DFLASH_TOPK > cand_logits_s.len()
             || (s + 1) * rank > h_proj_s.len()
         {
-            return Ok(());
+            return Ok(empty);
         }
 
         load_pred_bf16(node_tok, &mut pred_row[..rank])?;
@@ -1371,9 +1678,17 @@ where
         }
 
         let c_base = s * GLIMMER_DFLASH_TOPK;
+        let mut raw_scores = [f32::NEG_INFINITY; GLIMMER_DFLASH_TOPK];
         let mut cal_scores = [f32::NEG_INFINITY; GLIMMER_DFLASH_TOPK];
         let mut max_sc = f32::NEG_INFINITY;
+        let mut max_unary_l = f32::NEG_INFINITY;
+        let mut unary_best_c = None;
         for c in 0..GLIMMER_DFLASH_TOPK {
+            let ul = cand_logits_s[c_base + c];
+            if ul.is_finite() && ul > max_unary_l {
+                max_unary_l = ul;
+                unary_best_c = Some(c);
+            }
             let cid = cand_ids_s[c_base + c];
             load_succ_bf16(cid, &mut succ_row[..rank])?;
             let mut acc0 = 0.0f32;
@@ -1393,7 +1708,8 @@ where
                 dot = scaled[r].mul_add(bf16_to_f32(succ_row[r]), dot);
                 r += 1;
             }
-            let raw = cand_logits_s[c_base + c] + dot;
+            let raw = ul + dot;
+            raw_scores[c] = raw;
             let cal = if raw.is_finite() {
                 raw * inv_temp
             } else {
@@ -1405,8 +1721,27 @@ where
             }
         }
         if !max_sc.is_finite() {
-            return Ok(());
+            return Ok(empty);
         }
+
+        // Compute unary argmax token & its softmax probability for CandidateSelector divergence rescue.
+        let (unary_tok, unary_p) = if let Some(uc) = unary_best_c {
+            let mut u_sum = 0.0f64;
+            for c in 0..GLIMMER_DFLASH_TOPK {
+                let ul = cand_logits_s[c_base + c];
+                if ul.is_finite() {
+                    u_sum += (((ul - max_unary_l) * inv_temp) as f64).exp();
+                }
+            }
+            let p_u = if u_sum > 0.0 && u_sum.is_finite() {
+                (1.0 / u_sum).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            (Some(cand_ids_s[c_base + uc]), p_u)
+        } else {
+            (None, 0.0)
+        };
 
         let mut probs = [0.0f32; GLIMMER_DFLASH_TOPK];
         let mut sum = 0.0f64;
@@ -1418,7 +1753,7 @@ where
             }
         }
         if sum <= 0.0 || !sum.is_finite() {
-            return Ok(());
+            return Ok(empty);
         }
         let inv = (1.0 / sum) as f32;
         for p in &mut probs {
@@ -1429,6 +1764,10 @@ where
         order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then_with(|| a.cmp(&b)));
         let mut seen_toks = [u32::MAX; GLIMMER_DFLASH_TOPK];
         let mut n_seen = 0usize;
+        let mut top1_tok = None;
+        let mut top1_step_p = 0.0f32;
+        let mut top1_raw = f32::NEG_INFINITY;
+        let mut top2_raw = f32::NEG_INFINITY;
         for (rank_i, &c) in order.iter().enumerate() {
             let p = probs[c];
             if p <= 0.0 || !p.is_finite() {
@@ -1439,6 +1778,13 @@ where
                 continue;
             }
             seen_toks[n_seen] = tok;
+            if n_seen == 0 {
+                top1_tok = Some(tok);
+                top1_step_p = p;
+                top1_raw = raw_scores[c];
+            } else if n_seen == 1 {
+                top2_raw = raw_scores[c];
+            }
             n_seen += 1;
             frontier.push(FrontierItem {
                 cum_p: node_cum_p * p,
@@ -1452,10 +1798,25 @@ where
                 break;
             }
         }
-        Ok(())
+        let top1_margin = if top1_raw.is_finite() {
+            if top2_raw.is_finite() {
+                top1_raw - top2_raw
+            } else {
+                f32::INFINITY
+            }
+        } else {
+            0.0
+        };
+        Ok(ExpandSummary {
+            top1_tok,
+            top1_step_p,
+            top1_margin,
+            unary_tok,
+            unary_p,
+        })
     };
 
-    expand_node(
+    let root_summary = expand_node(
         0,
         anchor_id,
         0,
@@ -1467,55 +1828,302 @@ where
     )?;
 
     let mut ran_stage2 = false;
-    while tree.len() < max_nodes && !frontier.is_empty() {
-        let mut best_idx = 0usize;
-        for i in 1..frontier.len() {
-            let a = &frontier[i];
-            let b = &frontier[best_idx];
-            let better = a.cum_p > b.cum_p
-                || (a.cum_p == b.cum_p
-                    && (a.depth < b.depth
-                        || (a.depth == b.depth
-                            && (a.parent < b.parent
-                                || (a.parent == b.parent && a.cand_rank < b.cand_rank)))));
-            if better {
-                best_idx = i;
-            }
-        }
-        let item = frontier.swap_remove(best_idx);
-        let new_idx = tree.len();
-        tree.tokens.push(item.tok);
-        tree.parents.push(item.parent as i32);
-        tree.depths.push(item.depth);
-        tree.cum_probs.push(item.cum_p);
-        tree.step_probs.push(item.step_p);
 
-        let depth = item.depth as usize;
-        if tree.len() < max_nodes && depth < max_depth {
-            if depth >= lazy_stage1_depth && !stage2_scored {
-                if !stage2_declined && (rest_chance <= 0.0 || item.cum_p >= rest_chance) {
-                    score_stage2(cand_ids, cand_logits, h_proj_bf16)?;
-                    stage2_scored = true;
-                    ran_stage2 = true;
-                } else {
-                    stage2_declined = true;
-                    continue;
+    // Regime 1 (High Confidence, `orochi` #2):
+    // When `unary[0] == sel[0]` AND early top-1 vs top-2 margins all exceed `4.0`,
+    // collapse directly to a pure depth-15 linear chain with zero fork overhead!
+    let mut linear_fast_path_done = false;
+    if let (Some(sel0), Some(unary0)) = (root_summary.top1_tok, root_summary.unary_tok)
+        && unary0 == sel0
+        && root_summary.top1_margin > GLIMMER_HIGH_CONF_MARGIN
+    {
+        let early_check = max_depth.min(3).min(max_nodes - 1);
+        let mut all_early_high = true;
+        let mut cur_node = 0usize;
+        for step in 0..early_check {
+            if tree.len() >= max_nodes {
+                break;
+            }
+            let Some(pos) = frontier
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.parent == (cur_node as u8))
+                .max_by(|(_, a), (_, b)| {
+                    a.cum_p
+                        .total_cmp(&b.cum_p)
+                        .then_with(|| b.cand_rank.cmp(&a.cand_rank))
+                })
+                .map(|(idx, _)| idx)
+            else {
+                all_early_high = false;
+                break;
+            };
+            let item = frontier.swap_remove(pos);
+            let new_idx = tree.len();
+            tree.tokens.push(item.tok);
+            tree.parents.push(item.parent as i32);
+            tree.depths.push(item.depth);
+            tree.cum_probs.push(item.cum_p);
+            tree.step_probs.push(item.step_p);
+            cur_node = new_idx;
+
+            let depth = item.depth as usize;
+            if tree.len() < max_nodes && depth < max_depth {
+                if depth >= lazy_stage1_depth && !stage2_scored {
+                    if !stage2_declined && (rest_chance <= 0.0 || item.cum_p >= rest_chance) {
+                        score_stage2(cand_ids, cand_logits, h_proj_bf16)?;
+                        stage2_scored = true;
+                        ran_stage2 = true;
+                    } else {
+                        stage2_declined = true;
+                        continue;
+                    }
+                }
+                let next_sum = expand_node(
+                    new_idx,
+                    item.tok,
+                    depth,
+                    item.cum_p,
+                    cand_ids,
+                    cand_logits,
+                    h_proj_bf16,
+                    &mut frontier,
+                )?;
+                if step + 1 < early_check && next_sum.top1_margin <= GLIMMER_HIGH_CONF_MARGIN {
+                    all_early_high = false;
+                    break;
                 }
             }
-            expand_node(
-                new_idx,
-                item.tok,
-                depth,
-                item.cum_p,
-                cand_ids,
-                cand_logits,
-                h_proj_bf16,
-                &mut frontier,
-            )?;
+        }
+
+        if all_early_high {
+            // Continue pure linear chain along top-1 child of `cur_node` (zero forks!).
+            while tree.len() < max_nodes && (tree.depths[cur_node] as usize) < max_depth {
+                let Some(pos) = frontier
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.parent == (cur_node as u8))
+                    .max_by(|(_, a), (_, b)| {
+                        a.cum_p
+                            .total_cmp(&b.cum_p)
+                            .then_with(|| b.cand_rank.cmp(&a.cand_rank))
+                    })
+                    .map(|(idx, _)| idx)
+                else {
+                    break;
+                };
+                let item = frontier.swap_remove(pos);
+                let new_idx = tree.len();
+                tree.tokens.push(item.tok);
+                tree.parents.push(item.parent as i32);
+                tree.depths.push(item.depth);
+                tree.cum_probs.push(item.cum_p);
+                tree.step_probs.push(item.step_p);
+                cur_node = new_idx;
+
+                let depth = item.depth as usize;
+                if tree.len() < max_nodes && depth < max_depth {
+                    if depth >= lazy_stage1_depth && !stage2_scored {
+                        if !stage2_declined && (rest_chance <= 0.0 || item.cum_p >= rest_chance) {
+                            score_stage2(cand_ids, cand_logits, h_proj_bf16)?;
+                            stage2_scored = true;
+                            ran_stage2 = true;
+                        } else {
+                            stage2_declined = true;
+                            break;
+                        }
+                    }
+                    let _ = expand_node(
+                        new_idx,
+                        item.tok,
+                        depth,
+                        item.cum_p,
+                        cand_ids,
+                        cand_logits,
+                        h_proj_bf16,
+                        &mut frontier,
+                    )?;
+                }
+            }
+            linear_fast_path_done = true;
+        }
+    }
+
+    // Regime 2 (CandidateSelector Divergence -> Unary Argmax Rescue Branch, `orochi` #2):
+    // When `unary[0] != sel[0]`, immediately place `sel[0]` and inject a guaranteed DFlash-2
+    // unary argmax rescue branch (`unary[0]` + depth-2 continuation) under root `0`!
+    if !linear_fast_path_done
+        && max_nodes >= 3
+        && let (Some(sel0), Some(unary0)) = (root_summary.top1_tok, root_summary.unary_tok)
+        && unary0 != sel0
+    {
+        // 2a. Commit CandidateSelector top-1 (`sel0`) under root `0`.
+        if let Some(sel_pos) = frontier
+            .iter()
+            .position(|f| f.parent == 0 && f.tok == sel0)
+        {
+            let sel_item = frontier.swap_remove(sel_pos);
+            let sel_idx = tree.len();
+            tree.tokens.push(sel_item.tok);
+            tree.parents.push(0);
+            tree.depths.push(1);
+            tree.cum_probs.push(sel_item.cum_p);
+            tree.step_probs.push(sel_item.step_p);
+            if tree.len() < max_nodes && 1 < max_depth {
+                let _ = expand_node(
+                    sel_idx,
+                    sel_item.tok,
+                    1,
+                    sel_item.cum_p,
+                    cand_ids,
+                    cand_logits,
+                    h_proj_bf16,
+                    &mut frontier,
+                )?;
+            }
+        }
+
+        // 2b. Immediately inject `unary0` under root `0` (deduplicating from frontier).
+        if tree.len() < max_nodes && tree.has_child(0, unary0).is_none() {
+            let mut existing_sel_p = 0.0f32;
+            if let Some(u_pos) = frontier
+                .iter()
+                .position(|f| f.parent == 0 && f.tok == unary0)
+            {
+                existing_sel_p = frontier.swap_remove(u_pos).step_p;
+            }
+            // Keep primary spine (`sel0`) ranked first while giving `unary0` realistic rescue reach.
+            let upper = (root_summary.top1_step_p * 0.99).clamp(0.10, 0.85);
+            let rescue_step_p = existing_sel_p
+                .max(root_summary.unary_p * 0.5)
+                .clamp(0.10, upper);
+            let rescue_idx = tree.len();
+            tree.tokens.push(unary0);
+            tree.parents.push(0);
+            tree.depths.push(1);
+            tree.cum_probs.push(rescue_step_p);
+            tree.step_probs.push(rescue_step_p);
+
+            if tree.len() < max_nodes && 1 < max_depth {
+                let _ = expand_node(
+                    rescue_idx,
+                    unary0,
+                    1,
+                    rescue_step_p,
+                    cand_ids,
+                    cand_logits,
+                    h_proj_bf16,
+                    &mut frontier,
+                )?;
+                // 2c. Guarantee at least one continuation token under the unary rescue branch
+                // when budget allows (`max_nodes >= 4`), so rescue covers `unary[0] -> cont[1]`.
+                if tree.len() < max_nodes
+                    && max_nodes >= 4
+                    && let Some(cont_pos) = frontier
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| f.parent == (rescue_idx as u8))
+                        .max_by(|(_, a), (_, b)| {
+                            a.cum_p
+                                .total_cmp(&b.cum_p)
+                                .then_with(|| b.cand_rank.cmp(&a.cand_rank))
+                        })
+                        .map(|(idx, _)| idx)
+                {
+                    let cont = frontier.swap_remove(cont_pos);
+                    if tree.has_child(rescue_idx, cont.tok).is_none() {
+                        let cont_idx = tree.len();
+                        tree.tokens.push(cont.tok);
+                        tree.parents.push(rescue_idx as i32);
+                        tree.depths.push(cont.depth);
+                        tree.cum_probs.push(cont.cum_p);
+                        tree.step_probs.push(cont.step_p);
+                        let depth = cont.depth as usize;
+                        if tree.len() < max_nodes && depth < max_depth {
+                            let _ = expand_node(
+                                cont_idx,
+                                cont.tok,
+                                depth,
+                                cont.cum_p,
+                                cand_ids,
+                                cand_logits,
+                                h_proj_bf16,
+                                &mut frontier,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Standard calibrated greedy-reach best-first expansion for remaining node budget.
+    if !linear_fast_path_done {
+        while tree.len() < max_nodes && !frontier.is_empty() {
+            let mut best_idx = 0usize;
+            for i in 1..frontier.len() {
+                let a = &frontier[i];
+                let b = &frontier[best_idx];
+                let better = a.cum_p > b.cum_p
+                    || (a.cum_p == b.cum_p
+                        && (a.depth < b.depth
+                            || (a.depth == b.depth
+                                && (a.parent < b.parent
+                                    || (a.parent == b.parent && a.cand_rank < b.cand_rank)))));
+                if better {
+                    best_idx = i;
+                }
+            }
+            let item = frontier.swap_remove(best_idx);
+            if tree.has_child(item.parent as usize, item.tok).is_some() {
+                continue;
+            }
+            let new_idx = tree.len();
+            tree.tokens.push(item.tok);
+            tree.parents.push(item.parent as i32);
+            tree.depths.push(item.depth);
+            tree.cum_probs.push(item.cum_p);
+            tree.step_probs.push(item.step_p);
+
+            let depth = item.depth as usize;
+            if tree.len() < max_nodes && depth < max_depth {
+                if depth >= lazy_stage1_depth && !stage2_scored {
+                    if !stage2_declined && (rest_chance <= 0.0 || item.cum_p >= rest_chance) {
+                        score_stage2(cand_ids, cand_logits, h_proj_bf16)?;
+                        stage2_scored = true;
+                        ran_stage2 = true;
+                    } else {
+                        stage2_declined = true;
+                        continue;
+                    }
+                }
+                let _ = expand_node(
+                    new_idx,
+                    item.tok,
+                    depth,
+                    item.cum_p,
+                    cand_ids,
+                    cand_logits,
+                    h_proj_bf16,
+                    &mut frontier,
+                )?;
+            }
         }
     }
 
     tree.reorder_likeliest_first();
+
+    // Regime 3 (SAM Suffix Merge, `orochi` #2):
+    // Prefix-merge valid SAM suffix proposals into the same `<= 16`-node tree (deduplicating
+    // shared prefix nodes) so DFlash-2 + Unary Rescue + SAM verify in ONE target forward pass!
+    if let Some(sam) = sam_suffix
+        && !sam.is_empty()
+        && max_nodes >= 3
+    {
+        let max_evict = (max_nodes / 3).clamp(2, 5);
+        let _ = tree.merge_suffix_branch(sam, max_nodes, max_depth, max_evict, 0.72);
+    }
+
     Ok((tree, ran_stage2))
 }
 
@@ -1999,6 +2607,259 @@ pub fn choose_optimal_glimmer_k(
     }
 
     best_k
+}
+
+/// FuseSpec Appendix D.1 online latency-calibrated Dynamic Programming verify-width selector
+/// (`GLIMMER_DP_BUDGET=1`).
+///
+/// Maintains an EWMA of measured target verify latency `T(w)` bucketed across Muse Glimmer's
+/// 4 real Apple Silicon Metal kernel tiers:
+/// - Tier 0 (`w = 1`): standalone `t1`
+/// - Tier 1 (`w = 2..4`): register-unrolled `t24`
+/// - Tier 2 (`w = 5..8`): `smallb_b8`
+/// - Tier 3 (`w = 9..16`): 16-row `smallb` MMA
+///
+/// Given per-position acceptance confidences `d_1..d_k`, computes
+/// `E[accept(1..w)] = 1 + sum_{j=1}^{w-1} prod_{i=1}^{j} d_i` (and its exact tree reach
+/// generalization for branching trees) and chooses `w* = argmax_w (E[accept(1..w)] / T(w))`.
+#[derive(Debug, Clone)]
+pub struct GlimmerDpBudgetSelector {
+    pub is_streamed: bool,
+    /// EWMA verify latency (ms) per tier: `[w=1, w=2..4, w=5..8, w=9..16]`.
+    pub tier_ms: [f64; 4],
+    /// Whether each tier has observed at least one live hardware measurement.
+    pub tier_seen: [bool; 4],
+    /// EWMA draft proposal latency (ms) amortized across the verified round (`T_total(w) = t_draft_ms + T_ver(w)`).
+    pub t_draft_ms: f64,
+    pub draft_seen: bool,
+    /// EWMA smoothing factor in `(0, 1]` (default `0.25`).
+    pub alpha: f64,
+    init_ratios: [f64; 4],
+}
+
+impl GlimmerDpBudgetSelector {
+    pub fn new(is_streamed: bool) -> Self {
+        let (base_ms, init_ratios, init_draft_ms) = if is_streamed {
+            (1200.0, [1.0, 1.01, 1.02, 1.05], 75.0)
+        } else {
+            // Realistic Apple Silicon resident tier ratios (`T=1`, `T=2..4`, `T=5..8`, `T=9..16`)
+            (120.0, [1.0, 2.15, 2.90, 3.65], 60.0)
+        };
+        Self {
+            is_streamed,
+            tier_ms: [
+                base_ms * init_ratios[0],
+                base_ms * init_ratios[1],
+                base_ms * init_ratios[2],
+                base_ms * init_ratios[3],
+            ],
+            tier_seen: [false; 4],
+            t_draft_ms: init_draft_ms,
+            draft_seen: false,
+            alpha: 0.25,
+            init_ratios,
+        }
+    }
+
+    /// Update live draft proposal latency EWMA (`t_draft_ms`), ignoring non-finite or outlier values.
+    pub fn observe_draft_latency(&mut self, ms: f64) {
+        if !ms.is_finite() || ms <= 0.0 || ms > 5_000.0 {
+            return;
+        }
+        let a = self.alpha.clamp(0.01, 1.0);
+        if !self.draft_seen {
+            self.t_draft_ms = ms;
+            self.draft_seen = true;
+        } else {
+            self.t_draft_ms = (1.0 - a) * self.t_draft_ms + a * ms;
+        }
+    }
+
+    /// Total round latency `T_draft + T_ver(w)` (ms) for verify width `w`.
+    #[inline]
+    pub fn round_latency_ms(&self, width: usize) -> f64 {
+        let draft = if self.t_draft_ms.is_finite() && self.t_draft_ms >= 0.0 {
+            self.t_draft_ms
+        } else {
+            0.0
+        };
+        draft + self.latency_ms(width)
+    }
+
+    /// Map verify width `w in 1..=16` to its Apple Silicon Metal latency tier bucket `0..=3`.
+    #[inline]
+    pub fn tier_index(width: usize) -> usize {
+        match width {
+            0 | 1 => 0,
+            2..=4 => 1,
+            5..=8 => 2,
+            _ => 3,
+        }
+    }
+
+    /// Predicted verify latency `T(w)` in milliseconds (strictly positive, finite, and
+    /// monotonically non-decreasing across tiers `1 <= w1 <= w2 <= 16`).
+    #[inline]
+    pub fn latency_ms(&self, width: usize) -> f64 {
+        let t0 = if self.tier_ms[0].is_finite() && self.tier_ms[0] > 0.0 {
+            self.tier_ms[0].max(1e-3)
+        } else {
+            1.0
+        };
+        let t1 = if self.tier_ms[1].is_finite() {
+            self.tier_ms[1].max(t0)
+        } else {
+            t0
+        };
+        let t2 = if self.tier_ms[2].is_finite() {
+            self.tier_ms[2].max(t1)
+        } else {
+            t1
+        };
+        let t3 = if self.tier_ms[3].is_finite() {
+            self.tier_ms[3].max(t2)
+        } else {
+            t2
+        };
+        match Self::tier_index(width) {
+            0 => t0,
+            1 => t1,
+            2 => t2,
+            _ => t3,
+        }
+    }
+
+    /// Update live verify latency EWMA for the tier containing `width`.
+    /// Ignores non-finite, non-positive, or outlier (`> 60_000 ms`) readings.
+    /// On the first observation of any tier, rescales unmeasured tiers proportionally to
+    /// `init_ratios` so calibration adapts immediately across `Ora-2.5bpw` / `Q4_K` / chips.
+    pub fn observe_latency(&mut self, width: usize, ms: f64) {
+        if !ms.is_finite() || ms <= 0.0 || ms > 60_000.0 {
+            return;
+        }
+        let b = Self::tier_index(width);
+        let a = self.alpha.clamp(0.01, 1.0);
+        if !self.tier_seen[b] {
+            self.tier_ms[b] = ms;
+            self.tier_seen[b] = true;
+            let implied_base = (ms / self.init_ratios[b].max(1e-6)).max(1e-3);
+            for j in 0..4 {
+                if !self.tier_seen[j] {
+                    self.tier_ms[j] = implied_base * self.init_ratios[j];
+                }
+            }
+        } else {
+            self.tier_ms[b] = (1.0 - a) * self.tier_ms[b] + a * ms;
+        }
+    }
+
+    /// FuseSpec Appendix D.1 DP selection over a linear chain of per-position acceptance
+    /// confidences `d_1..d_k` (`confidences`), returning optimal verify width `w* in 1..=max_w`
+    /// (`w* = 1` means standalone `T=1`, `w* = k + 1` verifies `k` drafts + 1 anchor).
+    pub fn select_width_chain(
+        &self,
+        confidences: &[f32],
+        max_width: usize,
+        cal_factor: f64,
+    ) -> usize {
+        let cap = max_width
+            .min(confidences.len() + 1)
+            .min(GLIMMER_MAX_VERIFY_T);
+        if cap <= 1 {
+            return 1;
+        }
+        if self.is_streamed {
+            return cap;
+        }
+
+        let cal = if cal_factor.is_finite() && cal_factor > 0.0 {
+            cal_factor.clamp(0.45, 1.25)
+        } else {
+            1.0
+        };
+
+        let mut best_w = 1usize;
+        let mut best_score = 1.0 / self.round_latency_ms(1).max(1e-6);
+
+        let mut prod = 1.0f64;
+        let mut exp_acc = 1.0f64;
+        for w in 2..=cap {
+            let raw = confidences[w - 2] as f64;
+            let d = if raw.is_finite() {
+                (raw * cal).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            prod *= d;
+            exp_acc += prod;
+            let score = exp_acc / self.round_latency_ms(w).max(1e-6);
+            if score.is_finite() && score > best_score {
+                best_score = score;
+                best_w = w;
+            }
+        }
+        best_w
+    }
+
+    /// FuseSpec Appendix D.1 DP selection generalized to a branching draft tree (`<= 16` nodes):
+    /// computes calibrated reach `reach[u] = reach[parent[u]] * d_u`, orders nodes by descending
+    /// reach so prefix `0..w` maximizes `E[accept(w)]`, and returns `w* = argmax_w (E[w] / T(w))`.
+    pub fn select_width_tree(
+        &self,
+        tree: &GlimmerDraftTree,
+        max_width: usize,
+        cal_factor: f64,
+    ) -> usize {
+        let cap = max_width.min(tree.len()).min(GLIMMER_MAX_VERIFY_T);
+        if cap <= 1 {
+            return 1;
+        }
+        if self.is_streamed {
+            return cap;
+        }
+
+        let cal = if cal_factor.is_finite() && cal_factor > 0.0 {
+            cal_factor.clamp(0.45, 1.25)
+        } else {
+            1.0
+        };
+
+        let total = tree.len();
+        let mut reach = vec![1.0f64; total];
+        for i in 1..total {
+            let par = tree.parents[i].max(0) as usize;
+            let raw = tree.step_probs[i] as f64;
+            let d = if raw.is_finite() {
+                (raw * cal).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            reach[i] = if par < i { reach[par] * d } else { d };
+        }
+
+        let mut order: Vec<usize> = (0..total).collect();
+        order[1..].sort_by(|&a, &b| {
+            reach[b]
+                .total_cmp(&reach[a])
+                .then_with(|| tree.depths[a].cmp(&tree.depths[b]))
+                .then_with(|| a.cmp(&b))
+        });
+
+        let mut best_w = 1usize;
+        let mut best_score = 1.0 / self.round_latency_ms(1).max(1e-6);
+        let mut exp_acc = 1.0f64;
+
+        for w in 2..=cap {
+            let idx = order[w - 1];
+            exp_acc += reach[idx];
+            let score = exp_acc / self.round_latency_ms(w).max(1e-6);
+            if score.is_finite() && score > best_score {
+                best_score = score;
+                best_w = w;
+            }
+        }
+        best_w
+    }
 }
 
 /// Compute per-slot softmax confidences over `[S, 16]` shortlist logits and truncate at the first
@@ -2564,6 +3425,138 @@ impl GlimmerKvLayer {
     pub fn resident_bytes(&self) -> usize {
         self.k_q.len() + self.k_s.len() + self.v_q.len() + self.v_s.len()
     }
+
+    #[inline]
+    fn row_byte_strides(head_dim: usize, quant: GlimmerKvQuant) -> (usize, usize) {
+        match quant {
+            GlimmerKvQuant::Q8 => (head_dim, 4 * 2),
+            GlimmerKvQuant::Tq4 => (head_dim / 2, (head_dim / 64) * 2),
+        }
+    }
+
+    /// Allocate replacement buffers for a global layer grown to `new_k_cap` and encode
+    /// bit-exact per-head blits of `0..valid_tokens` into `blit` (if `valid_tokens > 0`).
+    fn alloc_and_encode_grow_global(
+        &self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        blit: Option<&ProtocolObject<dyn MTLBlitCommandEncoder>>,
+        n_kv_heads: usize,
+        head_dim: usize,
+        new_k_cap: usize,
+        valid_tokens: usize,
+    ) -> Result<(MtlBuffer, MtlBuffer, MtlBuffer, MtlBuffer)> {
+        debug_assert!(!self.is_local);
+        debug_assert!(new_k_cap > self.k_cap);
+        let (q_row, s_row) = Self::row_byte_strides(head_dim, self.quant);
+        let new_k_q = MtlBuffer::alloc(device, n_kv_heads * new_k_cap * q_row)?;
+        let new_k_s = MtlBuffer::alloc(device, n_kv_heads * new_k_cap * s_row)?;
+        let new_v_q = MtlBuffer::alloc(device, n_kv_heads * new_k_cap * q_row)?;
+        let new_v_s = MtlBuffer::alloc(device, n_kv_heads * new_k_cap * s_row)?;
+
+        let copy_toks = valid_tokens.min(self.k_cap);
+        if copy_toks > 0
+            && let Some(b) = blit
+        {
+            let q_copy = copy_toks * q_row;
+            let s_copy = copy_toks * s_row;
+            for h in 0..n_kv_heads {
+                let src_q = h * self.k_cap * q_row;
+                let dst_q = h * new_k_cap * q_row;
+                let src_s = h * self.k_cap * s_row;
+                let dst_s = h * new_k_cap * s_row;
+                unsafe {
+                    b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        self.k_q.raw(),
+                        src_q,
+                        new_k_q.raw(),
+                        dst_q,
+                        q_copy,
+                    );
+                    b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        self.v_q.raw(),
+                        src_q,
+                        new_v_q.raw(),
+                        dst_q,
+                        q_copy,
+                    );
+                    b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        self.k_s.raw(),
+                        src_s,
+                        new_k_s.raw(),
+                        dst_s,
+                        s_copy,
+                    );
+                    b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        self.v_s.raw(),
+                        src_s,
+                        new_v_s.raw(),
+                        dst_s,
+                        s_copy,
+                    );
+                }
+            }
+        }
+        Ok((new_k_q, new_k_s, new_v_q, new_v_s))
+    }
+
+    /// Grow a single global KV layer to `new_k_cap`, preserving `0..valid_tokens` bit-exactly
+    /// and re-attaching the new buffers to `MTLResidencySet`.
+    pub fn grow_global_to(
+        &mut self,
+        ctx: &MetalContext,
+        n_kv_heads: usize,
+        head_dim: usize,
+        new_k_cap: usize,
+        valid_tokens: usize,
+    ) -> Result<()> {
+        if self.is_local || new_k_cap <= self.k_cap {
+            return Ok(());
+        }
+        let copy_toks = valid_tokens.min(self.k_cap);
+        let (new_k_q, new_k_s, new_v_q, new_v_s) = if copy_toks > 0 {
+            let cb = ctx.new_command_buffer();
+            let blit = cb
+                .blitCommandEncoder()
+                .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+            let bufs = self.alloc_and_encode_grow_global(
+                &ctx.device,
+                Some(&blit),
+                n_kv_heads,
+                head_dim,
+                new_k_cap,
+                copy_toks,
+            )?;
+            blit.endEncoding();
+            cb.commit();
+            crate::metal::wait_command_buffer(&cb);
+            if let Some(err) = cb.error() {
+                bail!(
+                    "Metal blit failed growing global KV layer ({} -> {}): {}",
+                    self.k_cap,
+                    new_k_cap,
+                    err.localizedDescription()
+                );
+            }
+            bufs
+        } else {
+            self.alloc_and_encode_grow_global(
+                &ctx.device,
+                None,
+                n_kv_heads,
+                head_dim,
+                new_k_cap,
+                0,
+            )?
+        };
+
+        self.k_q = new_k_q;
+        self.k_s = new_k_s;
+        self.v_q = new_v_q;
+        self.v_s = new_v_s;
+        self.k_cap = new_k_cap;
+        ctx.register_resident(&[&self.k_q, &self.k_s, &self.v_q, &self.v_s]);
+        Ok(())
+    }
 }
 
 /// Activation scratch arena supporting ephemeral prefill expansion & immediate reclamation
@@ -2775,6 +3768,12 @@ pub struct GlimmerState {
     pub scratch: GlimmerScratch,
     pub seq_pos: usize,
     pub max_seq: usize,
+    /// Current allocated capacity (`k_cap`) of global KV layers (`<= max_seq`).
+    /// Starts at `min(max_seq, 4096)` when `GLIMMER_DYNAMIC_KV` is enabled and doubles on demand.
+    pub global_alloc_ctx: usize,
+    pub dynamic_kv: bool,
+    /// Optional FWHT-128 / 1-bit `hi_plane` cascade scratch when `GLIMMER_S3_PACK=1`.
+    pub s3_scratch: Option<crate::s3_pack::S3CascadeScratch>,
 }
 
 impl GlimmerState {
@@ -2784,7 +3783,14 @@ impl GlimmerState {
         max_seq: usize,
         enable_dflash: bool,
     ) -> Result<Self> {
-        Self::new_with_quant(device, hp, max_seq, enable_dflash, glimmer_kv_quant())
+        Self::new_with_options(
+            device,
+            hp,
+            max_seq,
+            enable_dflash,
+            glimmer_kv_quant(),
+            glimmer_dynamic_kv_enabled(),
+        )
     }
 
     pub fn new_with_quant(
@@ -2794,7 +3800,30 @@ impl GlimmerState {
         enable_dflash: bool,
         kv_quant: GlimmerKvQuant,
     ) -> Result<Self> {
+        Self::new_with_options(
+            device,
+            hp,
+            max_seq,
+            enable_dflash,
+            kv_quant,
+            glimmer_dynamic_kv_enabled(),
+        )
+    }
+
+    pub fn new_with_options(
+        device: &ProtocolObject<dyn MTLDevice>,
+        hp: &GlimmerHyperParams,
+        max_seq: usize,
+        enable_dflash: bool,
+        kv_quant: GlimmerKvQuant,
+        dynamic_kv: bool,
+    ) -> Result<Self> {
         let max_seq = max_seq.max(64);
+        let global_alloc_ctx = if dynamic_kv && max_seq > GLIMMER_DYNAMIC_KV_INITIAL_CTX {
+            GLIMMER_DYNAMIC_KV_INITIAL_CTX
+        } else {
+            max_seq
+        };
         let mut kv_layers = Vec::with_capacity(hp.num_layers);
         for l in 0..hp.num_layers {
             kv_layers.push(GlimmerKvLayer::new_with_quant(
@@ -2803,7 +3832,7 @@ impl GlimmerState {
                 hp.head_dim,
                 hp.is_local_layer[l],
                 hp.sliding_window,
-                max_seq,
+                global_alloc_ctx,
                 kv_quant,
             )?);
         }
@@ -2814,13 +3843,167 @@ impl GlimmerState {
             scratch,
             seq_pos: 0,
             max_seq,
+            global_alloc_ctx,
+            dynamic_kv,
+            s3_scratch: None,
         })
+    }
+
+    /// Compute the next doubled global KV capacity (`4096 -> 8192 -> 16384 -> 32768 -> max_seq`)
+    /// sufficient to hold `needed_len` tokens.
+    #[inline]
+    pub fn next_global_kv_cap(cur_cap: usize, needed_len: usize, max_seq: usize) -> usize {
+        let mut cap = cur_cap.max(GLIMMER_DYNAMIC_KV_INITIAL_CTX).min(max_seq);
+        while cap < needed_len && cap < max_seq {
+            cap = cap.saturating_mul(2).min(max_seq);
+        }
+        cap.max(needed_len).min(max_seq)
+    }
+
+    /// Ensure all global KV layers have allocated capacity `>= needed_len`, smoothly doubling
+    /// `global_alloc_ctx` (`4096 -> 8192 -> 16384 -> 32768 -> max_seq`) and copying all existing
+    /// per-layer/per-head KV entries (`0..seq_pos`) bit-exactly in a single Metal blit pass,
+    /// then re-attaching the newly allocated buffers to `MTLResidencySet`.
+    ///
+    /// Returns `Ok(true)` if a growth occurred, `Ok(false)` if capacity was already sufficient.
+    pub fn ensure_global_kv_capacity(
+        &mut self,
+        ctx: &MetalContext,
+        hp: &GlimmerHyperParams,
+        needed_len: usize,
+    ) -> Result<bool> {
+        if needed_len > self.max_seq {
+            bail!(
+                "Requested KV length {needed_len} exceeds max_seq ({})",
+                self.max_seq
+            );
+        }
+        if needed_len <= self.global_alloc_ctx {
+            return Ok(false);
+        }
+
+        let new_cap = Self::next_global_kv_cap(self.global_alloc_ctx, needed_len, self.max_seq);
+        let copy_toks = self.seq_pos.min(self.global_alloc_ctx);
+        let global_indices: Vec<usize> = self
+            .kv_layers
+            .iter()
+            .enumerate()
+            .filter(|(_, kv)| !kv.is_local && kv.k_cap < new_cap)
+            .map(|(i, _)| i)
+            .collect();
+
+        if global_indices.is_empty() {
+            self.global_alloc_ctx = new_cap;
+            return Ok(false);
+        }
+
+        let mut replacements: Vec<(usize, MtlBuffer, MtlBuffer, MtlBuffer, MtlBuffer)> =
+            Vec::with_capacity(global_indices.len());
+
+        if copy_toks > 0 {
+            let cb = ctx.new_command_buffer();
+            let blit = cb
+                .blitCommandEncoder()
+                .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+            for &l in &global_indices {
+                let (nq, ns, nvq, nvs) = self.kv_layers[l].alloc_and_encode_grow_global(
+                    &ctx.device,
+                    Some(&blit),
+                    hp.n_kv_heads,
+                    hp.head_dim,
+                    new_cap,
+                    copy_toks,
+                )?;
+                replacements.push((l, nq, ns, nvq, nvs));
+            }
+            blit.endEncoding();
+            cb.commit();
+            crate::metal::wait_command_buffer(&cb);
+            if let Some(err) = cb.error() {
+                bail!(
+                    "Metal blit failed growing global KV cache ({} -> {}): {}",
+                    self.global_alloc_ctx,
+                    new_cap,
+                    err.localizedDescription()
+                );
+            }
+        } else {
+            for &l in &global_indices {
+                let (nq, ns, nvq, nvs) = self.kv_layers[l].alloc_and_encode_grow_global(
+                    &ctx.device,
+                    None,
+                    hp.n_kv_heads,
+                    hp.head_dim,
+                    new_cap,
+                    0,
+                )?;
+                replacements.push((l, nq, ns, nvq, nvs));
+            }
+        }
+
+        for (l, nq, ns, nvq, nvs) in replacements {
+            let kv = &mut self.kv_layers[l];
+            kv.k_q = nq;
+            kv.k_s = ns;
+            kv.v_q = nvq;
+            kv.v_s = nvs;
+            kv.k_cap = new_cap;
+        }
+        self.global_alloc_ctx = new_cap;
+
+        // Re-attach all newly allocated global KV buffers to `MTLResidencySet`.
+        let mut res_bufs: Vec<&MtlBuffer> = Vec::with_capacity(global_indices.len() * 4);
+        for &l in &global_indices {
+            let kv = &self.kv_layers[l];
+            res_bufs.push(&kv.k_q);
+            res_bufs.push(&kv.k_s);
+            res_bufs.push(&kv.v_q);
+            res_bufs.push(&kv.v_s);
+        }
+        ctx.register_resident(&res_bufs);
+        Ok(true)
+    }
+
+    /// Register all currently allocated KV buffers into `MTLResidencySet`.
+    pub fn register_kv_resident(&self, ctx: &MetalContext) {
+        let mut res_bufs: Vec<&MtlBuffer> = Vec::with_capacity(self.kv_layers.len() * 4);
+        for kv in &self.kv_layers {
+            res_bufs.push(&kv.k_q);
+            res_bufs.push(&kv.k_s);
+            res_bufs.push(&kv.v_q);
+            res_bufs.push(&kv.v_s);
+        }
+        ctx.register_resident(&res_bufs);
+    }
+
+    /// Lazily allocate or grow `S3CascadeScratch` when `GLIMMER_S3_PACK=1`.
+    pub fn ensure_s3_scratch(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        hp: &GlimmerHyperParams,
+        t_len: usize,
+    ) -> Result<()> {
+        if let Some(sc) = self.s3_scratch.as_mut() {
+            sc.ensure_t_capacity(device, t_len)?;
+        } else {
+            self.s3_scratch = Some(crate::s3_pack::S3CascadeScratch::new(
+                device,
+                hp.num_layers,
+                hp.hidden,
+                hp.inter,
+                t_len.max(16),
+            )?);
+        }
+        Ok(())
     }
 
     /// O(1) sequence reset.
     #[inline]
     pub fn reset(&mut self) {
         self.seq_pos = 0;
+        if let Some(s3) = self.s3_scratch.as_mut() {
+            s3.reset();
+        }
     }
 
     /// O(1) rollback for rejected speculative tokens (pure attention: 0.00 ms!).
@@ -2834,7 +4017,9 @@ impl GlimmerState {
     }
 
     pub fn resident_bytes(&self) -> usize {
-        self.kv_bytes() + self.scratch.resident_bytes()
+        self.kv_bytes()
+            + self.scratch.resident_bytes()
+            + self.s3_scratch.as_ref().map_or(0, |s| s.resident_bytes())
     }
 }
 
@@ -2863,6 +4048,9 @@ pub struct GlimmerEngine {
     iq_tables: MtlBuffer,
     layer_layouts: Vec<GlimmerLayerLayout>,
     weights: GlimmerWeightStore,
+    s3_pack: Option<crate::s3_pack::S3ModelPack>,
+    s3_pipes: Option<crate::s3_pack::S3Pipelines>,
+    s3_cascade: crate::s3_pack::CascadeConfig,
     tap_layers: [usize; 5],
     tap_after: bool,
 }
@@ -2990,6 +4178,31 @@ impl GlimmerEngine {
         }
 
         let num_pinned = plan_pinned_layers(layer_cache_mib, hp.num_layers, max_layer_span);
+        let s3_cascade = crate::s3_pack::cascade_config_from_env();
+        let (s3_pack, s3_pipes) =
+            if (layer_cache_mib.is_none() || num_pinned >= hp.num_layers)
+                && crate::s3_pack::s3_pack_enabled_from_env()
+            {
+                let pack = crate::s3_pack::S3ModelPack::load_or_build(
+                    &gguf,
+                    &ctx.device,
+                    hp.num_layers,
+                    s3_cascade.is_active(),
+                    false,
+                )?;
+                let pipes = crate::s3_pack::S3Pipelines::from_context(&ctx)?;
+                let total_s3_bytes = output_norm.buf.len() as u64
+                    + output_weight.buf.len() as u64
+                    + pack.resident_bytes() as u64;
+                if total_s3_bytes <= ctx.max_working_set_bytes() {
+                    ctx.register_resident(&[&output_norm.buf, &output_weight.buf]);
+                    pack.register_resident(&ctx);
+                }
+                (Some(pack), Some(pipes))
+            } else {
+                (None, None)
+            };
+
         let weights = if layer_cache_mib.is_none() || num_pinned >= hp.num_layers {
             let mut layers = Vec::with_capacity(hp.num_layers);
             for lay in &layer_layouts {
@@ -2997,17 +4210,21 @@ impl GlimmerEngine {
             }
             // Pin resident weight buffers in MTLResidencySet when they fit within
             // recommendedMaxWorkingSetSize so macOS keeps weights wired across wide prefills.
-            let total_w_bytes: u64 = output_norm.buf.len() as u64
-                + output_weight.buf.len() as u64
-                + layers.iter().map(|s| s.buf.len() as u64).sum::<u64>();
-            if total_w_bytes <= ctx.max_working_set_bytes() {
-                let mut res_bufs: Vec<&MtlBuffer> = Vec::with_capacity(layers.len() + 2);
-                res_bufs.push(&output_norm.buf);
-                res_bufs.push(&output_weight.buf);
-                for s in &layers {
-                    res_bufs.push(&s.buf);
+            // Skip pinning raw GGUF weight slabs when `S3ModelPack` is active so unused GGUF
+            // weight pages are never wired alongside `.pewters3`.
+            if s3_pack.is_none() {
+                let total_w_bytes: u64 = output_norm.buf.len() as u64
+                    + output_weight.buf.len() as u64
+                    + layers.iter().map(|s| s.buf.len() as u64).sum::<u64>();
+                if total_w_bytes <= ctx.max_working_set_bytes() {
+                    let mut res_bufs: Vec<&MtlBuffer> = Vec::with_capacity(layers.len() + 2);
+                    res_bufs.push(&output_norm.buf);
+                    res_bufs.push(&output_weight.buf);
+                    for s in &layers {
+                        res_bufs.push(&s.buf);
+                    }
+                    ctx.register_resident(&res_bufs);
                 }
-                ctx.register_resident(&res_bufs);
             }
             GlimmerWeightStore::Resident { layers }
         } else {
@@ -3047,6 +4264,9 @@ impl GlimmerEngine {
                 iq_tables,
                 layer_layouts,
                 weights,
+                s3_pack,
+                s3_pipes,
+                s3_cascade,
                 tap_layers: tap_layers.unwrap_or(GLIMMER_DEFAULT_TAP_LAYERS),
                 tap_after,
             },
@@ -3112,10 +4332,15 @@ impl GlimmerEngine {
             .lock()
             .map(|c| c.cache_bytes())
             .unwrap_or(0);
+        let layer_w_bytes = if let Some(s3) = &self.s3_pack {
+            s3.resident_bytes()
+        } else {
+            self.weights.resident_bytes()
+        };
         self.output_weight.byte_len
             + self.output_norm.byte_len
             + self.iq_tables.len()
-            + self.weights.resident_bytes()
+            + layer_w_bytes
             + state.resident_bytes()
             + embed_bytes
     }
@@ -3359,66 +4584,129 @@ impl GlimmerEngine {
             MetalContext::barrier_all(enc);
         }
 
+        let s3_ctx = match (&self.s3_pack, &self.s3_pipes, state.s3_scratch.as_ref()) {
+            (Some(pack), Some(pipes), Some(s3_sc)) => Some((&pack.layers[layer_idx], pipes, s3_sc)),
+            _ => None,
+        };
+
         // 2. CONCURRENT Q, K, V, Gate projections reading immutable `x_norm` into disjoint buffers.
         //    When `skip_post_kv` is active on the final untapped layer of a non-final prefill chunk
         //    (`#11820`), only K and V are needed to populate the KV cache.
-        if !skip_post_kv {
+        if let Some((s3_lay, s3_pipes, s3_sc)) = s3_ctx {
+            s3_pipes.encode_fwht128(
+                enc,
+                sc.x_norm.raw(),
+                0,
+                s3_sc.x_rot.raw(),
+                0,
+                t_len,
+                hp.hidden,
+            );
+            MetalContext::barrier_all(enc);
+            if !skip_post_kv {
+                s3_pipes.encode_linear(
+                    enc,
+                    s3_sc.x_rot.raw(),
+                    0,
+                    &s3_lay.attn_q,
+                    sc.q_buf.raw(),
+                    0,
+                    t_len,
+                    false,
+                );
+            }
+            s3_pipes.encode_linear(
+                enc,
+                s3_sc.x_rot.raw(),
+                0,
+                &s3_lay.attn_k,
+                sc.k_buf.raw(),
+                0,
+                t_len,
+                false,
+            );
+            s3_pipes.encode_linear(
+                enc,
+                s3_sc.x_rot.raw(),
+                0,
+                &s3_lay.attn_v,
+                sc.v_buf.raw(),
+                0,
+                t_len,
+                false,
+            );
+            if !skip_post_kv {
+                s3_pipes.encode_linear(
+                    enc,
+                    s3_sc.x_rot.raw(),
+                    0,
+                    &s3_lay.attn_gate,
+                    sc.gate_buf.raw(),
+                    0,
+                    t_len,
+                    false,
+                );
+            }
+            MetalContext::barrier_all(enc);
+        } else {
+            if !skip_post_kv {
+                self.encode_quant_proj(
+                    enc,
+                    sc.x_norm.raw(),
+                    0,
+                    w_buf,
+                    w_base + offs.attn_q,
+                    dtypes.attn_q,
+                    sc.q_buf.raw(),
+                    0,
+                    hp.q_dim,
+                    hp.hidden,
+                    t_len,
+                )?;
+            }
             self.encode_quant_proj(
                 enc,
                 sc.x_norm.raw(),
                 0,
                 w_buf,
-                w_base + offs.attn_q,
-                dtypes.attn_q,
-                sc.q_buf.raw(),
+                w_base + offs.attn_k,
+                dtypes.attn_k,
+                sc.k_buf.raw(),
                 0,
-                hp.q_dim,
+                hp.kv_dim,
                 hp.hidden,
                 t_len,
             )?;
-        }
-        self.encode_quant_proj(
-            enc,
-            sc.x_norm.raw(),
-            0,
-            w_buf,
-            w_base + offs.attn_k,
-            dtypes.attn_k,
-            sc.k_buf.raw(),
-            0,
-            hp.kv_dim,
-            hp.hidden,
-            t_len,
-        )?;
-        self.encode_quant_proj(
-            enc,
-            sc.x_norm.raw(),
-            0,
-            w_buf,
-            w_base + offs.attn_v,
-            dtypes.attn_v,
-            sc.v_buf.raw(),
-            0,
-            hp.kv_dim,
-            hp.hidden,
-            t_len,
-        )?;
-        if !skip_post_kv {
             self.encode_quant_proj(
                 enc,
                 sc.x_norm.raw(),
                 0,
                 w_buf,
-                w_base + offs.attn_gate,
-                dtypes.attn_gate,
-                sc.gate_buf.raw(),
+                w_base + offs.attn_v,
+                dtypes.attn_v,
+                sc.v_buf.raw(),
                 0,
-                hp.q_dim,
+                hp.kv_dim,
                 hp.hidden,
                 t_len,
             )?;
+            if !skip_post_kv {
+                self.encode_quant_proj(
+                    enc,
+                    sc.x_norm.raw(),
+                    0,
+                    w_buf,
+                    w_base + offs.attn_gate,
+                    dtypes.attn_gate,
+                    sc.gate_buf.raw(),
+                    0,
+                    hp.q_dim,
+                    hp.hidden,
+                    t_len,
+                )?;
+            }
+            MetalContext::barrier_all(enc);
         }
-        MetalContext::barrier_all(enc);
 
         // 3. Fused QK-RMSNorm + Conditional NORM RoPE (local) / NoPE (global) + Q8_0 KV Write
         let rope_mode = if kv.is_local { 1u32 } else { 0u32 };
@@ -3562,19 +4850,42 @@ impl GlimmerEngine {
         }
 
         // 5. o_proj -> post_attention_norm + residual add into h
-        self.encode_quant_proj(
-            enc,
-            sc.attn_out.raw(),
-            0,
-            w_buf,
-            w_base + offs.attn_output,
-            dtypes.attn_output,
-            sc.o_out.raw(),
-            0,
-            hp.hidden,
-            hp.q_dim,
-            t_len,
-        )?;
+        if let Some((s3_lay, s3_pipes, s3_sc)) = s3_ctx {
+            s3_pipes.encode_fwht128(
+                enc,
+                sc.attn_out.raw(),
+                0,
+                s3_sc.x_rot.raw(),
+                0,
+                t_len,
+                hp.q_dim,
+            );
+            MetalContext::barrier_all(enc);
+            s3_pipes.encode_linear(
+                enc,
+                s3_sc.x_rot.raw(),
+                0,
+                &s3_lay.attn_output,
+                sc.o_out.raw(),
+                0,
+                t_len,
+                false,
+            );
+        } else {
+            self.encode_quant_proj(
+                enc,
+                sc.attn_out.raw(),
+                0,
+                w_buf,
+                w_base + offs.attn_output,
+                dtypes.attn_output,
+                sc.o_out.raw(),
+                0,
+                hp.hidden,
+                hp.q_dim,
+                t_len,
+            )?;
+        }
         MetalContext::barrier_all(enc);
 
         // 5 & 6. Fused post_attention_norm + residual add into h -> ffn_norm into x_norm (1 dispatch!)
@@ -3605,106 +4916,212 @@ impl GlimmerEngine {
         );
         MetalContext::barrier_all(enc);
 
-        // 7. FFN SwiGLU: fused `q4k_swiglu_pair_t1` (T=1) / `q4k_swiglu_pair_t24` (T=2..4)
-        //    when BOTH gate and up are Q4_K; otherwise concurrent gate+up -> glimmer_swiglu
-        if dtypes.ffn_gate == GgmlType::Q4_K
-            && dtypes.ffn_up == GgmlType::Q4_K
-            && (t_len == 1 || (2..=4).contains(&t_len))
-        {
-            let pso_pair = self.ctx.pipeline(if t_len == 1 {
-                "q4k_swiglu_pair_t1"
+        // 7 & 8. FFN SwiGLU + ffn_down -> post_ffw_norm + residual add into h
+        if let Some((s3_lay, s3_pipes, s3_sc)) = s3_ctx {
+            s3_pipes.encode_fwht128(
+                enc,
+                sc.x_norm.raw(),
+                0,
+                s3_sc.x_rot.raw(),
+                0,
+                t_len,
+                hp.hidden,
+            );
+            MetalContext::barrier_all(enc);
+            if t_len == 1 && self.s3_cascade.is_active() && s3_lay.mlp.supports_cascade() {
+                s3_pipes.encode_mlp_cascade_t1(
+                    enc,
+                    s3_sc.x_rot.raw(),
+                    0,
+                    &s3_lay.mlp,
+                    layer_idx,
+                    sc.down_out.raw(),
+                    0,
+                    false,
+                    &self.s3_cascade,
+                    s3_sc,
+                )?;
+                MetalContext::barrier_all(enc);
             } else {
-                "q4k_swiglu_pair_t24"
-            })?;
-            let gp = Q4kGemvParams {
-                m: hp.inter as u32,
-                n: hp.hidden as u32,
-                b: t_len as u32,
-                out_f32: 0,
-                logit_scale: 0.0,
-                softcap: 0.0,
-                pad0: 0,
-                pad1: 0,
-            };
-            MetalContext::dispatch_1d(
-                enc,
-                pso_pair,
-                &[
-                    (sc.x_norm.raw(), 0),
-                    (w_buf, w_base + offs.ffn_gate),
-                    (w_buf, w_base + offs.ffn_up),
-                    (sc.mlp_mid.raw(), 0),
-                ],
-                &[(4, bytemuck::bytes_of(&gp))],
-                (hp.inter.div_ceil(8), 1, 1),
-                (64, 1, 1),
-            );
-            MetalContext::barrier_all(enc);
-        } else {
-            self.encode_quant_proj(
-                enc,
-                sc.x_norm.raw(),
-                0,
-                w_buf,
-                w_base + offs.ffn_gate,
-                dtypes.ffn_gate,
-                sc.ffn_gate.raw(),
-                0,
-                hp.inter,
-                hp.hidden,
-                t_len,
-            )?;
-            self.encode_quant_proj(
-                enc,
-                sc.x_norm.raw(),
-                0,
-                w_buf,
-                w_base + offs.ffn_up,
-                dtypes.ffn_up,
-                sc.ffn_up.raw(),
-                0,
-                hp.inter,
-                hp.hidden,
-                t_len,
-            )?;
-            MetalContext::barrier_all(enc);
+                if t_len == 1 {
+                    s3_pipes.encode_swiglu_pair_t1(
+                        enc,
+                        s3_sc.x_rot.raw(),
+                        0,
+                        &s3_lay.mlp.gate,
+                        &s3_lay.mlp.up,
+                        sc.mlp_mid.raw(),
+                        0,
+                        false,
+                    );
+                    MetalContext::barrier_all(enc);
+                } else {
+                    s3_pipes.encode_linear(
+                        enc,
+                        s3_sc.x_rot.raw(),
+                        0,
+                        &s3_lay.mlp.gate,
+                        sc.ffn_gate.raw(),
+                        0,
+                        t_len,
+                        false,
+                    );
+                    s3_pipes.encode_linear(
+                        enc,
+                        s3_sc.x_rot.raw(),
+                        0,
+                        &s3_lay.mlp.up,
+                        sc.ffn_up.raw(),
+                        0,
+                        t_len,
+                        false,
+                    );
+                    MetalContext::barrier_all(enc);
 
-            let sw_p = GlimmerSwiGluParams {
-                t: t_len as u32,
-                inter: hp.inter as u32,
-                gate_stride: hp.inter as u32,
-                up_stride: hp.inter as u32,
-            };
-            MetalContext::dispatch_2d(
+                    let sw_p = GlimmerSwiGluParams {
+                        t: t_len as u32,
+                        inter: hp.inter as u32,
+                        gate_stride: hp.inter as u32,
+                        up_stride: hp.inter as u32,
+                    };
+                    MetalContext::dispatch_2d(
+                        enc,
+                        pso_swiglu,
+                        &[
+                            (sc.ffn_gate.raw(), 0),
+                            (sc.ffn_up.raw(), 0),
+                            (sc.mlp_mid.raw(), 0),
+                        ],
+                        &[(3, bytemuck::bytes_of(&sw_p))],
+                        (hp.inter.div_ceil(256), t_len, 1),
+                        (256, 1, 1),
+                    );
+                    MetalContext::barrier_all(enc);
+                }
+                s3_pipes.encode_fwht128(
+                    enc,
+                    sc.mlp_mid.raw(),
+                    0,
+                    s3_sc.x_rot.raw(),
+                    0,
+                    t_len,
+                    hp.inter,
+                );
+                MetalContext::barrier_all(enc);
+                s3_pipes.encode_linear(
+                    enc,
+                    s3_sc.x_rot.raw(),
+                    0,
+                    &s3_lay.mlp.down,
+                    sc.down_out.raw(),
+                    0,
+                    t_len,
+                    false,
+                );
+                MetalContext::barrier_all(enc);
+            }
+        } else {
+            // 7. FFN SwiGLU: fused `q4k_swiglu_pair_t1` (T=1) / `q4k_swiglu_pair_t24` (T=2..4)
+            //    when BOTH gate and up are Q4_K; otherwise concurrent gate+up -> glimmer_swiglu
+            if dtypes.ffn_gate == GgmlType::Q4_K
+                && dtypes.ffn_up == GgmlType::Q4_K
+                && (t_len == 1 || (2..=4).contains(&t_len))
+            {
+                let pso_pair = self.ctx.pipeline(if t_len == 1 {
+                    "q4k_swiglu_pair_t1"
+                } else {
+                    "q4k_swiglu_pair_t24"
+                })?;
+                let gp = Q4kGemvParams {
+                    m: hp.inter as u32,
+                    n: hp.hidden as u32,
+                    b: t_len as u32,
+                    out_f32: 0,
+                    logit_scale: 0.0,
+                    softcap: 0.0,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_pair,
+                    &[
+                        (sc.x_norm.raw(), 0),
+                        (w_buf, w_base + offs.ffn_gate),
+                        (w_buf, w_base + offs.ffn_up),
+                        (sc.mlp_mid.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&gp))],
+                    (hp.inter.div_ceil(8), 1, 1),
+                    (64, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+            } else {
+                self.encode_quant_proj(
+                    enc,
+                    sc.x_norm.raw(),
+                    0,
+                    w_buf,
+                    w_base + offs.ffn_gate,
+                    dtypes.ffn_gate,
+                    sc.ffn_gate.raw(),
+                    0,
+                    hp.inter,
+                    hp.hidden,
+                    t_len,
+                )?;
+                self.encode_quant_proj(
+                    enc,
+                    sc.x_norm.raw(),
+                    0,
+                    w_buf,
+                    w_base + offs.ffn_up,
+                    dtypes.ffn_up,
+                    sc.ffn_up.raw(),
+                    0,
+                    hp.inter,
+                    hp.hidden,
+                    t_len,
+                )?;
+                MetalContext::barrier_all(enc);
+
+                let sw_p = GlimmerSwiGluParams {
+                    t: t_len as u32,
+                    inter: hp.inter as u32,
+                    gate_stride: hp.inter as u32,
+                    up_stride: hp.inter as u32,
+                };
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_swiglu,
+                    &[
+                        (sc.ffn_gate.raw(), 0),
+                        (sc.ffn_up.raw(), 0),
+                        (sc.mlp_mid.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&sw_p))],
+                    (hp.inter.div_ceil(256), t_len, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+            }
+
+            // 8. ffn_down -> post_ffw_norm + residual add into h
+            self.encode_quant_proj(
                 enc,
-                pso_swiglu,
-                &[
-                    (sc.ffn_gate.raw(), 0),
-                    (sc.ffn_up.raw(), 0),
-                    (sc.mlp_mid.raw(), 0),
-                ],
-                &[(3, bytemuck::bytes_of(&sw_p))],
-                (hp.inter.div_ceil(256), t_len, 1),
-                (256, 1, 1),
-            );
+                sc.mlp_mid.raw(),
+                0,
+                w_buf,
+                w_base + offs.ffn_down,
+                dtypes.ffn_down,
+                sc.down_out.raw(),
+                0,
+                hp.hidden,
+                hp.inter,
+                t_len,
+            )?;
             MetalContext::barrier_all(enc);
         }
-
-        // 8. ffn_down -> post_ffw_norm + residual add into h
-        self.encode_quant_proj(
-            enc,
-            sc.mlp_mid.raw(),
-            0,
-            w_buf,
-            w_base + offs.ffn_down,
-            dtypes.ffn_down,
-            sc.down_out.raw(),
-            0,
-            hp.hidden,
-            hp.inter,
-            t_len,
-        )?;
-        MetalContext::barrier_all(enc);
 
         // 8b. Fused post_ffw_norm + residual add into h + optional inline DFlash-2 tap write +
         //     optional next-layer attn_norm (or output_norm at layer 51) into x_norm — ONE dispatch!
@@ -3990,9 +5407,15 @@ impl GlimmerEngine {
             );
         }
 
+        // Smoothly grow global-layer KV buffers (`4096 -> 8192 -> ... -> max_seq`) before write.
+        state.ensure_global_kv_capacity(&self.ctx, &self.hp, pos0 + t_len)?;
+
         state
             .scratch
             .ensure_prefill_capacity(&self.ctx.device, &self.hp, t_len)?;
+        if self.s3_pack.is_some() {
+            state.ensure_s3_scratch(&self.ctx.device, &self.hp, t_len)?;
+        }
 
         // 0. Gather BF16 token embeddings from SSD-streamed hot cache directly into `state.scratch.h`.
         {
@@ -4029,8 +5452,14 @@ impl GlimmerEngine {
 
         match &self.weights {
             GlimmerWeightStore::Resident { layers } => {
-                let cb = self.ctx.new_command_buffer();
+                let n_layers = layers.len();
+                let cb_slice_layers = glimmer_prefill_cb_layers();
+                let slice_prefill =
+                    t_len >= 128 && cb_slice_layers > 0 && cb_slice_layers < n_layers;
+
+                let mut cb = self.ctx.new_command_buffer();
                 let mut enc = MetalContext::new_concurrent_encoder(&cb);
+                let mut prev_cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = None;
 
                 // Weightless `embd_norm` in-place on `h`.
                 MetalContext::dispatch_1d(
@@ -4047,7 +5476,6 @@ impl GlimmerEngine {
                 );
                 MetalContext::barrier_all(&enc);
 
-                let n_layers = layers.len();
                 for (l, slice) in layers.iter().enumerate() {
                     let next_norm = if l + 1 < n_layers {
                         let next_slice = &layers[l + 1];
@@ -4082,17 +5510,54 @@ impl GlimmerEngine {
                         next_norm,
                         skip_post_kv,
                     )?;
+
+                    // 8-Layer Prefill Command-Buffer Slicing (`orochi` #3):
+                    // During long prefills (`t_len >= 128`), commit every `GLIMMER_PREFILL_CB_LAYERS`
+                    // layers with depth-2 pipelining so macOS WindowServer gets preemption boundaries
+                    // without starving the GPU!
+                    if slice_prefill
+                        && (l + 1) < n_layers
+                        && (l + 1).is_multiple_of(cb_slice_layers)
+                    {
+                        enc.endEncoding();
+                        cb.commit();
+                        if let Some(pcb) = prev_cb.replace(cb) {
+                            crate::metal::wait_command_buffer(&pcb);
+                            if let Some(err) = pcb.error() {
+                                bail!(
+                                    "Metal command buffer failed in GlimmerEngine::forward_step prefill slice: {}",
+                                    err.localizedDescription()
+                                );
+                            }
+                        }
+                        cb = self.ctx.new_command_buffer();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                    }
                 }
 
                 logit_rows = self.encode_final_lm_head(&enc, state, t_len, logits_mode, true)?;
                 enc.endEncoding();
                 cb.commit();
+                if let Some(pcb) = prev_cb {
+                    crate::metal::wait_command_buffer(&pcb);
+                    if let Some(err) = pcb.error() {
+                        bail!(
+                            "Metal command buffer failed in GlimmerEngine::forward_step prefill slice: {}",
+                            err.localizedDescription()
+                        );
+                    }
+                }
                 crate::metal::wait_command_buffer(&cb);
                 if let Some(err) = cb.error() {
                     bail!(
                         "Metal command buffer failed in GlimmerEngine::forward_step: {}",
                         err.localizedDescription()
                     );
+                }
+                if t_len == 1 && self.s3_pack.is_some() && self.s3_cascade.is_active() {
+                    if let Some(s3_sc) = state.s3_scratch.as_mut() {
+                        s3_sc.advance_step();
+                    }
                 }
             }
             GlimmerWeightStore::Streamed {
@@ -4751,9 +6216,10 @@ impl GlimmerSsdSelector {
         Ok((out, slot_scores))
     }
 
-    /// Build a calibrated (`T=1.5`) greedy-reach DFlash-2 speculative draft tree (`<= max_nodes`,
-    /// `<= max_depth`) with likeliest-first spine ordering (`0..L`) and optional 2-stage lazy
-    /// depth-7+8 scoring via `score_stage2`.
+    /// Build a calibrated greedy-reach DFlash-2 speculative draft tree (`<= max_nodes`,
+    /// `<= max_depth`) with likeliest-first spine ordering (`0..L`), optional 2-stage lazy
+    /// depth-7+8 scoring via `score_stage2`, high-confidence linear fast-path, unary rescue,
+    /// and optional SAM suffix prefix-merging (`orochi` #2).
     #[allow(clippy::too_many_arguments)]
     fn build_draft_tree_lazy_cpu<FStage2>(
         &mut self,
@@ -4766,6 +6232,7 @@ impl GlimmerSsdSelector {
         max_nodes: usize,
         lazy_stage1_depth: usize,
         rest_chance: f32,
+        sam_suffix: Option<&[u32]>,
         mut score_stage2: FStage2,
     ) -> Result<(GlimmerDraftTree, bool)>
     where
@@ -4787,7 +6254,7 @@ impl GlimmerSsdSelector {
 
         let clamp = |t: u32| if (t as usize) < vocab_size { t } else { 0 };
 
-        build_draft_tree_from_rows(
+        build_unified_draft_tree_from_rows(
             cand_ids,
             cand_logits,
             h_proj_bf16,
@@ -4798,6 +6265,7 @@ impl GlimmerSsdSelector {
             max_nodes,
             lazy_stage1_depth,
             rest_chance,
+            sam_suffix,
             |pid, dst| {
                 let pid = clamp(pid);
                 if let Some(hit) = pred_cache.get(pid) {
@@ -4885,6 +6353,7 @@ impl GlimmerSsdSelector {
             max_nodes,
             max_depth,
             0.0,
+            None,
             |_, _, _| Ok(()),
         )?;
         Ok(tree)
@@ -7490,6 +8959,36 @@ impl GlimmerDFlashDrafter {
         tree_temp: f32,
         rest_chance: f32,
     ) -> Result<(GlimmerDraftTree, bool)> {
+        self.propose_unified_tree(
+            target,
+            ring,
+            shortlist,
+            anchor_tok,
+            max_depth,
+            max_nodes,
+            tree_temp,
+            rest_chance,
+            None,
+        )
+    }
+
+    /// Run DFlash-2 + unified adaptive 16-node draft-tree construction (`orochi` #2):
+    /// high-confidence linear fast-path (`margin > 4.0 && unary[0] == sel[0]`), CandidateSelector
+    /// divergence unary argmax rescue branch, and optional SAM suffix prefix-merging into the
+    /// same `<= 16`-node verification tree.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_unified_tree(
+        &self,
+        target: &GlimmerEngine,
+        ring: &mut GlimmerDFlashRingState,
+        shortlist: &mut GlimmerDFlashShortlist,
+        anchor_tok: u32,
+        max_depth: usize,
+        max_nodes: usize,
+        tree_temp: f32,
+        rest_chance: f32,
+        sam_suffix: Option<&[u32]>,
+    ) -> Result<(GlimmerDraftTree, bool)> {
         let max_depth = max_depth.min(self.num_proposals);
         let (safe_anchor, m_active) =
             self.prepare_block_inputs(target, ring, shortlist, anchor_tok)?;
@@ -7544,6 +9043,7 @@ impl GlimmerDFlashDrafter {
             max_nodes,
             stage1_slots,
             rest_chance,
+            sam_suffix,
             |c_ids, c_logits, hp_buf| {
                 let stage2_slots = max_depth.saturating_sub(stage1_slots);
                 if stage2_slots == 0 {
@@ -7726,6 +9226,8 @@ struct GlimmerRuntime {
     df_ring: Option<GlimmerDFlashRingState>,
     df_shortlist: Option<GlimmerDFlashShortlist>,
     timing: GlimmerTimingModel,
+    dp_budget: GlimmerDpBudgetSelector,
+    sam: SuffixAutomatonDrafter,
     fed_tokens: Vec<u32>,
     prefill_chunk: usize,
     dflash_k: usize,
@@ -7775,6 +9277,7 @@ impl GlimmerRuntime {
             cfg.max_seq,
             drafter.is_some(),
         )?;
+        state.register_kv_resident(&engine.ctx);
 
         // Pre-wire active Metal scratch buffers once on load (`warpgrid`) to eliminate cold
         // first-request macOS StorageModeShared page-fault stalls (~100-140 ms cold TTFT).
@@ -7809,6 +9312,8 @@ impl GlimmerRuntime {
         let dflash_k = cfg.dflash_k.clamp(1, GLIMMER_DFLASH_NUM_PROPOSALS);
 
         let timing = GlimmerTimingModel::new(engine.is_streamed());
+        let dp_budget = GlimmerDpBudgetSelector::new(engine.is_streamed());
+        let sam = SuffixAutomatonDrafter::new();
 
         let rt = Self {
             engine,
@@ -7817,6 +9322,8 @@ impl GlimmerRuntime {
             df_ring,
             df_shortlist,
             timing,
+            dp_budget,
+            sam,
             fed_tokens: Vec::new(),
             prefill_chunk,
             dflash_k,
@@ -7837,9 +9344,21 @@ impl GlimmerRuntime {
             } else {
                 String::new()
             };
-            let kv_tag = match rt.state.kv_quant {
-                GlimmerKvQuant::Q8 => "",
-                GlimmerKvQuant::Tq4 => " (tq4)",
+            let kv_tag = match (
+                rt.state.kv_quant,
+                rt.state.global_alloc_ctx < rt.state.max_seq,
+            ) {
+                (GlimmerKvQuant::Q8, false) => String::new(),
+                (GlimmerKvQuant::Tq4, false) => " (tq4)".to_string(),
+                (GlimmerKvQuant::Q8, true) => {
+                    format!(" (dyn {}/{})", rt.state.global_alloc_ctx, rt.state.max_seq)
+                }
+                (GlimmerKvQuant::Tq4, true) => {
+                    format!(
+                        " (tq4, dyn {}/{})",
+                        rt.state.global_alloc_ctx, rt.state.max_seq
+                    )
+                }
             };
             eprintln!(
                 "[glimmer-metal] Loaded in {:.1} ms | layers={}/{} pinned{} | kv={:.1} MB{} | dflash={} | max_seq={} | metal_active={:.2} GB | phys={:.2} GB | rss={:.2} GB",
@@ -7880,6 +9399,7 @@ impl GlimmerRuntime {
     fn reset(&mut self) {
         self.state.reset();
         self.fed_tokens.clear();
+        self.sam.reset();
         self.timing.reset_sequence();
         if let Some(ref mut r) = self.df_ring {
             r.reset();
@@ -7953,6 +9473,8 @@ impl GlimmerRuntime {
                 if can_ring_rollback {
                     self.state.rollback(lcp);
                     self.fed_tokens.truncate(lcp);
+                    self.sam.reset();
+                    self.sam.feed_slice(&self.fed_tokens);
                     cached = lcp;
                 } else {
                     self.reset();
@@ -8012,6 +9534,7 @@ impl GlimmerRuntime {
                 .engine
                 .forward_step(&mut self.state, chunk, lmode, tap_arg)?;
             self.fed_tokens.extend_from_slice(chunk);
+            self.sam.feed_slice(chunk);
 
             if df_active {
                 if elide_dflash_chunk {
@@ -8166,6 +9689,7 @@ impl GlimmerRuntime {
             base_tree_temp
         };
         let tree_rest_chance = glimmer_tree_rest_chance();
+        let use_dp_budget = glimmer_dp_budget_enabled();
         let auto_adaptive = self.dflash_p_min.is_none();
         let p_min = self.effective_p_min();
         let tap_row_bytes = 5 * self.engine.hp.hidden * 2;
@@ -8212,7 +9736,9 @@ impl GlimmerRuntime {
                 )?;
                 let ver_ms = tv0.elapsed().as_secs_f64() * 1000.0;
                 self.timing.observe_verify(1, ver_ms);
+                self.dp_budget.observe_latency(1, ver_ms);
                 self.fed_tokens.push(cur_tok);
+                self.sam.feed_token(cur_tok);
                 if df_active {
                     pending_taps += 1;
                 }
@@ -8247,11 +9773,32 @@ impl GlimmerRuntime {
             let taps_buf = taps_buf_opt.as_ref().unwrap();
             let use_shortlist = self.drafter.as_ref().is_some_and(|d| d.use_shortlist);
 
-            // Check 0-cost CPU Prompt-Lookup first (greedy only, min_ngram >= 4).
-            let pl_hit = if greedy {
-                propose_glimmer_prompt_lookup(&self.fed_tokens, cur_tok, max_k).map(|mut d| {
-                    // In Resident mode, T=9..10 jumps from 233ms to 335ms (+102ms) for only 1-2 extra tokens.
+            // Query incremental O(1) Suffix Automaton (SAM) prompt-lookup matcher.
+            // In tree mode (`use_tree && max_k >= 2`), SAM is prefix-merged into the same
+            // 16-node DFlash-2 + Unary Rescue verification tree (lossless for BOTH greedy & sampled!).
+            // Outside tree mode (or when DFlash-2 is suppressed), greedy SAM acts as a standalone drafter.
+            let sam_hit = if use_tree || greedy {
+                self.sam.propose_after(cur_tok, max_k)
+            } else {
+                None
+            };
+            let standalone_pl_hit = if (!use_tree || max_k < 2) && greedy {
+                sam_hit.clone().and_then(|mut d| {
+                    if d.len() < 4.min(max_k) {
+                        return None;
+                    }
                     if auto_adaptive && !self.engine.is_streamed() && (8..=9).contains(&d.len()) {
+                        d.truncate(7);
+                    }
+                    Some(d)
+                })
+            } else if greedy
+                && auto_adaptive
+                && self.timing.should_suppress_probe(max_k)
+                && sam_hit.as_ref().is_some_and(|d| d.len() >= 4.min(max_k))
+            {
+                sam_hit.clone().map(|mut d| {
+                    if !self.engine.is_streamed() && (8..=9).contains(&d.len()) {
                         d.truncate(7);
                     }
                     d
@@ -8263,7 +9810,7 @@ impl GlimmerRuntime {
             // Low-acceptance T=1 circuit breaker + upper-bound no-win probe suppression guard
             // (Resident auto mode): skip doomed DFlash draft probes while buffering target taps
             // in `taps_verify` so context stays 100% synchronized at full standalone T=1 speed!
-            if pl_hit.is_none() && auto_adaptive && self.timing.should_suppress_probe(max_k) {
+            if standalone_pl_hit.is_none() && auto_adaptive && self.timing.should_suppress_probe(max_k) {
                 if self.timing.skip_draft_remaining > 0 {
                     self.timing.skip_draft_remaining -= 1;
                 }
@@ -8282,7 +9829,9 @@ impl GlimmerRuntime {
                 )?;
                 let ver_ms = tv0.elapsed().as_secs_f64() * 1000.0;
                 self.timing.observe_verify(1, ver_ms);
+                self.dp_budget.observe_latency(1, ver_ms);
                 self.fed_tokens.push(cur_tok);
+                self.sam.feed_token(cur_tok);
                 pending_taps += 1;
                 if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
                     sl.observe_tokens(&[cur_tok]);
@@ -8337,12 +9886,17 @@ impl GlimmerRuntime {
             let mut dflash_prop_ms: Option<f64> = None;
             let mut dflash_slot_probs: Option<Vec<f32>> = None;
 
-            if let Some(pl_drafts) = pl_hit {
+            let mut sam_used_for_verify: Option<Vec<u32>> = None;
+            let mut sam_standalone_hit = false;
+
+            if let Some(pl_drafts) = standalone_pl_hit {
                 verify_toks.extend_from_slice(&pl_drafts);
+                sam_used_for_verify = Some(pl_drafts);
+                sam_standalone_hit = true;
                 prompt_lookup_hits += 1;
             } else if use_tree && max_k >= 2 {
-                // Calibrated T=1.5 greedy-reach draft tree + likeliest-first spine ordering +
-                // 2-stage lazy depth-7+8 evaluation (`GLIMMER_TREE_REST_CHANCE`).
+                // Unified adaptive 16-node DFlash-2 + Unary Rescue + SAM Merged Verification Tree (`orochi` #2)
+                // with likeliest-first spine ordering and optional 2-stage lazy depth-7+8 evaluation.
                 let max_nodes = (1 + max_k).min(GLIMMER_MAX_VERIFY_T);
                 let tp0 = Instant::now();
                 let mut tree = {
@@ -8352,7 +9906,7 @@ impl GlimmerRuntime {
                     if dr.use_shortlist {
                         sl.observe_tokens(&[cur_tok]);
                     }
-                    let (t, _ran_stage2) = dr.propose_tree(
+                    let (t, _ran_stage2) = dr.propose_unified_tree(
                         &self.engine,
                         ring,
                         sl,
@@ -8361,11 +9915,16 @@ impl GlimmerRuntime {
                         max_nodes,
                         tree_temp,
                         tree_rest_chance,
+                        sam_hit.as_deref(),
                     )?;
                     t
                 };
+                if sam_hit.is_some() {
+                    sam_used_for_verify = sam_hit.clone();
+                }
                 let prop_ms = tp0.elapsed().as_secs_f64() * 1000.0;
                 self.timing.observe_prop(prop_ms);
+                self.dp_budget.observe_draft_latency(prop_ms);
                 dflash_prop_ms = Some(prop_ms);
 
                 // Primary spine occupies rows `0..L` in likeliest-first order.
@@ -8378,7 +9937,15 @@ impl GlimmerRuntime {
                 let slot0_draft = tree.tokens.get(1).copied().unwrap_or(0);
 
                 let m_opt = if auto_adaptive {
-                    choose_optimal_glimmer_tree_m(&tree, max_nodes, &self.timing)
+                    if use_dp_budget {
+                        self.dp_budget.select_width_tree(
+                            &tree,
+                            max_nodes,
+                            self.timing.cal_factor(),
+                        )
+                    } else {
+                        choose_optimal_glimmer_tree_m(&tree, max_nodes, &self.timing)
+                    }
                 } else if p_min <= 0.0 {
                     tree.len()
                 } else {
@@ -8404,7 +9971,9 @@ impl GlimmerRuntime {
                     )?;
                     let ver_ms = tv0.elapsed().as_secs_f64() * 1000.0;
                     self.timing.observe_verify(1, ver_ms);
+                    self.dp_budget.observe_latency(1, ver_ms);
                     self.fed_tokens.push(cur_tok);
+                    self.sam.feed_token(cur_tok);
                     pending_taps = 1;
 
                     let next_tok = if greedy {
@@ -8413,6 +9982,10 @@ impl GlimmerRuntime {
                         let logits = out.logits_slice(&self.state, vocab);
                         sample_from_logits(logits, sampling, rng)
                     };
+                    if let Some(ref sam_d) = sam_used_for_verify {
+                        let sam_acc = usize::from(sam_d.first().copied() == Some(next_tok));
+                        self.sam.observe_outcome(sam_d.len(), sam_acc);
+                    }
                     if greedy {
                         self.timing.observe_acceptance(
                             &spine_probs,
@@ -8485,7 +10058,17 @@ impl GlimmerRuntime {
                 );
 
                 let k_eff = if auto_adaptive {
-                    choose_optimal_glimmer_k(&slot_probs, max_k, &self.timing)
+                    if use_dp_budget {
+                        self.dp_budget
+                            .select_width_chain(
+                                &slot_probs,
+                                max_k + 1,
+                                self.timing.cal_factor(),
+                            )
+                            .saturating_sub(1)
+                    } else {
+                        choose_optimal_glimmer_k(&slot_probs, max_k, &self.timing)
+                    }
                 } else if p_min <= 0.0 {
                     max_k
                 } else {
@@ -8501,6 +10084,7 @@ impl GlimmerRuntime {
                 };
 
                 self.timing.observe_prop(prop_ms);
+                self.dp_budget.observe_draft_latency(prop_ms);
                 dflash_prop_ms = Some(prop_ms);
 
                 if k_eff == 0 {
@@ -8514,7 +10098,9 @@ impl GlimmerRuntime {
                     )?;
                     let ver_ms = tv0.elapsed().as_secs_f64() * 1000.0;
                     self.timing.observe_verify(1, ver_ms);
+                    self.dp_budget.observe_latency(1, ver_ms);
                     self.fed_tokens.push(cur_tok);
+                    self.sam.feed_token(cur_tok);
                     pending_taps = 1;
 
                     let next_tok = if greedy {
@@ -8590,6 +10176,7 @@ impl GlimmerRuntime {
             )?;
             let ver_ms = tv0.elapsed().as_secs_f64() * 1000.0;
             self.timing.observe_verify(verify_toks.len(), ver_ms);
+            self.dp_budget.observe_latency(verify_toks.len(), ver_ms);
 
             let (emitted_toks, win_path, n_acc, next_tok) = if let Some(ref tree) = active_tree {
                 let (emitted, wpath) = if greedy {
@@ -8641,12 +10228,27 @@ impl GlimmerRuntime {
                     .compact_kv_tree(&self.state, pre_pos, wpath, Some(taps_buf))?;
                 self.state.rollback(pre_pos + keep);
                 for &node in wpath {
-                    self.fed_tokens.push(verify_toks[node as usize]);
+                    let tok = verify_toks[node as usize];
+                    self.fed_tokens.push(tok);
+                    self.sam.feed_token(tok);
                 }
             } else {
                 // O(1) rollback of target KV cache!
                 self.state.rollback(pre_pos + keep);
                 self.fed_tokens.extend_from_slice(&verify_toks[..keep]);
+                self.sam.feed_slice(&verify_toks[..keep]);
+            }
+
+            if let Some(ref sam_d) = sam_used_for_verify {
+                let sam_acc = sam_d
+                    .iter()
+                    .zip(emitted_toks.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if !sam_standalone_hit && sam_acc > 0 {
+                    prompt_lookup_hits += 1;
+                }
+                self.sam.observe_outcome(sam_d.len(), sam_acc);
             }
 
             let ta0 = Instant::now();
@@ -12127,6 +13729,655 @@ mod tests {
             assert!(
                 cos_1p_vs_sp >= 0.9999,
                 "TQ4 1pass vs TQ4 p1+p2 mismatch for T={t_len}, pos0={pos0}, w={window}: {cos_1p_vs_sp:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_tree_high_conf_unary_rescue_sam_merge_and_lossless_verify() {
+        let s_total = GLIMMER_DFLASH_NUM_PROPOSALS;
+        let k = GLIMMER_DFLASH_TOPK;
+        let r = 4usize;
+
+        // 1. High-confidence linear fast-path: early margins > 4.0 AND unary[0] == sel[0]
+        //    -> pure depth-15 linear chain (16 nodes, zero fork overhead!).
+        {
+            let mut ids = vec![0u32; s_total * k];
+            let mut logs = vec![-20.0f32; s_total * k];
+            let mut hp = vec![f32_to_bf16_rne(0.0); s_total * r];
+            for s in 0..s_total {
+                for c in 0..k {
+                    ids[s * k + c] = ((s + 1) * 100 + c) as u32;
+                }
+                logs[s * k + 0] = 6.0;
+                logs[s * k + 1] = 1.0; // margin = 5.0 > 4.0
+            }
+            let (tree, _) = build_unified_draft_tree_from_rows(
+                &mut ids,
+                &mut logs,
+                &mut hp,
+                r,
+                42,
+                1.0,
+                15,
+                16,
+                15,
+                0.0,
+                None,
+                |_, dst| {
+                    dst.fill(0);
+                    Ok(())
+                },
+                |_, dst| {
+                    dst.fill(0);
+                    Ok(())
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+            tree.validate_invariants().unwrap();
+            assert_eq!(tree.len(), 16);
+            assert!(tree.is_linear(), "high-confidence tree must be pure linear chain");
+            assert_eq!(tree.depths[15], 15);
+        }
+
+        // 2. CandidateSelector divergence (unary[0] != sel[0]) + SAM suffix merge into ONE 16-node tree!
+        //    Unary argmax at slot 0 is token 100 (logit 5.0), while bilinear selector boosts
+        //    token 101 (logit 4.6 + dot 4.0 = 8.6 -> sel[0] = 101 != unary[0] = 100).
+        {
+            let mut ids = vec![0u32; s_total * k];
+            let mut logs = vec![-20.0f32; s_total * k];
+            let mut hp = vec![f32_to_bf16_rne(0.0); s_total * r];
+            for s in 0..s_total {
+                for c in 0..k {
+                    ids[s * k + c] = ((s + 1) * 100 + c) as u32;
+                }
+                if s == 0 {
+                    logs[s * k + 0] = 5.0; // unary[0] = 100
+                    logs[s * k + 1] = 4.6; // sel[0] = 101 after bilinear boost
+                    logs[s * k + 2] = 1.0;
+                    hp[s * r] = f32_to_bf16_rne(2.0);
+                } else {
+                    logs[s * k + 0] = 5.5;
+                    logs[s * k + 1] = 1.0;
+                }
+            }
+
+            let sam_disjoint = [9001u32, 9002, 9003, 9004];
+            let (tree, _) = build_unified_draft_tree_from_rows(
+                &mut ids,
+                &mut logs,
+                &mut hp,
+                r,
+                42,
+                1.0,
+                15,
+                16,
+                15,
+                0.0,
+                Some(&sam_disjoint),
+                |pid, dst| {
+                    dst.fill(0);
+                    if pid == 42 {
+                        dst[0] = f32_to_bf16_rne(1.0);
+                    }
+                    Ok(())
+                },
+                |sid, dst| {
+                    dst.fill(0);
+                    if sid == 101 {
+                        dst[0] = f32_to_bf16_rne(2.0); // dot = 1.0 * 2.0 * 2.0 = +4.0 -> sel[0] = 101
+                    }
+                    Ok(())
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+
+            tree.validate_invariants().unwrap();
+            assert_eq!(tree.len(), 16);
+            assert!(!tree.is_linear());
+
+            // Verify anc_mask matches exact ancestor bitmasks for every node
+            let spec = tree.spec();
+            for i in 0..tree.len() {
+                let mask = (spec.tree_anc_mask[i >> 1] >> ((i & 1) * 16)) & 0xFFFF;
+                let mut expected = 0u32;
+                let mut cur = i as i32;
+                while cur >= 0 {
+                    expected |= 1u32 << (cur as u32);
+                    cur = tree.parents[cur as usize];
+                }
+                assert_eq!(mask, expected, "anc_mask mismatch at node {i}");
+            }
+
+            // Root 0 must have ALL THREE branches: CandidateSelector primary (101),
+            // Unary argmax rescue (100 + depth-2 continuation 200), AND SAM suffix (9001 -> 9002...)!
+            let sel_node = tree.has_child(0, 101).expect("CandidateSelector primary 101 missing");
+            let unary_node = tree.has_child(0, 100).expect("Unary rescue 100 missing under root");
+            let unary_cont = tree
+                .has_child(unary_node, 200)
+                .expect("Unary rescue continuation 200 missing");
+            let sam_n0 = tree.has_child(0, 9001).expect("SAM branch 9001 missing under root");
+            let sam_n1 = tree.has_child(sam_n0, 9002).expect("SAM continuation 9002 missing");
+            assert_ne!(sel_node, unary_node);
+            assert_ne!(unary_node, sam_n0);
+
+            // Lossless greedy verification recovers Unary Rescue branch!
+            let mut target_u = vec![7777u32; tree.len()];
+            target_u[0] = 100;
+            target_u[unary_node] = 200;
+            target_u[unary_cont] = 8888;
+            let (em_u, wp_u) = glimmer_verify_tree_greedy(&tree.tokens, &tree.parents, &target_u);
+            assert_eq!(em_u, vec![100, 200, 8888]);
+            assert_eq!(wp_u, vec![0, unary_node as u8, unary_cont as u8]);
+
+            // Lossless greedy verification recovers merged SAM branch!
+            let mut target_s = vec![7777u32; tree.len()];
+            target_s[0] = 9001;
+            target_s[sam_n0] = 9002;
+            target_s[sam_n1] = 7070;
+            let (em_s, wp_s) = glimmer_verify_tree_greedy(&tree.tokens, &tree.parents, &target_s);
+            assert_eq!(em_s, vec![9001, 9002, 7070]);
+            assert_eq!(wp_s, vec![0, sam_n0 as u8, sam_n1 as u8]);
+
+            // Lossless sampled (temp > 0) verification matches sequential target sampling bit-for-bit!
+            let vocab = 128usize;
+            // Remap tokens into 0..vocab for a compact sampled parity check
+            let mut small_tree = tree.clone();
+            for (i, t) in small_tree.tokens.iter_mut().enumerate() {
+                *t = (i as u32 * 7 + 3) % (vocab as u32);
+            }
+            small_tree.validate_invariants().unwrap();
+            let mut target_logits = vec![-5.0f32; small_tree.len() * vocab];
+            for u in 0..small_tree.len() {
+                let row = &mut target_logits[u * vocab..(u + 1) * vocab];
+                for v in 0..vocab {
+                    row[v] = ((u * 13 + v * 5) % 19) as f32 * 0.15 - 1.0;
+                }
+                // Put mass on children of `u` so multi-step sampled acceptance exercises branching!
+                for c in (u + 1)..small_tree.len() {
+                    if small_tree.parents[c] == u as i32 {
+                        row[small_tree.tokens[c] as usize] = 3.2;
+                    }
+                }
+            }
+            let params = SamplingParams {
+                temperature: 0.8,
+                top_p: 0.95,
+            };
+            let mut rng_tree = Rng64::new(0xDEADBEEF_1234_5678);
+            let mut rng_ref = Rng64::new(0xDEADBEEF_1234_5678);
+            let (em_samp, wp_samp) = glimmer_verify_tree_speculative_exact(
+                &small_tree.tokens,
+                &small_tree.parents,
+                &target_logits,
+                vocab,
+                vocab,
+                params,
+                &mut rng_tree,
+            );
+            // Sequential reference sampling on the exact same visited nodes & RNG stream must match 100%!
+            for (step, &node) in wp_samp.iter().enumerate() {
+                let u = node as usize;
+                let ref_tok = sample_from_logits(
+                    &target_logits[u * vocab..(u + 1) * vocab],
+                    params,
+                    &mut rng_ref,
+                );
+                assert_eq!(em_samp[step], ref_tok, "sampled parity mismatch at step {step}");
+            }
+        }
+
+        // 3. SAM shared-prefix deduplication: SAM matches first 3 tokens of linear chain, diverges at 4th!
+        {
+            let mut ids = vec![0u32; s_total * k];
+            let mut logs = vec![-20.0f32; s_total * k];
+            let mut hp = vec![f32_to_bf16_rne(0.0); s_total * r];
+            for s in 0..s_total {
+                for c in 0..k {
+                    ids[s * k + c] = ((s + 1) * 100 + c) as u32;
+                }
+                logs[s * k + 0] = 6.0;
+                logs[s * k + 1] = 1.0;
+            }
+            let sam_shared = [100u32, 200, 300, 8001, 8002, 8003];
+            let (tree, _) = build_unified_draft_tree_from_rows(
+                &mut ids,
+                &mut logs,
+                &mut hp,
+                r,
+                42,
+                1.0,
+                15,
+                16,
+                15,
+                0.0,
+                Some(&sam_shared),
+                |_, dst| {
+                    dst.fill(0);
+                    Ok(())
+                },
+                |_, dst| {
+                    dst.fill(0);
+                    Ok(())
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+            tree.validate_invariants().unwrap();
+            assert_eq!(tree.len(), 16);
+            // Shared prefix 100 -> 200 -> 300 must appear ONCE (deduplicated!), with 8001 branching off node 300!
+            let n1 = tree.has_child(0, 100).unwrap();
+            let n2 = tree.has_child(n1, 200).unwrap();
+            let n3 = tree.has_child(n2, 300).unwrap();
+            let n4_df = tree.has_child(n3, 400).unwrap();
+            let n4_sam = tree.has_child(n3, 8001).unwrap();
+            let n5_sam = tree.has_child(n4_sam, 8002).unwrap();
+            let n6_sam = tree.has_child(n5_sam, 8003).unwrap();
+            assert_ne!(n4_df, n4_sam);
+            assert_eq!(tree.depths[n6_sam], 6);
+        }
+    }
+
+    #[test]
+    fn fusespec_dp_budget_monotonicity_ewma_and_nan_safety() {
+        let mut dp = GlimmerDpBudgetSelector::new(false);
+
+        // 1. Live EWMA calibration from Ora-2.5bpw-like measurements
+        dp.observe_latency(1, 128.0);
+        assert!(dp.tier_seen[0]);
+        assert!((dp.tier_ms[0] - 128.0).abs() < 1e-6);
+        // Unmeasured tiers immediately rescale proportionally to first observation!
+        assert!(dp.tier_ms[1] > dp.tier_ms[0]);
+        assert!(dp.tier_ms[2] > dp.tier_ms[1]);
+        assert!(dp.tier_ms[3] > dp.tier_ms[2]);
+
+        // Second observation on tier 0 applies exact EWMA: 0.75 * 128.0 + 0.25 * 140.0 = 131.0
+        dp.observe_latency(1, 140.0);
+        assert!((dp.tier_ms[0] - 131.0).abs() < 1e-6);
+
+        // Feed exact tier measurements for tiers 1, 2, 3
+        dp.observe_latency(4, 300.0);
+        dp.observe_latency(8, 405.0);
+        dp.observe_latency(16, 480.0);
+        for w in 1..16 {
+            assert!(
+                dp.latency_ms(w) <= dp.latency_ms(w + 1),
+                "latency_ms must be monotonically non-decreasing: w={w}"
+            );
+        }
+
+        // 2. Monotonicity across uniform confidence sweep 0.0 -> 1.0
+        let mut prev_w = 1usize;
+        for step in 0..=20 {
+            let p = step as f32 * 0.05;
+            let confs = [p; 15];
+            let w = dp.select_width_chain(&confs, 16, 1.0);
+            assert!(w >= 1 && w <= 16);
+            assert!(
+                w >= prev_w,
+                "DP width must be monotone in confidence: p={p:.2}, w={w} < prev={prev_w}"
+            );
+            prev_w = w;
+        }
+
+        // 3. Tier selection: high confidence -> 16, medium-decay -> 8, short-decay -> 4, low -> 1
+        assert_eq!(dp.select_width_chain(&[0.95; 15], 16, 1.0), 16);
+        let med_confs = [
+            0.92, 0.90, 0.88, 0.85, 0.80, 0.75, 0.70, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05,
+            0.05,
+        ];
+        assert_eq!(dp.select_width_chain(&med_confs, 16, 1.0), 8);
+        let short_confs = [
+            0.92, 0.88, 0.85, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05,
+            0.05,
+        ];
+        assert_eq!(dp.select_width_chain(&short_confs, 16, 1.0), 4);
+        assert_eq!(dp.select_width_chain(&[0.15; 15], 16, 1.0), 1);
+
+        // 4. Tree DP matches chain DP identically on a linear tree
+        let mut linear_tree = GlimmerDraftTree {
+            tokens: (0..16u32).collect(),
+            parents: (-1..15i32).collect(),
+            depths: (0..16u8).collect(),
+            cum_probs: vec![1.0; 16],
+            step_probs: vec![1.0; 16],
+        };
+        for i in 1..16 {
+            linear_tree.step_probs[i] = med_confs[i - 1];
+            linear_tree.cum_probs[i] = linear_tree.cum_probs[i - 1] * med_confs[i - 1];
+        }
+        assert_eq!(
+            dp.select_width_tree(&linear_tree, 16, 1.0),
+            dp.select_width_chain(&med_confs, 16, 1.0)
+        );
+
+        // 5. Zero-NaN edge cases
+        let saved_tiers = dp.tier_ms;
+        dp.observe_latency(1, f64::NAN);
+        dp.observe_latency(4, f64::INFINITY);
+        dp.observe_latency(8, -10.0);
+        dp.observe_latency(16, 0.0);
+        assert_eq!(dp.tier_ms, saved_tiers);
+
+        let nasty = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 2.5];
+        let w_nasty = dp.select_width_chain(&nasty, 16, f64::NAN);
+        assert!(w_nasty >= 1 && w_nasty <= 6);
+        assert_eq!(dp.select_width_chain(&[], 16, 1.0), 1);
+        assert_eq!(dp.select_width_chain(&[0.99; 15], 0, 1.0), 1);
+        assert_eq!(dp.select_width_chain(&[0.99; 15], 1, 1.0), 1);
+    }
+
+    #[test]
+    fn dynamic_global_kv_growth_4k_to_8k_gpu_bit_exact_q8_and_tq4() {
+        // 1. Verify doubling schedule & 32K RAM savings (both Q8 and TQ4)
+        assert_eq!(GlimmerState::next_global_kv_cap(4096, 4097, 32768), 8192);
+        assert_eq!(GlimmerState::next_global_kv_cap(8192, 8193, 32768), 16384);
+        assert_eq!(GlimmerState::next_global_kv_cap(16384, 16385, 32768), 32768);
+        assert_eq!(GlimmerState::next_global_kv_cap(16384, 20000, 24576), 24576);
+
+        let mut ctx = MetalContext::new().expect("MetalContext");
+        ctx.compile_library(&[("glimmer", include_str!("../shaders/glimmer.metal"))], None)
+            .expect("compile glimmer.metal");
+
+        let n_q = 32usize;
+        let n_kv = 2usize;
+        let d = 128usize;
+        let scale = 1.0f32 / (d as f32).sqrt();
+
+        // Verify 52-layer KV RAM math at 32K: dynamic starts at 4096 (79.4 MB Q8 / 39.7 MB TQ4)
+        // vs static 32K (272.8 MB Q8 / 136.4 MB TQ4), with SWA layers fixed at 2560!
+        for quant in [GlimmerKvQuant::Q8, GlimmerKvQuant::Tq4] {
+            let swa = GlimmerKvLayer::new_with_quant(
+                &ctx.device,
+                n_kv,
+                d,
+                true,
+                GLIMMER_DEFAULT_SLIDING_WINDOW,
+                4096,
+                quant,
+            )
+            .unwrap();
+            assert_eq!(swa.k_cap, GLIMMER_DEFAULT_SLIDING_WINDOW + GLIMMER_MAX_PREFILL_CHUNK);
+            let global_4k = GlimmerKvLayer::new_with_quant(
+                &ctx.device,
+                n_kv,
+                d,
+                false,
+                GLIMMER_DEFAULT_SLIDING_WINDOW,
+                4096,
+                quant,
+            )
+            .unwrap();
+            let global_32k = GlimmerKvLayer::new_with_quant(
+                &ctx.device,
+                n_kv,
+                d,
+                false,
+                GLIMMER_DEFAULT_SLIDING_WINDOW,
+                32768,
+                quant,
+            )
+            .unwrap();
+            let mb_dyn = (39 * swa.resident_bytes() + 13 * global_4k.resident_bytes()) as f64
+                / (1024.0 * 1024.0);
+            let mb_static = (39 * swa.resident_bytes() + 13 * global_32k.resident_bytes()) as f64
+                / (1024.0 * 1024.0);
+            if quant == GlimmerKvQuant::Q8 {
+                assert!((mb_dyn - 79.42).abs() < 0.2, "unexpected Q8 dyn KV: {mb_dyn:.2} MB");
+                assert!((mb_static - 272.8).abs() < 0.5, "unexpected Q8 static 32K KV: {mb_static:.2} MB");
+            } else {
+                assert!((mb_dyn - 39.71).abs() < 0.2, "unexpected TQ4 dyn KV: {mb_dyn:.2} MB");
+                assert!((mb_static - 136.4).abs() < 0.5, "unexpected TQ4 static 32K KV: {mb_static:.2} MB");
+            }
+        }
+
+        // 2. Real GPU bit-exact parity test: 4096 -> 8192 dynamic growth vs static 8192
+        //    for BOTH Q8 and TQ4 KV modes!
+        let pso_attn_p2 = ctx.pipeline("glimmer_gqa_attn_gated_p2").unwrap();
+        let q_norm: Vec<f32> = (0..d).map(|i| 0.90 + 0.0015 * i as f32).collect();
+        let k_norm: Vec<f32> = (0..d).map(|i| 1.05 - 0.0015 * i as f32).collect();
+        let q_norm_buf = MtlBuffer::from_slice(&ctx.device, &q_norm).unwrap();
+        let k_norm_buf = MtlBuffer::from_slice(&ctx.device, &k_norm).unwrap();
+
+        let init_len = 4096usize;
+        let extra_len = 16usize;
+        let total_len = init_len + extra_len;
+        let t_query = 4usize;
+
+        let mut rng = Rng64::new(0xD00B_4096_8192_CAFEu64);
+        let mut rand_bf16 = |n: usize, amp: f32| -> Vec<u16> {
+            (0..n)
+                .map(|i| {
+                    let base = ((i as f32) * 0.013).cos() * 0.12;
+                    f32_to_bf16_rne(base + (rng.next_f32() * 2.0 - 1.0) * amp)
+                })
+                .collect()
+        };
+        let q_all = rand_bf16(total_len * n_q * d, 0.45);
+        let k_all = rand_bf16(total_len * n_kv * d, 0.45);
+        let v_all = rand_bf16(total_len * n_kv * d, 0.45);
+        let g_cur = rand_bf16(t_query * n_q * d, 1.1);
+
+        let k_in_buf = MtlBuffer::from_slice(&ctx.device, &k_all).unwrap();
+        let v_in_buf = MtlBuffer::from_slice(&ctx.device, &v_all).unwrap();
+        let g_buf = MtlBuffer::from_slice(&ctx.device, &g_cur).unwrap();
+
+        for quant in [GlimmerKvQuant::Q8, GlimmerKvQuant::Tq4] {
+            let (pso_qk, pso_p1, attn_tg) = match quant {
+                GlimmerKvQuant::Q8 => (
+                    ctx.pipeline("glimmer_qk_norm_rope_kv_write").unwrap(),
+                    ctx.pipeline("glimmer_gqa_attn_gated_p1").unwrap(),
+                    (32, 4, 1),
+                ),
+                GlimmerKvQuant::Tq4 => (
+                    ctx.pipeline("glimmer_qk_norm_rope_kv_write_tq4").unwrap(),
+                    ctx.pipeline("glimmer_gqa_attn_gated_tq4_p1").unwrap(),
+                    (32, 8, 1),
+                ),
+            };
+
+            let mut kv_dyn = GlimmerKvLayer::new_with_quant(
+                &ctx.device,
+                n_kv,
+                d,
+                false,
+                GLIMMER_DEFAULT_SLIDING_WINDOW,
+                4096,
+                quant,
+            )
+            .unwrap();
+            let kv_ref = GlimmerKvLayer::new_with_quant(
+                &ctx.device,
+                n_kv,
+                d,
+                false,
+                GLIMMER_DEFAULT_SLIDING_WINDOW,
+                8192,
+                quant,
+            )
+            .unwrap();
+
+            let q_dyn = MtlBuffer::from_slice(&ctx.device, &q_all).unwrap();
+            let q_ref = MtlBuffer::from_slice(&ctx.device, &q_all).unwrap();
+
+            // Step A: Populate first 4096 tokens into both `kv_dyn` (cap=4096) and `kv_ref` (cap=8192)
+            let qk_p_init_dyn = GlimmerQkRopeKvParams {
+                t: init_len as u32,
+                pos0: 0,
+                k_cap: kv_dyn.k_cap as u32,
+                window: 0,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                q_row_stride: (n_q * d) as u32,
+                k_row_stride: (n_kv * d) as u32,
+                v_row_stride: (n_kv * d) as u32,
+                rope_mode: 0,
+                eps: GLIMMER_DEFAULT_RMS_EPS,
+                neg_log2_step: -0.29580576,
+                tree_depths: [0; 4],
+                is_tree: 0,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            let qk_p_init_ref = GlimmerQkRopeKvParams {
+                k_cap: kv_ref.k_cap as u32,
+                ..qk_p_init_dyn
+            };
+
+            let cb1 = ctx.new_command_buffer();
+            let enc1 = MetalContext::new_serial_encoder(&cb1);
+            MetalContext::dispatch_2d(
+                &enc1,
+                pso_qk,
+                &[
+                    (q_dyn.raw(), 0),
+                    (k_in_buf.raw(), 0),
+                    (v_in_buf.raw(), 0),
+                    (q_norm_buf.raw(), 0),
+                    (k_norm_buf.raw(), 0),
+                    (q_dyn.raw(), 0),
+                    (kv_dyn.k_q.raw(), 0),
+                    (kv_dyn.k_s.raw(), 0),
+                    (kv_dyn.v_q.raw(), 0),
+                    (kv_dyn.v_s.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&qk_p_init_dyn))],
+                (n_q + 2 * n_kv, init_len, 1),
+                (32, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc1,
+                pso_qk,
+                &[
+                    (q_ref.raw(), 0),
+                    (k_in_buf.raw(), 0),
+                    (v_in_buf.raw(), 0),
+                    (q_norm_buf.raw(), 0),
+                    (k_norm_buf.raw(), 0),
+                    (q_ref.raw(), 0),
+                    (kv_ref.k_q.raw(), 0),
+                    (kv_ref.k_s.raw(), 0),
+                    (kv_ref.v_q.raw(), 0),
+                    (kv_ref.v_s.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&qk_p_init_ref))],
+                (n_q + 2 * n_kv, init_len, 1),
+                (32, 1, 1),
+            );
+            enc1.endEncoding();
+            cb1.commit();
+            cb1.waitUntilCompleted();
+            assert!(cb1.error().is_none(), "Metal error in init write: {:?}", cb1.error());
+
+            // Step B: Dynamically grow `kv_dyn` from 4096 -> 8192 (preserving all 4096 entries!)
+            kv_dyn.grow_global_to(&ctx, n_kv, d, 8192, init_len).unwrap();
+            assert_eq!(kv_dyn.k_cap, 8192);
+
+            // Step C: Write 16 additional tokens at `pos0 = 4096` into both, then run Split-K attention!
+            let qk_p_extra = GlimmerQkRopeKvParams {
+                t: extra_len as u32,
+                pos0: init_len as u32,
+                k_cap: 8192,
+                ..qk_p_init_ref
+            };
+            let q_extra_off = init_len * n_q * d * 2;
+            let kv_extra_off = init_len * n_kv * d * 2;
+            let splits = 8u32;
+            let attn_p = GlimmerGqaAttnParams {
+                t: t_query as u32,
+                pos0: (init_len + extra_len - t_query) as u32,
+                k_cap: 8192,
+                window: 0,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                splits,
+                has_gate: 1,
+                scale,
+                is_tree: 0,
+                pad1: 0,
+                pad2: 0,
+                tree_depths: [0; 4],
+                tree_anc_mask: [0; 8],
+            };
+            let q_query_off = (init_len + extra_len - t_query) * n_q * d * 2;
+
+            let out_dyn = MtlBuffer::alloc(&ctx.device, t_query * n_q * d * 2).unwrap();
+            let out_ref = MtlBuffer::alloc(&ctx.device, t_query * n_q * d * 2).unwrap();
+            let part_o = MtlBuffer::alloc(&ctx.device, n_q * t_query * splits as usize * d * 4).unwrap();
+            let part_m = MtlBuffer::alloc(&ctx.device, n_q * t_query * splits as usize * 4).unwrap();
+            let part_l = MtlBuffer::alloc(&ctx.device, n_q * t_query * splits as usize * 4).unwrap();
+
+            let cb2 = ctx.new_command_buffer();
+            let enc2 = MetalContext::new_serial_encoder(&cb2);
+            for (q_buf, kv, out_buf) in [(&q_dyn, &kv_dyn, &out_dyn), (&q_ref, &kv_ref, &out_ref)] {
+                MetalContext::dispatch_2d(
+                    &enc2,
+                    pso_qk,
+                    &[
+                        (q_buf.raw(), q_extra_off),
+                        (k_in_buf.raw(), kv_extra_off),
+                        (v_in_buf.raw(), kv_extra_off),
+                        (q_norm_buf.raw(), 0),
+                        (k_norm_buf.raw(), 0),
+                        (q_buf.raw(), q_extra_off),
+                        (kv.k_q.raw(), 0),
+                        (kv.k_s.raw(), 0),
+                        (kv.v_q.raw(), 0),
+                        (kv.v_s.raw(), 0),
+                    ],
+                    &[(10, bytemuck::bytes_of(&qk_p_extra))],
+                    (n_q + 2 * n_kv, extra_len, 1),
+                    (32, 1, 1),
+                );
+                MetalContext::dispatch_3d(
+                    &enc2,
+                    pso_p1,
+                    &[
+                        (q_buf.raw(), q_query_off),
+                        (kv.k_q.raw(), 0),
+                        (kv.k_s.raw(), 0),
+                        (kv.v_q.raw(), 0),
+                        (kv.v_s.raw(), 0),
+                        (g_buf.raw(), 0),
+                        (out_buf.raw(), 0),
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                    ],
+                    &[(10, bytemuck::bytes_of(&attn_p))],
+                    (1, n_kv, t_query * splits as usize),
+                    attn_tg,
+                );
+                MetalContext::dispatch_3d(
+                    &enc2,
+                    pso_attn_p2,
+                    &[
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                        (g_buf.raw(), 0),
+                        (out_buf.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&attn_p))],
+                    (1, n_q, t_query),
+                    (32, 1, 1),
+                );
+            }
+            enc2.endEncoding();
+            cb2.commit();
+            cb2.waitUntilCompleted();
+            assert!(cb2.error().is_none(), "Metal error in grown attn: {:?}", cb2.error());
+
+            // Assert 100% bit-exact identical BF16 attention outputs across all 4 query rows!
+            let o_dyn = out_dyn.as_slice::<u16>(t_query * n_q * d);
+            let o_ref = out_ref.as_slice::<u16>(t_query * n_q * d);
+            assert_eq!(
+                o_dyn, o_ref,
+                "Dynamic 4096->8192 KV growth attention output diverged for quant={:?}",
+                quant
             );
         }
     }

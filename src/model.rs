@@ -1337,22 +1337,34 @@ impl PupEngine {
                     state.ple.snap_ngram_hist.push(tok as i64);
                 }
             }
-            let indices = EngramTable::compute_ngram_indices(
-                tokens,
-                &mut state.ple.ngram_ctx,
-                &ple_w.multipliers,
-                &ple_w.vocab_sizes,
-                &ple_w.offsets,
-            );
             if engram_gpu_gather {
-                state
-                    .scratch
-                    .engram_idx
-                    .as_mut_slice::<u32>(indices.len())
-                    .copy_from_slice(&indices);
+                let dst = state.scratch.engram_idx.as_mut_slice::<u32>(t_len * 16);
+                EngramTable::compute_ngram_indices_into(
+                    tokens,
+                    &mut state.ple.ngram_ctx,
+                    &ple_w.multipliers,
+                    &ple_w.vocab_sizes,
+                    &ple_w.offsets,
+                    dst,
+                );
             } else if let Some(ref prefetcher) = self.engram_prefetch {
-                prefetcher.prefetch(indices, state.scratch.engram_emb.clone(), 0);
+                prefetcher.prefetch_tokens(
+                    tokens,
+                    &mut state.ple.ngram_ctx,
+                    &ple_w.multipliers,
+                    &ple_w.vocab_sizes,
+                    &ple_w.offsets,
+                    state.scratch.engram_emb.clone(),
+                    0,
+                );
             } else {
+                let indices = EngramTable::compute_ngram_indices(
+                    tokens,
+                    &mut state.ple.ngram_ctx,
+                    &ple_w.multipliers,
+                    &ple_w.vocab_sizes,
+                    &ple_w.offsets,
+                );
                 let dst = state.scratch.engram_emb.as_mut_slice::<u16>(t_len * 2048);
                 self.engram.gather_cpu_bf16(&indices, dst)?;
             }
@@ -3443,19 +3455,35 @@ impl PupEngine {
             );
             MetalContext::barrier_buffers(&enc, &[state.scratch.idx_q.raw()]);
 
-            let pso_sc = self.ctx.pipeline("qsa_indexer_score")?;
-            MetalContext::dispatch_2d(
-                &enc,
-                pso_sc,
-                &[
-                    (state.scratch.idx_q.raw(), 0),
-                    (qsa.idx_pooled_k.raw(), 0),
-                    (state.scratch.idx_scores.raw(), 0),
-                ],
-                &[(3, bytemuck::bytes_of(&idx_p))],
-                (qsa.n_pooled.div_ceil(16), t_len, 1),
-                (128, 1, 1),
-            );
+            if qsa_indexer_use_t4(t_len) {
+                let pso_sc = self.ctx.pipeline("qsa_indexer_score_t4")?;
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_sc,
+                    &[
+                        (state.scratch.idx_q.raw(), 0),
+                        (qsa.idx_pooled_k.raw(), 0),
+                        (state.scratch.idx_scores.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&idx_p))],
+                    (qsa.n_pooled.div_ceil(16), t_len.div_ceil(4), 1),
+                    (128, 1, 1),
+                );
+            } else {
+                let pso_sc = self.ctx.pipeline("qsa_indexer_score")?;
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_sc,
+                    &[
+                        (state.scratch.idx_q.raw(), 0),
+                        (qsa.idx_pooled_k.raw(), 0),
+                        (state.scratch.idx_scores.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&idx_p))],
+                    (qsa.n_pooled.div_ceil(16), t_len, 1),
+                    (128, 1, 1),
+                );
+            }
             MetalContext::barrier_buffers(&enc, &[state.scratch.idx_scores.raw()]);
 
             let pso_tk = self.ctx.pipeline("qsa_indexer_score_topk")?;
@@ -3493,19 +3521,9 @@ impl PupEngine {
             } else {
                 (pos0 + t_len) / 4
             };
-            let splits: u32 = if t_len == 1 {
-                if active_blks >= 256 {
-                    8
-                } else if active_blks >= 64 {
-                    4
-                } else {
-                    1
-                }
-            } else if active_blks >= 256 {
-                4
-            } else {
-                1
-            };
+            let use_gqa8 = qsa_decode_use_gqa8(t_len, active_blks);
+            let max_splits_cap = state.scratch.qsa_part_m.len() / (16 * 4 * t_len);
+            let splits = qsa_decode_splits(t_len, active_blks, max_splits_cap, use_gqa8);
             let attn_p = QsaTq4AttnParams {
                 l_q: t_len as u32,
                 k_cap: qsa.gpu_cap as u32,
@@ -3516,7 +3534,11 @@ impl PupEngine {
                 has_gate: 1,
                 scale: QSA_ATTN_SCALE,
             };
-            let pso_dec = self.ctx.pipeline("qsa_tq4_attn_decode")?;
+            let (pso_dec, tg_dec) = if use_gqa8 {
+                (self.ctx.pipeline("qsa_tq4_attn_decode_gqa8")?, (32, 4, 1))
+            } else {
+                (self.ctx.pipeline("qsa_tq4_attn_decode")?, (32, 8, 1))
+            };
             MetalContext::dispatch_3d(
                 &enc,
                 pso_dec,
@@ -3535,7 +3557,7 @@ impl PupEngine {
                 ],
                 &[(11, bytemuck::bytes_of(&attn_p))],
                 (1, 2, t_len * (splits as usize)),
-                (32, 8, 1),
+                tg_dec,
             );
             if splits > 1 {
                 MetalContext::barrier_buffers(
@@ -5475,6 +5497,58 @@ impl PupEngine {
             ExpertStore::BoundedSlru(cache) => cache.slab_buf(),
         }
     }
+}
+
+/// Choose whether to dispatch the grouped 8-Q-head-per-KV-tile MMA decode kernel
+/// (`qsa_tq4_attn_decode_gqa8`) over the Direct-L1 4-token unrolled kernel
+/// (`qsa_tq4_attn_decode`).
+///
+/// M1 Pro GPU A/B crossover:
+/// - `T == 1` & `kv < 128` (`active_blks < 32`): Direct-L1 wins (`39.3us` vs `41.9us`).
+/// - `T == 1` & `kv >= 128` (`active_blks >= 32`): `gqa8` wins (`1.10x..2.16x`).
+/// - `T >= 2` (DFlash-2 verify): `gqa8` wins across all KV lengths (`1.31x..2.43x`).
+#[inline]
+pub(crate) fn qsa_decode_use_gqa8(t_len: usize, active_blks: usize) -> bool {
+    t_len >= 2 || active_blks >= 32
+}
+
+/// Choose Split-KV count for QSA decode bounded by `max_splits_cap` (the pre-allocated
+/// `qsa_part_o` / `qsa_part_m` / `qsa_part_l` slot capacity divided by `t_len`).
+#[inline]
+pub(crate) fn qsa_decode_splits(
+    t_len: usize,
+    active_blks: usize,
+    max_splits_cap: usize,
+    use_gqa8: bool,
+) -> u32 {
+    let cap = max_splits_cap.max(1) as u32;
+    let desired = if t_len == 1 {
+        if use_gqa8 && active_blks >= 256 && cap >= 16 {
+            16
+        } else if active_blks >= 256 {
+            8
+        } else if active_blks >= 64 {
+            4
+        } else {
+            1
+        }
+    } else if (use_gqa8 && active_blks >= 128) || active_blks >= 256 {
+        4
+    } else {
+        1
+    };
+    desired.min(cap).max(1)
+}
+
+/// Choose whether to dispatch the shared 4-query MMA QSA index-scorer
+/// (`qsa_indexer_score_t4`) over the single-query `qsa_indexer_score`.
+///
+/// M1 Pro GPU A/B crossover:
+/// - `T == 1`: single-query `qsa_indexer_score` wins (`5.3..13.7us` vs `5.7..20.4us`).
+/// - `T >= 2`: `qsa_indexer_score_t4` wins across all KV lengths (`1.06x..2.43x`).
+#[inline]
+pub(crate) fn qsa_indexer_use_t4(t_len: usize) -> bool {
+    t_len >= 2
 }
 
 // =============================================================================
@@ -7715,6 +7789,577 @@ mod tests {
                 max_err < 5e-3,
                 "QSA decode parity failed (T={t_len}, past={past_len}, splits={splits}, sparse={has_sparse}, gate={has_gate}): max_err={max_err:.3e}"
             );
+        }
+    }
+
+    #[test]
+    fn qsa_tq4_attn_decode_gqa8_parity() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_base = ctx.pipeline("qsa_tq4_attn_decode").unwrap();
+        let pso_gqa8 = ctx.pipeline("qsa_tq4_attn_decode_gqa8").unwrap();
+        let pso_p2 = ctx.pipeline("qsa_tq4_attn_decode_p2").unwrap();
+        let pso_p2_hkv = ctx.pipeline("qsa_tq4_attn_decode_p2_hkv").unwrap();
+
+        let k_cap = 1024usize;
+        let max_t = 4usize;
+        let max_splits = 16usize;
+        let k_sel = 64usize;
+
+        let mut seed = 0x6A08_D3C0_DE55_1234u64;
+        let mut q_host = vec![0u16; 16 * max_t * 256];
+        for v in &mut q_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.4);
+        }
+        let mut gate_host = vec![0u16; max_t * 4096];
+        for v in &mut gate_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 1.2);
+        }
+        let mut kc_host = vec![0u8; 2 * k_cap * 128];
+        let mut vc_host = vec![0u8; 2 * k_cap * 128];
+        for b in &mut kc_host {
+            *b = ((lcg_next(&mut seed) * 0.5 + 0.5) * 255.0) as u8;
+        }
+        for b in &mut vc_host {
+            *b = ((lcg_next(&mut seed) * 0.5 + 0.5) * 255.0) as u8;
+        }
+        let mut ks_host = vec![0u16; 2 * k_cap * 4];
+        let mut vs_host = vec![0u16; 2 * k_cap * 4];
+        for s in &mut ks_host {
+            *s = f16::from_f32(0.05 + 0.20 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+        }
+        for s in &mut vs_host {
+            *s = f16::from_f32(0.05 + 0.20 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+        }
+
+        let q_buf = MtlBuffer::from_slice(&ctx.device, &q_host).unwrap();
+        let gate_buf = MtlBuffer::from_slice(&ctx.device, &gate_host).unwrap();
+        let kc_buf = MtlBuffer::from_slice(&ctx.device, &kc_host).unwrap();
+        let ks_buf = MtlBuffer::from_slice(&ctx.device, &ks_host).unwrap();
+        let vc_buf = MtlBuffer::from_slice(&ctx.device, &vc_host).unwrap();
+        let vs_buf = MtlBuffer::from_slice(&ctx.device, &vs_host).unwrap();
+        let sel_buf = MtlBuffer::alloc(&ctx.device, max_t * k_sel * 4).unwrap();
+        let out_base = MtlBuffer::alloc(&ctx.device, max_t * 4096 * 2).unwrap();
+        let out_gqa8 = MtlBuffer::alloc(&ctx.device, max_t * 4096 * 2).unwrap();
+        let out_hkv = MtlBuffer::alloc(&ctx.device, max_t * 4096 * 2).unwrap();
+        let part_o = MtlBuffer::alloc(&ctx.device, 16 * max_t * max_splits * 256 * 4).unwrap();
+        let part_m = MtlBuffer::alloc(&ctx.device, 16 * max_t * max_splits * 4).unwrap();
+        let part_l = MtlBuffer::alloc(&ctx.device, 16 * max_t * max_splits * 4).unwrap();
+        let res_v = MtlBuffer::alloc(&ctx.device, 16 * max_t * 256 * 4).unwrap();
+        let res_log2z =
+            MtlBuffer::from_slice(&ctx.device, &vec![f32::NEG_INFINITY; 16 * max_t]).unwrap();
+
+        let cases: [(usize, usize, u32, u32, u32, f32); 9] = [
+            // Single-token edge case (past=0) allows 1 BF16 ULP (~2e-3) from half V rounding.
+            (1, 0,   1,  0, 1, 2.5e-3),
+            (1, 14,  1,  0, 1, 1e-3),
+            (1, 3,   8,  0, 1, 1e-3),
+            (1, 257, 4,  0, 1, 1e-3),
+            (1, 513, 8,  0, 1, 1e-3),
+            (1, 513, 16, 0, 1, 1e-3),
+            (4, 512, 4,  0, 1, 1e-3),
+            (4, 256, 4,  0, 0, 1e-3),
+            (4, 766, 4,  1, 1, 1e-3),
+        ];
+
+        for &(t_len, past_len, splits, has_sparse, has_gate, tol) in &cases {
+            if has_sparse != 0 {
+                let mut sel_host = vec![-1i32; t_len * k_sel];
+                for qi in 0..t_len {
+                    let complete = (past_len + qi + 1) / 4;
+                    for j in 0..k_sel {
+                        sel_host[qi * k_sel + j] = if j % 9 == 2 || (16..20).contains(&j) {
+                            // Include a full 4-block all-sentinel tile [16..20)!
+                            -1
+                        } else if j % 13 == 5 {
+                            (complete + 7) as i32
+                        } else if complete > 0 {
+                            ((j * 17 + qi * 5 + 1) % complete) as i32
+                        } else {
+                            -1
+                        };
+                    }
+                }
+                sel_buf.as_mut_slice::<i32>(t_len * k_sel).copy_from_slice(&sel_host);
+            }
+            let p = QsaTq4AttnParams {
+                l_q: t_len as u32,
+                k_cap: k_cap as u32,
+                k_sel: k_sel as i32,
+                past_len: past_len as i32,
+                splits,
+                has_sparse,
+                has_gate,
+                scale: QSA_ATTN_SCALE,
+            };
+
+            let run_one = |pso: &ProtocolObject<dyn objc2_metal::MTLComputePipelineState>,
+                           tg: (usize, usize, usize),
+                           out_b: &MtlBuffer,
+                           also_hkv: bool| {
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso,
+                    &[
+                        (q_buf.raw(), 0),
+                        (kc_buf.raw(), 0),
+                        (ks_buf.raw(), 0),
+                        (vc_buf.raw(), 0),
+                        (vs_buf.raw(), 0),
+                        (sel_buf.raw(), 0),
+                        (gate_buf.raw(), 0),
+                        (out_b.raw(), 0),
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                    ],
+                    &[(11, bytemuck::bytes_of(&p))],
+                    (1, 2, t_len * (splits as usize)),
+                    tg,
+                );
+                if splits > 1 {
+                    MetalContext::barrier_buffers(&enc, &[part_o.raw(), part_m.raw(), part_l.raw()]);
+                    MetalContext::dispatch_3d(
+                        &enc,
+                        pso_p2,
+                        &[
+                            (part_o.raw(), 0),
+                            (part_m.raw(), 0),
+                            (part_l.raw(), 0),
+                            (gate_buf.raw(), 0),
+                            (out_b.raw(), 0),
+                        ],
+                        &[(5, bytemuck::bytes_of(&p))],
+                        (1, 16, t_len),
+                        (32, 4, 1),
+                    );
+                    if also_hkv {
+                        MetalContext::dispatch_3d(
+                            &enc,
+                            pso_p2_hkv,
+                            &[
+                                (part_o.raw(), 0),
+                                (part_m.raw(), 0),
+                                (part_l.raw(), 0),
+                                (res_v.raw(), 0),
+                                (res_log2z.raw(), 0),
+                                (gate_buf.raw(), 0),
+                                (out_hkv.raw(), 0),
+                            ],
+                            &[(7, bytemuck::bytes_of(&p))],
+                            (1, 16, t_len),
+                            (32, 4, 1),
+                        );
+                    }
+                }
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+            };
+
+            run_one(pso_base, (32, 8, 1), &out_base, false);
+            run_one(pso_gqa8, (32, 4, 1), &out_gqa8, true);
+
+            let ref_s = out_base.as_slice::<u16>(t_len * 4096);
+            let mma_s = out_gqa8.as_slice::<u16>(t_len * 4096);
+            if splits > 1 {
+                assert_eq!(
+                    mma_s,
+                    out_hkv.as_slice::<u16>(t_len * 4096),
+                    "gqa8 + p2_hkv (res_log2z=-inf) must be bit-exact with gqa8 + p2"
+                );
+            }
+            let mut max_diff_mma = 0.0f32;
+            for i in 0..(t_len * 4096) {
+                let r = bf16_to_f32(ref_s[i]);
+                max_diff_mma = max_diff_mma.max((r - bf16_to_f32(mma_s[i])).abs());
+            }
+            assert!(
+                max_diff_mma < tol,
+                "gqa8 MMA parity failed (T={t_len}, past={past_len}, sp={splits}, sparse={has_sparse}, gate={has_gate}): max_abs_diff={max_diff_mma:.3e} >= {tol:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn qsa_indexer_score_t4_exact_parity() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_ref = ctx.pipeline("qsa_indexer_score").unwrap();
+        let pso_t4 = ctx.pipeline("qsa_indexer_score_t4").unwrap();
+
+        let max_t = 9usize;
+        let max_blks = 2051usize;
+        let mut seed = 0x1D3A_5C07_4444_9999u64;
+        let mut q_host = vec![0u16; max_t * 4 * 128];
+        for v in &mut q_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 1.5);
+        }
+        let mut k_host = vec![0u16; max_blks * 128];
+        for v in &mut k_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 1.5);
+        }
+        let q_buf = MtlBuffer::from_slice(&ctx.device, &q_host).unwrap();
+        let k_buf = MtlBuffer::from_slice(&ctx.device, &k_host).unwrap();
+        let out_ref = MtlBuffer::alloc(&ctx.device, max_t * max_blks * 4).unwrap();
+        let out_t4 = MtlBuffer::alloc(&ctx.device, max_t * max_blks * 4).unwrap();
+
+        for &(t_len, n_blks, pos0) in &[
+            (1usize, 513usize, 2050i32),
+            (2, 515, 2052),
+            (3, 520, 2070),
+            (4, 1024, 4092),
+            (5, 1029, 4108),
+            (7, 2051, 8196),
+            (8, 2048, 8184),
+            (9, 600, 2380),
+        ] {
+            let p = QsaIdxScoreTopkParams {
+                t: t_len as u32,
+                n_blks: n_blks as u32,
+                k_sel: 512,
+                pos0,
+                q_raw_stride: 640,
+                eps: NORM_EPS,
+                neg_log2_step: QSA_NEG_LOG2_STEP,
+                pad: 0,
+            };
+            out_ref.as_mut_slice::<u32>(t_len * n_blks).fill(0xDEAD_BEEF);
+            out_t4.as_mut_slice::<u32>(t_len * n_blks).fill(0xCAFE_BABE);
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_ref,
+                &[(q_buf.raw(), 0), (k_buf.raw(), 0), (out_ref.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p))],
+                (n_blks.div_ceil(16), t_len, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_t4,
+                &[(q_buf.raw(), 0), (k_buf.raw(), 0), (out_t4.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p))],
+                (n_blks.div_ceil(16), t_len.div_ceil(4), 1),
+                (128, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+
+            let r = out_ref.as_slice::<f32>(t_len * n_blks);
+            let g = out_t4.as_slice::<f32>(t_len * n_blks);
+            let mut max_diff = 0.0f32;
+            for i in 0..(t_len * n_blks) {
+                if r[i].to_bits() == 0xFF7F_FFFF {
+                    assert_eq!(
+                        g[i].to_bits(),
+                        0xFF7F_FFFF,
+                        "causal sentinel mismatch at idx={i} (T={t_len}, n_blks={n_blks})"
+                    );
+                } else {
+                    max_diff = max_diff.max((r[i] - g[i]).abs());
+                }
+            }
+            assert!(
+                max_diff < 1e-4,
+                "qsa_indexer_score_t4 parity failed (T={t_len}, n_blks={n_blks}, pos0={pos0}): max_diff={max_diff:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn qsa_dispatch_regime_thresholds_respect_crossover_and_capacity() {
+        // Short T=1 stays on Direct-L1; kv >= 128 (active_blks >= 32) and all T>=2 use gqa8.
+        assert!(!qsa_decode_use_gqa8(1, 0));
+        assert!(!qsa_decode_use_gqa8(1, 16));
+        assert!(!qsa_decode_use_gqa8(1, 31));
+        assert!(qsa_decode_use_gqa8(1, 32));
+        assert!(qsa_decode_use_gqa8(1, 512));
+        assert!(qsa_decode_use_gqa8(2, 1));
+        assert!(qsa_decode_use_gqa8(4, 16));
+
+        // Split-KV respects scratch buffer capacity (DFlash off -> cap=8; DFlash on -> cap=32).
+        assert_eq!(qsa_decode_splits(1, 16, 32, false), 1);
+        assert_eq!(qsa_decode_splits(1, 64, 32, true), 4);
+        assert_eq!(qsa_decode_splits(1, 256, 32, true), 16);
+        assert_eq!(qsa_decode_splits(1, 256, 8, true), 8);
+        assert_eq!(qsa_decode_splits(4, 64, 8, true), 1);
+        assert_eq!(qsa_decode_splits(4, 128, 8, true), 4);
+        assert_eq!(qsa_decode_splits(4, 128, 2, true), 2);
+        assert_eq!(qsa_decode_splits(4, 256, 8, false), 4);
+
+        // Indexer T4 enabled only for T >= 2 (T == 1 stays on single-query scorer).
+        assert!(!qsa_indexer_use_t4(1));
+        assert!(qsa_indexer_use_t4(2));
+        assert!(qsa_indexer_use_t4(4));
+        assert!(qsa_indexer_use_t4(8));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_qsa_gqa8_and_indexer_t4_m1pro_ab() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_base = ctx.pipeline("qsa_tq4_attn_decode").unwrap();
+        let pso_gqa8 = ctx.pipeline("qsa_tq4_attn_decode_gqa8").unwrap();
+        let pso_p2 = ctx.pipeline("qsa_tq4_attn_decode_p2").unwrap();
+        let pso_idx_ref = ctx.pipeline("qsa_indexer_score").unwrap();
+        let pso_idx_t4 = ctx.pipeline("qsa_indexer_score_t4").unwrap();
+
+        let k_cap = 8192usize;
+        let max_t = 64usize;
+        let max_splits = 16usize;
+        let k_sel = 512usize;
+
+        let mut seed = 0xABAB_1234_5678_9ABCu64;
+        let mut q_host = vec![0u16; 16 * 8 * 256];
+        for v in &mut q_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.4);
+        }
+        let mut gate_host = vec![0u16; 8 * 4096];
+        for v in &mut gate_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 1.2);
+        }
+        let mut kc_host = vec![0u8; 2 * k_cap * 128];
+        let mut vc_host = vec![0u8; 2 * k_cap * 128];
+        for b in &mut kc_host {
+            *b = ((lcg_next(&mut seed) * 0.5 + 0.5) * 255.0) as u8;
+        }
+        for b in &mut vc_host {
+            *b = ((lcg_next(&mut seed) * 0.5 + 0.5) * 255.0) as u8;
+        }
+        let mut ks_host = vec![0u16; 2 * k_cap * 4];
+        let mut vs_host = vec![0u16; 2 * k_cap * 4];
+        for s in &mut ks_host {
+            *s = f16::from_f32(0.05 + 0.20 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+        }
+        for s in &mut vs_host {
+            *s = f16::from_f32(0.05 + 0.20 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+        }
+
+        let q_buf = MtlBuffer::from_slice(&ctx.device, &q_host).unwrap();
+        let gate_buf = MtlBuffer::from_slice(&ctx.device, &gate_host).unwrap();
+        let kc_buf = MtlBuffer::from_slice(&ctx.device, &kc_host).unwrap();
+        let ks_buf = MtlBuffer::from_slice(&ctx.device, &ks_host).unwrap();
+        let vc_buf = MtlBuffer::from_slice(&ctx.device, &vc_host).unwrap();
+        let vs_buf = MtlBuffer::from_slice(&ctx.device, &vs_host).unwrap();
+        let sel_buf = MtlBuffer::alloc(&ctx.device, 8 * k_sel * 4).unwrap();
+        let out_a = MtlBuffer::alloc(&ctx.device, 8 * 4096 * 2).unwrap();
+        let out_b = MtlBuffer::alloc(&ctx.device, 8 * 4096 * 2).unwrap();
+        let part_o = MtlBuffer::alloc(&ctx.device, 16 * 8 * max_splits * 256 * 4).unwrap();
+        let part_m = MtlBuffer::alloc(&ctx.device, 16 * 8 * max_splits * 4).unwrap();
+        let part_l = MtlBuffer::alloc(&ctx.device, 16 * 8 * max_splits * 4).unwrap();
+
+        let median = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+
+        let measure_attn = |pso: &ProtocolObject<dyn objc2_metal::MTLComputePipelineState>,
+                            tg: (usize, usize, usize),
+                            p: &QsaTq4AttnParams,
+                            out_buf: &MtlBuffer,
+                            reps: usize| -> f64 {
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            for _ in 0..reps {
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso,
+                    &[
+                        (q_buf.raw(), 0),
+                        (kc_buf.raw(), 0),
+                        (ks_buf.raw(), 0),
+                        (vc_buf.raw(), 0),
+                        (vs_buf.raw(), 0),
+                        (sel_buf.raw(), 0),
+                        (gate_buf.raw(), 0),
+                        (out_buf.raw(), 0),
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                    ],
+                    &[(11, bytemuck::bytes_of(p))],
+                    (1, 2, (p.l_q as usize) * (p.splits as usize)),
+                    tg,
+                );
+                if p.splits > 1 {
+                    MetalContext::barrier_buffers(&enc, &[part_o.raw(), part_m.raw(), part_l.raw()]);
+                    MetalContext::dispatch_3d(
+                        &enc,
+                        pso_p2,
+                        &[
+                            (part_o.raw(), 0),
+                            (part_m.raw(), 0),
+                            (part_l.raw(), 0),
+                            (gate_buf.raw(), 0),
+                            (out_buf.raw(), 0),
+                        ],
+                        &[(5, bytemuck::bytes_of(p))],
+                        (1, 16, p.l_q as usize),
+                        (32, 4, 1),
+                    );
+                }
+            }
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            (cb.GPUEndTime() - cb.GPUStartTime()) * 1e6 / (reps as f64)
+        };
+
+        eprintln!("\n=== TASK 1: Short-KV Crossover & Full A/B (M1 Pro GPU, us/dispatch) ===");
+        eprintln!(
+            "{:<5} {:<6} {:<6} {:<6} | {:>9} {:>9} {:>8} | {:>8}",
+            "T", "kv", "mode", "splits", "DirectL1", "GQA8_MMA", "Speedup", "max_diff"
+        );
+        for &(t_len, kv, has_sparse, splits) in &[
+            (1usize, 64usize, 0u32, 1u32),
+            (1, 128, 0, 1),
+            (1, 256, 0, 4),
+            (1, 512, 0, 4),
+            (1, 1024, 0, 8),
+            (1, 1024, 0, 16),
+            (1, 2048, 0, 8),
+            (1, 2048, 0, 16),
+            (1, 4096, 0, 16),
+            (1, 8192, 0, 16),
+            (1, 4096, 1, 16),
+            (1, 8192, 1, 16),
+            (4, 64, 0, 1),
+            (4, 128, 0, 1),
+            (4, 256, 0, 1),
+            (4, 512, 0, 1),
+            (4, 512, 0, 4),
+            (4, 1024, 0, 4),
+            (4, 1024, 0, 8),
+            (4, 2048, 0, 4),
+            (4, 2048, 0, 8),
+            (4, 4096, 0, 4),
+            (4, 8192, 0, 4),
+            (4, 4096, 1, 4),
+            (4, 8192, 1, 4),
+        ] {
+            let past_len = kv - t_len;
+            if has_sparse != 0 {
+                let mut sel_host = vec![-1i32; t_len * k_sel];
+                let complete = (past_len + 1) / 4;
+                let stride = (complete / k_sel).max(1);
+                for qi in 0..t_len {
+                    for j in 0..k_sel {
+                        sel_host[qi * k_sel + j] = ((j * stride) % complete) as i32;
+                    }
+                }
+                sel_buf.as_mut_slice::<i32>(t_len * k_sel).copy_from_slice(&sel_host);
+            }
+            let p = QsaTq4AttnParams {
+                l_q: t_len as u32,
+                k_cap: k_cap as u32,
+                k_sel: k_sel as i32,
+                past_len: past_len as i32,
+                splits,
+                has_sparse,
+                has_gate: 1,
+                scale: QSA_ATTN_SCALE,
+            };
+            let _ = measure_attn(pso_base, (32, 8, 1), &p, &out_a, 4);
+            let _ = measure_attn(pso_gqa8, (32, 4, 1), &p, &out_b, 4);
+            let mut max_d = 0.0f32;
+            let sa = out_a.as_slice::<u16>(t_len * 4096);
+            let sb = out_b.as_slice::<u16>(t_len * 4096);
+            for i in 0..(t_len * 4096) {
+                max_d = max_d.max((bf16_to_f32(sa[i]) - bf16_to_f32(sb[i])).abs());
+            }
+            let mut tb = Vec::with_capacity(21);
+            let mut tm = Vec::with_capacity(21);
+            for _ in 0..21 {
+                tb.push(measure_attn(pso_base, (32, 8, 1), &p, &out_a, 8));
+                tm.push(measure_attn(pso_gqa8, (32, 4, 1), &p, &out_b, 8));
+            }
+            let mb = median(&mut tb);
+            let mm = median(&mut tm);
+            eprintln!(
+                "{:<5} {:<6} {:<6} {:<6} | {:>7.1}us {:>7.1}us {:>7.2}x | {:.2e}",
+                t_len,
+                kv,
+                if has_sparse != 0 { "sparse" } else { "dense" },
+                splits,
+                mb,
+                mm,
+                mb / mm,
+                max_d
+            );
+        }
+
+        // Task 2: Indexer Score MMA T4 A/B
+        let max_blks = 4096usize;
+        let idx_q = MtlBuffer::from_slice(&ctx.device, &vec![0x3C00u16; max_t * 4 * 128]).unwrap();
+        let idx_k = MtlBuffer::from_slice(&ctx.device, &vec![0x3C00u16; max_blks * 128]).unwrap();
+        let sc_a = MtlBuffer::alloc(&ctx.device, max_t * max_blks * 4).unwrap();
+        let sc_b = MtlBuffer::alloc(&ctx.device, max_t * max_blks * 4).unwrap();
+
+        eprintln!("\n=== TASK 2: QSA Indexer Score MMA T4 A/B (M1 Pro GPU, us/dispatch) ===");
+        eprintln!(
+            "{:<5} {:<6} {:<6} | {:>9} {:>9} {:>8}",
+            "T", "kv", "n_blks", "Score_1Q", "Score_T4", "Speedup"
+        );
+        for &t_len in &[1usize, 2usize, 4usize, 8usize, 64usize] {
+            for &kv in &[2048usize, 4096usize, 8192usize, 16384usize] {
+                let n_blks = kv / 4;
+                let p = QsaIdxScoreTopkParams {
+                    t: t_len as u32,
+                    n_blks: n_blks as u32,
+                    k_sel: 512,
+                    pos0: (kv - t_len) as i32,
+                    q_raw_stride: 640,
+                    eps: NORM_EPS,
+                    neg_log2_step: QSA_NEG_LOG2_STEP,
+                    pad: 0,
+                };
+                let run_idx = |pso: &ProtocolObject<dyn objc2_metal::MTLComputePipelineState>,
+                               gy: usize,
+                               out_b: &MtlBuffer,
+                               reps: usize| -> f64 {
+                    let cb = ctx.new_command_buffer();
+                    let enc = MetalContext::new_serial_encoder(&cb);
+                    for _ in 0..reps {
+                        MetalContext::dispatch_2d(
+                            &enc,
+                            pso,
+                            &[(idx_q.raw(), 0), (idx_k.raw(), 0), (out_b.raw(), 0)],
+                            &[(3, bytemuck::bytes_of(&p))],
+                            (n_blks.div_ceil(16), gy, 1),
+                            (128, 1, 1),
+                        );
+                    }
+                    enc.endEncoding();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    (cb.GPUEndTime() - cb.GPUStartTime()) * 1e6 / (reps as f64)
+                };
+                let _ = run_idx(pso_idx_ref, t_len, &sc_a, 8);
+                let _ = run_idx(pso_idx_t4, t_len.div_ceil(4), &sc_b, 8);
+
+                let mut ta = Vec::with_capacity(21);
+                let mut tb = Vec::with_capacity(21);
+                for _ in 0..21 {
+                    ta.push(run_idx(pso_idx_ref, t_len, &sc_a, 16));
+                    tb.push(run_idx(pso_idx_t4, t_len.div_ceil(4), &sc_b, 16));
+                }
+                let ma = median(&mut ta);
+                let mb = median(&mut tb);
+                eprintln!(
+                    "{:<5} {:<6} {:<6} | {:>7.1}us {:>7.1}us {:>7.2}x",
+                    t_len, kv, n_blks, ma, mb, ma / mb
+                );
+            }
         }
     }
 }

@@ -62,6 +62,21 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
   FlashAttention, 4-bit FWHT-TurboQuant `TQ4` KV on Muse Glimmer, Apple10 / M5
   `MTLGPUFamilyApple10 = 1010` Metal 4.1 MPP Neural Accelerator support, and
   demand-backed elastic global KV),
+  `1picassoai/orochi` (`Apache-2.0`, Pure C++17 + Vulkan 1.2 + native Apple
+  Silicon Metal 4.0 engine for Muse Glimmer 1.5-30B + DFlash-2 & Qwen3.5 MoE —
+  coalesced split-plane SoA `S3_G128` 3.25-bpw FWHT-128 + 3-step OLS packer,
+  unified adaptive 16-node DFlash-2 + unary rescue + SAM verification tree,
+  dynamic growing KV cache, 8-layer prefill CB slicing, and opt-in 1-bit
+  `hi_plane` popcount + Moving Markov EMA MLP activation cascade),
+  `AtomicBot-ai/atomic-engine` (`MIT`, C++ + Apple Metal PolyStrata fork for
+  Qwen4-35B-A3B MoE — grouped 8-Q-head-per-KV-tile sparse QSA attention + fused
+  gate, shared 4-query QSA index scorer, GPU rollback-boundary Engram scratch,
+  and memory-pressure-aware Session Bank / recent-turn LRU safeguards),
+  **FuseSpec** (`arXiv:2612.37709v1`, NVIDIA + Cornell Tech — unified
+  row-gated LoRA self-speculative decoding + micro-verifier + online
+  latency-calibrated DP verify budget; check HuggingFace for checkpoint release
+  of `nvidia/FuseSpec-Qwen3-8B`, `nvidia/FuseSpec-Qwen3-14B`,
+  `nvidia/FuseSpec-Qwen3.8-27B`, and `nvidia/FuseSpec-Gemma4-26B-A4B`),
   `Neroued/ninfer` (`Apache-2.0`, C++/CUDA engine for Qwen4-35B-A3B + DFlash-2 +
   PLE and Inkling-2 — zero-probe `p_top1` speculative wakeup, pre-verify
   same-round confidence narrowing + MoE unique-expert saturation cost model,
@@ -109,8 +124,8 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
 
 1. Partition the discovered GitHub repositories into **3–5 balanced domain
    batches** (~4–6 repos per subagent), e.g.:
-   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `ashhart/TensorFold`, `mrv777/TensorFold`, `Kith-Precision-Services/annul`, `Neroued/ninfer`, `a2o-labs/zipsr-mlx`, `Anemll/anemll-forge`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `oxinfer`, `nanoattention`, `mist`
-   - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`
+   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `ashhart/TensorFold`, `mrv777/TensorFold`, `Kith-Precision-Services/annul`, `1picassoai/orochi`, `AtomicBot-ai/atomic-engine`, `Neroued/ninfer`, `a2o-labs/zipsr-mlx`, `Anemll/anemll-forge`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `oxinfer`, `nanoattention`, `mist`
+   - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`, plus HuggingFace availability check for `nvidia/FuseSpec-*` checkpoints (`arXiv:2612.37709v1`)
    - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `NakliTechie/mlx-nvme`, `oxil`
    - *Batch D (Serving, Launchers & Telemetry):* `jundot/omlx`, `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`
 2. Spawn one subagent per batch **in parallel** (using `invoke_subagent` with a

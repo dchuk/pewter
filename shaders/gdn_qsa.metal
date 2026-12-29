@@ -2490,6 +2490,325 @@ kernel void qsa_tq4_attn_decode_p2_hkv(
 }
 
 // -----------------------------------------------------------------------------
+// 6b. qsa_tq4_attn_decode_gqa8: Grouped 8-Q-Head-per-KV-Tile Split-KV MMA Decode
+//     Loads/decodes each 16-token TQ4 KV tile ONCE per KV head cooperatively across
+//     128 threads (4 SGs = 4 Hadamard blocks), scores all 8 Q heads via hardware
+//     simdgroup_half8x8 MMA, and emits Split-KV partial accumulators compatible with
+//     qsa_tq4_attn_decode_p2 / qsa_tq4_attn_decode_p2_hkv (or fused gated output
+//     directly when splits == 1).
+// -----------------------------------------------------------------------------
+// Pass 1 Grid: threadgroups = (1, 2, T * splits), threadsPerThreadgroup = (32, 4, 1) (128 threads)
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qsa_tq4_attn_decode_gqa8(
+    const device bfloat* q          [[buffer(0)]], // [16, T, 256]
+    const device uchar*  k_codes    [[buffer(1)]], // [2, k_cap, 128]
+    const device half*   k_scales   [[buffer(2)]], // [2, k_cap, 4]
+    const device uchar*  v_codes    [[buffer(3)]], // [2, k_cap, 128]
+    const device half*   v_scales   [[buffer(4)]], // [2, k_cap, 4]
+    const device int*    sel_blocks [[buffer(5)]], // [T, k_sel] (unused if has_sparse == 0)
+    const device bfloat* gate       [[buffer(6)]], // [T, 4096]  (unused if has_gate == 0)
+    device bfloat*       out_direct [[buffer(7)]], // [T, 4096] if has_gate else [16, T, 256] (used when splits == 1)
+    device float*        part_o     [[buffer(8)]], // [16, T, splits, 256] (used when splits > 1)
+    device float*        part_m     [[buffer(9)]], // [16, T, splits]
+    device float*        part_l     [[buffer(10)]], // [16, T, splits]
+    constant QsaTq4AttnParams& p    [[buffer(11)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]], // 0..3 (owns Hadamard block b = sg)
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint D = 256u;
+    constexpr uint BK = 16u;
+    constexpr float kPrescale = 1024.0f;
+    constexpr float kInvPrescale = 1.0f / 1024.0f;
+    const float kNegMax = as_type<float>(0xFF7FFFFFu);
+
+    const uint kv_h  = tgid.y;
+    const uint q_sp  = tgid.z;
+    const uint q_idx = q_sp / p.splits;
+    const uint sp    = q_sp % p.splits;
+    if (kv_h >= 2u || q_idx >= p.l_q) {
+        return;
+    }
+    const uint tid = sg * 32u + lane;
+    const float scale_log2 = p.scale * M_LOG2E_F;
+
+    threadgroup uint smem[2048];          // 8 KB: Q[8,256] -> K[16,256] -> V[16,256] half -> O[8,256] f32
+    threadgroup half*  kv_s  = reinterpret_cast<threadgroup half*>(smem);
+    threadgroup float* out_s = reinterpret_cast<threadgroup float*>(smem);
+    threadgroup float s_sg[4 * 8 * 16];   // 2 KB
+    threadgroup half  p_s[8 * 16];        // 256 B
+    threadgroup float diag_m[64];         // 256 B
+    threadgroup float row_m[8];
+    threadgroup float row_l[8];
+    threadgroup atomic_uint need_rescale;
+
+    if (tid < 64u) diag_m[tid] = 0.0f;
+    if (tid < 8u) { row_m[tid] = kNegMax; row_l[tid] = 0.0f; }
+
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint q_h = kv_h * 8u + r;
+        const device bfloat* qp = q + (ulong(q_h) * ulong(p.l_q) + ulong(q_idx)) * ulong(D);
+        const uint g0 = sg * 64u + lane * 2u;
+        float qa = float(qp[g0]) * tq4_sign(g0);
+        float qb = float(qp[g0 + 1u]) * tq4_sign(g0 + 1u);
+        fwht_64_scaled(qa, qb, lane);
+        kv_s[r * D + g0]      = half(metal::clamp(qa, -65504.0f, 65504.0f));
+        kv_s[r * D + g0 + 1u] = half(metal::clamp(qb, -65504.0f, 65504.0f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_half8x8  q_mat[8];
+    simdgroup_float8x8 o_mat[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        simdgroup_load(q_mat[c], kv_s + sg * 64u + uint(c) * 8u, ulong(D));
+        o_mat[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    const int q_end = p.past_len + int(q_idx) + 1;
+    const int complete_blks = q_end / 4;
+    const int tail_start = complete_blks * 4;
+    const int tail_len = q_end - tail_start;
+    const int total_blks = (p.has_sparse != 0u) ? p.k_sel : complete_blks;
+    const int b_start = (int(sp) * total_blks) / int(p.splits);
+    const int b_end   = ((int(sp) + 1) * total_blks) / int(p.splits);
+    const int sp_blks = b_end - b_start;
+    const int n_tiles = (sp_blks + 3) / 4;
+    const bool run_tail = (sp + 1u == p.splits) && (tail_len > 0);
+    const int ti_loop_end = n_tiles + (run_tail ? 1 : 0);
+    const ulong blk_base = ulong(q_idx) * ulong(p.k_sel);
+
+    const device uchar* kc_head = k_codes  + ulong(kv_h) * ulong(p.k_cap) * 128ul;
+    const device half*  ks_head = k_scales + ulong(kv_h) * ulong(p.k_cap) * 4ul;
+    const device uchar* vc_head = v_codes  + ulong(kv_h) * ulong(p.k_cap) * 128ul;
+    const device half*  vs_head = v_scales + ulong(kv_h) * ulong(p.k_cap) * 4ul;
+
+    const uint u_tok = tid >> 3u;
+    const uint u_ch  = tid & 7u;
+    const uint u_hb  = u_ch >> 1u;
+    const uint u_hh  = u_ch & 1u;
+    threadgroup half4* u_dst4 = reinterpret_cast<threadgroup half4*>(kv_s + u_tok * D + u_ch * 32u);
+
+    const uint sm_r = tid >> 4u;
+    const uint sm_t = tid & 15u;
+
+    for (int ti = 0; ti < ti_loop_end; ++ti) {
+        const bool is_tail = run_tail && (ti == n_tiles);
+        if (tid == 0u) atomic_store_explicit(&need_rescale, 0u, memory_order_relaxed);
+
+        const int u_bi = b_start + ti * 4 + int(u_tok >> 2u);
+        const int u_blk = is_tail ? 0
+            : ((u_bi >= b_end) ? -1 : ((p.has_sparse != 0u) ? sel_blocks[blk_base + ulong(u_bi)] : u_bi));
+        const bool u_valid = is_tail ? (int(u_tok) < tail_len) : (u_blk >= 0 && u_blk < complete_blks);
+        const ulong u_tpos = is_tail ? (ulong(tail_start) + ulong(u_tok)) : (ulong(u_blk) * 4ul + ulong(u_tok & 3u));
+
+        // Cooperative K unpack ONCE for all 8 Q heads (128-bit uint4 load + 8 half4 centroid LUTs)
+        if (u_valid) {
+            const half4 sk4 = half4(ks_head[u_tpos * 4ul + ulong(u_hb)]);
+            const uint4 qv = *reinterpret_cast<const device uint4*>(
+                kc_head + u_tpos * 128ul + ulong(u_hb) * 32ul + ulong(u_hh) * 16ul);
+            const uchar4 b0 = as_type<uchar4>(qv.x);
+            const uchar4 b1 = as_type<uchar4>(qv.y);
+            const uchar4 b2 = as_type<uchar4>(qv.z);
+            const uchar4 b3 = as_type<uchar4>(qv.w);
+            u_dst4[0] = half4(kTq4CentroidsH[b0.x & 0x0Fu], kTq4CentroidsH[b0.x >> 4], kTq4CentroidsH[b0.y & 0x0Fu], kTq4CentroidsH[b0.y >> 4]) * sk4;
+            u_dst4[1] = half4(kTq4CentroidsH[b0.z & 0x0Fu], kTq4CentroidsH[b0.z >> 4], kTq4CentroidsH[b0.w & 0x0Fu], kTq4CentroidsH[b0.w >> 4]) * sk4;
+            u_dst4[2] = half4(kTq4CentroidsH[b1.x & 0x0Fu], kTq4CentroidsH[b1.x >> 4], kTq4CentroidsH[b1.y & 0x0Fu], kTq4CentroidsH[b1.y >> 4]) * sk4;
+            u_dst4[3] = half4(kTq4CentroidsH[b1.z & 0x0Fu], kTq4CentroidsH[b1.z >> 4], kTq4CentroidsH[b1.w & 0x0Fu], kTq4CentroidsH[b1.w >> 4]) * sk4;
+            u_dst4[4] = half4(kTq4CentroidsH[b2.x & 0x0Fu], kTq4CentroidsH[b2.x >> 4], kTq4CentroidsH[b2.y & 0x0Fu], kTq4CentroidsH[b2.y >> 4]) * sk4;
+            u_dst4[5] = half4(kTq4CentroidsH[b2.z & 0x0Fu], kTq4CentroidsH[b2.z >> 4], kTq4CentroidsH[b2.w & 0x0Fu], kTq4CentroidsH[b2.w >> 4]) * sk4;
+            u_dst4[6] = half4(kTq4CentroidsH[b3.x & 0x0Fu], kTq4CentroidsH[b3.x >> 4], kTq4CentroidsH[b3.y & 0x0Fu], kTq4CentroidsH[b3.y >> 4]) * sk4;
+            u_dst4[7] = half4(kTq4CentroidsH[b3.z & 0x0Fu], kTq4CentroidsH[b3.z >> 4], kTq4CentroidsH[b3.w & 0x0Fu], kTq4CentroidsH[b3.w >> 4]) * sk4;
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) u_dst4[i] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            simdgroup_half8x8 k0, k1;
+            simdgroup_load(k0, kv_s + sg * 64u + uint(c) * 8u, ulong(D), ulong2(0, 0), true);
+            simdgroup_load(k1, kv_s + 8u * D + sg * 64u + uint(c) * 8u, ulong(D), ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s0, q_mat[c], k0, s0);
+            simdgroup_multiply_accumulate(s1, q_mat[c], k1, s1);
+        }
+        simdgroup_store(s0, s_sg + sg * 128u, ulong(BK));
+        simdgroup_store(s1, s_sg + sg * 128u + 8u, ulong(BK));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // FP32 online base-2 softmax (fast::exp2, -ffast-math safe via row_l > 0.0f guard)
+        {
+            const int sm_bi = b_start + ti * 4 + int(sm_t >> 2u);
+            const int sm_blk = is_tail ? 0
+                : ((sm_bi >= b_end) ? -1 : ((p.has_sparse != 0u) ? sel_blocks[blk_base + ulong(sm_bi)] : sm_bi));
+            const bool valid = is_tail ? (int(sm_t) < tail_len) : (sm_blk >= 0 && sm_blk < complete_blks);
+            uint any_v = uint(valid);
+            any_v |= metal::simd_shuffle_xor(any_v, ushort(8));
+            any_v |= metal::simd_shuffle_xor(any_v, ushort(4));
+            any_v |= metal::simd_shuffle_xor(any_v, ushort(2));
+            any_v |= metal::simd_shuffle_xor(any_v, ushort(1));
+            if (any_v != 0u) {
+                float sc = kNegMax;
+                if (valid) {
+                    const uint idx = sm_r * BK + sm_t;
+                    sc = (s_sg[idx] + s_sg[128u + idx] + s_sg[256u + idx] + s_sg[384u + idx]) * scale_log2;
+                }
+                float tmax = sc;
+                tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(8)));
+                tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(4)));
+                tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(2)));
+                tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(1)));
+                const float old_l = row_l[sm_r];
+                const bool has_m = (old_l > 0.0f);
+                const float old_m = row_m[sm_r];
+                const float new_m = has_m ? metal::max(old_m, tmax) : tmax;
+                const float alpha = has_m ? metal::fast::exp2(old_m - new_m) : 0.0f;
+                const float pv = valid ? metal::fast::exp2(sc - new_m) : 0.0f;
+                const half ph = half(pv * kPrescale);
+                float tsum = float(ph);
+                tsum += metal::simd_shuffle_xor(tsum, ushort(8));
+                tsum += metal::simd_shuffle_xor(tsum, ushort(4));
+                tsum += metal::simd_shuffle_xor(tsum, ushort(2));
+                tsum += metal::simd_shuffle_xor(tsum, ushort(1));
+                p_s[sm_r * BK + sm_t] = ph;
+                if (sm_t == 0u) {
+                    if (has_m && new_m > old_m) {
+                        atomic_store_explicit(&need_rescale, 1u, memory_order_relaxed);
+                    }
+                    diag_m[sm_r * 8u + sm_r] = alpha;
+                    row_m[sm_r] = new_m;
+                    row_l[sm_r] = metal::fma(old_l, alpha, tsum);
+                }
+            } else {
+                p_s[sm_r * BK + sm_t] = half(0.0h);
+                if (sm_t == 0u) {
+                    diag_m[sm_r * 8u + sm_r] = 1.0f;
+                }
+            }
+        }
+
+        // Cooperative V unpack ONCE for all 8 Q heads (overlapped before P*V barrier)
+        if (u_valid) {
+            const half4 sv4 = half4(vs_head[u_tpos * 4ul + ulong(u_hb)]);
+            const uint4 qv = *reinterpret_cast<const device uint4*>(
+                vc_head + u_tpos * 128ul + ulong(u_hb) * 32ul + ulong(u_hh) * 16ul);
+            const uchar4 b0 = as_type<uchar4>(qv.x);
+            const uchar4 b1 = as_type<uchar4>(qv.y);
+            const uchar4 b2 = as_type<uchar4>(qv.z);
+            const uchar4 b3 = as_type<uchar4>(qv.w);
+            u_dst4[0] = half4(kTq4CentroidsH[b0.x & 0x0Fu], kTq4CentroidsH[b0.x >> 4], kTq4CentroidsH[b0.y & 0x0Fu], kTq4CentroidsH[b0.y >> 4]) * sv4;
+            u_dst4[1] = half4(kTq4CentroidsH[b0.z & 0x0Fu], kTq4CentroidsH[b0.z >> 4], kTq4CentroidsH[b0.w & 0x0Fu], kTq4CentroidsH[b0.w >> 4]) * sv4;
+            u_dst4[2] = half4(kTq4CentroidsH[b1.x & 0x0Fu], kTq4CentroidsH[b1.x >> 4], kTq4CentroidsH[b1.y & 0x0Fu], kTq4CentroidsH[b1.y >> 4]) * sv4;
+            u_dst4[3] = half4(kTq4CentroidsH[b1.z & 0x0Fu], kTq4CentroidsH[b1.z >> 4], kTq4CentroidsH[b1.w & 0x0Fu], kTq4CentroidsH[b1.w >> 4]) * sv4;
+            u_dst4[4] = half4(kTq4CentroidsH[b2.x & 0x0Fu], kTq4CentroidsH[b2.x >> 4], kTq4CentroidsH[b2.y & 0x0Fu], kTq4CentroidsH[b2.y >> 4]) * sv4;
+            u_dst4[5] = half4(kTq4CentroidsH[b2.z & 0x0Fu], kTq4CentroidsH[b2.z >> 4], kTq4CentroidsH[b2.w & 0x0Fu], kTq4CentroidsH[b2.w >> 4]) * sv4;
+            u_dst4[6] = half4(kTq4CentroidsH[b3.x & 0x0Fu], kTq4CentroidsH[b3.x >> 4], kTq4CentroidsH[b3.y & 0x0Fu], kTq4CentroidsH[b3.y >> 4]) * sv4;
+            u_dst4[7] = half4(kTq4CentroidsH[b3.z & 0x0Fu], kTq4CentroidsH[b3.z >> 4], kTq4CentroidsH[b3.w & 0x0Fu], kTq4CentroidsH[b3.w >> 4]) * sv4;
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) u_dst4[i] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_half8x8 p0, p1;
+        simdgroup_load(p0, p_s, ulong(BK));
+        simdgroup_load(p1, p_s + 8u, ulong(BK));
+        const bool do_scale = (atomic_load_explicit(&need_rescale, memory_order_relaxed) != 0u);
+        if (do_scale) {
+            simdgroup_float8x8 a_diag;
+            simdgroup_load(a_diag, diag_m, 8ul);
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                simdgroup_float8x8 scaled;
+                simdgroup_multiply(scaled, a_diag, o_mat[c]);
+                simdgroup_half8x8 v0, v1;
+                simdgroup_load(v0, kv_s + sg * 64u + uint(c) * 8u, ulong(D));
+                simdgroup_load(v1, kv_s + 8u * D + sg * 64u + uint(c) * 8u, ulong(D));
+                simdgroup_multiply_accumulate(scaled, p0, v0, scaled);
+                simdgroup_multiply_accumulate(scaled, p1, v1, scaled);
+                o_mat[c] = scaled;
+            }
+        } else {
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                simdgroup_half8x8 v0, v1;
+                simdgroup_load(v0, kv_s + sg * 64u + uint(c) * 8u, ulong(D));
+                simdgroup_load(v1, kv_s + 8u * D + sg * 64u + uint(c) * 8u, ulong(D));
+                simdgroup_multiply_accumulate(o_mat[c], p0, v0, o_mat[c]);
+                simdgroup_multiply_accumulate(o_mat[c], p1, v1, o_mat[c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (p.splits == 1u) {
+        if (tid < 8u) {
+            const float lv = row_l[tid];
+            diag_m[tid * 8u + tid] = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 inv_diag;
+        simdgroup_load(inv_diag, diag_m, 8ul);
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            simdgroup_float8x8 norm_o;
+            simdgroup_multiply(norm_o, inv_diag, o_mat[c]);
+            simdgroup_store(norm_o, out_s + sg * 64u + uint(c) * 8u, ulong(D));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint g0 = sg * 64u + lane * 2u;
+        for (uint r = 0u; r < 8u; ++r) {
+            float a = out_s[r * D + g0];
+            float b = out_s[r * D + g0 + 1u];
+            fwht_64_scaled(a, b, lane);
+            const uint q_h = kv_h * 8u + r;
+            float oa = a * tq4_sign(g0);
+            float ob = b * tq4_sign(g0 + 1u);
+            if (p.has_gate != 0u) {
+                const ulong out_base = (ulong(q_idx) * 16ul + ulong(q_h)) * ulong(D);
+                oa *= pups_sigmoid_f32(float(gate[out_base + ulong(g0)]));
+                ob *= pups_sigmoid_f32(float(gate[out_base + ulong(g0 + 1u)]));
+                device bfloat* op = out_direct + out_base;
+                op[g0]      = bfloat(oa);
+                op[g0 + 1u] = bfloat(ob);
+            } else {
+                device bfloat* op = out_direct + (ulong(q_h) * ulong(p.l_q) + ulong(q_idx)) * ulong(D);
+                op[g0]      = bfloat(oa);
+                op[g0 + 1u] = bfloat(ob);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            simdgroup_store(o_mat[c], out_s + sg * 64u + uint(c) * 8u, ulong(D));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint g0 = sg * 64u + lane * 2u;
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint q_h = kv_h * 8u + r;
+            const ulong slot = (ulong(q_h) * ulong(p.l_q) + ulong(q_idx)) * ulong(p.splits) + ulong(sp);
+            device float* po = part_o + slot * ulong(D);
+            po[g0]      = out_s[r * D + g0] * kInvPrescale;
+            po[g0 + 1u] = out_s[r * D + g0 + 1u] * kInvPrescale;
+        }
+        if (sg == 0u && lane < 8u) {
+            const uint q_h = kv_h * 8u + lane;
+            const ulong slot = (ulong(q_h) * ulong(p.l_q) + ulong(q_idx)) * ulong(p.splits) + ulong(sp);
+            const float lv = row_l[lane] * kInvPrescale;
+            part_m[slot] = (lv > 0.0f) ? row_m[lane] : -INFINITY;
+            part_l[slot] = lv;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // 7. qsa_tq4_attn_prefill: Zero-Unpack Hadamard-Domain simdgroup_half8x8 MMA
 //    TQ4 GQA-8 Attention (10.58 KB TG SRAM, BK=16, dense causal OR sparse!)
 // -----------------------------------------------------------------------------
@@ -2960,6 +3279,124 @@ kernel void qsa_indexer_score(
             if (v[j]) {
                 scores[ulong(qi) * ulong(p.n_blks) + ulong(b0 + j)] = ts[j] * kInvSqrt128;
             }
+        }
+    }
+}
+
+// Shared 4-Query QSA Index-Scorer (MMA): loads each pooled_k[16, 128] tile ONCE
+// and scores up to 4 queries x 4 heads (16 rows) via hardware simdgroup_half8x8 MMA
+// accumulating in FP32. Exact for RMS-normalized BF16 (10-bit half mantissa > 7-bit BF16).
+// Grid: threadgroups = ((n_blks + 15) / 16, (T + 3) / 4, 1), threadsPerThreadgroup = (128, 1, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qsa_indexer_score_t4(
+    const device bfloat* idx_q    [[buffer(0)]], // [T, 4, 128]
+    const device bfloat* pooled_k [[buffer(1)]], // [n_blks, 128]
+    device float*        scores   [[buffer(2)]], // [T, n_blks]
+    constant QsaIdxScoreTopkParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]])
+{
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    const float kSentinel = as_type<float>(0xFF7FFFFFu);
+
+    const uint tile_n = tgid.x;
+    const uint q_base = tgid.y * 4u;
+    const uint b0 = tile_n * 16u;
+    if (q_base >= p.T || b0 >= p.n_blks) {
+        return;
+    }
+    const uint q_cnt = metal::min(4u, p.T - q_base);
+    const int max_complete = (p.pos0 + int(q_base + q_cnt - 1u) + 1) / 4;
+
+    // Fast exit if the entire 16-block tile is causally masked for all q_cnt queries.
+    if (int(b0) >= max_complete) {
+        if (tid < 64u) {
+            const uint u = tid >> 4u;
+            const uint j = tid & 15u;
+            if (u < q_cnt && (b0 + j) < p.n_blks) {
+                scores[ulong(q_base + u) * ulong(p.n_blks) + ulong(b0 + j)] = kSentinel;
+            }
+        }
+        return;
+    }
+
+    // Stage Q[16, 128] and K[16, 128] as half (9 KB total TG SRAM with s_mat).
+    threadgroup half  q_s[16 * 128];
+    threadgroup half  k_s[16 * 128];
+    threadgroup float s_mat[16 * 16];
+
+    // 128 threads = 16 rows x 8 chunks of 16 dims (each thread loads 4x ushort4 = 16 BF16s).
+    const uint row = tid >> 3u;
+    const uint col0 = (tid & 7u) * 16u;
+    const uint q_rows = q_cnt * 4u;
+    threadgroup half4* q_dst4 = reinterpret_cast<threadgroup half4*>(q_s + row * 128u + col0);
+    if (row < q_rows) {
+        const device bfloat* q_src = idx_q + ulong(q_base * 4u + row) * 128ul + ulong(col0);
+        q_dst4[0] = gdn_load_bf4_h4(q_src + 0u);
+        q_dst4[1] = gdn_load_bf4_h4(q_src + 4u);
+        q_dst4[2] = gdn_load_bf4_h4(q_src + 8u);
+        q_dst4[3] = gdn_load_bf4_h4(q_src + 12u);
+    } else {
+        q_dst4[0] = half4(0.0h);
+        q_dst4[1] = half4(0.0h);
+        q_dst4[2] = half4(0.0h);
+        q_dst4[3] = half4(0.0h);
+    }
+
+    const uint blk = b0 + row;
+    threadgroup half4* k_dst4 = reinterpret_cast<threadgroup half4*>(k_s + row * 128u + col0);
+    if (blk < p.n_blks && int(blk) < max_complete) {
+        const device bfloat* k_src = pooled_k + ulong(blk) * 128ul + ulong(col0);
+        k_dst4[0] = gdn_load_bf4_h4(k_src + 0u);
+        k_dst4[1] = gdn_load_bf4_h4(k_src + 4u);
+        k_dst4[2] = gdn_load_bf4_h4(k_src + 8u);
+        k_dst4[3] = gdn_load_bf4_h4(k_src + 12u);
+    } else {
+        k_dst4[0] = half4(0.0h);
+        k_dst4[1] = half4(0.0h);
+        k_dst4[2] = half4(0.0h);
+        k_dst4[3] = half4(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4 SGs compute the 2x2 grid of 8x8 tiles covering [16 Q-rows x 16 K-blocks].
+    const uint sg_r = (sg >> 1u) * 8u;
+    const uint sg_c = (sg & 1u) * 8u;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    #pragma unroll
+    for (uint k = 0u; k < 128u; k += 8u) {
+        simdgroup_half8x8 qm, km;
+        simdgroup_load(qm, q_s + sg_r * 128u + k, 128ul);
+        simdgroup_load(km, k_s + sg_c * 128u + k, 128ul, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc, qm, km, acc);
+    }
+    simdgroup_store(acc, s_mat + sg_r * 16u + sg_c, 16ul);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // First 64 threads = 4 queries x 16 blocks: ReLU-sum the 4 heads and apply causal mask.
+    if (tid < 64u) {
+        const uint u = tid >> 4u;
+        const uint j = tid & 15u;
+        const uint out_blk = b0 + j;
+        if (u < q_cnt && out_blk < p.n_blks) {
+            const uint qi = q_base + u;
+            const int complete = (p.pos0 + int(qi) + 1) / 4;
+            float val = kSentinel;
+            if (int(out_blk) < complete) {
+                const uint r0 = u * 4u;
+                float sum = 0.0f;
+                const float d0 = s_mat[(r0 + 0u) * 16u + j];
+                const float d1 = s_mat[(r0 + 1u) * 16u + j];
+                const float d2 = s_mat[(r0 + 2u) * 16u + j];
+                const float d3 = s_mat[(r0 + 3u) * 16u + j];
+                if (d0 > 0.0f) sum += d0;
+                if (d1 > 0.0f) sum += d1;
+                if (d2 > 0.0f) sum += d2;
+                if (d3 > 0.0f) sum += d3;
+                val = sum * kInvSqrt128;
+            }
+            scores[ulong(qi) * ulong(p.n_blks) + ulong(out_blk)] = val;
         }
     }
 }

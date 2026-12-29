@@ -2787,6 +2787,42 @@ pub fn should_reject_for_memory_pressure(pressure_level: u32, guard_disabled: bo
     !guard_disabled && pressure_level >= 2
 }
 
+/// Returns `true` when `req` represents a real multi-turn conversation (non-auxiliary chat
+/// request, not a raw completion/probe) whose completed post-generation state should be
+/// tagged as a protected recent turn in [`crate::checkpoint::PrefixCheckpointBank`].
+pub fn is_completed_multi_turn_request(req: &GenRequest) -> bool {
+    !req.is_aux_request
+        && req.raw_prompt.is_none()
+        && (req.messages.len() >= 2
+            || req.messages.iter().any(|(role, _)| role == "assistant"))
+}
+
+/// Decide whether the server/backend should take an optional Session Bank prefix checkpoint
+/// copy for a request under the current macOS memory-pressure level (`0=Normal`, `1=Warn`, `2=Critical`).
+///
+/// Skips auxiliary side-requests and skips optional saves under `Warn` or `Critical` pressure
+/// when `PEWTER_PREFIX_PRESSURE_GUARD` (`guard_enabled`) is active.
+pub fn should_save_prefix_checkpoint(
+    is_aux_request: bool,
+    pressure_level: u32,
+    guard_enabled: bool,
+) -> bool {
+    !is_aux_request
+        && !crate::checkpoint::should_skip_prefix_save_for_pressure(pressure_level, guard_enabled)
+}
+
+/// Classify a request for Session Bank checkpointing: returns `(allow_save_at_current_pressure, mark_as_completed_turn)`.
+pub fn classify_checkpoint_turn_eligibility(
+    req: &GenRequest,
+    pressure_level: u32,
+    pressure_guard_enabled: bool,
+) -> (bool, bool) {
+    let allow_save =
+        should_save_prefix_checkpoint(req.is_aux_request, pressure_level, pressure_guard_enabled);
+    let completed_turn = is_completed_multi_turn_request(req);
+    (allow_save, completed_turn)
+}
+
 /// Returns `true` when `err` originated from an in-flight chunk-boundary memory-pressure abort.
 pub fn is_memory_pressure_error(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
@@ -9228,5 +9264,53 @@ mod tests {
         let anth_body: Value = serde_json::from_slice(&anth_bytes).unwrap();
         assert_eq!(anth_body["type"], "error");
         assert_eq!(anth_body["error"]["type"], "overloaded_error");
+    }
+
+    #[test]
+    fn session_bank_safeguard_helpers_gate_pressure_and_classify_turns() {
+        let base_req = GenRequest {
+            messages: vec![
+                ("system".to_string(), "You are helpful.".to_string()),
+                ("user".to_string(), "Hello".to_string()),
+            ],
+            raw_messages: vec![],
+            raw_prompt: None,
+            tools: None,
+            tool_choice: None,
+            stop: vec![],
+            max_tokens: 64,
+            temperature: 0.0,
+            top_p: 1.0,
+            enable_thinking: false,
+            reasoning_effort: None,
+            think_leash: false,
+            logprobs: false,
+            top_logprobs: 0,
+            is_aux_request: false,
+            use_dflash: true,
+            response_format: None,
+        };
+
+        // Multi-turn chat request: allowed under Normal, marked as completed turn.
+        assert!(is_completed_multi_turn_request(&base_req));
+        assert_eq!(classify_checkpoint_turn_eligibility(&base_req, 0, true), (true, true));
+        // Warn (1) and Critical (2) skip optional checkpoint copy when guard is enabled.
+        assert_eq!(classify_checkpoint_turn_eligibility(&base_req, 1, true), (false, true));
+        assert_eq!(classify_checkpoint_turn_eligibility(&base_req, 2, true), (false, true));
+        // PEWTER_PREFIX_PRESSURE_GUARD=0 re-enables saves under Warn/Critical.
+        assert_eq!(classify_checkpoint_turn_eligibility(&base_req, 1, false), (true, true));
+        assert_eq!(classify_checkpoint_turn_eligibility(&base_req, 2, false), (true, true));
+
+        // Short auxiliary side-request: never marked as completed turn and skipped for prefix save.
+        let mut aux_req = base_req.clone();
+        aux_req.is_aux_request = true;
+        assert!(!is_completed_multi_turn_request(&aux_req));
+        assert_eq!(classify_checkpoint_turn_eligibility(&aux_req, 0, true), (false, false));
+
+        // Raw completion prompt: not a completed multi-turn chat conversation.
+        let mut raw_req = base_req;
+        raw_req.raw_prompt = Some("def fib(n):".to_string());
+        assert!(!is_completed_multi_turn_request(&raw_req));
+        assert_eq!(classify_checkpoint_turn_eligibility(&raw_req, 0, true), (true, false));
     }
 }

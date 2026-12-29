@@ -39,6 +39,8 @@ mod presets;
 #[allow(dead_code)]
 mod prompt_lookup;
 #[allow(dead_code)]
+mod s3_pack;
+#[allow(dead_code)]
 mod sampling;
 #[allow(dead_code)]
 mod server;

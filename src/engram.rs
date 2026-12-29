@@ -468,32 +468,32 @@ impl EngramTable {
     /// Exact bit-for-bit n-gram hash matching `Qwen4PLELayer` (`eos_id = 248044`,
     /// `shift_right_ignore_eos`, wrapping signed `i64` multiply + XOR + Euclidean mod).
     ///
-    /// Updates `ctx` in-place to the trailing 2 tokens and returns `token_ids.len() * 16` row indices.
-    pub fn compute_ngram_indices(
+    /// Writes `token_ids.len() * 16` row indices directly into `out` using a zero-allocation
+    /// 2-register rolling `(prev2, prev1)` window and updates `ctx` in-place to the trailing
+    /// 2 tokens.
+    pub fn compute_ngram_indices_into(
         token_ids: &[u32],
         ctx: &mut [i64; 2],
         mult: &[i64; 3],
         vocab_sizes: &[i64; 16],
         offsets: &[i64; 16],
-    ) -> Vec<u32> {
+        out: &mut [u32],
+    ) {
         let t_len = token_ids.len();
         if t_len == 0 {
-            return Vec::new();
+            return;
         }
+        assert!(
+            out.len() >= t_len * 16,
+            "compute_ngram_indices_into: out slice too small ({} < {})",
+            out.len(),
+            t_len * 16
+        );
 
-        let mut history = Vec::with_capacity(2 + t_len);
-        history.push(ctx[0]);
-        history.push(ctx[1]);
-        for &tok in token_ids {
-            history.push(tok as i64);
-        }
-
-        let mut out = vec![0u32; t_len * 16];
-        for t in 0..t_len {
-            let p = 2 + t;
-            let tok0 = history[p];
-            let prev1 = history[p - 1];
-            let prev2 = history[p - 2];
+        let mut prev2 = ctx[0];
+        let mut prev1 = ctx[1];
+        for (t, &tok_u32) in token_ids.iter().enumerate() {
+            let tok0 = tok_u32 as i64;
 
             // shift_right_ignore_eos for shift=1 and shift=2:
             let blk1 = prev1 == ENGRAM_EOS_ID;
@@ -514,10 +514,32 @@ impl EngramTable {
                 let r = mix3.rem_euclid(vocab_sizes[h]);
                 row_out[h] = (r + offsets[h]) as u32;
             }
+
+            prev2 = prev1;
+            prev1 = tok0;
         }
 
-        ctx[0] = history[t_len];
-        ctx[1] = history[t_len + 1];
+        ctx[0] = prev2;
+        ctx[1] = prev1;
+    }
+
+    /// Exact bit-for-bit n-gram hash matching `Qwen4PLELayer` (`eos_id = 248044`,
+    /// `shift_right_ignore_eos`, wrapping signed `i64` multiply + XOR + Euclidean mod).
+    ///
+    /// Updates `ctx` in-place to the trailing 2 tokens and returns `token_ids.len() * 16` row indices.
+    pub fn compute_ngram_indices(
+        token_ids: &[u32],
+        ctx: &mut [i64; 2],
+        mult: &[i64; 3],
+        vocab_sizes: &[i64; 16],
+        offsets: &[i64; 16],
+    ) -> Vec<u32> {
+        let t_len = token_ids.len();
+        if t_len == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0u32; t_len * 16];
+        Self::compute_ngram_indices_into(token_ids, ctx, mult, vocab_sizes, offsets, &mut out);
         out
     }
 
@@ -807,6 +829,7 @@ struct PrefetchJob {
 
 struct PrefetchState {
     pending: Option<PrefetchJob>,
+    recycled_indices: Vec<u32>,
     in_flight: bool,
     last_error: Option<String>,
     shutdown: bool,
@@ -825,6 +848,7 @@ impl AsyncEngramPrefetch {
         let shared = Arc::new((
             Mutex::new(PrefetchState {
                 pending: None,
+                recycled_indices: Vec::with_capacity(128),
                 in_flight: false,
                 last_error: None,
                 shutdown: false,
@@ -856,6 +880,11 @@ impl AsyncEngramPrefetch {
                         .gather_cpu_bf16(&job.indices, &mut dst[job.out_offset_u16..]);
 
                     let mut st = lock.lock().unwrap();
+                    let mut recycled = job.indices;
+                    recycled.clear();
+                    if recycled.capacity() > st.recycled_indices.capacity() {
+                        st.recycled_indices = recycled;
+                    }
                     st.last_error = res.err().map(|e| format!("{e:#}"));
                     st.in_flight = false;
                     cv.notify_all();
@@ -876,6 +905,46 @@ impl AsyncEngramPrefetch {
         while st.in_flight {
             st = cv.wait(st).unwrap();
         }
+        st.last_error = None;
+        st.in_flight = true;
+        st.pending = Some(PrefetchJob {
+            indices,
+            out_buf,
+            out_offset_u16,
+        });
+        cv.notify_one();
+    }
+
+    /// Zero-allocation decode/verify hot path: computes n-gram indices into the worker's
+    /// recycled buffer (updating `ctx` in-place in `O(1)` without extra heap allocations)
+    /// and immediately wakes the background worker to gather BF16 embeddings into `out_buf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefetch_tokens(
+        &self,
+        token_ids: &[u32],
+        ctx: &mut [i64; 2],
+        mult: &[i64; 3],
+        vocab_sizes: &[i64; 16],
+        offsets: &[i64; 16],
+        out_buf: MtlBuffer,
+        out_offset_u16: usize,
+    ) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        while st.in_flight {
+            st = cv.wait(st).unwrap();
+        }
+        let mut indices = std::mem::take(&mut st.recycled_indices);
+        let n_idx = token_ids.len() * 16;
+        indices.resize(n_idx, 0);
+        EngramTable::compute_ngram_indices_into(
+            token_ids,
+            ctx,
+            mult,
+            vocab_sizes,
+            offsets,
+            &mut indices,
+        );
         st.last_error = None;
         st.in_flight = true;
         st.pending = Some(PrefetchJob {
@@ -940,6 +1009,85 @@ mod tests {
         let expected_mix3 = expected_mix2 ^ (ENGRAM_EOS_ID * 7);
         assert_eq!(ids[3 * 16], expected_mix2.rem_euclid(1009) as u32);
         assert_eq!(ids[3 * 16 + 8], expected_mix3.rem_euclid(1009) as u32);
+    }
+
+    #[test]
+    fn ngram_into_rollback_boundaries_and_eos_match_full_sequence() {
+        let mult = [100_003i64, 200_003, 300_007];
+        let vocab_sizes: [i64; 16] = std::array::from_fn(|i| 1009 + (i as i64) * 17);
+        let offsets: [i64; 16] = std::array::from_fn(|i| (i as i64) * 2048);
+
+        let prefix = [11u32, 22, ENGRAM_EOS_ID as u32, 33, 44];
+        let draft = [55u32, ENGRAM_EOS_ID as u32, 77, 88, 99];
+        let next_toks = [123u32, 456, 789];
+
+        // Compute prefix context once.
+        let mut base_ctx = [ENGRAM_EOS_ID, ENGRAM_EOS_ID];
+        let mut scratch = vec![0u32; prefix.len() * 16];
+        EngramTable::compute_ngram_indices_into(
+            &prefix,
+            &mut base_ctx,
+            &mult,
+            &vocab_sizes,
+            &offsets,
+            &mut scratch,
+        );
+
+        // Verify every possible DFlash-2 speculative accept count `keep in 0..=draft.len()`
+        // restores exact `[prev2, prev1]` at the rollback boundary with 0 recomputation!
+        for keep in 0..=draft.len() {
+            let mut verify_ctx = base_ctx;
+            let mut snap_hist = Vec::with_capacity(2 + draft.len());
+            snap_hist.push(verify_ctx[0]);
+            snap_hist.push(verify_ctx[1]);
+            for &tok in &draft {
+                snap_hist.push(tok as i64);
+            }
+
+            let mut verify_out = vec![0u32; draft.len() * 16];
+            EngramTable::compute_ngram_indices_into(
+                &draft,
+                &mut verify_ctx,
+                &mult,
+                &vocab_sizes,
+                &offsets,
+                &mut verify_out,
+            );
+
+            // O(1) rollback boundary restore:
+            let mut rolled_ctx = [snap_hist[keep], snap_hist[keep + 1]];
+            let mut post_out = vec![0u32; next_toks.len() * 16];
+            EngramTable::compute_ngram_indices_into(
+                &next_toks,
+                &mut rolled_ctx,
+                &mult,
+                &vocab_sizes,
+                &offsets,
+                &mut post_out,
+            );
+
+            // Compare against monolithic ground truth `prefix + draft[..keep] + next_toks`.
+            let mut full_seq = Vec::new();
+            full_seq.extend_from_slice(&prefix);
+            full_seq.extend_from_slice(&draft[..keep]);
+            full_seq.extend_from_slice(&next_toks);
+            let mut ref_ctx = [ENGRAM_EOS_ID, ENGRAM_EOS_ID];
+            let full_ids = EngramTable::compute_ngram_indices(
+                &full_seq,
+                &mut ref_ctx,
+                &mult,
+                &vocab_sizes,
+                &offsets,
+            );
+
+            assert_eq!(rolled_ctx, ref_ctx, "ctx mismatch after rollback keep={keep}");
+            let post_start = (prefix.len() + keep) * 16;
+            assert_eq!(
+                &post_out[..],
+                &full_ids[post_start..],
+                "post-rollback n-gram indices mismatch for keep={keep}"
+            );
+        }
     }
 
     struct ScratchDirGuard(PathBuf);

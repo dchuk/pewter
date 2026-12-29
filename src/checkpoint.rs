@@ -289,6 +289,52 @@ pub fn encrypt_cache_from_env() -> bool {
     }
 }
 
+/// Parse an opt-out boolean env string (`0` / `false` / `no` / `off` disables; default `true`).
+#[inline]
+fn opt_out_env_enabled(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        None => true,
+    }
+}
+
+/// Parse `PEWTER_PREFIX_PRESSURE_GUARD` value (default `true`; `"0"|"false"|"no"|"off"` disables).
+pub fn prefix_pressure_guard_enabled_str(raw: Option<&str>) -> bool {
+    opt_out_env_enabled(raw)
+}
+
+/// Returns `true` when `PEWTER_PREFIX_PRESSURE_GUARD` is enabled (default `true`).
+/// When enabled, optional Session Bank prefix checkpoint saves/parks are skipped under
+/// macOS `Warn` (`>= 1`) or `Critical` (`>= 2`) memory pressure so saving a checkpoint
+/// never tips the machine into swap/OOM.
+pub fn prefix_pressure_guard_enabled() -> bool {
+    let raw = std::env::var("PEWTER_PREFIX_PRESSURE_GUARD").ok();
+    prefix_pressure_guard_enabled_str(raw.as_deref())
+}
+
+/// Pure decision helper for pressure-gated prefix checkpoint saves.
+/// Returns `true` when an optional checkpoint copy/park should be skipped (`Warn` or `Critical`).
+#[inline]
+pub fn should_skip_prefix_save_for_pressure(pressure_level: u32, guard_enabled: bool) -> bool {
+    guard_enabled && pressure_level >= 1
+}
+
+/// Parse `PEWTER_PROTECT_RECENT_TURNS` value (default `true`; `"0"|"false"|"no"|"off"` disables).
+pub fn protect_recent_turns_enabled_str(raw: Option<&str>) -> bool {
+    opt_out_env_enabled(raw)
+}
+
+/// Returns `true` when `PEWTER_PROTECT_RECENT_TURNS` is enabled (default `true`).
+/// When enabled, LRU eviction prefers evicting shorter unmarked/auxiliary slots before
+/// evicting a longer recent completed multi-turn conversation checkpoint.
+pub fn protect_recent_turns_enabled() -> bool {
+    let raw = std::env::var("PEWTER_PROTECT_RECENT_TURNS").ok();
+    protect_recent_turns_enabled_str(raw.as_deref())
+}
+
 /// Cryptographically zeroize a sensitive byte slice using volatile writes + compiler fence.
 #[inline(never)]
 fn zeroize_bytes(buf: &mut [u8]) {
@@ -405,6 +451,7 @@ struct DFlashSnap {
 struct PrefixCheckpoint {
     tokens: Vec<u32>,
     pinned: bool,
+    completed_turn: bool,
     last_used_tick: u64,
     hits: u64,
     byte_size: usize,
@@ -1541,6 +1588,14 @@ pub struct PrefixCheckpointBank {
     foreign_index_entries: Vec<SessionIndexEntry>,
     /// Most recent startup restore summary from [`Self::set_session_dir`] / [`Self::with_session_dir`].
     last_restore_report: Option<SessionRestoreReport>,
+    /// Number of optional prefix checkpoint saves skipped due to Warn/Critical macOS memory pressure.
+    pressure_skipped_saves: u64,
+    /// Number of times LRU eviction protected a longer recent completed turn by evicting a shorter unmarked slot instead.
+    protected_turn_eviction_saves: u64,
+    /// Optional explicit override for `PEWTER_PREFIX_PRESSURE_GUARD` (`None` reads env var).
+    prefix_pressure_guard_override: Option<bool>,
+    /// Optional explicit override for `PEWTER_PROTECT_RECENT_TURNS` (`None` reads env var).
+    protect_recent_turns_override: Option<bool>,
 }
 
 impl Drop for PrefixCheckpointBank {
@@ -1682,6 +1737,10 @@ impl PrefixCheckpointBank {
             next_generation: 1,
             foreign_index_entries: Vec::new(),
             last_restore_report: None,
+            pressure_skipped_saves: 0,
+            protected_turn_eviction_saves: 0,
+            prefix_pressure_guard_override: None,
+            protect_recent_turns_override: None,
         }
     }
 
@@ -2018,6 +2077,107 @@ impl PrefixCheckpointBank {
         self.slots.iter().any(|s| s.tokens.as_slice() == tokens)
     }
 
+    /// Number of optional prefix checkpoint saves skipped under Warn/Critical memory pressure.
+    pub fn pressure_skipped_saves(&self) -> u64 {
+        self.pressure_skipped_saves
+    }
+
+    /// Number of LRU evictions that evicted a shorter unmarked slot to protect a longer recent completed turn.
+    pub fn protected_turn_eviction_saves(&self) -> u64 {
+        self.protected_turn_eviction_saves
+    }
+
+    /// Override `PEWTER_PREFIX_PRESSURE_GUARD` for this bank instance (primarily for tests/config).
+    pub fn set_prefix_pressure_guard(&mut self, enabled: bool) {
+        self.prefix_pressure_guard_override = Some(enabled);
+    }
+
+    /// Override `PEWTER_PROTECT_RECENT_TURNS` for this bank instance (primarily for tests/config).
+    pub fn set_protect_recent_turns(&mut self, enabled: bool) {
+        self.protect_recent_turns_override = Some(enabled);
+    }
+
+    #[inline]
+    fn is_prefix_pressure_guard_enabled(&self) -> bool {
+        self.prefix_pressure_guard_override
+            .unwrap_or_else(prefix_pressure_guard_enabled)
+    }
+
+    #[inline]
+    fn is_protect_recent_turns_enabled(&self) -> bool {
+        self.protect_recent_turns_override
+            .unwrap_or_else(protect_recent_turns_enabled)
+    }
+
+    /// Mark an existing RAM checkpoint slot as a completed multi-turn conversation so LRU
+    /// eviction under `PEWTER_PROTECT_RECENT_TURNS` prefers evicting shorter unmarked entries first.
+    pub fn mark_completed_turn(&mut self, tokens: &[u32]) -> bool {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.tokens.as_slice() == tokens) {
+            slot.completed_turn = true;
+            self.tick += 1;
+            slot.last_used_tick = self.tick;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` if `tokens` is currently resident in RAM and marked as a completed turn.
+    pub fn is_completed_turn(&self, tokens: &[u32]) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.tokens.as_slice() == tokens && s.completed_turn)
+    }
+
+    /// Number of in-RAM slots currently marked as completed multi-turn conversations.
+    pub fn completed_turn_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.completed_turn).count()
+    }
+
+    /// Select the preferred unpinned eviction victim.
+    ///
+    /// When `PEWTER_PROTECT_RECENT_TURNS` is enabled and at least one unpinned slot is a
+    /// completed multi-turn conversation, prefer evicting shorter unmarked/auxiliary slots
+    /// (`!completed_turn && tokens.len() < max_completed_len`, ordered by LRU then shortest
+    /// token length) before evicting a longer recent completed turn.
+    /// Returns `(slot_index, protected_older_completed_turn)`.
+    fn select_unpinned_eviction_victim(&self) -> Option<(usize, bool)> {
+        let pure_lru = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.pinned)
+            .min_by_key(|(_, s)| s.last_used_tick);
+        let (lru_idx, lru_slot) = pure_lru?;
+
+        if self.is_protect_recent_turns_enabled() {
+            let max_completed_len = self
+                .slots
+                .iter()
+                .filter(|s| !s.pinned && s.completed_turn)
+                .map(|s| s.tokens.len())
+                .max()
+                .unwrap_or(0);
+            if max_completed_len > 0 {
+                if let Some((short_idx, short_slot)) = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        !s.pinned && !s.completed_turn && s.tokens.len() < max_completed_len
+                    })
+                    .min_by_key(|(_, s)| (s.last_used_tick, s.tokens.len()))
+                {
+                    let protected = short_idx != lru_idx
+                        && lru_slot.completed_turn
+                        && short_slot.last_used_tick > lru_slot.last_used_tick;
+                    return Some((short_idx, protected));
+                }
+            }
+        }
+        Some((lru_idx, false))
+    }
+
     /// Proactively trim in-RAM Session Bank checkpoints when macOS signals memory pressure
     /// (`Warn` -> keep at most 1 pinned/hottest slot; `Critical` -> clear all RAM slots),
     /// parking evicted entries to NVMe first when disk parking is enabled and immediately
@@ -2028,24 +2188,27 @@ impl PrefixCheckpointBank {
         let mut evicted = 0usize;
         let mut freed_bytes = 0usize;
         while self.slots.len() > target_len {
-            let victim_idx = if critical {
-                self.slots
+            let (victim_idx, protected) = if critical {
+                match self
+                    .slots
                     .iter()
                     .enumerate()
                     .min_by_key(|(_, s)| s.last_used_tick)
                     .map(|(i, _)| i)
+                {
+                    Some(i) => (i, false),
+                    None => break,
+                }
             } else {
-                self.slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| !s.pinned)
-                    .min_by_key(|(_, s)| s.last_used_tick)
-                    .map(|(i, _)| i)
+                match self.select_unpinned_eviction_victim() {
+                    Some(pair) => pair,
+                    None => break,
+                }
             };
-            let Some(idx) = victim_idx else {
-                break;
-            };
-            let removed = self.slots.remove(idx);
+            if protected {
+                self.protected_turn_eviction_saves += 1;
+            }
+            let removed = self.slots.remove(victim_idx);
             self.park_to_disk(&removed);
             freed_bytes += removed.byte_size;
             evicted += 1;
@@ -2231,20 +2394,17 @@ impl PrefixCheckpointBank {
 
     fn insert_ram_slot(&mut self, cp: PrefixCheckpoint) {
         if self.slots.len() >= self.max_slots {
-            let evict_idx = self
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| !s.pinned)
-                .min_by_key(|(_, s)| s.last_used_tick)
-                .or_else(|| {
-                    self.slots
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, s)| s.last_used_tick)
-                })
-                .map(|(i, _)| i);
-            if let Some(i) = evict_idx {
+            let evict_choice = self.select_unpinned_eviction_victim().or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.last_used_tick)
+                    .map(|(i, _)| (i, false))
+            });
+            if let Some((i, protected)) = evict_choice {
+                if protected {
+                    self.protected_turn_eviction_saves += 1;
+                }
                 let evicted = self.slots.swap_remove(i);
                 self.park_to_disk(&evicted);
             }
@@ -2295,6 +2455,10 @@ impl PrefixCheckpointBank {
     /// Capture and store the current inference state under `tokens`.
     /// Pinned system checkpoints are also persisted to disk when SSD parking is enabled so
     /// even cold server restarts start warm!
+    ///
+    /// Respects `PEWTER_PREFIX_PRESSURE_GUARD` (enabled by default): skips optional copies
+    /// under macOS `Warn` or `Critical` memory pressure so checkpointing never tips the Mac
+    /// into swap/OOM.
     pub fn capture_and_store(
         &mut self,
         tokens: &[u32],
@@ -2303,8 +2467,50 @@ impl PrefixCheckpointBank {
         df_ring: Option<&DFlashRingState>,
         df_shortlist: Option<&DFlashShortlist>,
     ) {
+        let _ = self.capture_and_store_turn(tokens, pinned, false, state, df_ring, df_shortlist);
+    }
+
+    /// Capture and store the current inference state under `tokens`, optionally marking the
+    /// slot as a completed multi-turn conversation (`completed_turn = true`) protected under
+    /// `PEWTER_PROTECT_RECENT_TURNS`.
+    ///
+    /// Returns `true` if stored or refreshed, `false` if disabled, empty, or skipped under
+    /// macOS `Warn`/`Critical` memory pressure (`PEWTER_PREFIX_PRESSURE_GUARD`).
+    pub fn capture_and_store_turn(
+        &mut self,
+        tokens: &[u32],
+        pinned: bool,
+        completed_turn: bool,
+        state: &ModelState,
+        df_ring: Option<&DFlashRingState>,
+        df_shortlist: Option<&DFlashShortlist>,
+    ) -> bool {
+        let pressure_level = crate::sysmon::macos_memory_pressure_level();
+        self.capture_and_store_with_pressure_level(
+            tokens,
+            pinned,
+            completed_turn,
+            state,
+            df_ring,
+            df_shortlist,
+            pressure_level,
+        )
+    }
+
+    /// Deterministic testable entry point for pressure-gated, turn-aware checkpoint capture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_and_store_with_pressure_level(
+        &mut self,
+        tokens: &[u32],
+        pinned: bool,
+        completed_turn: bool,
+        state: &ModelState,
+        df_ring: Option<&DFlashRingState>,
+        df_shortlist: Option<&DFlashShortlist>,
+        pressure_level: u32,
+    ) -> bool {
         if self.max_slots == 0 || tokens.is_empty() {
-            return;
+            return false;
         }
         self.tick += 1;
         if let Some(existing) = self.slots.iter_mut().find(|s| s.tokens.as_slice() == tokens) {
@@ -2312,7 +2518,24 @@ impl PrefixCheckpointBank {
             if pinned {
                 existing.pinned = true;
             }
-            return;
+            if completed_turn {
+                existing.completed_turn = true;
+            }
+            return true;
+        }
+
+        if should_skip_prefix_save_for_pressure(
+            pressure_level,
+            self.is_prefix_pressure_guard_enabled(),
+        ) {
+            self.pressure_skipped_saves += 1;
+            eprintln!(
+                "[pewter] Skipping optional prefix checkpoint save under {} macOS memory pressure (tokens={}, skipped={})",
+                crate::sysmon::memory_pressure_label(pressure_level),
+                tokens.len(),
+                self.pressure_skipped_saves
+            );
+            return false;
         }
 
         let (model_snap, mut byte_size) = ModelStateSnap::capture(state);
@@ -2329,6 +2552,7 @@ impl PrefixCheckpointBank {
         let cp = PrefixCheckpoint {
             tokens: tokens.to_vec(),
             pinned,
+            completed_turn,
             last_used_tick: self.tick,
             hits: 0,
             byte_size,
@@ -2339,6 +2563,7 @@ impl PrefixCheckpointBank {
             self.park_to_disk(&cp);
         }
         self.insert_ram_slot(cp);
+        true
     }
 }
 
@@ -3306,5 +3531,144 @@ mod tests {
         assert!(!dir.join("session_index.json.tmp").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pressure_gated_prefix_checkpoint_save_skips_warn_and_critical() {
+        // 1. Env parsing defaults enabled; "0"/"false"/"no"/"off" disables.
+        assert!(prefix_pressure_guard_enabled_str(None));
+        assert!(prefix_pressure_guard_enabled_str(Some("1")));
+        assert!(prefix_pressure_guard_enabled_str(Some("true")));
+        assert!(!prefix_pressure_guard_enabled_str(Some("0")));
+        assert!(!prefix_pressure_guard_enabled_str(Some("false")));
+        assert!(!prefix_pressure_guard_enabled_str(Some("NO")));
+        assert!(!prefix_pressure_guard_enabled_str(Some("off")));
+
+        assert!(!should_skip_prefix_save_for_pressure(0, true));
+        assert!(should_skip_prefix_save_for_pressure(1, true));
+        assert!(should_skip_prefix_save_for_pressure(2, true));
+        assert!(!should_skip_prefix_save_for_pressure(1, false));
+        assert!(!should_skip_prefix_save_for_pressure(2, false));
+
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state.seq_pos = 16;
+
+        let mut bank = PrefixCheckpointBank::new(3);
+        bank.set_prefix_pressure_guard(true);
+
+        // Normal (0) succeeds.
+        let tok_a = vec![10, 20, 30, 40];
+        assert!(bank.capture_and_store_with_pressure_level(&tok_a, false, true, &state, None, None, 0));
+        assert_eq!(bank.len(), 1);
+        assert_eq!(bank.pressure_skipped_saves(), 0);
+
+        // Warn (1) and Critical (2) skip new optional copies cleanly without allocating/storing.
+        let tok_warn = vec![10, 20, 30, 40, 50];
+        let tok_crit = vec![10, 20, 30, 40, 60];
+        assert!(!bank.capture_and_store_with_pressure_level(
+            &tok_warn, false, false, &state, None, None, 1
+        ));
+        assert!(!bank.capture_and_store_with_pressure_level(
+            &tok_crit, true, false, &state, None, None, 2
+        ));
+        assert_eq!(bank.len(), 1);
+        assert!(!bank.has_exact(&tok_warn));
+        assert!(!bank.has_exact(&tok_crit));
+        assert_eq!(bank.pressure_skipped_saves(), 2);
+
+        // Refreshing an ALREADY-resident exact prefix does zero allocation and succeeds even under Warn.
+        assert!(bank.capture_and_store_with_pressure_level(&tok_a, false, true, &state, None, None, 1));
+        assert_eq!(bank.pressure_skipped_saves(), 2);
+
+        // Disabling PEWTER_PREFIX_PRESSURE_GUARD allows saving even under Warn/Critical.
+        bank.set_prefix_pressure_guard(false);
+        assert!(bank.capture_and_store_with_pressure_level(
+            &tok_warn, false, false, &state, None, None, 1
+        ));
+        assert!(bank.capture_and_store_with_pressure_level(
+            &tok_crit, false, false, &state, None, None, 2
+        ));
+        assert_eq!(bank.len(), 3);
+        assert_eq!(bank.pressure_skipped_saves(), 2);
+    }
+
+    #[test]
+    fn protect_recent_turns_evicts_short_unmarked_before_longer_completed_turn() {
+        // 1. Env parsing defaults enabled; "0"/"false"/"no"/"off" disables.
+        assert!(protect_recent_turns_enabled_str(None));
+        assert!(protect_recent_turns_enabled_str(Some("1")));
+        assert!(!protect_recent_turns_enabled_str(Some("0")));
+        assert!(!protect_recent_turns_enabled_str(Some("false")));
+        assert!(!protect_recent_turns_enabled_str(Some("off")));
+
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+
+        // 2. With protection ON: 2-slot bank holds an older long completed turn (len=32)
+        //    and a newer short unmarked auxiliary request (len=4). Adding a 3rd entry MUST
+        //    evict the short unmarked entry and preserve the longer completed turn!
+        let mut bank = PrefixCheckpointBank::new(2);
+        bank.set_prefix_pressure_guard(false);
+        bank.set_protect_recent_turns(true);
+
+        let long_turn: Vec<u32> = (100..132).collect();
+        let short_aux: Vec<u32> = vec![1, 2, 3, 4];
+        let incoming: Vec<u32> = (200..216).collect();
+
+        assert!(bank.capture_and_store_with_pressure_level(
+            &long_turn, false, true, &state, None, None, 0
+        ));
+        assert!(bank.capture_and_store_with_pressure_level(
+            &short_aux, false, false, &state, None, None, 0
+        ));
+        assert!(bank.is_completed_turn(&long_turn));
+        assert!(!bank.is_completed_turn(&short_aux));
+        assert_eq!(bank.completed_turn_count(), 1);
+
+        // Insert 3rd slot -> short_aux (newer, unmarked, len=4) is evicted instead of long_turn (len=32).
+        assert!(bank.capture_and_store_with_pressure_level(
+            &incoming, false, true, &state, None, None, 0
+        ));
+        assert!(bank.has_exact(&long_turn), "longer recent completed turn must survive");
+        assert!(!bank.has_exact(&short_aux), "short unmarked aux slot must be evicted first");
+        assert!(bank.has_exact(&incoming));
+        assert_eq!(bank.protected_turn_eviction_saves(), 1);
+
+        // 3. When all unpinned slots are completed turns, pure LRU ages out the oldest one.
+        let newer_turn: Vec<u32> = (300..320).collect();
+        assert!(bank.capture_and_store_with_pressure_level(
+            &newer_turn, false, true, &state, None, None, 0
+        ));
+        assert!(!bank.has_exact(&long_turn), "oldest completed turn ages out via LRU when no short unmarked slots remain");
+        assert!(bank.has_exact(&incoming));
+        assert!(bank.has_exact(&newer_turn));
+
+        // 4. Warn-pressure trim (target_len=1) also preserves the longer completed turn over a short unmarked entry.
+        let mut warn_bank = PrefixCheckpointBank::new(3);
+        warn_bank.set_prefix_pressure_guard(false);
+        warn_bank.set_protect_recent_turns(true);
+        warn_bank.capture_and_store_with_pressure_level(&long_turn, false, true, &state, None, None, 0);
+        warn_bank.capture_and_store_with_pressure_level(&short_aux, false, false, &state, None, None, 0);
+        let (evicted, _) = warn_bank.trim_for_memory_pressure(false);
+        assert_eq!(evicted, 1);
+        assert!(warn_bank.has_exact(&long_turn));
+        assert!(!warn_bank.has_exact(&short_aux));
+
+        // 5. With PEWTER_PROTECT_RECENT_TURNS=0: pure LRU evicts the older long completed turn.
+        let mut plain_bank = PrefixCheckpointBank::new(2);
+        plain_bank.set_prefix_pressure_guard(false);
+        plain_bank.set_protect_recent_turns(false);
+        plain_bank.capture_and_store_with_pressure_level(&long_turn, false, true, &state, None, None, 0);
+        plain_bank.capture_and_store_with_pressure_level(&short_aux, false, false, &state, None, None, 0);
+        plain_bank.capture_and_store_with_pressure_level(&incoming, false, false, &state, None, None, 0);
+        assert!(!plain_bank.has_exact(&long_turn), "disabled protection must restore pure LRU");
+        assert!(plain_bank.has_exact(&short_aux));
+        assert!(plain_bank.has_exact(&incoming));
+        assert_eq!(plain_bank.protected_turn_eviction_saves(), 0);
     }
 }
