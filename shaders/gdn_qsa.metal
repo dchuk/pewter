@@ -3540,6 +3540,440 @@ kernel void qsa_indexer_score_topk(
     }
 }
 
+// One-Pass Sampled-Floor Top-K for >= 64K Context (`n_blks >= 16384`, `jundot/omlx` PR #7134).
+// 1. Sample 2,048 evenly-spaced scores -> 2-pass 8-bit radix select for conservative 16-bit floor
+//    (`qsa_ordered_key_32`, preserving `-ffast-math`-safe bitwise IEEE-754 ordering).
+// 2. Single vectorized `float4` pass collects all candidates with `key >= floor_key` into TG SRAM
+//    (`<= 3,072` candidates; ~25.0 KB TG SRAM, fits Apple7 32 KB limit).
+// 3. Exact 4-pass radix Top-K + exact highest-index tie-break + ascending bitonic sort in TG SRAM.
+// 4. Runtime exactness certificate: `topk <= total_cands <= 3072` guarantees 100% bit-exact parity
+//    with `qsa_indexer_score_topk`; otherwise falls back cleanly to the exact full-scan 4-pass radix.
+// Grid: threadgroups = (1, T, 1), threadsPerThreadgroup = (256, 1, 1)
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qsa_indexer_score_topk_sampled_floor(
+    const device float* scores     [[buffer(0)]], // [T, n_blks]
+    device int*         sel_blocks [[buffer(1)]], // [T, k_sel]
+    constant QsaIdxScoreTopkParams& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint THREADS = 256u;
+    constexpr uint kSimdgroups = 8u;
+    constexpr uint SAMPLE_N = 2048u; // 8 samples per thread
+    constexpr uint CAND_CAP = 3072u; // 12 elems/thread max
+
+    const uint qi = tgid.y;
+    const uint K = p.n_blks;
+    const uint topk = p.k_sel;
+    if (qi >= p.T || topk == 0u) {
+        return;
+    }
+    const int complete_blks = (p.pos0 + int(qi) + 1) / 4;
+    device int* row_out = sel_blocks + ulong(qi) * ulong(topk);
+
+    // Fast path when total blocks <= k_sel: emit all valid blocks directly.
+    if (K <= topk) {
+        for (uint i = tid; i < topk; i += THREADS) {
+            row_out[i] = (i < K && int(i) < complete_blks) ? int(i) : -1;
+        }
+        return;
+    }
+
+    threadgroup uint        cand_key[CAND_CAP]; // 12,288 B
+    threadgroup uint        cand_idx[CAND_CAP]; // 12,288 B
+    threadgroup atomic_uint hist[256];          //  1,024 B
+    threadgroup uint        state[4];           //     16 B
+    threadgroup uint        partial_a[kSimdgroups]; // 32 B
+    threadgroup uint        partial_b[kSimdgroups]; // 32 B
+    threadgroup atomic_uint cand_count;         //      4 B
+
+    const device float* row_scores = scores + ulong(qi) * ulong(K);
+
+    // Sampled-floor one-pass path when K > CAND_CAP and topk <= 2048.
+    if (K > CAND_CAP && topk <= 2048u) {
+        // Stage 1: Sample 2,048 evenly-spaced scores into registers (8/thread).
+        uint sk[8];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint s = tid + i * THREADS;
+            const uint idx = uint((ulong(s) * ulong(K)) >> 11);
+            sk[i] = qsa_ordered_key_32(row_scores[idx]);
+        }
+
+        // Target ~1,536 candidates (3x topk, safely inside [topk, 3072]).
+        const uint target_cands = metal::min(CAND_CAP - 512u, metal::max(topk * 3u, topk + 512u));
+        const uint raw_rank = uint((ulong(SAMPLE_N) * ulong(target_cands) + ulong(K) - 1ul) / ulong(K));
+        const uint sample_rank = metal::clamp(raw_rank, 16u, SAMPLE_N);
+
+        if (tid == 0u) {
+            state[0] = 0u;
+            state[1] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2-pass 8-bit radix select over registers for conservative 16-bit ordered floor.
+        for (int shift = 24; shift >= 16; shift -= 8) {
+            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint prefix = state[0];
+            const uint greater_before = state[1];
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                const uint key = sk[i];
+                const bool prefix_match = (shift == 24)
+                    || ((key >> uint(shift + 8)) == (prefix >> uint(shift + 8)));
+                if (prefix_match) {
+                    atomic_fetch_add_explicit(&hist[(key >> uint(shift)) & 255u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint byte = 255u - tid;
+            const uint bucket = atomic_load_explicit(&hist[byte], memory_order_relaxed);
+            uint above = metal::simd_prefix_exclusive_sum(bucket);
+            if (lane == 31u) {
+                partial_a[sg] = above + bucket;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint s = 0u; s < sg; ++s) {
+                above += partial_a[s];
+            }
+            if (greater_before + above < sample_rank && greater_before + above + bucket >= sample_rank) {
+                state[0] = prefix | (byte << uint(shift));
+                state[1] = greater_before + above;
+            } else if (tid == THREADS - 1u && greater_before + above + bucket < sample_rank) {
+                state[1] = greater_before + above + bucket;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Clamp floor 0 (masked sentinel) to +0.0f (0x80000000u) so masked queries still filter cleanly.
+        const uint floor_key = (state[0] == 0u) ? 0x80000000u : state[0];
+
+        // Stage 2: One vectorized float4 pass collecting all candidates with key >= floor_key.
+        if (tid == 0u) {
+            atomic_store_explicit(&cand_count, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint n4 = K >> 2;
+        const uint n4_aligned = ((n4 + THREADS - 1u) / THREADS) * THREADS;
+        for (uint v_idx = tid; v_idx < n4_aligned; v_idx += THREADS) {
+            uint k0 = 0u, k1 = 0u, k2 = 0u, k3 = 0u;
+            uint m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
+            uint base = 0u;
+            if (v_idx < n4) {
+                base = v_idx << 2;
+                const float4 sv = float4(*reinterpret_cast<const device packed_float4*>(row_scores + base));
+                k0 = qsa_ordered_key_32(sv.x);
+                k1 = qsa_ordered_key_32(sv.y);
+                k2 = qsa_ordered_key_32(sv.z);
+                k3 = qsa_ordered_key_32(sv.w);
+                m0 = (k0 >= floor_key) ? 1u : 0u;
+                m1 = (k1 >= floor_key) ? 1u : 0u;
+                m2 = (k2 >= floor_key) ? 1u : 0u;
+                m3 = (k3 >= floor_key) ? 1u : 0u;
+            }
+            const uint local_cnt = m0 + m1 + m2 + m3;
+            const uint sg_tot = metal::simd_sum(local_cnt);
+            if (sg_tot != 0u) {
+                const uint sg_off = metal::simd_prefix_exclusive_sum(local_cnt);
+                uint sg_base = 0u;
+                if (lane == 0u) {
+                    sg_base = atomic_fetch_add_explicit(&cand_count, sg_tot, memory_order_relaxed);
+                }
+                sg_base = metal::simd_broadcast_first(sg_base);
+                uint dst = sg_base + sg_off;
+                if (m0 != 0u) { if (dst < CAND_CAP) { cand_key[dst] = k0; cand_idx[dst] = base + 0u; } dst++; }
+                if (m1 != 0u) { if (dst < CAND_CAP) { cand_key[dst] = k1; cand_idx[dst] = base + 1u; } dst++; }
+                if (m2 != 0u) { if (dst < CAND_CAP) { cand_key[dst] = k2; cand_idx[dst] = base + 2u; } dst++; }
+                if (m3 != 0u) { if (dst < CAND_CAP) { cand_key[dst] = k3; cand_idx[dst] = base + 3u; } dst++; }
+            }
+        }
+        const uint tail_base = n4 << 2;
+        const uint tail_rem = K - tail_base;
+        if (tail_rem > 0u && tid < tail_rem) {
+            const uint idx = tail_base + tid;
+            const uint k = qsa_ordered_key_32(row_scores[idx]);
+            if (k >= floor_key) {
+                const uint dst = atomic_fetch_add_explicit(&cand_count, 1u, memory_order_relaxed);
+                if (dst < CAND_CAP) {
+                    cand_key[dst] = k;
+                    cand_idx[dst] = idx;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint total_cands = atomic_load_explicit(&cand_count, memory_order_relaxed);
+
+        // Stage 3: Runtime exactness certificate -> 4-pass radix Top-K + exact tie-break in SRAM.
+        if (total_cands >= topk && total_cands <= CAND_CAP) {
+            if (tid == 0u) {
+                state[0] = 0u;
+                state[1] = 0u;
+                state[2] = 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint prefix = state[0];
+                const uint greater_before = state[1];
+                for (uint index = tid; index < total_cands; index += THREADS) {
+                    const uint key = cand_key[index];
+                    const bool prefix_match = (shift == 24)
+                        || ((key >> uint(shift + 8)) == (prefix >> uint(shift + 8)));
+                    if (prefix_match) {
+                        atomic_fetch_add_explicit(&hist[(key >> uint(shift)) & 255u], 1u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint byte = 255u - tid;
+                const uint bucket = atomic_load_explicit(&hist[byte], memory_order_relaxed);
+                uint above = metal::simd_prefix_exclusive_sum(bucket);
+                if (lane == 31u) {
+                    partial_a[sg] = above + bucket;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint s = 0u; s < sg; ++s) {
+                    above += partial_a[s];
+                }
+                if (greater_before + above < topk && greater_before + above + bucket >= topk) {
+                    state[0] = prefix | (byte << uint(shift));
+                    state[1] = greater_before + above;
+                    if (shift == 0) {
+                        state[2] = bucket;
+                    }
+                } else if (tid == THREADS - 1u && greater_before + above + bucket < topk) {
+                    state[1] = greater_before + above + bucket;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            const uint threshold = state[0];
+            const uint greater_total = state[1];
+            const uint total_ties = state[2];
+            const uint tie_budget = topk - greater_total;
+
+            // Exact highest-index tie-break in SRAM whenever total_ties > tie_budget.
+            uint tie_idx_thresh = 0u;
+            if (total_ties > tie_budget) {
+                if (tid == 0u) {
+                    state[0] = 0u;
+                    state[1] = 0u;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (int shift = 24; shift >= 0; shift -= 8) {
+                    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    const uint prefix = state[0];
+                    const uint greater_before = state[1];
+                    for (uint index = tid; index < total_cands; index += THREADS) {
+                        if (cand_key[index] == threshold) {
+                            const uint idx_key = cand_idx[index];
+                            const bool prefix_match = (shift == 24)
+                                || ((idx_key >> uint(shift + 8)) == (prefix >> uint(shift + 8)));
+                            if (prefix_match) {
+                                atomic_fetch_add_explicit(&hist[(idx_key >> uint(shift)) & 255u], 1u, memory_order_relaxed);
+                            }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    const uint byte = 255u - tid;
+                    const uint bucket = atomic_load_explicit(&hist[byte], memory_order_relaxed);
+                    uint above = metal::simd_prefix_exclusive_sum(bucket);
+                    if (lane == 31u) {
+                        partial_a[sg] = above + bucket;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint s = 0u; s < sg; ++s) {
+                        above += partial_a[s];
+                    }
+                    if (greater_before + above < tie_budget && greater_before + above + bucket >= tie_budget) {
+                        state[0] = prefix | (byte << uint(shift));
+                        state[1] = greater_before + above;
+                    } else if (tid == THREADS - 1u && greater_before + above + bucket < tie_budget) {
+                        state[1] = greater_before + above + bucket;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                tie_idx_thresh = state[0];
+            }
+
+            // Stage selected original indices into registers (<= 12 per thread).
+            uint my_sel[12];
+            uint my_cnt = 0u;
+            for (uint index = tid; index < total_cands; index += THREADS) {
+                const uint k = cand_key[index];
+                const uint orig_idx = cand_idx[index];
+                if (k > threshold || (k == threshold && orig_idx >= tie_idx_thresh)) {
+                    my_sel[my_cnt++] = orig_idx;
+                }
+            }
+
+            uint pre_sel = metal::simd_prefix_exclusive_sum(my_cnt);
+            if (lane == 31u) partial_a[sg] = pre_sel + my_cnt;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                const uint v = (lane < kSimdgroups) ? partial_a[lane] : 0u;
+                const uint p_v = metal::simd_prefix_exclusive_sum(v);
+                if (lane < kSimdgroups) partial_a[lane] = p_v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Reuse cand_key[0..sort_n) to bitonic-sort selected block indices ascending.
+            uint sort_n = 1u;
+            while (sort_n < topk) {
+                sort_n <<= 1;
+            }
+            const uint dst_base = partial_a[sg] + pre_sel;
+            for (uint i = 0u; i < my_cnt; ++i) {
+                cand_key[dst_base + i] = my_sel[i];
+            }
+            for (uint i = topk + tid; i < sort_n; i += THREADS) {
+                cand_key[i] = 0xFFFFFFFFu;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint k_step = 2u; k_step <= sort_n; k_step <<= 1) {
+                for (uint j = k_step >> 1; j > 0u; j >>= 1) {
+                    for (uint p_idx = tid; p_idx < (sort_n >> 1); p_idx += THREADS) {
+                        const uint low_mask = j - 1u;
+                        const uint i = ((p_idx & ~low_mask) << 1) | (p_idx & low_mask);
+                        const uint ixj = i | j;
+                        const uint a = cand_key[i];
+                        const uint b = cand_key[ixj];
+                        const bool dir_asc = ((i & k_step) == 0u);
+                        if ((dir_asc && a > b) || (!dir_asc && a < b)) {
+                            cand_key[i] = b;
+                            cand_key[ixj] = a;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            for (uint i = tid; i < topk; i += THREADS) {
+                const uint idx = cand_key[i];
+                row_out[i] = (int(idx) < complete_blks) ? int(idx) : -1;
+            }
+            return;
+        }
+    }
+
+    // Stage 4: Exact Full-Scan Fallback (if candidate count < topk or > CAND_CAP).
+    if (tid == 0u) {
+        state[0] = 0u;
+        state[1] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint logical_tid = (THREADS - 1u) - tid;
+    const uint segment = (K + THREADS - 1u) / THREADS;
+    const uint start = logical_tid * segment;
+    const uint stop  = metal::min(start + segment, K);
+    const uint count = (start < K) ? (stop - start) : 0u;
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint prefix = state[0];
+        const uint greater_before = state[1];
+        for (uint index = tid; index < K; index += THREADS) {
+            const uint key = qsa_ordered_key_32(row_scores[index]);
+            const bool prefix_match = (shift == 24)
+                || ((key >> uint(shift + 8)) == (prefix >> uint(shift + 8)));
+            if (prefix_match) {
+                atomic_fetch_add_explicit(&hist[(key >> uint(shift)) & 255u], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint byte = 255u - tid;
+        const uint bucket = atomic_load_explicit(&hist[byte], memory_order_relaxed);
+        uint above = metal::simd_prefix_exclusive_sum(bucket);
+        if (lane == 31u) {
+            partial_a[sg] = above + bucket;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 0u; s < sg; ++s) {
+            above += partial_a[s];
+        }
+        if (greater_before + above < topk && greater_before + above + bucket >= topk) {
+            state[0] = prefix | (byte << uint(shift));
+            state[1] = greater_before + above;
+        } else if (tid == THREADS - 1u && greater_before + above + bucket < topk) {
+            state[1] = greater_before + above + bucket;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint threshold = state[0];
+    const uint greater_total = state[1];
+    uint local_greater = 0u;
+    uint local_ties = 0u;
+    for (uint step = 0u; step < count; ++step) {
+        const uint index = stop - 1u - step;
+        const uint key = qsa_ordered_key_32(row_scores[index]);
+        local_greater += (key > threshold) ? 1u : 0u;
+        local_ties    += (key == threshold) ? 1u : 0u;
+    }
+
+    uint pre_ties = metal::simd_prefix_exclusive_sum(local_ties);
+    if (lane == 31u) partial_b[sg] = pre_ties + local_ties;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const uint gt_v = (lane < kSimdgroups) ? partial_b[lane] : 0u;
+        const uint gp_v = metal::simd_prefix_exclusive_sum(gt_v);
+        if (lane < kSimdgroups) partial_b[lane] = gp_v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    pre_ties += partial_b[sg];
+
+    const uint tie_budget = topk - greater_total;
+    const uint selected_ties = (pre_ties >= tie_budget)
+        ? 0u
+        : metal::min(local_ties, tie_budget - pre_ties);
+    const uint local_selected = local_greater + selected_ties;
+
+    uint pre_selected = metal::simd_prefix_exclusive_sum(local_selected);
+    if (lane == 31u) partial_a[sg] = pre_selected + local_selected;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const uint gs_v = (lane < kSimdgroups) ? partial_a[lane] : 0u;
+        const uint gp_v = metal::simd_prefix_exclusive_sum(gs_v);
+        if (lane < kSimdgroups) partial_a[lane] = gp_v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint output_pos = partial_a[sg] + pre_selected;
+    uint ties_seen  = pre_ties;
+    for (uint step = 0u; step < count; ++step) {
+        const uint index = stop - 1u - step;
+        const uint key = qsa_ordered_key_32(row_scores[index]);
+        bool selected = (key > threshold);
+        if (key == threshold) {
+            selected = (ties_seen < tie_budget);
+            ties_seen++;
+        }
+        if (selected) {
+            row_out[topk - 1u - output_pos] = (int(index) < complete_blks) ? int(index) : -1;
+            output_pos++;
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 9. Training-Free Quest Level-2 Super-Box & Page Upper-Bound Scoring Kernel
 //    1 SIMD-group of 32 threads per box/superbox, zero threadgroup barriers!

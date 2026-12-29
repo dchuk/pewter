@@ -680,6 +680,7 @@ pub struct PupEngine {
     use_lazy_gdn: bool,
     use_qmv_m23: bool,
     use_q8_1sg: bool,
+    use_moe_32row: bool,
     use_split_moe: bool,
     use_cauchy_lm_head: bool,
     ane_prefill: Option<PupAnePrefill>,
@@ -819,6 +820,13 @@ impl PupEngine {
             .ok()
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(ctx.metal_arch_gen() >= 15);
+        // 2-tile (`32`-row / 2 rows per lane) routed expert decode (`ashhart/TensorFold` PR #12217):
+        // default `0` on Apple7/8 (M1/M2) until A/B verified, `1` on Apple9+ (M3/M4/M5).
+        // Explicit `PEWTER_MOE_32ROW=0|1` overrides on any chip.
+        let use_moe_32row = std::env::var("PEWTER_MOE_32ROW")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .unwrap_or(ctx.metal_arch_gen() >= 15);
         let use_split_moe = std::env::var("PUPS_SPLIT_MOE")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(true);
@@ -874,6 +882,7 @@ impl PupEngine {
             use_lazy_gdn,
             use_qmv_m23,
             use_q8_1sg,
+            use_moe_32row,
             use_split_moe,
             use_cauchy_lm_head,
             ane_prefill,
@@ -4402,7 +4411,12 @@ impl PupEngine {
             }
             MetalContext::barrier_buffers(&enc, &[state.scratch.idx_scores.raw()]);
 
-            let pso_tk = self.ctx.pipeline("qsa_indexer_score_topk")?;
+            let tk_name = if qsa_indexer_use_sampled_floor(qsa.n_pooled, QSA_K_SEL) {
+                "qsa_indexer_score_topk_sampled_floor"
+            } else {
+                "qsa_indexer_score_topk"
+            };
+            let pso_tk = self.ctx.pipeline(tk_name)?;
             MetalContext::dispatch_2d(
                 &enc,
                 pso_tk,
@@ -4623,8 +4637,33 @@ impl PupEngine {
             &state.scratch.x_mixed
         };
 
+        let (moe_gu_t1_name, moe_gu_t1_tg) = if self.use_moe_32row {
+            ("pup_moe_gu_t1_32row", (64, 1, 1))
+        } else {
+            ("pup_moe_gu_t1", (128, 1, 1))
+        };
+        let (moe_dn_t1_name, moe_dn_t1_tg) = if self.use_moe_32row {
+            ("pup_moe_dn2d_t1_32row", (128, 1, 1))
+        } else {
+            ("pup_moe_dn2d_t1", (256, 1, 1))
+        };
+
         if use_t1_fast {
-            // --- T == 1 Ultra-Fast Path (Multi-TG Router GEMV || WHT512 || Shared Expert!) ---
+            // --- T == 1 Ultra-Fast Path (Shared Expert || Multi-TG Router GEMV || WHT512!) ---
+            // Schedule `shared_expert` `gate`/`up` immediately on the concurrent compute encoder
+            // alongside the MoE router GEMV (`ashhart/TensorFold` PR #12217).
+            self.encode_q8_linear(
+                &enc,
+                sh_gu_in,
+                0,
+                w.shared_gu,
+                &state.scratch.moe_sh_gu,
+                0,
+                1024,
+                2048,
+                1,
+            )?;
+
             let pso_rt_gemv = self.ctx.pipeline("pup_router_gemv_t1")?;
             MetalContext::dispatch_1d(
                 &enc,
@@ -4658,18 +4697,6 @@ impl PupEngine {
                 (4, 1, 1),
                 (32, 1, 1),
             );
-
-            self.encode_q8_linear(
-                &enc,
-                sh_gu_in,
-                0,
-                w.shared_gu,
-                &state.scratch.moe_sh_gu,
-                0,
-                1024,
-                2048,
-                1,
-            )?;
 
             if use_slot_map {
                 MetalContext::barrier_buffers(&enc, &[state.scratch.moe_router.raw()]);
@@ -4774,7 +4801,7 @@ impl PupEngine {
                             (2, 1, 1),
                             (256, 1, 1),
                         );
-                        let pso_gu = self.ctx.pipeline("pup_moe_gu_t1")?;
+                        let pso_gu = self.ctx.pipeline(moe_gu_t1_name)?;
                         MetalContext::dispatch_2d(
                             &enc,
                             pso_gu,
@@ -4788,7 +4815,7 @@ impl PupEngine {
                             ],
                             &[(6, bytemuck::bytes_of(&exec_p))],
                             (8, 8, 1),
-                            (128, 1, 1),
+                            moe_gu_t1_tg,
                         );
                         MetalContext::barrier_buffers(
                             &enc,
@@ -4848,7 +4875,7 @@ impl PupEngine {
                             MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
                         }
 
-                        let pso_dn = self.ctx.pipeline("pup_moe_dn2d_t1")?;
+                        let pso_dn = self.ctx.pipeline(moe_dn_t1_name)?;
                         MetalContext::dispatch_2d(
                             &enc,
                             pso_dn,
@@ -4862,7 +4889,7 @@ impl PupEngine {
                             ],
                             &[(6, bytemuck::bytes_of(&exec_p))],
                             (8, 8, 1),
-                            (256, 1, 1),
+                            moe_dn_t1_tg,
                         );
                     } else {
                         // Split-Pass Overlap: commit Pass 1 (`shared_expert` + resident/prefetched
@@ -4889,7 +4916,7 @@ impl PupEngine {
                                 (2, 1, 1),
                                 (256, 1, 1),
                             );
-                            let pso_gu = self.ctx.pipeline("pup_moe_gu_t1")?;
+                            let pso_gu = self.ctx.pipeline(moe_gu_t1_name)?;
                             MetalContext::dispatch_2d(
                                 &enc_hit,
                                 pso_gu,
@@ -4903,7 +4930,7 @@ impl PupEngine {
                                 ],
                                 &[(6, bytemuck::bytes_of(&exec_p))],
                                 (8, 8, 1),
-                                (128, 1, 1),
+                                moe_gu_t1_tg,
                             );
                             MetalContext::barrier_buffers(
                                 &enc_hit,
@@ -4969,7 +4996,7 @@ impl PupEngine {
                                 );
                             }
 
-                            let pso_dn = self.ctx.pipeline("pup_moe_dn2d_t1")?;
+                            let pso_dn = self.ctx.pipeline(moe_dn_t1_name)?;
                             MetalContext::dispatch_2d(
                                 &enc_hit,
                                 pso_dn,
@@ -4983,7 +5010,7 @@ impl PupEngine {
                                 ],
                                 &[(6, bytemuck::bytes_of(&exec_p))],
                                 (8, 8, 1),
-                                (256, 1, 1),
+                                moe_dn_t1_tg,
                             );
                             enc_hit.endEncoding();
                             cb_hit.commit();
@@ -5065,7 +5092,7 @@ impl PupEngine {
                         cb = self.ctx.new_command_buffer();
                         enc = MetalContext::new_concurrent_encoder(&cb);
                         let experts_buf = self.layer_experts_buf(layer_idx);
-                        let pso_gu = self.ctx.pipeline("pup_moe_gu_t1")?;
+                        let pso_gu = self.ctx.pipeline(moe_gu_t1_name)?;
                         MetalContext::dispatch_2d(
                             &enc,
                             pso_gu,
@@ -5079,7 +5106,7 @@ impl PupEngine {
                             ],
                             &[(6, bytemuck::bytes_of(&exec_p))],
                             (8, 8, 1),
-                            (128, 1, 1),
+                            moe_gu_t1_tg,
                         );
                         MetalContext::barrier_buffers(&enc, &[self.moe_gu_pass2_f32.raw()]);
 
@@ -5098,7 +5125,7 @@ impl PupEngine {
                         );
                         MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
 
-                        let pso_dn = self.ctx.pipeline("pup_moe_dn2d_t1")?;
+                        let pso_dn = self.ctx.pipeline(moe_dn_t1_name)?;
                         MetalContext::dispatch_2d(
                             &enc,
                             pso_dn,
@@ -5112,7 +5139,7 @@ impl PupEngine {
                             ],
                             &[(6, bytemuck::bytes_of(&exec_p))],
                             (8, 8, 1),
-                            (256, 1, 1),
+                            moe_dn_t1_tg,
                         );
                     }
                 } else {
@@ -5191,7 +5218,7 @@ impl PupEngine {
                     enc = MetalContext::new_concurrent_encoder(&cb);
 
                     let experts_buf = self.layer_experts_buf(layer_idx);
-                    let pso_gu = self.ctx.pipeline("pup_moe_gu_t1")?;
+                    let pso_gu = self.ctx.pipeline(moe_gu_t1_name)?;
                     MetalContext::dispatch_2d(
                         &enc,
                         pso_gu,
@@ -5205,7 +5232,7 @@ impl PupEngine {
                         ],
                         &[(6, bytemuck::bytes_of(&exec_p))],
                         (8, 8, 1),
-                        (128, 1, 1),
+                        moe_gu_t1_tg,
                     );
                     MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
 
@@ -5224,7 +5251,7 @@ impl PupEngine {
                     );
                     MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
 
-                    let pso_dn = self.ctx.pipeline("pup_moe_dn2d_t1")?;
+                    let pso_dn = self.ctx.pipeline(moe_dn_t1_name)?;
                     MetalContext::dispatch_2d(
                         &enc,
                         pso_dn,
@@ -5238,19 +5265,18 @@ impl PupEngine {
                         ],
                         &[(6, bytemuck::bytes_of(&exec_p))],
                         (8, 8, 1),
-                        (256, 1, 1),
+                        moe_dn_t1_tg,
                     );
                 }
             } else {
-                // Resident 3-Stage MoE:
-                // Wave 2: `pup_router_topk8_finish` || `pup_swiglu_split`
-                // Wave 3: `pup_moe_gu_t1` || (`shared_dn` if !hadamard, else `wht128(moe_sh_mid)`)
-                // Eliminates 1 barrier/layer (40 barriers/step) and hides `shared_dn` inside routed `gu`!
-                MetalContext::barrier_buffers(
-                    &enc,
-                    &[state.scratch.moe_router.raw(), state.scratch.moe_sh_gu.raw()],
-                );
+                // Resident Concurrent MoE (`ashhart/TensorFold` PR #12217, 0-ULP bit-exact):
+                // Decouple the `shared_expert` sub-chain (`moe_sh_gu -> moe_sh_mid -> moe_sh_out`)
+                // completely from the router + routed-expert chain (`moe_router -> moe_exp_ids ->
+                // moe_gu_out -> moe_mid_rot -> moe_dn_out`) using fine-grained resource barriers
+                // so neither path stalls on the other until the final combine!
 
+                // 1. Router top-K selection waits ONLY on `moe_router` (not `moe_sh_gu`!).
+                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_router.raw()]);
                 let pso_rt_fin = self.ctx.pipeline("pup_router_topk8_finish")?;
                 let rt_p = PupRouterT1Params {
                     norm_topk: 1,
@@ -5270,6 +5296,10 @@ impl PupEngine {
                     (1, 1, 1),
                     (256, 1, 1),
                 );
+
+                // 2. Shared-expert SwiGLU + down_proj waits ONLY on `moe_sh_gu` / `moe_sh_mid`
+                //    (ZERO router dependency barrier on `shared_expert`'s critical path!).
+                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_sh_gu.raw()]);
                 let pso_sh_act = self.ctx.pipeline("pup_swiglu_split")?;
                 let sh_act_p = PupSwigluParams {
                     rows: 1,
@@ -5286,15 +5316,36 @@ impl PupEngine {
                     (2, 1, 1),
                     (256, 1, 1),
                 );
+                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_sh_mid.raw()]);
+                if use_hadamard {
+                    self.encode_wht128_bf16(
+                        &enc,
+                        &state.scratch.moe_sh_mid,
+                        0,
+                        &state.scratch.moe_sh_mid,
+                        0,
+                        1,
+                        512,
+                    )?;
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.moe_sh_mid.raw()]);
+                }
+                self.encode_q8_linear(
+                    &enc,
+                    &state.scratch.moe_sh_mid,
+                    0,
+                    w.shared_dn,
+                    &state.scratch.moe_sh_out,
+                    0,
+                    2048,
+                    512,
+                    1,
+                )?;
+
+                // 3. Routed-expert chain waits ONLY on router/routed buffers (`moe_exp_ids`, `moe_x_rot`).
                 MetalContext::barrier_buffers(
                     &enc,
-                    &[
-                        state.scratch.moe_exp_ids.raw(),
-                        state.scratch.moe_x_rot.raw(),
-                        state.scratch.moe_sh_mid.raw(),
-                    ],
+                    &[state.scratch.moe_exp_ids.raw(), state.scratch.moe_x_rot.raw()],
                 );
-
                 let experts_buf = self.layer_experts_buf(layer_idx);
                 let exec_p = PupMoeExecParams {
                     top_k: 8,
@@ -5304,7 +5355,7 @@ impl PupEngine {
                     apply_sgate_sigmoid: 0,
                 };
 
-                let pso_gu = self.ctx.pipeline("pup_moe_gu_t1")?;
+                let pso_gu = self.ctx.pipeline(moe_gu_t1_name)?;
                 MetalContext::dispatch_2d(
                     &enc,
                     pso_gu,
@@ -5318,36 +5369,9 @@ impl PupEngine {
                     ],
                     &[(6, bytemuck::bytes_of(&exec_p))],
                     (8, 8, 1),
-                    (128, 1, 1),
+                    moe_gu_t1_tg,
                 );
-                if use_hadamard {
-                    self.encode_wht128_bf16(
-                        &enc,
-                        &state.scratch.moe_sh_mid,
-                        0,
-                        &state.scratch.moe_sh_mid,
-                        0,
-                        1,
-                        512,
-                    )?;
-                    MetalContext::barrier_buffers(
-                        &enc,
-                        &[state.scratch.moe_gu_out.raw(), state.scratch.moe_sh_mid.raw()],
-                    );
-                } else {
-                    self.encode_q8_linear(
-                        &enc,
-                        &state.scratch.moe_sh_mid,
-                        0,
-                        w.shared_dn,
-                        &state.scratch.moe_sh_out,
-                        0,
-                        2048,
-                        512,
-                        1,
-                    )?;
-                    MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
-                }
+                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
 
                 let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
                 let mid_p = PupWhtParams {
@@ -5366,22 +5390,9 @@ impl PupEngine {
                     (8, 1, 1),
                     (32, 1, 1),
                 );
-                if use_hadamard {
-                    self.encode_q8_linear(
-                        &enc,
-                        &state.scratch.moe_sh_mid,
-                        0,
-                        w.shared_dn,
-                        &state.scratch.moe_sh_out,
-                        0,
-                        2048,
-                        512,
-                        1,
-                    )?;
-                }
                 MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
 
-                let pso_dn = self.ctx.pipeline("pup_moe_dn2d_t1")?;
+                let pso_dn = self.ctx.pipeline(moe_dn_t1_name)?;
                 MetalContext::dispatch_2d(
                     &enc,
                     pso_dn,
@@ -5395,7 +5406,7 @@ impl PupEngine {
                     ],
                     &[(6, bytemuck::bytes_of(&exec_p))],
                     (8, 8, 1),
-                    (256, 1, 1),
+                    moe_dn_t1_tg,
                 );
             }
             MetalContext::barrier_buffers(
@@ -5434,6 +5445,18 @@ impl PupEngine {
             MetalContext::barrier_buffers(&enc, &[state.scratch.h_4stream.raw()]);
         } else if !is_prefill {
             // --- Small-Batch (1 <= T <= 8, DFlash2 verify!) ---
+            // Launch `shared_expert` `gate`/`up` immediately alongside the MoE router GEMV!
+            self.encode_q8_linear(
+                &enc,
+                sh_gu_in,
+                0,
+                w.shared_gu,
+                &state.scratch.moe_sh_gu,
+                0,
+                1024,
+                2048,
+                t_len,
+            )?;
             self.encode_bf16_linear(
                 &enc,
                 &state.scratch.x_mixed,
@@ -5471,21 +5494,9 @@ impl PupEngine {
                 (t_len * 4, 1, 1),
                 (32, 1, 1),
             );
-            self.encode_q8_linear(
-                &enc,
-                sh_gu_in,
-                0,
-                w.shared_gu,
-                &state.scratch.moe_sh_gu,
-                0,
-                1024,
-                2048,
-                t_len,
-            )?;
-            MetalContext::barrier_buffers(
-                &enc,
-                &[state.scratch.moe_router.raw(), state.scratch.moe_sh_gu.raw()],
-            );
+            // Resource-scoped barriers: route_bucket waits ONLY on `moe_router`,
+            // `shared_expert` SwiGLU waits ONLY on `moe_sh_gu` (zero router barrier!).
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_router.raw()]);
 
             let pso_rb = self.ctx.pipeline("pup_moe_smallb_route_bucket")?;
             let route_p = PupRouteParams {
@@ -5511,6 +5522,7 @@ impl PupEngine {
                 (1, 1, 1),
                 (256, 1, 1),
             );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_sh_gu.raw()]);
             let pso_sh_act = self.ctx.pipeline("pup_swiglu_split")?;
             let sh_act_p = PupSwigluParams {
                 rows: t_len as u32,
@@ -5824,6 +5836,32 @@ impl PupEngine {
                     (false, false)
                 }
             } else {
+                // Resident mode: finish `shared_expert` `down_proj` behind `moe_sh_mid` only
+                // (ZERO router/bucket dependency barrier!), then sync routed buffers separately.
+                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_sh_mid.raw()]);
+                if use_hadamard {
+                    self.encode_wht128_bf16(
+                        &enc,
+                        &state.scratch.moe_sh_mid,
+                        0,
+                        &state.scratch.moe_sh_mid,
+                        0,
+                        t_len,
+                        512,
+                    )?;
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.moe_sh_mid.raw()]);
+                }
+                self.encode_q8_linear(
+                    &enc,
+                    &state.scratch.moe_sh_mid,
+                    0,
+                    w.shared_dn,
+                    &state.scratch.moe_sh_out,
+                    0,
+                    2048,
+                    512,
+                    t_len,
+                )?;
                 MetalContext::barrier_buffers(
                     &enc,
                     &[
@@ -5834,10 +5872,9 @@ impl PupEngine {
                         state.scratch.moe_smallb_sorted_tok.raw(),
                         state.scratch.moe_smallb_tok_row_map.raw(),
                         state.scratch.moe_x_rot.raw(),
-                        state.scratch.moe_sh_mid.raw(),
                     ],
                 );
-                (false, true)
+                (false, false)
             };
 
             let experts_buf = self.layer_experts_buf(layer_idx);
@@ -5991,6 +6028,18 @@ impl PupEngine {
             MetalContext::barrier_buffers(&enc, &[state.scratch.h_4stream.raw()]);
         } else {
             // --- Prefill (T > 8): Counting Sort + Zero-Expansion simdgroup_half8x8 MMA ---
+            // Launch `shared_expert` `gate`/`up` immediately alongside MoE router GEMM!
+            self.encode_q8_linear(
+                &enc,
+                sh_gu_in,
+                0,
+                w.shared_gu,
+                &state.scratch.moe_sh_gu,
+                0,
+                1024,
+                2048,
+                t_len,
+            )?;
             self.encode_bf16_linear(
                 &enc,
                 &state.scratch.x_mixed,
@@ -6028,21 +6077,9 @@ impl PupEngine {
                 (t_len * 4, 1, 1),
                 (32, 1, 1),
             );
-            self.encode_q8_linear(
-                &enc,
-                sh_gu_in,
-                0,
-                w.shared_gu,
-                &state.scratch.moe_sh_gu,
-                0,
-                1024,
-                2048,
-                t_len,
-            )?;
-            MetalContext::barrier_buffers(
-                &enc,
-                &[state.scratch.moe_router.raw(), state.scratch.moe_sh_gu.raw()],
-            );
+            // Resource-scoped barriers: `softmax_topk` waits ONLY on `moe_router`,
+            // `shared_expert` waits ONLY on `moe_sh_gu` (zero router dependency!).
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_router.raw()]);
 
             let route_p = PupRouteParams {
                 t: t_len as u32,
@@ -6063,6 +6100,7 @@ impl PupEngine {
                 (1, t_len.div_ceil(4), 1),
                 (32, 4, 1),
             );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_sh_gu.raw()]);
             let pso_sh_act = self.ctx.pipeline("pup_swiglu_split")?;
             let sh_act_p = PupSwigluParams {
                 rows: t_len as u32,
@@ -6144,17 +6182,36 @@ impl PupEngine {
                             cache.start_prefill_layer_async((layer_idx + 1) as u16);
                         }
                     } else {
+                        // Medium prompt (`9 <= t_len < 64`, `incoai/splash` `359368b898`):
+                        // track per-layer `prompt_loads[256]`, prioritize high-frequency experts,
+                        // and trigger HUSH/HighPrioIoGuard-aware frequency-ordered next-layer prefetch!
                         let tile_es = state.scratch.moe_prefill_tile_e.as_slice::<u16>(n_tiles);
-                        let mut seen = [false; 256];
-                        let mut uniq = Vec::with_capacity(256);
-                        for &e in tile_es {
+                        let tile_cnts = state.scratch.moe_prefill_tile_cnt.as_slice::<u16>(n_tiles);
+                        let mut exp_counts = [0u32; 256];
+                        let mut uniq: Vec<u16> = Vec::with_capacity(256);
+                        for (&e, &cnt) in tile_es.iter().zip(tile_cnts.iter()) {
                             let eu = e as usize;
-                            if eu < 256 && !seen[eu] {
-                                seen[eu] = true;
-                                uniq.push(e);
+                            if eu < 256 {
+                                if exp_counts[eu] == 0 {
+                                    uniq.push(e);
+                                }
+                                exp_counts[eu] = exp_counts[eu].saturating_add(cnt as u32);
                             }
                         }
-                        cache.ensure_experts(layer_idx as u16, &uniq, &mut slot_map)?;
+                        uniq.sort_unstable_by(|&a, &b| {
+                            exp_counts[b as usize]
+                                .cmp(&exp_counts[a as usize])
+                                .then_with(|| a.cmp(&b))
+                        });
+                        cache.record_prompt_loads(layer_idx as u16, tile_es, tile_cnts);
+                        cache.ensure_experts_no_auto_prefetch(
+                            layer_idx as u16,
+                            &uniq,
+                            &mut slot_map,
+                        )?;
+                        if prefetch_next_moe {
+                            cache.trigger_medium_prompt_prefetch(layer_idx as u16, &uniq);
+                        }
                     }
                 }
                 state
@@ -6166,6 +6223,32 @@ impl PupEngine {
                 enc = MetalContext::new_concurrent_encoder(&cb);
                 n_tiles.max(1)
             } else {
+                // Resident mode: finish `shared_expert` `down_proj` behind `moe_sh_mid` only
+                // (ZERO router/counting-sort dependency barrier!), then sync routed buffers.
+                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_sh_mid.raw()]);
+                if use_hadamard {
+                    self.encode_wht128_bf16(
+                        &enc,
+                        &state.scratch.moe_sh_mid,
+                        0,
+                        &state.scratch.moe_sh_mid,
+                        0,
+                        t_len,
+                        512,
+                    )?;
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.moe_sh_mid.raw()]);
+                }
+                self.encode_q8_linear(
+                    &enc,
+                    &state.scratch.moe_sh_mid,
+                    0,
+                    w.shared_dn,
+                    &state.scratch.moe_sh_out,
+                    0,
+                    2048,
+                    512,
+                    t_len,
+                )?;
                 MetalContext::barrier_buffers(
                     &enc,
                     &[
@@ -6176,7 +6259,6 @@ impl PupEngine {
                         state.scratch.moe_prefill_tile_off.raw(),
                         state.scratch.moe_prefill_tile_cnt.raw(),
                         state.scratch.moe_x_rot.raw(),
-                        state.scratch.moe_sh_mid.raw(),
                     ],
                 );
                 (t_len * 8)
@@ -6213,38 +6295,7 @@ impl PupEngine {
                 (16, dispatch_tiles, 1),
                 (128, 1, 1),
             );
-            if !use_slot_map {
-                if use_hadamard {
-                    self.encode_wht128_bf16(
-                        &enc,
-                        &state.scratch.moe_sh_mid,
-                        0,
-                        &state.scratch.moe_sh_mid,
-                        0,
-                        t_len,
-                        512,
-                    )?;
-                    MetalContext::barrier_buffers(
-                        &enc,
-                        &[state.scratch.moe_gu_out.raw(), state.scratch.moe_sh_mid.raw()],
-                    );
-                } else {
-                    self.encode_q8_linear(
-                        &enc,
-                        &state.scratch.moe_sh_mid,
-                        0,
-                        w.shared_dn,
-                        &state.scratch.moe_sh_out,
-                        0,
-                        2048,
-                        512,
-                        t_len,
-                    )?;
-                    MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
-                }
-            } else {
-                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
-            }
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
 
             let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
             let mid_p = PupWhtParams {
@@ -6263,19 +6314,6 @@ impl PupEngine {
                 (t_len * 8, 1, 1),
                 (32, 1, 1),
             );
-            if !use_slot_map && use_hadamard {
-                self.encode_q8_linear(
-                    &enc,
-                    &state.scratch.moe_sh_mid,
-                    0,
-                    w.shared_dn,
-                    &state.scratch.moe_sh_out,
-                    0,
-                    2048,
-                    512,
-                    t_len,
-                )?;
-            }
             MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
 
             let pso_dn = self.ctx.pipeline("pup_moe_prefill_mma_dn")?;
@@ -6507,6 +6545,25 @@ pub(crate) fn qsa_decode_splits(
 #[inline]
 pub(crate) fn qsa_indexer_use_t4(t_len: usize) -> bool {
     t_len >= 2
+}
+
+/// Gate `qsa_indexer_score_topk_sampled_floor` (`jundot/omlx` PR #7134) to `>= 64K` context
+/// (`n_blks >= 16384`, `k_sel <= 2048`), overridable via `PEWTER_QSA_SAMPLED_FLOOR=0|1`.
+#[inline]
+pub(crate) fn qsa_indexer_use_sampled_floor(n_blks: usize, k_sel: usize) -> bool {
+    if k_sel == 0 || k_sel > 2048 {
+        return false;
+    }
+    if let Ok(v) = std::env::var("PEWTER_QSA_SAMPLED_FLOOR") {
+        let s = v.trim();
+        if s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") {
+            return false;
+        }
+        if s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") {
+            return n_blks > k_sel;
+        }
+    }
+    n_blks >= 16384
 }
 
 // =============================================================================
@@ -10697,6 +10754,339 @@ mod tests {
             assert!(
                 max_ulp_f32 <= 1 && max_ulp_bf16 <= 1,
                 "rmsnorm parity failed (dim={dim}, ng={ng}, share_w={share_w}): max_ulp_f32={max_ulp_f32}, max_ulp_bf16={max_ulp_bf16}"
+            );
+        }
+    }
+
+    #[test]
+    fn qsa_indexer_topk_sampled_floor_exact_parity() {
+        use std::collections::BTreeSet;
+
+        // Verify default >= 64K (`n_blks >= 16384`) gating helper.
+        assert!(!qsa_indexer_use_sampled_floor(8192, 512));
+        assert!(!qsa_indexer_use_sampled_floor(16383, 512));
+        assert!(qsa_indexer_use_sampled_floor(16384, 512));
+        assert!(qsa_indexer_use_sampled_floor(32768, 512));
+        assert!(!qsa_indexer_use_sampled_floor(16384, 0));
+        assert!(!qsa_indexer_use_sampled_floor(16384, 4096));
+
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_ref = ctx.pipeline("qsa_indexer_score_topk").unwrap();
+        let pso_sf = ctx.pipeline("qsa_indexer_score_topk_sampled_floor").unwrap();
+
+        let k_sel = QSA_K_SEL; // 512
+        let mut seed = 0x7134_6400_ABCD_EF01u64;
+
+        // Test both 64K exact multiple-of-4 (`16384`) and unaligned tail (`20003`) across 6
+        // distributions: normal, threshold-tied, massive-tied (fallback), masked, heavily-masked,
+        // and tightly clustered spikes.
+        for &(n_blks, pos0_override) in &[(16384usize, None), (20003usize, None), (16384usize, Some(1199i32))] {
+            let t = 6usize;
+            let mut scores = vec![0.0f32; t * n_blks];
+            let sentinel = f32::from_bits(0xFF7F_FFFF);
+
+            // Row 0: Normal / smooth random non-negative scores (fast SRAM path).
+            for j in 0..n_blks {
+                let r0 = lcg_next(&mut seed);
+                let r1 = lcg_next(&mut seed);
+                let r2 = lcg_next(&mut seed);
+                scores[j] = ((r0 + r1 + r2) * 1.5 + 5.0).max(0.0);
+            }
+
+            // Row 1: Heavy ties right across the 512th threshold (exercises SRAM tie-break radix!).
+            let r1_off = n_blks;
+            for j in 0..n_blks {
+                scores[r1_off + j] = 1.0 + (j % 17) as f32 * 0.01;
+            }
+            for j in (100..n_blks).step_by(79).take(200) {
+                scores[r1_off + j] = 10.0;
+            }
+            for j in (50..n_blks).step_by(17).take(900) {
+                if scores[r1_off + j] < 9.0 {
+                    scores[r1_off + j] = 5.0;
+                }
+            }
+
+            // Row 2: Massive ties (> 3,072 equal values -> exercises clean full-scan fallback!).
+            let r2_off = 2 * n_blks;
+            for j in 0..n_blks {
+                scores[r2_off + j] = 2.5;
+            }
+            for j in (0..n_blks).step_by(120).take(100) {
+                scores[r2_off + j] = 7.5;
+            }
+
+            // Row 3: Masked + NaN / +Inf / -Inf / -FLT_MAX / negative / +0.0f poison.
+            let r3_off = 3 * n_blks;
+            for j in 0..n_blks {
+                scores[r3_off + j] = sentinel;
+            }
+            for j in 0..900usize {
+                scores[r3_off + j] = if j % 9 == 0 {
+                    0.0 // +0.0f valid score must outrank sentinels/NaNs/negatives
+                } else {
+                    (lcg_next(&mut seed) * 0.5 + 0.5) * 4.0 + 0.01
+                };
+            }
+            scores[r3_off + 901] = f32::NAN;
+            scores[r3_off + 902] = f32::INFINITY;
+            scores[r3_off + 903] = f32::NEG_INFINITY;
+            scores[r3_off + 904] = -0.001;
+            scores[r3_off + 905] = -100.0;
+
+            // Row 4: Clustered high-scoring blocks tightly packed in [10000..10600).
+            let r4_off = 4 * n_blks;
+            for j in 0..n_blks {
+                scores[r4_off + j] = (lcg_next(&mut seed) * 0.5 + 0.5) * 0.25;
+            }
+            for j in 10000..10600usize {
+                scores[r4_off + j] = 4.0 + (lcg_next(&mut seed) * 0.5 + 0.5) * 2.0;
+            }
+
+            // Row 5: Narrow clustered spike [100..612) of exact size 512 (adversarial sampling!).
+            let r5_off = 5 * n_blks;
+            for j in 0..n_blks {
+                scores[r5_off + j] = 0.05 + (j as f32) * 1e-6;
+            }
+            for j in 100..612usize {
+                scores[r5_off + j] = 20.0 + (lcg_next(&mut seed) * 0.5 + 0.5);
+            }
+
+            let sc_buf = MtlBuffer::from_slice(&ctx.device, &scores).unwrap();
+            let sel_ref = MtlBuffer::alloc(&ctx.device, t * k_sel * 4).unwrap();
+            let sel_sf = MtlBuffer::alloc(&ctx.device, t * k_sel * 4).unwrap();
+
+            let p = QsaIdxScoreTopkParams {
+                t: t as u32,
+                n_blks: n_blks as u32,
+                k_sel: k_sel as u32,
+                pos0: pos0_override.unwrap_or((n_blks * 4) as i32),
+                q_raw_stride: 640,
+                eps: NORM_EPS,
+                neg_log2_step: QSA_NEG_LOG2_STEP,
+                pad: 0,
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_ref,
+                &[(sc_buf.raw(), 0), (sel_ref.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&p))],
+                (1, t, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_sf,
+                &[(sc_buf.raw(), 0), (sel_sf.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&p))],
+                (1, t, 1),
+                (256, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+
+            let ref_all = sel_ref.as_slice::<i32>(t * k_sel);
+            let sf_all = sel_sf.as_slice::<i32>(t * k_sel);
+            for qi in 0..t {
+                let r_row = &ref_all[qi * k_sel..(qi + 1) * k_sel];
+                let s_row = &sf_all[qi * k_sel..(qi + 1) * k_sel];
+                let r_set: BTreeSet<i32> = r_row.iter().copied().collect();
+                let s_set: BTreeSet<i32> = s_row.iter().copied().collect();
+                assert_eq!(
+                    s_set, r_set,
+                    "Top-512 index-set mismatch for n_blks={n_blks}, pos0={:?}, row={qi}",
+                    pos0_override
+                );
+                assert_eq!(
+                    s_row, r_row,
+                    "Top-512 sorted array mismatch for n_blks={n_blks}, pos0={:?}, row={qi}",
+                    pos0_override
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pup_moe_t1_32row_gpu_parity() {
+        use crate::expert_cache::UNMAPPED_SLOT;
+        use crate::format::EXPERT_STRIDE_BYTES;
+
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+
+        let mut seed = 0x1221_7320_F00D_CAFEu64;
+        let n_slots = 12usize;
+        let mut experts_host = vec![0u8; n_slots * EXPERT_STRIDE_BYTES];
+        for s in 0..n_slots {
+            let base = s * EXPERT_STRIDE_BYTES;
+            for b in &mut experts_host[base..base + 524_288] {
+                *b = (((lcg_next(&mut seed) * 0.5 + 0.5) * 71.0) as u8).min(71);
+            }
+            for b in &mut experts_host[base + 524_288..base + 589_824] {
+                *b = ((lcg_next(&mut seed) * 0.5 + 0.5) * 255.0) as u8;
+            }
+            for chunk in experts_host[base + 589_824..base + 606_208].chunks_exact_mut(2) {
+                let bits = f16::from_f32(0.02 + 0.08 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+                chunk.copy_from_slice(&bits.to_le_bytes());
+            }
+            for b in &mut experts_host[base + 606_208..base + 868_352] {
+                *b = (((lcg_next(&mut seed) * 0.5 + 0.5) * 71.0) as u8).min(71);
+            }
+            for b in &mut experts_host[base + 868_352..base + 901_120] {
+                *b = ((lcg_next(&mut seed) * 0.5 + 0.5) * 255.0) as u8;
+            }
+            for chunk in experts_host[base + 901_120..base + EXPERT_STRIDE_BYTES].chunks_exact_mut(2) {
+                let bits = f16::from_f32(0.02 + 0.08 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+                chunk.copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+
+        let mut lut_host = vec![0u16; 328 * 4];
+        for v in &mut lut_host {
+            *v = f16::from_f32(lcg_next(&mut seed) * 0.5).to_bits();
+        }
+        let mut x_rot_host = vec![0u16; 2048];
+        for v in &mut x_rot_host {
+            *v = f16::from_f32(lcg_next(&mut seed) * 0.5).to_bits();
+        }
+        let mut mid_rot_host = vec![0u16; 8 * 512];
+        for v in &mut mid_rot_host {
+            *v = f16::from_f32(lcg_next(&mut seed) * 0.5).to_bits();
+        }
+
+        let experts_buf = MtlBuffer::from_slice(&ctx.device, &experts_host).unwrap();
+        let lut_buf = MtlBuffer::from_slice(&ctx.device, &lut_host).unwrap();
+        let x_rot_buf = MtlBuffer::from_slice(&ctx.device, &x_rot_host).unwrap();
+        let mid_rot_buf = MtlBuffer::from_slice(&ctx.device, &mid_rot_host).unwrap();
+
+        let pso_gu_ref = ctx.pipeline("pup_moe_gu_t1").unwrap();
+        let pso_gu_32 = ctx.pipeline("pup_moe_gu_t1_32row").unwrap();
+        let pso_dn_ref = ctx.pipeline("pup_moe_dn2d_t1").unwrap();
+        let pso_dn_32 = ctx.pipeline("pup_moe_dn2d_t1_32row").unwrap();
+
+        for &use_slot_map in &[0u32, 1u32] {
+            let exp_ids_host: [u32; 8] = if use_slot_map == 0 {
+                [0, 1, 2, 3, 4, 5, 6, 7]
+            } else {
+                [5, 29, 64, 91, 128, 177, 210, 251]
+            };
+            let mut sm_host = [UNMAPPED_SLOT; 256];
+            if use_slot_map != 0 {
+                // Leave k=3 (`91`) UNMAPPED to verify exact early-return parity on split passes!
+                for (i, &e) in exp_ids_host.iter().enumerate() {
+                    if i != 3 {
+                        sm_host[e as usize] = (11 - i) as u32;
+                    }
+                }
+            }
+            let exp_ids_buf = MtlBuffer::from_slice(&ctx.device, &exp_ids_host).unwrap();
+            let sm_buf = MtlBuffer::from_slice(&ctx.device, &sm_host).unwrap();
+
+            let gu_ref_buf = MtlBuffer::from_slice(&ctx.device, &vec![0.0f32; 8 * 1024]).unwrap();
+            let gu_32_buf = MtlBuffer::from_slice(&ctx.device, &vec![0.0f32; 8 * 1024]).unwrap();
+            let dn_ref_buf = MtlBuffer::from_slice(&ctx.device, &vec![0.0f32; 8 * 2048]).unwrap();
+            let dn_32_buf = MtlBuffer::from_slice(&ctx.device, &vec![0.0f32; 8 * 2048]).unwrap();
+
+            let exec_p = PupMoeExecParams {
+                top_k: 8,
+                use_slot_map,
+                do_inject: 0,
+                t: 1,
+                apply_sgate_sigmoid: 0,
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_gu_ref,
+                &[
+                    (x_rot_buf.raw(), 0),
+                    (exp_ids_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_buf.raw(), 0),
+                    (gu_ref_buf.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_gu_32,
+                &[
+                    (x_rot_buf.raw(), 0),
+                    (exp_ids_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_buf.raw(), 0),
+                    (gu_32_buf.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (64, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_dn_ref,
+                &[
+                    (mid_rot_buf.raw(), 0),
+                    (exp_ids_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_buf.raw(), 0),
+                    (dn_ref_buf.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_dn_32,
+                &[
+                    (mid_rot_buf.raw(), 0),
+                    (exp_ids_buf.raw(), 0),
+                    (experts_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_buf.raw(), 0),
+                    (dn_32_buf.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (128, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+
+            let gu_max_diff = gu_ref_buf
+                .as_slice::<f32>(8 * 1024)
+                .iter()
+                .zip(gu_32_buf.as_slice::<f32>(8 * 1024).iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let dn_max_diff = dn_ref_buf
+                .as_slice::<f32>(8 * 2048)
+                .iter()
+                .zip(dn_32_buf.as_slice::<f32>(8 * 2048).iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                gu_max_diff < 1e-4,
+                "pup_moe_gu_t1_32row parity failed (use_slot_map={use_slot_map}): max_diff={gu_max_diff:.3e}"
+            );
+            assert!(
+                dn_max_diff < 1e-4,
+                "pup_moe_dn2d_t1_32row parity failed (use_slot_map={use_slot_map}): max_diff={dn_max_diff:.3e}"
             );
         }
     }

@@ -56,6 +56,7 @@ use crate::gguf::{
     GgmlType, GgufFile, GgufSsdReader, GgufTensorInfo, MappedMetalSlice,
     build_iq_tables_gpu_bytes,
 };
+use crate::grammar::{JsonGrammarState, ResponseFormatSpec, select_constrained_token};
 use crate::metal::{MetalContext, MtlBuffer};
 use crate::prompt_lookup::{
     ContextCopyWindow, GlobalSamCache, MAX_PROMPT_LOOKUP_DRAFT, SuffixAutomatonDrafter,
@@ -100,6 +101,83 @@ fn inkling_prefill_bf16_enabled() -> bool {
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
         Err(_) => true,
     }
+}
+
+/// Default shortlist vocabulary size for self-speculative `lm_head` amortization (`koshibatRL/dram-per-token`).
+const INKLING_DEFAULT_SHORTLIST_K: usize = 4096;
+
+/// Default mini-burst length (`K`) for short-vocab self-speculative `lm_head` amortization.
+const INKLING_DEFAULT_SHORT_SPEC_K: usize = 4;
+
+/// Maximum mini-burst length supported by `short_spec_h` and batched full-vocab `lm_head` verification.
+const INKLING_MAX_SHORT_SPEC_K: usize = 8;
+
+/// Returns `true` when short-vocab self-speculative `lm_head` amortization is enabled
+/// (default `false` / opt-in via `INKLING_SHORT_SPEC=1`: on 48-layer looped Inkling-2-Mini,
+/// `output.weight` is ~2% of step time while a 4K shortlist misses ~30–40% of tokens and
+/// discards full trunk passes; keep opt-in for narrow-vocab workloads).
+fn inkling_short_spec_enabled() -> bool {
+    match std::env::var("INKLING_SHORT_SPEC") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Number of draft steps per short-vocab self-speculative mini-burst (`INKLING_SHORT_SPEC_K`, default `4`, max `8`).
+fn inkling_short_spec_k() -> usize {
+    std::env::var("INKLING_SHORT_SPEC_K")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(INKLING_DEFAULT_SHORT_SPEC_K)
+        .clamp(1, INKLING_MAX_SHORT_SPEC_K)
+}
+
+/// Effective shortlist row count (`INKLING_LM_SHORTLIST_K`, default `4096`).
+fn inkling_shortlist_k(vocab_unpadded: usize) -> usize {
+    let raw = std::env::var("INKLING_LM_SHORTLIST_K")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(INKLING_DEFAULT_SHORTLIST_K);
+    let min_k = 64.min(vocab_unpadded);
+    raw.clamp(min_k, vocab_unpadded)
+}
+
+/// Build a deduplicated, sorted compact shortlist of `k_short` high-frequency token IDs:
+/// leading `o200k_base` BPE merge order IDs (`0..~4080`) + mandatory special/control IDs
+/// (`eos_id`, `eot_id`, think/text/tool/end_message tags), all `< vocab_unpadded`.
+fn build_shortlist_ids(vocab_unpadded: usize, k_short: usize, special_ids: &[u32]) -> Vec<u32> {
+    let target = k_short.min(vocab_unpadded);
+    if target == 0 {
+        return Vec::new();
+    }
+    let mut specials: Vec<u32> = special_ids
+        .iter()
+        .copied()
+        .filter(|&id| (id as usize) < vocab_unpadded)
+        .collect();
+    specials.sort_unstable();
+    specials.dedup();
+    if specials.len() > target {
+        specials.truncate(target);
+    }
+
+    let n_base = target.saturating_sub(specials.len());
+    let mut out = Vec::with_capacity(target);
+    for id in 0..vocab_unpadded as u32 {
+        if out.len() >= n_base {
+            break;
+        }
+        if specials.binary_search(&id).is_err() {
+            out.push(id);
+        }
+    }
+    out.extend_from_slice(&specials);
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Embedded 2-way hot-token cache geometry for SSD-streamed BF16 `token_embd.weight`.
@@ -249,6 +327,9 @@ pub struct InklingTokenizer {
     pub text_start_id: Option<u32>,
     pub end_msg_id: Option<u32>,
     pub model_msg_id: Option<u32>,
+    pub invoke_tool_json_id: Option<u32>,
+    pub invoke_tool_text_id: Option<u32>,
+    pub xml_start_id: Option<u32>,
 }
 
 impl InklingTokenizer {
@@ -327,6 +408,9 @@ impl InklingTokenizer {
         let text_start_id = tokenizer.token_to_id("<|content_text|>");
         let end_msg_id = tokenizer.token_to_id("<|end_message|>");
         let model_msg_id = tokenizer.token_to_id("<|message_model|>");
+        let invoke_tool_json_id = tokenizer.token_to_id("<|content_invoke_tool_json|>");
+        let invoke_tool_text_id = tokenizer.token_to_id("<|content_invoke_tool_text|>");
+        let xml_start_id = tokenizer.token_to_id("<|content_xml|>");
 
         Ok(Self {
             tokenizer,
@@ -337,7 +421,29 @@ impl InklingTokenizer {
             text_start_id,
             end_msg_id,
             model_msg_id,
+            invoke_tool_json_id,
+            invoke_tool_text_id,
+            xml_start_id,
         })
+    }
+
+    /// Collect mandatory special/control token IDs for the self-speculative `lm_head` shortlist.
+    pub fn special_shortlist_ids(&self) -> Vec<u32> {
+        let mut ids = vec![self.eos_id, self.eot_id, self.pad_id];
+        for opt in [
+            self.thinking_start_id,
+            self.text_start_id,
+            self.end_msg_id,
+            self.model_msg_id,
+            self.invoke_tool_json_id,
+            self.invoke_tool_text_id,
+            self.xml_start_id,
+        ] {
+            if let Some(id) = opt {
+                ids.push(id);
+            }
+        }
+        ids
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
@@ -472,10 +578,12 @@ impl InklingTokenizer {
     }
 }
 
-/// Incremental UTF-8 + Inkling-2 channel decoder (`<|content_thinking|>` -> `<think>...</think>`).
+/// Incremental UTF-8 + Inkling-2 channel decoder (`<|content_thinking|>` -> `<think>...</think>`,
+/// `<|content_invoke_tool_json|>` -> `<tool_call>...</tool_call>`).
 pub struct InklingStreamDecoder {
     show_thinking: bool,
     in_thinking: bool,
+    in_tool_json: bool,
     pending_ids: Vec<u32>,
     emitted_utf8_len: usize,
 }
@@ -485,6 +593,7 @@ impl InklingStreamDecoder {
         Self {
             show_thinking,
             in_thinking: false,
+            in_tool_json: false,
             pending_ids: Vec::new(),
             emitted_utf8_len: 0,
         }
@@ -515,6 +624,20 @@ impl InklingStreamDecoder {
             self.in_thinking = false;
             return prefix.to_string();
         }
+        if Some(tid) == tok.invoke_tool_json_id || Some(tid) == tok.invoke_tool_text_id {
+            self.pending_ids.clear();
+            self.emitted_utf8_len = 0;
+            let mut out = String::new();
+            if self.in_thinking {
+                self.in_thinking = false;
+                if self.show_thinking {
+                    out.push_str("\n</think>\n");
+                }
+            }
+            self.in_tool_json = true;
+            out.push_str("<tool_call>");
+            return out;
+        }
         if Some(tid) == tok.end_msg_id {
             self.pending_ids.clear();
             self.emitted_utf8_len = 0;
@@ -525,6 +648,10 @@ impl InklingStreamDecoder {
                 } else {
                     String::new()
                 };
+            }
+            if self.in_tool_json {
+                self.in_tool_json = false;
+                return "</tool_call>\n".to_string();
             }
             return String::new();
         }
@@ -549,6 +676,340 @@ impl InklingStreamDecoder {
             self.emitted_utf8_len = 0;
         }
         delta
+    }
+}
+
+// =============================================================================
+// Inkling Grammar + Tools Interop (`jundot/omlx` PR #6996)
+// =============================================================================
+
+/// Control token IDs used by [`InklingGrammarGuard`] to navigate Inkling-2 channels and tool escapes.
+#[derive(Debug, Clone, Copy)]
+pub struct InklingGrammarControlIds {
+    pub eos_id: u32,
+    pub eot_id: u32,
+    pub model_msg_id: Option<u32>,
+    pub thinking_start_id: Option<u32>,
+    pub text_start_id: Option<u32>,
+    pub end_msg_id: Option<u32>,
+    pub invoke_tool_json_id: Option<u32>,
+    pub invoke_tool_text_id: Option<u32>,
+}
+
+impl InklingGrammarControlIds {
+    pub fn from_tokenizer(tok: &InklingTokenizer) -> Self {
+        Self {
+            eos_id: tok.eos_id,
+            eot_id: tok.eot_id,
+            model_msg_id: tok.model_msg_id,
+            thinking_start_id: tok.thinking_start_id,
+            text_start_id: tok.text_start_id,
+            end_msg_id: tok.end_msg_id,
+            invoke_tool_json_id: tok.invoke_tool_json_id,
+            invoke_tool_text_id: tok.invoke_tool_text_id,
+        }
+    }
+
+    #[inline]
+    fn is_tool_invoke_token(&self, id: u32) -> bool {
+        Some(id) == self.invoke_tool_json_id || Some(id) == self.invoke_tool_text_id
+    }
+
+    #[inline]
+    fn eos_slice(&self) -> [u32; 2] {
+        [self.eos_id, self.eot_id]
+    }
+}
+
+/// Phase of [`InklingGrammarGuard`] coordinating Inkling-2 channels, JSON grammar, and tool escape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InklingGrammarPhase {
+    /// Awaiting `<|message_model|>`, `<|content_thinking|>`, `<|content_text|>`, or a tool opener.
+    PendingChannel,
+    /// Inside `<|content_thinking|>...<|end_message|>` (unconstrained until budget or channel close).
+    InThinkingChannel,
+    /// Matched a non-empty strict prefix of `<tool>` / `<tool_call>` before `{` when `has_tools == true`.
+    MatchingToolPrefix,
+    /// Actively constraining output tokens via [`JsonGrammarState`].
+    ConstrainingJson,
+    /// Grammar masking automatically bypassed because `has_tools == true` and the model opened a tool block.
+    BypassedForTools,
+}
+
+/// Inkling-2 structured JSON grammar guard with automatic tool-call escape (`jundot/omlx` PR #6996).
+///
+/// Wraps [`JsonGrammarState`] so Inkling's native channel tokens (`<|message_model|>`,
+/// `<|content_thinking|>`, `<|content_text|>`, `<|end_message|>`) pass cleanly, and automatically
+/// bypasses JSON grammar masking whenever `has_tools == true` and the model opens a `<tool>`,
+/// `<tool_call>`, `<|content_invoke_tool_json|>`, or `<|content_invoke_tool_text|>` block.
+#[derive(Debug, Clone)]
+pub struct InklingGrammarGuard {
+    json: JsonGrammarState,
+    ctrl: InklingGrammarControlIds,
+    phase: InklingGrammarPhase,
+    has_tools: bool,
+    allow_thinking: bool,
+    max_think_chars: usize,
+    think_chars: usize,
+    json_started: bool,
+    tool_prefix_buf: String,
+}
+
+impl InklingGrammarGuard {
+    pub fn new(
+        spec: &ResponseFormatSpec,
+        ctrl: InklingGrammarControlIds,
+        has_tools: bool,
+        allow_thinking: bool,
+        max_think_chars: usize,
+    ) -> Self {
+        Self {
+            json: JsonGrammarState::new_with_thinking(spec, allow_thinking, max_think_chars),
+            ctrl,
+            phase: InklingGrammarPhase::PendingChannel,
+            has_tools,
+            allow_thinking,
+            max_think_chars,
+            think_chars: 0,
+            json_started: false,
+            tool_prefix_buf: String::new(),
+        }
+    }
+
+    #[inline]
+    pub fn phase(&self) -> InklingGrammarPhase {
+        self.phase
+    }
+
+    #[inline]
+    pub fn is_bypassed(&self) -> bool {
+        self.phase == InklingGrammarPhase::BypassedForTools
+    }
+
+    #[inline]
+    pub fn is_json_complete(&self) -> bool {
+        self.phase == InklingGrammarPhase::ConstrainingJson && self.json.is_complete()
+    }
+
+    #[inline]
+    fn argmax_id(logits: &[f32]) -> u32 {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        best_i as u32
+    }
+
+    #[inline]
+    fn text_opens_tool_block(trimmed: &str) -> bool {
+        trimmed.starts_with("<tool>")
+            || trimmed.starts_with("<tool ")
+            || trimmed.starts_with("<tool_call>")
+            || trimmed.starts_with("<tool_call ")
+            || trimmed.contains("<tool>")
+            || trimmed.contains("<tool_call>")
+            || trimmed.contains("<|content_invoke_tool_json|>")
+            || trimmed.contains("<|content_invoke_tool_text|>")
+    }
+
+    #[inline]
+    fn text_is_tool_open_prefix(trimmed: &str) -> bool {
+        !trimmed.is_empty()
+            && ("<tool>".starts_with(trimmed) || "<tool_call>".starts_with(trimmed))
+    }
+
+    /// Select the next token ID from full-vocab `logits`, advancing the grammar + tool-escape state.
+    pub fn select_token<F>(
+        &mut self,
+        logits: &[f32],
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+        mut decode_piece: F,
+    ) -> u32
+    where
+        F: FnMut(u32) -> Option<String>,
+    {
+        if self.phase == InklingGrammarPhase::BypassedForTools {
+            return sample_from_logits(logits, sampling, rng) as u32;
+        }
+
+        let top_id = if sampling.temperature <= 0.0 {
+            Self::argmax_id(logits)
+        } else {
+            sample_from_logits(logits, sampling, rng) as u32
+        };
+
+        // Handle Inkling channel headers & tool-call escapes before JSON starts.
+        match self.phase {
+            InklingGrammarPhase::PendingChannel => {
+                if Some(top_id) == self.ctrl.model_msg_id {
+                    return top_id;
+                }
+                if self.allow_thinking && Some(top_id) == self.ctrl.thinking_start_id {
+                    self.phase = InklingGrammarPhase::InThinkingChannel;
+                    self.think_chars = 0;
+                    return top_id;
+                }
+                if Some(top_id) == self.ctrl.text_start_id {
+                    self.phase = InklingGrammarPhase::ConstrainingJson;
+                    // Inside `<|content_text|>`, switch JsonGrammarState to strict root JSON
+                    // (thinking already closed in Inkling's dedicated channel).
+                    if self.json.is_in_thinking() {
+                        if let Some(after_think) = self.json.try_advance_str("</think>") {
+                            self.json = after_think;
+                        }
+                    }
+                    return top_id;
+                }
+                if self.has_tools && self.ctrl.is_tool_invoke_token(top_id) {
+                    self.phase = InklingGrammarPhase::BypassedForTools;
+                    return top_id;
+                }
+                if self.has_tools
+                    && let Some(piece) = decode_piece(top_id)
+                {
+                    let trimmed = piece.trim_start();
+                    if Self::text_opens_tool_block(trimmed) {
+                        self.phase = InklingGrammarPhase::BypassedForTools;
+                        return top_id;
+                    }
+                    if Self::text_is_tool_open_prefix(trimmed) {
+                        self.tool_prefix_buf = trimmed.to_string();
+                        self.phase = InklingGrammarPhase::MatchingToolPrefix;
+                        return top_id;
+                    }
+                }
+                // Model skipped explicit `<|content_text|>` (e.g., raw prompt or direct JSON):
+                // transition into `ConstrainingJson` and constrain this token!
+                self.phase = InklingGrammarPhase::ConstrainingJson;
+            }
+            InklingGrammarPhase::InThinkingChannel => {
+                if self.has_tools && self.ctrl.is_tool_invoke_token(top_id) {
+                    self.phase = InklingGrammarPhase::BypassedForTools;
+                    return top_id;
+                }
+                if Some(top_id) == self.ctrl.end_msg_id {
+                    self.phase = InklingGrammarPhase::PendingChannel;
+                    return top_id;
+                }
+                if Some(top_id) == self.ctrl.text_start_id {
+                    self.phase = InklingGrammarPhase::ConstrainingJson;
+                    if self.json.is_in_thinking() {
+                        if let Some(after_think) = self.json.try_advance_str("</think>") {
+                            self.json = after_think;
+                        }
+                    }
+                    return top_id;
+                }
+                if self.max_think_chars > 0 && self.think_chars >= self.max_think_chars {
+                    if let Some(end_id) = self.ctrl.end_msg_id {
+                        self.phase = InklingGrammarPhase::PendingChannel;
+                        return end_id;
+                    }
+                    if let Some(txt_id) = self.ctrl.text_start_id {
+                        self.phase = InklingGrammarPhase::ConstrainingJson;
+                        if self.json.is_in_thinking() {
+                            if let Some(after_think) = self.json.try_advance_str("</think>") {
+                                self.json = after_think;
+                            }
+                        }
+                        return txt_id;
+                    }
+                }
+                if let Some(piece) = decode_piece(top_id) {
+                    self.think_chars = self.think_chars.saturating_add(piece.chars().count());
+                }
+                return top_id;
+            }
+            InklingGrammarPhase::MatchingToolPrefix => {
+                if self.ctrl.is_tool_invoke_token(top_id) {
+                    self.tool_prefix_buf.clear();
+                    self.phase = InklingGrammarPhase::BypassedForTools;
+                    return top_id;
+                }
+                if let Some(piece) = decode_piece(top_id) {
+                    let combined = format!("{}{}", self.tool_prefix_buf, piece);
+                    let trimmed = combined.trim_start();
+                    if Self::text_opens_tool_block(trimmed) {
+                        self.tool_prefix_buf.clear();
+                        self.phase = InklingGrammarPhase::BypassedForTools;
+                        return top_id;
+                    }
+                    if Self::text_is_tool_open_prefix(trimmed) {
+                        self.tool_prefix_buf = trimmed.to_string();
+                        return top_id;
+                    }
+                }
+                // Prefix diverged from `<tool>` / `<tool_call>`: fall back to strict JSON grammar.
+                self.tool_prefix_buf.clear();
+                self.phase = InklingGrammarPhase::ConstrainingJson;
+            }
+            InklingGrammarPhase::ConstrainingJson => {
+                if !self.json_started {
+                    if Some(top_id) == self.ctrl.model_msg_id || Some(top_id) == self.ctrl.text_start_id {
+                        return top_id;
+                    }
+                    if self.has_tools && self.ctrl.is_tool_invoke_token(top_id) {
+                        self.phase = InklingGrammarPhase::BypassedForTools;
+                        return top_id;
+                    }
+                    if self.has_tools
+                        && let Some(piece) = decode_piece(top_id)
+                    {
+                        let trimmed = piece.trim_start();
+                        if Self::text_opens_tool_block(trimmed) {
+                            self.phase = InklingGrammarPhase::BypassedForTools;
+                            return top_id;
+                        }
+                        if Self::text_is_tool_open_prefix(trimmed) {
+                            self.tool_prefix_buf = trimmed.to_string();
+                            self.phase = InklingGrammarPhase::MatchingToolPrefix;
+                            return top_id;
+                        }
+                    }
+                }
+            }
+            InklingGrammarPhase::BypassedForTools => unreachable!(),
+        }
+
+        // Now in `ConstrainingJson`: enforce strict JSON / JSON-Schema via `select_constrained_token`.
+        let eos_ids = self.ctrl.eos_slice();
+        if self.json.is_complete() {
+            if Some(top_id) == self.ctrl.end_msg_id {
+                return top_id;
+            }
+            return self.ctrl.eos_id;
+        }
+
+        let ctrl = self.ctrl;
+        if let Some((tok, next_st)) = select_constrained_token(&self.json, logits, &eos_ids, |id| {
+            // Never feed Inkling special control tags as raw JSON bytes.
+            if Some(id) == ctrl.model_msg_id
+                || Some(id) == ctrl.thinking_start_id
+                || Some(id) == ctrl.text_start_id
+                || Some(id) == ctrl.end_msg_id
+                || ctrl.is_tool_invoke_token(id)
+            {
+                return None;
+            }
+            decode_piece(id)
+        }) {
+            if let Some(ns) = next_st {
+                if let Some(piece) = decode_piece(tok)
+                    && piece.contains('{')
+                {
+                    self.json_started = true;
+                }
+                self.json = ns;
+            }
+            tok
+        } else {
+            self.ctrl.eos_id
+        }
     }
 }
 
@@ -1054,6 +1515,33 @@ struct InkArgmaxParams {
     pad2: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InkShortlistLmParams {
+    k_short: u32,
+    h: u32,
+    softcap: f32,
+    pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InkLmBatchParams {
+    m: u32,
+    k: u32,
+    b: u32,
+    softcap: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InkArgmaxBatchParams {
+    vocab_unpadded: u32,
+    n_rows: u32,
+    row_stride: u32,
+    pad0: u32,
+}
+
 // =============================================================================
 // Physical Layer Weight Layout (Zero-Copy Mapped per Physical Layer)
 // =============================================================================
@@ -1334,9 +1822,11 @@ struct InklingScratch {
     part_ml: MtlBuffer, // [16, n_head, MAX_SPLITS, 2] F32
     // Transposed X buffer for iq_*_gemv_t2..4_xt
     xt_buf: MtlBuffer, // [4 * max(H, q_dim)] FP16
+    // Short-vocab self-speculative lm_head batch hidden states `[MAX_SHORT_SPEC_K, H]` BF16 (36 KB)
+    short_spec_h: MtlBuffer,
     // LM head logits & argmax
     logits: MtlBuffer,    // [MAX_VERIFY_T, vocab_padded] F32
-    argmax_id: MtlBuffer, // [1] u32
+    argmax_id: MtlBuffer, // [MAX_VERIFY_T] u32
 }
 
 impl InklingScratch {
@@ -1415,8 +1905,9 @@ impl InklingScratch {
                 INKLING_MAX_VERIFY_T * hp.n_head * INKLING_MAX_ATTN_SPLITS * 8,
             )?,
             xt_buf: MtlBuffer::alloc(device, 4 * qd.max(h) * 2)?,
+            short_spec_h: MtlBuffer::alloc(device, INKLING_MAX_SHORT_SPEC_K * h * 2)?,
             logits: MtlBuffer::alloc(device, logit_rows * hp.vocab_padded * 4)?,
-            argmax_id: MtlBuffer::alloc(device, 16)?,
+            argmax_id: MtlBuffer::alloc(device, INKLING_MAX_VERIFY_T * 4)?,
         })
     }
 
@@ -1469,6 +1960,7 @@ impl InklingScratch {
             + self.part_o.len()
             + self.part_ml.len()
             + self.xt_buf.len()
+            + self.short_spec_h.len()
             + self.logits.len()
             + self.argmax_id.len()
     }
@@ -1663,6 +2155,34 @@ fn moe_gu_prefix(dtype: GgmlType) -> Result<&'static str> {
     }
 }
 
+fn shortlist_lm_kernel_name(dtype: GgmlType) -> Option<&'static str> {
+    match dtype {
+        GgmlType::IQ4_XS => Some("ink_lm_head_shortlist_iq4xs"),
+        GgmlType::Q4_K => Some("ink_lm_head_shortlist_q4k"),
+        GgmlType::Q5_K => Some("ink_lm_head_shortlist_q5k"),
+        GgmlType::Q6_K => Some("ink_lm_head_shortlist_q6k"),
+        GgmlType::Q8_0 => Some("ink_lm_head_shortlist_q8_0"),
+        GgmlType::IQ2_S => Some("ink_lm_head_shortlist_iq2s"),
+        GgmlType::IQ2_XS => Some("ink_lm_head_shortlist_iq2xs"),
+        GgmlType::IQ2_XXS => Some("ink_lm_head_shortlist_iq2xxs"),
+        GgmlType::IQ1_M => Some("ink_lm_head_shortlist_iq1m"),
+        GgmlType::IQ1_S => Some("ink_lm_head_shortlist_iq1s"),
+        _ => None,
+    }
+}
+
+/// Optional short-vocab self-speculative `lm_head` amortization step configuration.
+#[derive(Clone, Copy)]
+enum ShortSpecStep {
+    None,
+    Draft {
+        step_idx: usize,
+        snapshot_conv: bool,
+        run_shortlist: bool,
+        verify_batch_m: usize,
+    },
+}
+
 // =============================================================================
 // InklingEngine: Zero-Copy Weight Mapping + Forward Execution
 // =============================================================================
@@ -1679,6 +2199,8 @@ pub struct InklingEngine {
     output_res_query: MappedMetalSlice,
     phys_layers: Vec<InklingPhysLayer>,
     iq_tables: MtlBuffer,
+    shortlist_ids: MtlBuffer,
+    shortlist_k: usize,
     ane: Mutex<Option<InklingAnePrefill>>,
     mapped_bytes: usize,
 }
@@ -1818,9 +2340,36 @@ impl InklingEngine {
             });
         }
 
+        // Build compact high-frequency shortlist (`0..~4080` + special IDs, sorted & deduped; 16 KB!)
+        let mut init_specials: Vec<u32> = Vec::new();
+        for key in [
+            "tokenizer.ggml.eos_token_id",
+            "tokenizer.ggml.eot_token_id",
+            "tokenizer.ggml.padding_token_id",
+        ] {
+            if let Some(id) = gguf.get_u32(key) {
+                init_specials.push(id);
+            }
+        }
+        let shortlist_vec = build_shortlist_ids(
+            hp.vocab_unpadded,
+            inkling_shortlist_k(hp.vocab_unpadded),
+            &init_specials,
+        );
+        let shortlist_k = shortlist_vec.len();
+        let shortlist_ids = MtlBuffer::from_slice(
+            &ctx.device,
+            if shortlist_vec.is_empty() {
+                &[0u32]
+            } else {
+                shortlist_vec.as_slice()
+            },
+        )?;
+
         // Register mapped weights in MTLResidencySet for low-jitter Metal 3.1/4.0 decode!
-        let mut res_bufs: Vec<&MtlBuffer> = Vec::with_capacity(phys_layers.len() + 5);
+        let mut res_bufs: Vec<&MtlBuffer> = Vec::with_capacity(phys_layers.len() + 6);
         res_bufs.push(&iq_tables);
+        res_bufs.push(&shortlist_ids);
         res_bufs.push(&tok_norm.buf);
         res_bufs.push(&output_weight.buf);
         res_bufs.push(&output_norm.buf);
@@ -1845,11 +2394,38 @@ impl InklingEngine {
                 output_res_query,
                 phys_layers,
                 iq_tables,
+                shortlist_ids,
+                shortlist_k,
                 ane,
                 mapped_bytes,
             },
             gguf,
         ))
+    }
+
+    /// Refresh the GPU shortlist IDs buffer (e.g. once [`InklingTokenizer`] special IDs are resolved).
+    pub fn set_shortlist_ids(&mut self, ids: &[u32]) -> Result<()> {
+        if ids.is_empty() {
+            self.shortlist_k = 0;
+            return Ok(());
+        }
+        let buf = MtlBuffer::from_slice(&self.ctx.device, ids)?;
+        self.ctx.register_resident(&[&buf]);
+        self.shortlist_ids = buf;
+        self.shortlist_k = ids.len();
+        Ok(())
+    }
+
+    #[inline]
+    pub fn supports_short_spec(&self) -> bool {
+        self.shortlist_k > 0
+            && self.hp.hidden.is_multiple_of(256)
+            && shortlist_lm_kernel_name(self.output_weight_dtype).is_some()
+    }
+
+    #[inline]
+    pub fn shortlist_k(&self) -> usize {
+        self.shortlist_k
     }
 
     pub fn ane_prefill_active(&self) -> bool {
@@ -1862,7 +2438,7 @@ impl InklingEngine {
             .lock()
             .map(|c| c.cache_bytes())
             .unwrap_or(0);
-        self.mapped_bytes + self.iq_tables.len() + emb_c + state.state_bytes()
+        self.mapped_bytes + self.iq_tables.len() + self.shortlist_ids.len() + emb_c + state.state_bytes()
     }
 
     // -------------------------------------------------------------------------
@@ -2422,7 +2998,7 @@ impl InklingEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_rms_norm_act_to_bf16(
+    fn encode_rms_norm_act_to_bf16_off(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         x_buf: &ProtocolObject<dyn MTLBuffer>,
@@ -2430,6 +3006,7 @@ impl InklingEngine {
         w_buf: &ProtocolObject<dyn MTLBuffer>,
         w_off: usize,
         y_buf: &ProtocolObject<dyn MTLBuffer>,
+        y_off: usize,
         t_len: usize,
         use_bf16_act: bool,
     ) -> Result<()> {
@@ -2447,12 +3024,37 @@ impl InklingEngine {
         MetalContext::dispatch_1d(
             enc,
             pso,
-            &[(x_buf, x_off), (w_buf, w_off), (y_buf, 0)],
+            &[(x_buf, x_off), (w_buf, w_off), (y_buf, y_off)],
             &[(3, bytemuck::bytes_of(&p))],
             (t_len, 1, 1),
             (256, 1, 1),
         );
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_rms_norm_act_to_bf16(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &ProtocolObject<dyn MTLBuffer>,
+        x_off: usize,
+        w_buf: &ProtocolObject<dyn MTLBuffer>,
+        w_off: usize,
+        y_buf: &ProtocolObject<dyn MTLBuffer>,
+        t_len: usize,
+        use_bf16_act: bool,
+    ) -> Result<()> {
+        self.encode_rms_norm_act_to_bf16_off(
+            enc,
+            x_buf,
+            x_off,
+            w_buf,
+            w_off,
+            y_buf,
+            0,
+            t_len,
+            use_bf16_act,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2541,6 +3143,62 @@ impl InklingEngine {
         verify_mode: bool,
         greedy_argmax: bool,
     ) -> Result<Option<u32>> {
+        self.forward_tokens_ex(
+            state,
+            tokens,
+            compute_logits,
+            verify_mode,
+            greedy_argmax,
+            ShortSpecStep::None,
+        )
+    }
+
+    /// Execute one sequential trunk step inside a short-vocab self-speculative mini-burst (`T=1`).
+    ///
+    /// - When `snapshot_conv` is true (`step_idx == 0`), snapshots all 48 short-conv histories into
+    ///   rows `0..3` of `state.verify_conv` via a single GPU blit encoder before the trunk runs.
+    /// - Updates all 48 short-conv histories in-place for the next sequential step AND captures each
+    ///   slot's raw pre-conv inputs into row `3 + step_idx` of `state.verify_conv` for 0-ULP rollback.
+    /// - Stores the final normalized hidden state into `sc.short_spec_h[step_idx, H]`.
+    /// - If `verify_batch_m > 0`, fuses the batched `M = verify_batch_m` full-vocab `lm_head` +
+    ///   per-row GPU argmax directly into this command buffer!
+    /// - Otherwise, if `run_shortlist` is true, runs ONLY the `K_short` row-indexed shortlist
+    ///   `lm_head` + shortlist GPU argmax (`~50x` less DRAM bandwidth than full vocab!).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_short_spec_step(
+        &self,
+        state: &mut InklingState,
+        token: u32,
+        step_idx: usize,
+        snapshot_conv: bool,
+        run_shortlist: bool,
+        verify_batch_m: usize,
+    ) -> Result<()> {
+        self.forward_tokens_ex(
+            state,
+            &[token],
+            1,
+            false,
+            false,
+            ShortSpecStep::Draft {
+                step_idx,
+                snapshot_conv,
+                run_shortlist,
+                verify_batch_m,
+            },
+        )?;
+        Ok(())
+    }
+
+    fn forward_tokens_ex(
+        &self,
+        state: &mut InklingState,
+        tokens: &[u32],
+        compute_logits: usize,
+        verify_mode: bool,
+        greedy_argmax: bool,
+        short_spec: ShortSpecStep,
+    ) -> Result<Option<u32>> {
         let t_len = tokens.len();
         if t_len == 0 {
             return Ok(None);
@@ -2555,10 +3213,24 @@ impl InklingEngine {
         if verify_mode && t_len > INKLING_MAX_VERIFY_T {
             bail!("verify_mode supports at most {INKLING_MAX_VERIFY_T} tokens (got {t_len})");
         }
+        let short_spec_step_idx = match short_spec {
+            ShortSpecStep::None => None,
+            ShortSpecStep::Draft { step_idx, .. } => {
+                if t_len != 1 || verify_mode {
+                    bail!("ShortSpecStep::Draft requires t_len == 1 and verify_mode == false");
+                }
+                if step_idx >= INKLING_MAX_SHORT_SPEC_K {
+                    bail!(
+                        "ShortSpecStep step_idx {step_idx} >= max {INKLING_MAX_SHORT_SPEC_K}"
+                    );
+                }
+                Some(step_idx)
+            }
+        };
 
         let use_bf16_act = t_len > 8 && inkling_prefill_bf16_enabled();
         state.ensure_scratch(&self.ctx.device, &self.hp, t_len, use_bf16_act)?;
-        if verify_mode {
+        if verify_mode || short_spec_step_idx.is_some() {
             state.ensure_verify_conv(&self.ctx.device, &self.hp)?;
         }
 
@@ -2584,7 +3256,10 @@ impl InklingEngine {
             .ane
             .lock()
             .map_err(|_| anyhow!("InklingAnePrefill mutex poisoned"))?;
-        let use_ane = !verify_mode && is_ane_prefill_bucket(t_len) && ane_guard.is_some();
+        let use_ane = !verify_mode
+            && short_spec_step_idx.is_none()
+            && is_ane_prefill_bucket(t_len)
+            && ane_guard.is_some();
         if use_ane {
             if let Some(ane) = ane_guard.as_mut() {
                 ane.ensure_bucket(&self.ctx.device, t_len)?;
@@ -2599,8 +3274,55 @@ impl InklingEngine {
         let sc = &state.scratch;
         let verify_conv = state.verify_conv.as_ref();
 
-        // Open initial CB: token_embd_norm -> sc.cur
+        // Open initial CB (optionally snapshotting all 48 short-conv histories on short_spec step 0!)
         let mut cb = self.ctx.new_command_buffer();
+        if matches!(
+            short_spec,
+            ShortSpecStep::Draft {
+                snapshot_conv: true,
+                ..
+            }
+        ) {
+            let vc = verify_conv.expect("verify_conv allocated for short_spec");
+            let kv_hist_bytes = (hp.l_cache - 1) * hp.kv_dim * 4;
+            let h_hist_bytes = (hp.l_cache - 1) * hp.hidden * 4;
+            let blit = cb
+                .blitCommandEncoder()
+                .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+            for (slot_idx, slot) in state.slots.iter().enumerate() {
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        slot.k_hist.raw(),
+                        0,
+                        vc.k_raw[slot_idx].raw(),
+                        0,
+                        kv_hist_bytes,
+                    );
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        slot.v_hist.raw(),
+                        0,
+                        vc.v_raw[slot_idx].raw(),
+                        0,
+                        kv_hist_bytes,
+                    );
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        slot.attn_post_hist.raw(),
+                        0,
+                        vc.attn_post_raw[slot_idx].raw(),
+                        0,
+                        h_hist_bytes,
+                    );
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        slot.ffn_post_hist.raw(),
+                        0,
+                        vc.ffn_post_raw[slot_idx].raw(),
+                        0,
+                        h_hist_bytes,
+                    );
+                }
+            }
+            blit.endEncoding();
+        }
         let mut enc = MetalContext::new_concurrent_encoder(&cb);
         {
             let norm_p = InkNormParams {
@@ -2640,6 +3362,7 @@ impl InklingEngine {
         let pso_hist_bf16 = self.ctx.pipeline("ink_short_conv_update_hist_bf16")?;
         let pso_hist_f32 = self.ctx.pipeline("ink_short_conv_update_hist_f32")?;
         let pso_bf16_to_f32 = self.ctx.pipeline("ink_bf16_to_f32_vec")?;
+        let pso_copy_f32 = self.ctx.pipeline("ink_copy_f32_vec")?;
         let pso_q_clip = self.ctx.pipeline("ink_q_clip_bf16_to_f32")?;
         let pso_k_clip = self.ctx.pipeline("ink_k_clip_and_cache")?;
         let pso_v_norm = self.ctx.pipeline("ink_v_norm_and_cache")?;
@@ -2887,6 +3610,7 @@ impl InklingEngine {
                         pos_start,
                         false, // skip GPU attn_gate — ANE computes it concurrently!
                         verify_mode,
+                        None,
                         pso_conv_bf16,
                         pso_hist_bf16,
                         pso_bf16_to_f32,
@@ -2930,6 +3654,7 @@ impl InklingEngine {
                     pos_start,
                     true, // compute GPU attn_gate
                     verify_mode,
+                    short_spec_step_idx,
                     pso_conv_bf16,
                     pso_hist_bf16,
                     pso_bf16_to_f32,
@@ -3131,6 +3856,19 @@ impl InklingEngine {
                     (h.div_ceil(256), 1, 1),
                     (256, 1, 1),
                 );
+                if let Some(s_idx) = short_spec_step_idx {
+                    let vc = verify_conv.expect("verify_conv allocated for short_spec");
+                    let n_el = h as u32;
+                    let dst_off = ((hp.l_cache - 1) + s_idx) * h * 4;
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        pso_bf16_to_f32,
+                        &[(sc.attn_o_bf16.raw(), 0), (vc.attn_post_raw[slot_idx].raw(), dst_off)],
+                        &[(2, bytemuck::bytes_of(&n_el))],
+                        (h.div_ceil(256), 1, 1),
+                        (256, 1, 1),
+                    );
+                }
             }
             MetalContext::barrier_all(&enc);
 
@@ -3514,6 +4252,19 @@ impl InklingEngine {
                     (h.div_ceil(256), 1, 1),
                     (256, 1, 1),
                 );
+                if let Some(s_idx) = short_spec_step_idx {
+                    let vc = verify_conv.expect("verify_conv allocated for short_spec");
+                    let n_el = h as u32;
+                    let dst_off = ((hp.l_cache - 1) + s_idx) * h * 4;
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        pso_copy_f32,
+                        &[(sc.moe_out.raw(), 0), (vc.ffn_post_raw[slot_idx].raw(), dst_off)],
+                        &[(2, bytemuck::bytes_of(&n_el))],
+                        (h.div_ceil(256), 1, 1),
+                        (256, 1, 1),
+                    );
+                }
                 MetalContext::barrier_all(&enc);
             }
 
@@ -3550,44 +4301,102 @@ impl InklingEngine {
             )?;
             MetalContext::barrier_all(&enc);
 
-            let (logit_rows, src_off_bytes) = if compute_logits == 1 {
-                (1usize, (t_len - 1) * h * act_elem_bytes)
-            } else {
-                (compute_logits.min(t_len), 0usize)
-            };
+            match short_spec {
+                ShortSpecStep::Draft {
+                    step_idx,
+                    run_shortlist,
+                    verify_batch_m,
+                    ..
+                } => {
+                    let h_off = step_idx * h * 2;
+                    self.encode_rms_norm_act_to_bf16_off(
+                        &enc,
+                        sc.mixed.raw(),
+                        0,
+                        self.output_norm.buf.raw(),
+                        self.output_norm.inner_offset,
+                        sc.short_spec_h.raw(),
+                        h_off,
+                        1,
+                        false,
+                    )?;
+                    MetalContext::barrier_all(&enc);
 
-            self.encode_rms_norm_act_to_bf16(
-                &enc,
-                sc.mixed.raw(),
-                src_off_bytes,
-                self.output_norm.buf.raw(),
-                self.output_norm.inner_offset,
-                sc.ffn_norm_bf16.raw(),
-                logit_rows,
-                use_bf16_act,
-            )?;
-            MetalContext::barrier_all(&enc);
+                    if verify_batch_m > 0 {
+                        self.encode_lm_head_from(
+                            &enc,
+                            sc.short_spec_h.raw(),
+                            0,
+                            sc.logits.raw(),
+                            verify_batch_m,
+                        )?;
+                        MetalContext::barrier_all(&enc);
+                        self.encode_argmax_batch(
+                            &enc,
+                            sc.logits.raw(),
+                            sc.argmax_id.raw(),
+                            verify_batch_m,
+                        )?;
+                    } else if run_shortlist {
+                        self.encode_lm_head_shortlist(
+                            &enc,
+                            sc.short_spec_h.raw(),
+                            h_off,
+                            sc.logits.raw(),
+                            self.shortlist_ids.raw(),
+                            self.shortlist_k,
+                        )?;
+                        MetalContext::barrier_all(&enc);
+                        self.encode_argmax_shortlist(
+                            &enc,
+                            sc.logits.raw(),
+                            self.shortlist_ids.raw(),
+                            sc.argmax_id.raw(),
+                            self.shortlist_k,
+                        )?;
+                    }
+                }
+                ShortSpecStep::None => {
+                    let (logit_rows, src_off_bytes) = if compute_logits == 1 {
+                        (1usize, (t_len - 1) * h * act_elem_bytes)
+                    } else {
+                        (compute_logits.min(t_len), 0usize)
+                    };
 
-            self.encode_lm_head(&enc, sc, logit_rows)?;
-            MetalContext::barrier_all(&enc);
+                    self.encode_rms_norm_act_to_bf16(
+                        &enc,
+                        sc.mixed.raw(),
+                        src_off_bytes,
+                        self.output_norm.buf.raw(),
+                        self.output_norm.inner_offset,
+                        sc.ffn_norm_bf16.raw(),
+                        logit_rows,
+                        use_bf16_act,
+                    )?;
+                    MetalContext::barrier_all(&enc);
 
-            if greedy_argmax && logit_rows == 1 {
-                let ap = InkArgmaxParams {
-                    vocab_unpadded: hp.vocab_unpadded as u32,
-                    pad0: 0,
-                    pad1: 0,
-                    pad2: 0,
-                };
-                let pso_am = self.ctx.pipeline("ink_argmax_f32")?;
-                MetalContext::dispatch_1d(
-                    &enc,
-                    pso_am,
-                    &[(sc.logits.raw(), 0), (sc.argmax_id.raw(), 0)],
-                    &[(2, bytemuck::bytes_of(&ap))],
-                    (1, 1, 1),
-                    (256, 1, 1),
-                );
-                argmax_computed = true;
+                    self.encode_lm_head(&enc, sc, logit_rows)?;
+                    MetalContext::barrier_all(&enc);
+
+                    if greedy_argmax && logit_rows == 1 {
+                        let ap = InkArgmaxParams {
+                            vocab_unpadded: hp.vocab_unpadded as u32,
+                            pad0: 0,
+                            pad1: 0,
+                            pad2: 0,
+                        };
+                        let pso_am = self.ctx.pipeline("ink_argmax_f32")?;
+                        MetalContext::dispatch_1d(
+                            &enc,
+                            pso_am,
+                            &[(sc.logits.raw(), 0), (sc.argmax_id.raw(), 0)],
+                            &[(2, bytemuck::bytes_of(&ap))],
+                            (1, 1, 1),
+                            (256, 1, 1),
+                        );
+                        argmax_computed = true;
+                    }
+                }
             }
         }
 
@@ -3629,6 +4438,7 @@ impl InklingEngine {
         pos_start: usize,
         run_gpu_gate: bool,
         verify_mode: bool,
+        short_spec_step_idx: Option<usize>,
         pso_conv_bf16: &ProtocolObject<dyn MTLComputePipelineState>,
         pso_hist_bf16: &ProtocolObject<dyn MTLComputePipelineState>,
         pso_bf16_to_f32: &ProtocolObject<dyn MTLComputePipelineState>,
@@ -3788,6 +4598,27 @@ impl InklingEngine {
                 (hp.kv_dim.div_ceil(256), 1, 1),
                 (256, 1, 1),
             );
+            if let Some(s_idx) = short_spec_step_idx {
+                let vc = verify_conv.expect("verify_conv allocated for short_spec");
+                let n_el = hp.kv_dim as u32;
+                let dst_off = ((hp.l_cache - 1) + s_idx) * hp.kv_dim * 4;
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_bf16_to_f32,
+                    &[(sc.k_bf16.raw(), 0), (vc.k_raw[slot_idx].raw(), dst_off)],
+                    &[(2, bytemuck::bytes_of(&n_el))],
+                    (hp.kv_dim.div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_bf16_to_f32,
+                    &[(sc.v_bf16.raw(), 0), (vc.v_raw[slot_idx].raw(), dst_off)],
+                    &[(2, bytemuck::bytes_of(&n_el))],
+                    (hp.kv_dim.div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                );
+            }
         }
 
         let k_clip_p = InkQkClipParams {
@@ -3841,8 +4672,48 @@ impl InklingEngine {
         sc: &InklingScratch,
         logit_rows: usize,
     ) -> Result<()> {
+        self.encode_lm_head_from(enc, sc.ffn_norm_bf16.raw(), 0, sc.logits.raw(), logit_rows)
+    }
+
+    fn encode_lm_head_from(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &ProtocolObject<dyn MTLBuffer>,
+        x_off: usize,
+        logits_buf: &ProtocolObject<dyn MTLBuffer>,
+        logit_rows: usize,
+    ) -> Result<()> {
         let hp = &self.hp;
         let v_out = hp.vocab_unpadded;
+
+        if self.output_weight_dtype == GgmlType::Q8_0 {
+            let mut row_off = 0usize;
+            let pso = self.ctx.pipeline("ink_lm_head_batch_q8_0")?;
+            while row_off < logit_rows {
+                let chunk_b = (logit_rows - row_off).min(8);
+                let p = InkLmBatchParams {
+                    m: v_out as u32,
+                    k: hp.hidden as u32,
+                    b: chunk_b as u32,
+                    softcap: hp.final_logit_softcapping,
+                };
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso,
+                    &[
+                        (x_buf, x_off + row_off * hp.hidden * 2),
+                        (self.output_weight.buf.raw(), self.output_weight.inner_offset),
+                        (logits_buf, row_off * v_out * 4),
+                    ],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (v_out.div_ceil(8), 1, 1),
+                    (128, 1, 1),
+                );
+                row_off += chunk_b;
+            }
+            return Ok(());
+        }
+
         let lm_p = Q4kGemvParams {
             m: v_out as u32,
             n: hp.hidden as u32,
@@ -3856,13 +4727,13 @@ impl InklingEngine {
 
         if self.output_weight_dtype == GgmlType::Q4_K {
             let bufs = [
-                (sc.ffn_norm_bf16.raw(), 0),
+                (x_buf, x_off),
                 (self.output_weight.buf.raw(), self.output_weight.inner_offset),
-                (sc.logits.raw(), 0),
+                (logits_buf, 0),
             ];
             let (name, rows_tg, tgs) = if logit_rows == 1 {
                 ("q4k_lm_head_t1", 16, 64)
-            } else if logit_rows <= 3 {
+            } else if logit_rows <= 4 {
                 ("q4k_lm_head_t24", 16, 64)
             } else if logit_rows <= 8 {
                 ("q4k_lm_head_batch_b8", 32, 32)
@@ -3883,9 +4754,9 @@ impl InklingEngine {
 
         let prefix = iq_kernel_prefix(self.output_weight_dtype)?;
         let bufs = [
-            (sc.ffn_norm_bf16.raw(), 0),
+            (x_buf, x_off),
             (self.output_weight.buf.raw(), self.output_weight.inner_offset),
-            (sc.logits.raw(), 0),
+            (logits_buf, 0),
             (self.iq_tables.raw(), 0),
         ];
         if logit_rows == 1 {
@@ -3924,6 +4795,211 @@ impl InklingEngine {
                 (tgs, 1, 1),
             );
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_lm_head_shortlist(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &ProtocolObject<dyn MTLBuffer>,
+        x_off: usize,
+        out_logits: &ProtocolObject<dyn MTLBuffer>,
+        shortlist_buf: &ProtocolObject<dyn MTLBuffer>,
+        k_short: usize,
+    ) -> Result<()> {
+        let name = shortlist_lm_kernel_name(self.output_weight_dtype).ok_or_else(|| {
+            anyhow!(
+                "No shortlist LM head kernel for output.weight dtype {:?}",
+                self.output_weight_dtype
+            )
+        })?;
+        let p = InkShortlistLmParams {
+            k_short: k_short as u32,
+            h: self.hp.hidden as u32,
+            softcap: self.hp.final_logit_softcapping,
+            pad0: 0,
+        };
+        let pso = self.ctx.pipeline(name)?;
+        if self.output_weight_dtype == GgmlType::Q8_0 {
+            MetalContext::dispatch_1d(
+                enc,
+                pso,
+                &[
+                    (x_buf, x_off),
+                    (self.output_weight.buf.raw(), self.output_weight.inner_offset),
+                    (shortlist_buf, 0),
+                    (out_logits, 0),
+                ],
+                &[(4, bytemuck::bytes_of(&p))],
+                (k_short.div_ceil(8), 1, 1),
+                (128, 1, 1),
+            );
+        } else {
+            MetalContext::dispatch_1d(
+                enc,
+                pso,
+                &[
+                    (x_buf, x_off),
+                    (self.output_weight.buf.raw(), self.output_weight.inner_offset),
+                    (shortlist_buf, 0),
+                    (self.iq_tables.raw(), 0),
+                    (out_logits, 0),
+                ],
+                &[(5, bytemuck::bytes_of(&p))],
+                (k_short.div_ceil(8), 1, 1),
+                (64, 1, 1),
+            );
+        }
+        Ok(())
+    }
+
+    fn encode_argmax_shortlist(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        shortlist_logits: &ProtocolObject<dyn MTLBuffer>,
+        shortlist_buf: &ProtocolObject<dyn MTLBuffer>,
+        out_id: &ProtocolObject<dyn MTLBuffer>,
+        k_short: usize,
+    ) -> Result<()> {
+        let ap = InkArgmaxParams {
+            vocab_unpadded: k_short as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        let pso = self.ctx.pipeline("ink_argmax_shortlist_f32")?;
+        MetalContext::dispatch_1d(
+            enc,
+            pso,
+            &[(shortlist_logits, 0), (shortlist_buf, 0), (out_id, 0)],
+            &[(3, bytemuck::bytes_of(&ap))],
+            (1, 1, 1),
+            (256, 1, 1),
+        );
+        Ok(())
+    }
+
+    fn encode_argmax_batch(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        logits_buf: &ProtocolObject<dyn MTLBuffer>,
+        out_ids_buf: &ProtocolObject<dyn MTLBuffer>,
+        n_rows: usize,
+    ) -> Result<()> {
+        let ap = InkArgmaxBatchParams {
+            vocab_unpadded: self.hp.vocab_unpadded as u32,
+            n_rows: n_rows as u32,
+            row_stride: self.hp.vocab_unpadded as u32,
+            pad0: 0,
+        };
+        let pso = self.ctx.pipeline("ink_argmax_batch_f32")?;
+        MetalContext::dispatch_1d(
+            enc,
+            pso,
+            &[(logits_buf, 0), (out_ids_buf, 0)],
+            &[(2, bytemuck::bytes_of(&ap))],
+            (n_rows, 1, 1),
+            (256, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Run a standalone batched full-vocab `lm_head` + per-row GPU argmax over `sc.short_spec_h[0..m]`
+    /// (used when a short-spec mini-burst stops early on a drafted EOS before reaching `K`).
+    fn verify_short_spec_batch(&self, state: &mut InklingState, m: usize) -> Result<Vec<u32>> {
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        let sc = &state.scratch;
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_concurrent_encoder(&cb);
+        self.encode_lm_head_from(&enc, sc.short_spec_h.raw(), 0, sc.logits.raw(), m)?;
+        MetalContext::barrier_all(&enc);
+        self.encode_argmax_batch(&enc, sc.logits.raw(), sc.argmax_id.raw(), m)?;
+        enc.endEncoding();
+        cb.commit();
+        crate::metal::wait_command_buffer_if(&cb, true);
+        if let Some(err) = cb.error() {
+            bail!(
+                "Metal CB failed in verify_short_spec_batch: {}",
+                err.localizedDescription()
+            );
+        }
+        Ok(self.read_argmax_batch(state, m))
+    }
+
+    fn read_argmax_batch(&self, state: &InklingState, m: usize) -> Vec<u32> {
+        state.scratch.argmax_id.as_slice::<u32>(m).to_vec()
+    }
+
+    /// Roll back `state.seq_pos` and all 48 slots' 3-slot short-conv histories to `pos_0 + n_keep`
+    /// after a mid-burst mismatch in short-vocab self-speculative decode (`0-ULP` bit-exact!).
+    ///
+    /// Because `vc.*_raw[slot]` holds `[h_{-3}, h_{-2}, h_{-1}, x_0, x_1, ..., x_{K-1}]`,
+    /// the exact 3-slot history after `n_keep` steps is the contiguous slice `[n_keep .. n_keep + 3]`.
+    pub fn rollback_short_spec_state(
+        &self,
+        state: &mut InklingState,
+        pos_0: usize,
+        n_keep: usize,
+    ) -> Result<()> {
+        let vc = state
+            .verify_conv
+            .as_ref()
+            .ok_or_else(|| anyhow!("rollback_short_spec_state called without verify_conv"))?;
+        let hp = &self.hp;
+        let kv_hist_bytes = (hp.l_cache - 1) * hp.kv_dim * 4;
+        let h_hist_bytes = (hp.l_cache - 1) * hp.hidden * 4;
+        let kv_src_off = n_keep * hp.kv_dim * 4;
+        let h_src_off = n_keep * hp.hidden * 4;
+
+        let cb = self.ctx.new_command_buffer();
+        let blit = cb
+            .blitCommandEncoder()
+            .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+        for (slot_idx, slot) in state.slots.iter().enumerate() {
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    vc.k_raw[slot_idx].raw(),
+                    kv_src_off,
+                    slot.k_hist.raw(),
+                    0,
+                    kv_hist_bytes,
+                );
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    vc.v_raw[slot_idx].raw(),
+                    kv_src_off,
+                    slot.v_hist.raw(),
+                    0,
+                    kv_hist_bytes,
+                );
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    vc.attn_post_raw[slot_idx].raw(),
+                    h_src_off,
+                    slot.attn_post_hist.raw(),
+                    0,
+                    h_hist_bytes,
+                );
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    vc.ffn_post_raw[slot_idx].raw(),
+                    h_src_off,
+                    slot.ffn_post_hist.raw(),
+                    0,
+                    h_hist_bytes,
+                );
+            }
+        }
+        blit.endEncoding();
+        cb.commit();
+        crate::metal::wait_command_buffer_if(&cb, true);
+        if let Some(err) = cb.error() {
+            bail!(
+                "Metal CB failed in rollback_short_spec_state: {}",
+                err.localizedDescription()
+            );
+        }
+        state.seq_pos = pos_0 + n_keep;
         Ok(())
     }
 
@@ -4046,6 +5122,9 @@ pub struct InklingDecodeStats {
     pub verify_steps: usize,
     pub draft_proposed: usize,
     pub draft_accepted: usize,
+    pub short_spec_bursts: usize,
+    pub short_spec_drafted: usize,
+    pub short_spec_accepted: usize,
 }
 
 pub struct InklingRuntime {
@@ -4062,8 +5141,17 @@ pub struct InklingRuntime {
 impl InklingRuntime {
     pub fn load(cfg: &InklingConfig) -> Result<(Self, Arc<InklingTokenizer>)> {
         let t0 = Instant::now();
-        let (engine, gguf) = InklingEngine::load(&cfg.model_path)?;
+        let (mut engine, gguf) = InklingEngine::load(&cfg.model_path)?;
         let tokenizer = Arc::new(InklingTokenizer::from_gguf(&gguf)?);
+        {
+            let sl_k = inkling_shortlist_k(engine.hp.vocab_unpadded);
+            let sl_ids = build_shortlist_ids(
+                engine.hp.vocab_unpadded,
+                sl_k,
+                &tokenizer.special_shortlist_ids(),
+            );
+            engine.set_shortlist_ids(&sl_ids)?;
+        }
         let state = InklingState::new(&engine.ctx.device, &engine.hp, cfg.max_seq)?;
         {
             let mut state_bufs: Vec<&MtlBuffer> = Vec::with_capacity(state.slots.len() * 6);
@@ -4132,6 +5220,18 @@ impl InklingRuntime {
         sampling: SamplingParams,
         rng: &mut Rng64,
     ) -> Result<(u32, f64)> {
+        self.prefill_with_grammar(prompt_ids, sampling, rng, None, None)
+    }
+
+    /// Prefill `prompt_ids` with optional [`InklingGrammarGuard`] structured-output constraint.
+    pub fn prefill_with_grammar(
+        &mut self,
+        prompt_ids: &[u32],
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+        mut grammar: Option<&mut InklingGrammarGuard>,
+        grammar_tok: Option<&InklingTokenizer>,
+    ) -> Result<(u32, f64)> {
         if prompt_ids.is_empty() {
             bail!("Cannot prefill empty prompt");
         }
@@ -4144,6 +5244,7 @@ impl InklingRuntime {
         let t0 = Instant::now();
         let total = prompt_ids.len();
         let greedy = sampling.temperature <= 0.0;
+        let grammar_active = grammar.as_deref().is_some_and(|g| !g.is_bypassed());
         let ane_on = self.engine.ane_prefill_active();
 
         let mut offset = 0usize;
@@ -4169,12 +5270,17 @@ impl InklingRuntime {
                 &prompt_ids[offset..offset + chunk],
                 if is_last { 1 } else { 0 },
                 false,
-                is_last && greedy,
+                is_last && greedy && !grammar_active,
             )?;
             offset += chunk;
         }
 
-        let first_tok = if greedy {
+        let first_tok = if let (Some(guard), Some(tk)) = (grammar.as_deref_mut(), grammar_tok)
+            && !guard.is_bypassed()
+        {
+            let logits = self.engine.logits_row(&self.state, 0);
+            guard.select_token(logits, sampling, rng, |id| tk.decode_token_piece(id))
+        } else if greedy {
             last_argmax.unwrap_or_else(|| {
                 let logits = self.engine.logits_row(&self.state, 0);
                 sample_from_logits(logits, sampling, rng) as u32
@@ -4191,7 +5297,9 @@ impl InklingRuntime {
     }
 
     /// Decode up to `max_tokens` starting from `first_tok`, using zero-RAM `ContextCopyOnly`
-    /// speculation (`ContextCopyWindow` `7->15` + `SuffixAutomatonDrafter`) when enabled!
+    /// speculation (`ContextCopyWindow` `7->15` + `SuffixAutomatonDrafter`) when enabled,
+    /// falling back to short-vocab self-speculative `lm_head` amortization (`INKLING_SHORT_SPEC`)
+    /// during standalone greedy decode!
     #[allow(clippy::too_many_arguments)]
     pub fn decode_with_logprobs<F>(
         &mut self,
@@ -4203,6 +5311,42 @@ impl InklingRuntime {
         rng: &mut Rng64,
         top_logprobs: Option<usize>,
         lp_tok: Option<&InklingTokenizer>,
+        on_token: F,
+    ) -> Result<InklingDecodeStats>
+    where
+        F: FnMut(u32, Option<TokenLogprob>) -> bool,
+    {
+        self.decode_with_grammar(
+            first_tok,
+            max_tokens,
+            use_spec,
+            eos_set,
+            sampling,
+            rng,
+            top_logprobs,
+            lp_tok,
+            None,
+            None,
+            on_token,
+        )
+    }
+
+    /// Decode up to `max_tokens` with optional [`InklingGrammarGuard`] (JSON grammar + automatic
+    /// tool-call escape), `ContextCopyOnly` speculation, and short-vocab self-speculative `lm_head`
+    /// amortization (`INKLING_SHORT_SPEC`, default on for greedy decode).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_with_grammar<F>(
+        &mut self,
+        first_tok: u32,
+        max_tokens: usize,
+        use_spec: bool,
+        eos_set: &HashSet<u32>,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+        top_logprobs: Option<usize>,
+        lp_tok: Option<&InklingTokenizer>,
+        mut grammar: Option<&mut InklingGrammarGuard>,
+        grammar_tok: Option<&InklingTokenizer>,
         mut on_token: F,
     ) -> Result<InklingDecodeStats>
     where
@@ -4216,7 +5360,9 @@ impl InklingRuntime {
         let t_start = Instant::now();
         let greedy = sampling.temperature <= 0.0;
         let want_lp = top_logprobs.is_some();
-        let spec_active = use_spec && !want_lp;
+        let short_spec_env = inkling_short_spec_enabled();
+        let short_spec_k = inkling_short_spec_k();
+        let engine_short_spec_ok = self.engine.supports_short_spec();
 
         // Emit first_tok (already sampled from prefill logits)
         let first_lp = if let (Some(k), Some(tk)) = (top_logprobs, lp_tok) {
@@ -4240,6 +5386,15 @@ impl InklingRuntime {
         let mut copy_win = ContextCopyWindow::default();
 
         while stats.tokens_generated < max_tokens && self.state.seq_pos + 1 < self.state.max_seq {
+            let grammar_active = grammar.as_deref().is_some_and(|g| !g.is_bypassed());
+            let spec_active = use_spec && !want_lp && !grammar_active;
+            let short_spec_active = greedy
+                && !want_lp
+                && !grammar_active
+                && short_spec_env
+                && short_spec_k >= 2
+                && engine_short_spec_ok;
+
             let rem_tokens = max_tokens - stats.tokens_generated;
             let rem_ctx = self.state.max_seq - self.state.seq_pos - 1;
             let max_draft = if spec_active {
@@ -4265,7 +5420,7 @@ impl InklingRuntime {
             };
 
             if draft.len() >= 2 {
-                // Speculative verification step: verify `[cur_tok, draft[0], ..., draft[m-1]]`!
+                // 1. ContextCopyOnly speculative verification: verify `[cur_tok, draft[0], ..., draft[m-1]]`!
                 let mut batch = Vec::with_capacity(1 + draft.len());
                 batch.push(cur_tok);
                 batch.extend_from_slice(&draft);
@@ -4340,15 +5495,102 @@ impl InklingRuntime {
                 copy_win.observe_miss();
             }
 
-            // Standard T=1 decode step
+            // 2. Short-Vocab Self-Speculative `lm_head` Amortization (`koshibatRL/dram-per-token`):
+            //    Run `K` sequential trunk steps with the ~50x smaller 4096-row shortlist `lm_head`,
+            //    then ONE batched `M=K` full-vocab `output.weight` GEMM + per-row GPU argmax!
+            if short_spec_active {
+                let rem_ctx_steps = self.state.max_seq.saturating_sub(self.state.seq_pos);
+                let burst_k = short_spec_k.min(rem_tokens).min(rem_ctx_steps);
+                if burst_k >= 2 {
+                    let pos_0 = self.state.seq_pos;
+                    let mut step_tok = cur_tok;
+                    let mut drafted: Vec<u32> = Vec::with_capacity(burst_k);
+                    let mut steps_run = 0usize;
+                    let mut verified_opt: Option<Vec<u32>> = None;
+
+                    for s in 0..burst_k {
+                        let is_last = s + 1 == burst_k;
+                        self.engine.forward_short_spec_step(
+                            &mut self.state,
+                            step_tok,
+                            s,
+                            s == 0,
+                            !is_last,
+                            if is_last { burst_k } else { 0 },
+                        )?;
+                        steps_run = s + 1;
+
+                        if is_last {
+                            verified_opt = Some(self.engine.read_argmax_batch(&self.state, burst_k));
+                        } else {
+                            let d_tok = self.engine.read_argmax_batch(&self.state, 1)[0];
+                            drafted.push(d_tok);
+                            step_tok = d_tok;
+                            if eos_set.contains(&d_tok) {
+                                verified_opt =
+                                    Some(self.engine.verify_short_spec_batch(&mut self.state, steps_run)?);
+                                break;
+                            }
+                        }
+                    }
+
+                    let verified = verified_opt.unwrap_or_default();
+                    stats.short_spec_bursts += 1;
+                    stats.short_spec_drafted += steps_run.saturating_sub(1);
+
+                    let mut n_keep = 0usize;
+                    let mut stopped = false;
+                    let mut next_cur_tok = cur_tok;
+                    for (j, &tok) in verified.iter().enumerate().take(steps_run) {
+                        n_keep = j + 1;
+                        stats.tokens_generated += 1;
+                        next_cur_tok = tok;
+                        if eos_set.contains(&tok)
+                            || !on_token(tok, None)
+                            || stats.tokens_generated >= max_tokens
+                        {
+                            stopped = true;
+                            break;
+                        }
+                        self.history.push(tok);
+                        self.sam.feed_token(tok);
+                        if j + 1 < steps_run {
+                            if drafted[j] == tok {
+                                stats.short_spec_accepted += 1;
+                            } else {
+                                // First mismatch at `j`: `t_0..=t_j` are 100% exact; roll back
+                                // `seq_pos` and all 48 short-conv histories cleanly to `pos_0 + j + 1`.
+                                break;
+                            }
+                        }
+                    }
+
+                    if n_keep < steps_run {
+                        self.engine
+                            .rollback_short_spec_state(&mut self.state, pos_0, n_keep)?;
+                    }
+                    cur_tok = next_cur_tok;
+                    if stopped {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            // 3. Standard T=1 decode step (sampling, logprobs, active JSON grammar, or final token)
             let am = self.engine.forward_tokens(
                 &mut self.state,
                 &[cur_tok],
                 1,
                 false,
-                greedy && !want_lp,
+                greedy && !want_lp && !grammar_active,
             )?;
-            let next_tok = if greedy && !want_lp {
+            let next_tok = if let (Some(guard), Some(tk)) = (grammar.as_deref_mut(), grammar_tok)
+                && !guard.is_bypassed()
+            {
+                let logits = self.engine.logits_row(&self.state, 0);
+                guard.select_token(logits, sampling, rng, |id| tk.decode_token_piece(id))
+            } else if greedy && !want_lp {
                 am.unwrap_or_else(|| {
                     sample_from_logits(self.engine.logits_row(&self.state, 0), sampling, rng) as u32
                 })
@@ -4511,12 +5753,33 @@ impl InferenceBackend for InklingBundle {
             top_p: req.top_p,
         };
         let mut rng = Rng64::from_entropy();
+        let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+        let json_think_budget = if req.enable_thinking {
+            ((req.max_tokens / 2).clamp(64, 4096)) * 4
+        } else {
+            0
+        };
+        let mut grammar_guard = req.response_format.as_ref().map(|spec| {
+            InklingGrammarGuard::new(
+                spec,
+                InklingGrammarControlIds::from_tokenizer(&self.tokenizer),
+                has_tools,
+                req.enable_thinking,
+                json_think_budget,
+            )
+        });
         let use_spec = req.use_dflash && rt.context_copy_only && !req.logprobs;
 
         if let Some(ref store) = self.telemetry {
             store.begin_prefill(prompt_len, 0);
         }
-        let (first_tok, pp_sec) = rt.prefill(&prompt_ids, sampling, &mut rng)?;
+        let (first_tok, pp_sec) = rt.prefill_with_grammar(
+            &prompt_ids,
+            sampling,
+            &mut rng,
+            grammar_guard.as_mut(),
+            Some(self.tokenizer.as_ref()),
+        )?;
         if let Some(ref store) = self.telemetry {
             store.finish_prefill(prompt_len, 0, pp_sec);
         }
@@ -4538,7 +5801,7 @@ impl InferenceBackend for InklingBundle {
         let lp_tok_ref = req.logprobs.then_some(self.tokenizer.as_ref());
         let mut pending_lps: Vec<TokenLogprob> = Vec::new();
 
-        let stats = rt.decode_with_logprobs(
+        let stats = rt.decode_with_grammar(
             first_tok,
             req.max_tokens,
             use_spec,
@@ -4547,6 +5810,8 @@ impl InferenceBackend for InklingBundle {
             &mut rng,
             lp_opt,
             lp_tok_ref,
+            grammar_guard.as_mut(),
+            Some(self.tokenizer.as_ref()),
             |tid, lp| {
                 token_count += 1;
                 if let Some(entry) = lp {
@@ -6493,6 +7758,616 @@ mod tests {
                     "rms_norm_unit_bf16 H=2304 not 0-ULP bit-exact at ({ti},{d})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_inkling_short_spec_lm_head_and_conv_rollback_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let iq_tbl = MtlBuffer::from_slice(dev, &build_iq_tables_gpu_bytes()).unwrap();
+
+        // 1. Verify shortlist construction: sorted, deduplicated, exact K_short, includes 0.. and special IDs
+        let specials = [200_006u32, 200_008, 200_004, 200_010, 200_001, 200_049, 200_006, 999_999];
+        let sl = build_shortlist_ids(200_058, 4096, &specials);
+        assert_eq!(sl.len(), 4096);
+        assert!(sl.windows(2).all(|w| w[0] < w[1]), "shortlist must be strictly sorted & deduped");
+        assert_eq!(sl[0], 0);
+        assert!(sl.contains(&4080));
+        for &sp in &[200_001u32, 200_004, 200_006, 200_008, 200_010, 200_049] {
+            assert!(sl.binary_search(&sp).is_ok(), "missing special token {sp} in shortlist");
+        }
+        assert!(sl.binary_search(&999_999).is_err(), "out-of-range ID must be filtered");
+
+        // 2. GPU 0-ULP argmax parity: batched M=4 full-vocab lm_head + ink_argmax_batch_f32
+        //    vs 4x M=1 full-vocab lm_head + ink_argmax_f32, AND zero-RAM shortlist lm_head parity!
+        let (v_out, h, m_batch, softcap) = (1024usize, 2304usize, 4usize, 30.0f32);
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        };
+
+        let h_batch_bf16: Vec<u16> = (0..m_batch * h)
+            .map(|i| {
+                let row = i / h;
+                let col = i % h;
+                let v = ((((col * (row + 3) + row * 19) % 29) as f32) - 14.0) * 0.08;
+                f32_to_bf16_rne(v)
+            })
+            .collect();
+        let h_batch_buf = MtlBuffer::from_slice(dev, &h_batch_bf16).unwrap();
+
+        let sl_ids = build_shortlist_ids(v_out, 256, &[900, 950, 1001, 1023]);
+        let sl_k = sl_ids.len();
+        let sl_buf = MtlBuffer::from_slice(dev, &sl_ids).unwrap();
+
+        // Test IQ4_XS (Inkling-2-Mini's actual output.weight dtype) + Q4_K + Q8_0!
+        let test_dtypes = [
+            (GgmlType::IQ4_XS, "iq_iq4xs_lm_head_t1", "iq_iq4xs_lm_head_t4", "ink_lm_head_shortlist_iq4xs", true),
+            (GgmlType::Q4_K, "q4k_lm_head_t1", "q4k_lm_head_t24", "ink_lm_head_shortlist_q4k", false),
+            (GgmlType::Q8_0, "ink_lm_head_batch_q8_0", "ink_lm_head_batch_q8_0", "ink_lm_head_shortlist_q8_0", false),
+        ];
+
+        let logits_m4 = MtlBuffer::alloc(dev, m_batch * v_out * 4).unwrap();
+        let logits_m1 = MtlBuffer::alloc(dev, m_batch * v_out * 4).unwrap();
+        let logits_sl = MtlBuffer::alloc(dev, sl_k * 4).unwrap();
+        let argmax_m4 = MtlBuffer::alloc(dev, m_batch * 4).unwrap();
+        let argmax_m1 = MtlBuffer::alloc(dev, m_batch * 4).unwrap();
+        let argmax_sl = MtlBuffer::alloc(dev, 16).unwrap();
+
+        for &(dtype, k_t1, k_t4, k_sl, uses_iq_tbl) in &test_dtypes {
+            let row_b = dtype.row_bytes(h);
+            let blk_b = dtype.block_bytes();
+            let n_blk = h / dtype.block_elems();
+            let mut w_raw = vec![0u8; v_out * row_b];
+            for r in 0..v_out {
+                for b in 0..n_blk {
+                    let off = r * row_b + b * blk_b;
+                    let scale = 0.015 + ((r % 11) as f32) * 0.0025;
+                    w_raw[off..off + 2].copy_from_slice(&f16::from_f32(scale).to_le_bytes());
+                    if dtype == GgmlType::Q4_K {
+                        w_raw[off + 2..off + 4].copy_from_slice(&f16::from_f32(0.004).to_le_bytes());
+                        for j in 4..blk_b {
+                            w_raw[off + j] = next_u8();
+                        }
+                    } else {
+                        for j in 2..blk_b {
+                            w_raw[off + j] = next_u8();
+                        }
+                    }
+                }
+            }
+            let w_buf = MtlBuffer::from_slice(dev, &w_raw).unwrap();
+
+            run_cb(&ctx, |enc| {
+                // Batched M=4 full-vocab lm_head
+                if dtype == GgmlType::Q8_0 {
+                    let p4 = InkLmBatchParams { m: v_out as u32, k: h as u32, b: m_batch as u32, softcap };
+                    MetalContext::dispatch_1d(
+                        enc,
+                        ctx.pipeline(k_t4).unwrap(),
+                        &[(h_batch_buf.raw(), 0), (w_buf.raw(), 0), (logits_m4.raw(), 0)],
+                        &[(3, bytemuck::bytes_of(&p4))],
+                        (v_out.div_ceil(8), 1, 1),
+                        (128, 1, 1),
+                    );
+                } else {
+                    let p4 = Q4kGemvParams {
+                        m: v_out as u32,
+                        n: h as u32,
+                        b: m_batch as u32,
+                        out_f32: 1,
+                        logit_scale: 1.0,
+                        softcap,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    if uses_iq_tbl {
+                        let (rows_tg, tgs) = iq_t24_rows_tgs(dtype);
+                        MetalContext::dispatch_1d(
+                            enc,
+                            ctx.pipeline(k_t4).unwrap(),
+                            &[(h_batch_buf.raw(), 0), (w_buf.raw(), 0), (logits_m4.raw(), 0), (iq_tbl.raw(), 0)],
+                            &[(4, bytemuck::bytes_of(&p4))],
+                            (v_out.div_ceil(rows_tg), 1, 1),
+                            (tgs, 1, 1),
+                        );
+                    } else {
+                        MetalContext::dispatch_1d(
+                            enc,
+                            ctx.pipeline(k_t4).unwrap(),
+                            &[(h_batch_buf.raw(), 0), (w_buf.raw(), 0), (logits_m4.raw(), 0)],
+                            &[(3, bytemuck::bytes_of(&p4))],
+                            (v_out.div_ceil(16), 1, 1),
+                            (64, 1, 1),
+                        );
+                    }
+                }
+                MetalContext::barrier_all(enc);
+                let abp = InkArgmaxBatchParams {
+                    vocab_unpadded: v_out as u32,
+                    n_rows: m_batch as u32,
+                    row_stride: v_out as u32,
+                    pad0: 0,
+                };
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ink_argmax_batch_f32").unwrap(),
+                    &[(logits_m4.raw(), 0), (argmax_m4.raw(), 0)],
+                    &[(2, bytemuck::bytes_of(&abp))],
+                    (m_batch, 1, 1),
+                    (256, 1, 1),
+                );
+
+                // 4 separate M=1 full-vocab lm_head + ink_argmax_f32 calls
+                for r in 0..m_batch {
+                    let x_off = r * h * 2;
+                    let y_off = r * v_out * 4;
+                    if dtype == GgmlType::Q8_0 {
+                        let p1 = InkLmBatchParams { m: v_out as u32, k: h as u32, b: 1, softcap };
+                        MetalContext::dispatch_1d(
+                            enc,
+                            ctx.pipeline(k_t1).unwrap(),
+                            &[(h_batch_buf.raw(), x_off), (w_buf.raw(), 0), (logits_m1.raw(), y_off)],
+                            &[(3, bytemuck::bytes_of(&p1))],
+                            (v_out.div_ceil(8), 1, 1),
+                            (128, 1, 1),
+                        );
+                    } else {
+                        let p1 = Q4kGemvParams {
+                            m: v_out as u32,
+                            n: h as u32,
+                            b: 1,
+                            out_f32: 1,
+                            logit_scale: 1.0,
+                            softcap,
+                            pad0: 0,
+                            pad1: 0,
+                        };
+                        if uses_iq_tbl {
+                            let (rows_tg, tgs) = iq_t1_rows_tgs(dtype);
+                            MetalContext::dispatch_1d(
+                                enc,
+                                ctx.pipeline(k_t1).unwrap(),
+                                &[(h_batch_buf.raw(), x_off), (w_buf.raw(), 0), (logits_m1.raw(), y_off), (iq_tbl.raw(), 0)],
+                                &[(4, bytemuck::bytes_of(&p1))],
+                                (v_out.div_ceil(rows_tg), 1, 1),
+                                (tgs, 1, 1),
+                            );
+                        } else {
+                            MetalContext::dispatch_1d(
+                                enc,
+                                ctx.pipeline(k_t1).unwrap(),
+                                &[(h_batch_buf.raw(), x_off), (w_buf.raw(), 0), (logits_m1.raw(), y_off)],
+                                &[(3, bytemuck::bytes_of(&p1))],
+                                (v_out.div_ceil(16), 1, 1),
+                                (64, 1, 1),
+                            );
+                        }
+                    }
+                    MetalContext::barrier_all(enc);
+                    let ap1 = InkArgmaxParams { vocab_unpadded: v_out as u32, pad0: 0, pad1: 0, pad2: 0 };
+                    MetalContext::dispatch_1d(
+                        enc,
+                        ctx.pipeline("ink_argmax_f32").unwrap(),
+                        &[(logits_m1.raw(), y_off), (argmax_m1.raw(), r * 4)],
+                        &[(2, bytemuck::bytes_of(&ap1))],
+                        (1, 1, 1),
+                        (256, 1, 1),
+                    );
+                }
+
+                // Shortlist lm_head + ink_argmax_shortlist_f32 on row 0
+                let slp = InkShortlistLmParams { k_short: sl_k as u32, h: h as u32, softcap, pad0: 0 };
+                if dtype == GgmlType::Q8_0 {
+                    MetalContext::dispatch_1d(
+                        enc,
+                        ctx.pipeline(k_sl).unwrap(),
+                        &[(h_batch_buf.raw(), 0), (w_buf.raw(), 0), (sl_buf.raw(), 0), (logits_sl.raw(), 0)],
+                        &[(4, bytemuck::bytes_of(&slp))],
+                        (sl_k.div_ceil(8), 1, 1),
+                        (128, 1, 1),
+                    );
+                } else {
+                    MetalContext::dispatch_1d(
+                        enc,
+                        ctx.pipeline(k_sl).unwrap(),
+                        &[(h_batch_buf.raw(), 0), (w_buf.raw(), 0), (sl_buf.raw(), 0), (iq_tbl.raw(), 0), (logits_sl.raw(), 0)],
+                        &[(5, bytemuck::bytes_of(&slp))],
+                        (sl_k.div_ceil(8), 1, 1),
+                        (64, 1, 1),
+                    );
+                }
+                MetalContext::barrier_all(enc);
+                let ap_sl = InkArgmaxParams { vocab_unpadded: sl_k as u32, pad0: 0, pad1: 0, pad2: 0 };
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ink_argmax_shortlist_f32").unwrap(),
+                    &[(logits_sl.raw(), 0), (sl_buf.raw(), 0), (argmax_sl.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&ap_sl))],
+                    (1, 1, 1),
+                    (256, 1, 1),
+                );
+            });
+
+            let am4 = argmax_m4.as_slice::<u32>(m_batch);
+            let am1 = argmax_m1.as_slice::<u32>(m_batch);
+            assert_eq!(am4, am1, "{dtype:?} batched M=4 full-vocab lm_head must have 0-ULP argmax parity with M=1");
+
+            let l4 = logits_m4.as_slice::<f32>(m_batch * v_out);
+            let l1 = logits_m1.as_slice::<f32>(m_batch * v_out);
+            for i in 0..(m_batch * v_out) {
+                assert!(
+                    (l4[i] - l1[i]).abs() < 1e-4,
+                    "{dtype:?} M=4 vs M=1 logit diff at {i}: m4={} m1={}",
+                    l4[i],
+                    l1[i]
+                );
+            }
+
+            let lsl = logits_sl.as_slice::<f32>(sl_k);
+            let mut exp_best_v = f32::NEG_INFINITY;
+            let mut exp_best_id = 0u32;
+            for (slot_i, &vid) in sl_ids.iter().enumerate() {
+                let ref_v = l1[vid as usize];
+                assert!(
+                    (lsl[slot_i] - ref_v).abs() < 1e-3 * ref_v.abs().max(1.0),
+                    "{dtype:?} shortlist logit mismatch at slot {slot_i} (vocab {vid}): got={} exp={ref_v}",
+                    lsl[slot_i]
+                );
+                if ref_v > exp_best_v {
+                    exp_best_v = ref_v;
+                    exp_best_id = vid;
+                }
+            }
+            let got_sl_id = argmax_sl.as_slice::<u32>(1)[0];
+            assert_eq!(
+                got_sl_id, exp_best_id,
+                "{dtype:?} shortlist argmax mismatch: got={got_sl_id} exp={exp_best_id}"
+            );
+        }
+
+        // 3. GPU 0-ULP short-conv snapshot + 4-step burst + mid-burst rollback parity (`n_keep = 1, 2, 3`)
+        let c_dim = 256usize;
+        let l_hist = 3usize;
+        let init_hist: Vec<f32> = (0..l_hist * c_dim)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.25)
+            .collect();
+        let step_x_f32: Vec<Vec<f32>> = (0..4)
+            .map(|s| {
+                (0..c_dim)
+                    .map(|c| (((s * 31 + c * 7 + 5) % 23) as f32 - 11.0) * 0.125)
+                    .collect()
+            })
+            .collect();
+        let step_x_bf16: Vec<Vec<u16>> = step_x_f32
+            .iter()
+            .map(|v| v.iter().map(|&x| f32_to_bf16_rne(x)).collect())
+            .collect();
+
+        for n_keep in 1..=3usize {
+            // Burst path: snapshot -> run all 4 steps updating live_hist + capturing to vc_raw[3 + s] -> rollback to n_keep!
+            let live_hist_bf = MtlBuffer::from_slice(dev, &init_hist).unwrap();
+            let live_hist_f32 = MtlBuffer::from_slice(dev, &init_hist).unwrap();
+            let vc_raw_bf = MtlBuffer::alloc(dev, (l_hist + 4) * c_dim * 4).unwrap();
+            let vc_raw_f32 = MtlBuffer::alloc(dev, (l_hist + 4) * c_dim * 4).unwrap();
+
+            // Reference path: run ONLY `n_keep` steps on clean histories!
+            let ref_hist_bf = MtlBuffer::from_slice(dev, &init_hist).unwrap();
+            let ref_hist_f32 = MtlBuffer::from_slice(dev, &init_hist).unwrap();
+
+            let x_bf_bufs: Vec<MtlBuffer> = step_x_bf16
+                .iter()
+                .map(|v| MtlBuffer::from_slice(dev, v).unwrap())
+                .collect();
+            let x_f32_bufs: Vec<MtlBuffer> = step_x_f32
+                .iter()
+                .map(|v| MtlBuffer::from_slice(dev, v).unwrap())
+                .collect();
+
+            let cp = InkShortConvParams {
+                t: 1,
+                c: c_dim as u32,
+                head_dim: 128,
+                has_dynamic: 0,
+                inv_sqrt_n: 1.0,
+                add_res: 0,
+                pad0: 0,
+                pad1: 0,
+            };
+            let n_el = c_dim as u32;
+            let hist_bytes = l_hist * c_dim * 4;
+
+            // Step 0 snapshot + 4 sequential burst steps + rollback blit
+            let cb = ctx.new_command_buffer();
+            InklingEngine::encode_copy_f32(&cb, live_hist_bf.raw(), 0, vc_raw_bf.raw(), 0, hist_bytes);
+            InklingEngine::encode_copy_f32(&cb, live_hist_f32.raw(), 0, vc_raw_f32.raw(), 0, hist_bytes);
+            let enc = MetalContext::new_concurrent_encoder(&cb);
+            for s in 0..4usize {
+                let cap_off = (l_hist + s) * c_dim * 4;
+                MetalContext::dispatch_1d(
+                    &enc,
+                    ctx.pipeline("ink_short_conv_update_hist_bf16").unwrap(),
+                    &[(x_bf_bufs[s].raw(), 0), (live_hist_bf.raw(), 0)],
+                    &[(2, bytemuck::bytes_of(&cp))],
+                    (c_dim.div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    &enc,
+                    ctx.pipeline("ink_bf16_to_f32_vec").unwrap(),
+                    &[(x_bf_bufs[s].raw(), 0), (vc_raw_bf.raw(), cap_off)],
+                    &[(2, bytemuck::bytes_of(&n_el))],
+                    (c_dim.div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    &enc,
+                    ctx.pipeline("ink_short_conv_update_hist_f32").unwrap(),
+                    &[(x_f32_bufs[s].raw(), 0), (live_hist_f32.raw(), 0)],
+                    &[(2, bytemuck::bytes_of(&cp))],
+                    (c_dim.div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    &enc,
+                    ctx.pipeline("ink_copy_f32_vec").unwrap(),
+                    &[(x_f32_bufs[s].raw(), 0), (vc_raw_f32.raw(), cap_off)],
+                    &[(2, bytemuck::bytes_of(&n_el))],
+                    (c_dim.div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                );
+                if s < n_keep {
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        ctx.pipeline("ink_short_conv_update_hist_bf16").unwrap(),
+                        &[(x_bf_bufs[s].raw(), 0), (ref_hist_bf.raw(), 0)],
+                        &[(2, bytemuck::bytes_of(&cp))],
+                        (c_dim.div_ceil(256), 1, 1),
+                        (256, 1, 1),
+                    );
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        ctx.pipeline("ink_short_conv_update_hist_f32").unwrap(),
+                        &[(x_f32_bufs[s].raw(), 0), (ref_hist_f32.raw(), 0)],
+                        &[(2, bytemuck::bytes_of(&cp))],
+                        (c_dim.div_ceil(256), 1, 1),
+                        (256, 1, 1),
+                    );
+                }
+                MetalContext::barrier_all(&enc);
+            }
+            enc.endEncoding();
+            // Contiguous 3-row rollback blit from offset `n_keep * c_dim * 4`!
+            InklingEngine::encode_copy_f32(
+                &cb,
+                vc_raw_bf.raw(),
+                n_keep * c_dim * 4,
+                live_hist_bf.raw(),
+                0,
+                hist_bytes,
+            );
+            InklingEngine::encode_copy_f32(
+                &cb,
+                vc_raw_f32.raw(),
+                n_keep * c_dim * 4,
+                live_hist_f32.raw(),
+                0,
+                hist_bytes,
+            );
+            cb.commit();
+            crate::metal::wait_command_buffer_if(&cb, true);
+            assert!(cb.error().is_none(), "conv rollback CB failed");
+
+            let got_bf = live_hist_bf.as_slice::<u32>(l_hist * c_dim);
+            let exp_bf = ref_hist_bf.as_slice::<u32>(l_hist * c_dim);
+            assert_eq!(
+                got_bf, exp_bf,
+                "BF16 short-conv rollback (n_keep={n_keep}) must restore 0-ULP bit-exact history"
+            );
+
+            let got_f32 = live_hist_f32.as_slice::<u32>(l_hist * c_dim);
+            let exp_f32 = ref_hist_f32.as_slice::<u32>(l_hist * c_dim);
+            assert_eq!(
+                got_f32, exp_f32,
+                "F32 short-conv rollback (n_keep={n_keep}) must restore 0-ULP bit-exact history"
+            );
+        }
+    }
+
+    #[test]
+    fn test_inkling_grammar_and_tools_interop_transitions() {
+        // Synthetic mini-vocabulary matching Inkling-2 control tags + JSON + tool blocks
+        const T_EOS: u32 = 0;
+        const T_MODEL: u32 = 1;
+        const T_THINK: u32 = 2;
+        const T_TEXT: u32 = 3;
+        const T_END_MSG: u32 = 4;
+        const T_INVOKE_TOOL_JSON: u32 = 5;
+        const T_PROSE: u32 = 6;
+        const T_LBRACE: u32 = 7;
+        const T_KEY_ANSWER: u32 = 8;
+        const T_KEY_BAD: u32 = 9;
+        const T_COLON_VAL: u32 = 10;
+        const T_RBRACE: u32 = 11;
+        const T_TOOL_TAG: u32 = 12;
+        const T_LT: u32 = 13;
+        const T_TOOL_WORD: u32 = 14;
+        const T_GT: u32 = 15;
+        const T_DIV_WORD: u32 = 16;
+        const T_THINK_TEXT: u32 = 17;
+        const V: usize = 18;
+
+        let decode = |id: u32| -> Option<String> {
+            let s = match id {
+                T_EOS => "<|content_model_end_sampling|>",
+                T_MODEL => "<|message_model|>",
+                T_THINK => "<|content_thinking|>",
+                T_TEXT => "<|content_text|>",
+                T_END_MSG => "<|end_message|>",
+                T_INVOKE_TOOL_JSON => "<|content_invoke_tool_json|>",
+                T_PROSE => "Sure! Here is",
+                T_LBRACE => "{",
+                T_KEY_ANSWER => "\"answer\"",
+                T_KEY_BAD => "\"forbidden\"",
+                T_COLON_VAL => ": 42",
+                T_RBRACE => "}",
+                T_TOOL_TAG => "<tool>",
+                T_LT => "<",
+                T_TOOL_WORD => "tool",
+                T_GT => ">",
+                T_DIV_WORD => "div>",
+                T_THINK_TEXT => "reasoning step...",
+                _ => return None,
+            };
+            Some(s.to_string())
+        };
+
+        let ctrl = InklingGrammarControlIds {
+            eos_id: T_EOS,
+            eot_id: T_EOS,
+            model_msg_id: Some(T_MODEL),
+            thinking_start_id: Some(T_THINK),
+            text_start_id: Some(T_TEXT),
+            end_msg_id: Some(T_END_MSG),
+            invoke_tool_json_id: Some(T_INVOKE_TOOL_JSON),
+            invoke_tool_text_id: None,
+        };
+        let schema_spec = ResponseFormatSpec::JsonSchema {
+            allowed_root_keys: Some(vec!["answer".to_string()]),
+            required_root_keys: vec!["answer".to_string()],
+        };
+        let greedy = SamplingParams { temperature: 0.0, top_p: 1.0 };
+        let mut rng = Rng64::new(42);
+        let mk_logits = |scores: &[(u32, f32)]| -> Vec<f32> {
+            let mut l = vec![-10.0f32; V];
+            for &(id, s) in scores {
+                l[id as usize] = s;
+            }
+            l
+        };
+
+        // Case 1: Strict JSON Schema (has_tools = false) masks prose AND tool tokens!
+        {
+            let mut g = InklingGrammarGuard::new(&schema_spec, ctrl, false, false, 0);
+            assert_eq!(g.phase(), InklingGrammarPhase::PendingChannel);
+            assert_eq!(g.select_token(&mk_logits(&[(T_MODEL, 9.0)]), greedy, &mut rng, decode), T_MODEL);
+            assert_eq!(g.select_token(&mk_logits(&[(T_TEXT, 9.0)]), greedy, &mut rng, decode), T_TEXT);
+            assert_eq!(g.phase(), InklingGrammarPhase::ConstrainingJson);
+
+            // Even if prose and `<tool>` and `<|content_invoke_tool_json|>` have highest logits,
+            // `has_tools == false` MUST mask them all and force `{`!
+            let tok = g.select_token(
+                &mk_logits(&[(T_INVOKE_TOOL_JSON, 12.0), (T_TOOL_TAG, 11.0), (T_PROSE, 10.0), (T_LBRACE, 2.0)]),
+                greedy,
+                &mut rng,
+                decode,
+            );
+            assert_eq!(tok, T_LBRACE);
+            assert!(!g.is_bypassed());
+
+            // Rejects forbidden key & premature `}` (required key "answer" missing), selects `"answer"`!
+            let tok = g.select_token(
+                &mk_logits(&[(T_KEY_BAD, 10.0), (T_RBRACE, 9.0), (T_KEY_ANSWER, 3.0)]),
+                greedy,
+                &mut rng,
+                decode,
+            );
+            assert_eq!(tok, T_KEY_ANSWER);
+            assert_eq!(g.select_token(&mk_logits(&[(T_COLON_VAL, 8.0)]), greedy, &mut rng, decode), T_COLON_VAL);
+            assert_eq!(g.select_token(&mk_logits(&[(T_RBRACE, 8.0)]), greedy, &mut rng, decode), T_RBRACE);
+            assert!(g.is_json_complete());
+            // Once JSON completes, `<|end_message|>` or EOS terminates cleanly
+            assert_eq!(g.select_token(&mk_logits(&[(T_PROSE, 10.0), (T_EOS, 1.0)]), greedy, &mut rng, decode), T_EOS);
+        }
+
+        // Case 2: Thinking channel + budget cap -> transitions cleanly to strict JSON!
+        {
+            let mut g = InklingGrammarGuard::new(&schema_spec, ctrl, false, true, 16);
+            assert_eq!(g.select_token(&mk_logits(&[(T_MODEL, 9.0)]), greedy, &mut rng, decode), T_MODEL);
+            assert_eq!(g.select_token(&mk_logits(&[(T_THINK, 9.0)]), greedy, &mut rng, decode), T_THINK);
+            assert_eq!(g.phase(), InklingGrammarPhase::InThinkingChannel);
+            // 17 chars > 16 char budget on first reasoning token -> second token forces `<|end_message|>`!
+            assert_eq!(g.select_token(&mk_logits(&[(T_THINK_TEXT, 9.0)]), greedy, &mut rng, decode), T_THINK_TEXT);
+            assert_eq!(g.select_token(&mk_logits(&[(T_THINK_TEXT, 9.0)]), greedy, &mut rng, decode), T_END_MSG);
+            assert_eq!(g.phase(), InklingGrammarPhase::PendingChannel);
+            assert_eq!(g.select_token(&mk_logits(&[(T_MODEL, 9.0)]), greedy, &mut rng, decode), T_MODEL);
+            assert_eq!(g.select_token(&mk_logits(&[(T_TEXT, 9.0)]), greedy, &mut rng, decode), T_TEXT);
+            assert_eq!(g.phase(), InklingGrammarPhase::ConstrainingJson);
+            assert_eq!(
+                g.select_token(&mk_logits(&[(T_PROSE, 10.0), (T_LBRACE, 1.0)]), greedy, &mut rng, decode),
+                T_LBRACE
+            );
+        }
+
+        // Case 3A: Tools + JSON interop -> `<|content_invoke_tool_json|>` bypasses grammar!
+        {
+            let mut g = InklingGrammarGuard::new(&schema_spec, ctrl, true, false, 0);
+            assert_eq!(g.select_token(&mk_logits(&[(T_MODEL, 9.0)]), greedy, &mut rng, decode), T_MODEL);
+            assert_eq!(
+                g.select_token(&mk_logits(&[(T_INVOKE_TOOL_JSON, 10.0), (T_LBRACE, 2.0)]), greedy, &mut rng, decode),
+                T_INVOKE_TOOL_JSON
+            );
+            assert!(g.is_bypassed());
+            assert_eq!(g.phase(), InklingGrammarPhase::BypassedForTools);
+            // Subsequent arbitrary tokens pass unconstrained!
+            assert_eq!(g.select_token(&mk_logits(&[(T_PROSE, 10.0)]), greedy, &mut rng, decode), T_PROSE);
+        }
+
+        // Case 3B: Tools + JSON interop -> single-token `<tool>` after `<|content_text|>` bypasses grammar!
+        {
+            let mut g = InklingGrammarGuard::new(&schema_spec, ctrl, true, false, 0);
+            assert_eq!(g.select_token(&mk_logits(&[(T_TEXT, 9.0)]), greedy, &mut rng, decode), T_TEXT);
+            assert_eq!(g.phase(), InklingGrammarPhase::ConstrainingJson);
+            assert_eq!(
+                g.select_token(&mk_logits(&[(T_TOOL_TAG, 10.0), (T_LBRACE, 2.0)]), greedy, &mut rng, decode),
+                T_TOOL_TAG
+            );
+            assert!(g.is_bypassed());
+            assert_eq!(g.select_token(&mk_logits(&[(T_PROSE, 10.0)]), greedy, &mut rng, decode), T_PROSE);
+        }
+
+        // Case 3C: Tools + JSON interop -> multi-token `<` + `tool` + `>` bypasses grammar!
+        {
+            let mut g = InklingGrammarGuard::new(&schema_spec, ctrl, true, false, 0);
+            assert_eq!(g.select_token(&mk_logits(&[(T_TEXT, 9.0)]), greedy, &mut rng, decode), T_TEXT);
+            assert_eq!(g.select_token(&mk_logits(&[(T_LT, 10.0), (T_LBRACE, 1.0)]), greedy, &mut rng, decode), T_LT);
+            assert_eq!(g.phase(), InklingGrammarPhase::MatchingToolPrefix);
+            assert_eq!(g.select_token(&mk_logits(&[(T_TOOL_WORD, 10.0)]), greedy, &mut rng, decode), T_TOOL_WORD);
+            assert_eq!(g.phase(), InklingGrammarPhase::MatchingToolPrefix);
+            assert_eq!(g.select_token(&mk_logits(&[(T_GT, 10.0)]), greedy, &mut rng, decode), T_GT);
+            assert_eq!(g.phase(), InklingGrammarPhase::BypassedForTools);
+            assert!(g.is_bypassed());
+        }
+
+        // Case 3D: Divergent `<` + `div>` reverts from `MatchingToolPrefix` back to `ConstrainingJson`!
+        {
+            let mut g = InklingGrammarGuard::new(&schema_spec, ctrl, true, false, 0);
+            assert_eq!(g.select_token(&mk_logits(&[(T_TEXT, 9.0)]), greedy, &mut rng, decode), T_TEXT);
+            assert_eq!(g.select_token(&mk_logits(&[(T_LT, 10.0)]), greedy, &mut rng, decode), T_LT);
+            assert_eq!(g.phase(), InklingGrammarPhase::MatchingToolPrefix);
+            let tok = g.select_token(&mk_logits(&[(T_DIV_WORD, 10.0), (T_LBRACE, 2.0)]), greedy, &mut rng, decode);
+            assert_eq!(tok, T_LBRACE);
+            assert_eq!(g.phase(), InklingGrammarPhase::ConstrainingJson);
+            assert!(!g.is_bypassed());
+        }
+
+        // Case 3E: Once `{` starts JSON with `has_tools = true`, `<tool>` cannot bypass mid-JSON!
+        {
+            let mut g = InklingGrammarGuard::new(&schema_spec, ctrl, true, false, 0);
+            assert_eq!(g.select_token(&mk_logits(&[(T_TEXT, 9.0)]), greedy, &mut rng, decode), T_TEXT);
+            assert_eq!(g.select_token(&mk_logits(&[(T_LBRACE, 10.0)]), greedy, &mut rng, decode), T_LBRACE);
+            let tok = g.select_token(
+                &mk_logits(&[(T_TOOL_TAG, 12.0), (T_INVOKE_TOOL_JSON, 11.0), (T_KEY_ANSWER, 3.0)]),
+                greedy,
+                &mut rng,
+                decode,
+            );
+            assert_eq!(tok, T_KEY_ANSWER);
+            assert!(!g.is_bypassed());
         }
     }
 }

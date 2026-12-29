@@ -17,6 +17,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::grammar::ResponseFormatSpec;
 use crate::prompt_lookup::{GlobalSamCache, GlobalSamConfig, GlobalSamStats};
+use crate::sampling::SamplingPenalties;
 use crate::sysmon::SysMonitor;
 use crate::telemetry::TelemetryStore;
 use anyhow::{Context, Result};
@@ -72,9 +73,12 @@ pub struct GenRequest {
     pub max_tokens: usize,
     pub temperature: f32,
     pub top_p: f32,
+    pub penalties: SamplingPenalties,
     pub enable_thinking: bool,
     pub reasoning_effort: Option<String>,
     pub think_leash: bool,
+    /// Optional per-request `--thinking-answer-room` override (`None` uses engine default / env).
+    pub thinking_answer_room: Option<usize>,
     pub logprobs: bool,
     pub top_logprobs: usize,
     pub is_aux_request: bool,
@@ -215,6 +219,222 @@ pub struct GenChunk {
     pub token_logprobs: Option<Vec<TokenLogprob>>,
 }
 
+/// Sentinel `GenChunk.finish_reason` value carrying a chunked-prefill progress heartbeat
+/// (`done = prompt_tokens`, `total = completion_tokens`).
+///
+/// SSE handlers render this as an SSE comment (`: prefill <done>/<total>`) so reverse proxies
+/// never time out during long prefills, while non-streaming and NDJSON handlers ignore it.
+pub const PREFILL_PROGRESS_MARKER: &str = "__pewter_prefill_progress";
+
+/// Construct a chunked-prefill progress [`GenChunk`] carrying `(done, total)` tokens.
+pub fn prefill_progress_chunk(done: usize, total: usize) -> GenChunk {
+    GenChunk {
+        text: String::new(),
+        finish_reason: Some(PREFILL_PROGRESS_MARKER.to_string()),
+        prompt_tokens: done,
+        completion_tokens: total,
+        tok_per_sec: 0.0,
+        token_logprobs: None,
+    }
+}
+
+/// Extract `(done, total)` if `chunk` is a prefill-progress heartbeat chunk.
+#[inline]
+pub fn parse_prefill_progress(chunk: &GenChunk) -> Option<(usize, usize)> {
+    if chunk.finish_reason.as_deref() == Some(PREFILL_PROGRESS_MARKER) {
+        Some((chunk.prompt_tokens, chunk.completion_tokens))
+    } else {
+        None
+    }
+}
+
+/// Format an SSE comment event `: prefill <done>/<total>` for reverse-proxy keepalive.
+#[inline]
+fn sse_prefill_progress_event(done: usize, total: usize) -> Event {
+    Event::default().comment(format!("prefill {done}/{total}"))
+}
+
+/// RFC 3629 streaming UTF-8 delta buffer: holds incomplete trailing multi-byte UTF-8 sequences
+/// (1–3 bytes) across token/chunk boundaries so SSE deltas never emit broken replacement chars.
+#[derive(Debug, Default, Clone)]
+pub struct Utf8StreamBuffer {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamBuffer {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Push raw UTF-8 bytes and return all complete valid UTF-8 characters ready to emit.
+    /// Any incomplete trailing multi-byte sequence is buffered until the next call or [`Self::finish`].
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() && self.pending.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        let mut consumed = 0usize;
+        while consumed < self.pending.len() {
+            let slice = &self.pending[consumed..];
+            match std::str::from_utf8(slice) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    consumed = self.pending.len();
+                }
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        // SAFETY: `from_utf8` guaranteed `slice[..valid_len]` is valid UTF-8.
+                        out.push_str(std::str::from_utf8(&slice[..valid_len]).unwrap());
+                        consumed += valid_len;
+                    }
+                    match err.error_len() {
+                        Some(bad_len) => {
+                            // Genuinely invalid byte sequence -> emit U+FFFD and advance.
+                            out.push('\u{FFFD}');
+                            consumed += bad_len;
+                        }
+                        None => {
+                            // Incomplete multi-byte sequence at buffer end -> wait for more bytes.
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if consumed > 0 {
+            self.pending.drain(..consumed);
+        }
+        out
+    }
+
+    /// Flush any remaining incomplete bytes at end-of-stream using lossy UTF-8 replacement.
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
+    }
+}
+
+/// Pre-populate an O(1) `tool_call_id -> function_name` lookup map across assistant `tool_calls`
+/// in `raw_messages` and backfill missing `"name"` fields on `"role": "tool"` messages in O(N)
+/// total time (avoiding O(N^2) backwards scans on long multi-hundred-call agent transcripts).
+pub fn populate_tool_call_names(raw_messages: &mut [Value]) -> HashMap<String, String> {
+    let mut id_to_name: HashMap<String, String> = HashMap::new();
+    for msg in raw_messages.iter() {
+        if msg.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for tc in tcs {
+            let Some(id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let fn_obj = tc.get("function").unwrap_or(tc);
+            if let Some(name) = fn_obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                id_to_name.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+
+    if !id_to_name.is_empty() {
+        for msg in raw_messages.iter_mut() {
+            let Some(obj) = msg.as_object_mut() else {
+                continue;
+            };
+            if obj.get("role").and_then(|v| v.as_str()) != Some("tool") {
+                continue;
+            }
+            let has_name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_name {
+                continue;
+            }
+            if let Some(tc_id) = obj.get("tool_call_id").and_then(|v| v.as_str())
+                && let Some(name) = id_to_name.get(tc_id)
+            {
+                obj.insert("name".to_string(), Value::String(name.clone()));
+            }
+        }
+    }
+
+    id_to_name
+}
+
+/// Normalize an unambiguous dotted tool name emitted by models (e.g. Glimmer's `write.command`
+/// or `functions.write`) to the matching declared tool name (`write`) when:
+/// 1. `name` is not already an exact declared tool name,
+/// 2. `name` contains `.`, and
+/// 3. Exactly ONE dotted segment matches a declared tool name (so neither segment collides
+///    with another declared tool).
+pub fn normalize_dotted_tool_name(name: &str, tools: Option<&[Value]>) -> String {
+    let trimmed = name.trim();
+    let Some(tools) = tools else {
+        return trimmed.to_string();
+    };
+    if !trimmed.contains('.') || tools.is_empty() {
+        return trimmed.to_string();
+    }
+
+    let mut declared: Vec<&str> = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let fn_obj = tool
+            .get("function")
+            .and_then(|v| v.as_object())
+            .or_else(|| tool.as_object());
+        if let Some(tname) = fn_obj
+            .and_then(|o| o.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if tname == trimmed {
+                return trimmed.to_string();
+            }
+            declared.push(tname);
+        }
+    }
+
+    let mut matched: Option<&str> = None;
+    for seg in trimmed.split('.').map(str::trim).filter(|s| !s.is_empty()) {
+        if declared.contains(&seg) {
+            match matched {
+                None => matched = Some(seg),
+                Some(prev) if prev == seg => {}
+                Some(_) => {
+                    // Ambiguous: multiple segments match distinct declared tools.
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+
+    matched.unwrap_or(trimmed).to_string()
+}
+
 /// Pluggable inference backend trait so `main.rs` can wire `PupEngine` into `server.rs`
 /// with zero circular dependencies.
 pub trait InferenceBackend: Send + Sync + 'static {
@@ -251,6 +471,15 @@ pub trait InferenceBackend: Send + Sync + 'static {
     /// Optional hook invoked on server startup to attach the server's opt-in cross-request
     /// [`GlobalSamCache`] (`PEWTER_GLOBAL_SAM=1`, default OFF for strict per-request isolation).
     fn attach_global_sam(&self, _sam: Arc<GlobalSamCache>) {}
+
+    /// Optional hook backing `POST /v1/sessions/fork` via O(1) APFS `clonefile()`.
+    fn fork_session(
+        &self,
+        _src_id: &str,
+        _dst_id: &str,
+    ) -> Result<crate::checkpoint::SessionForkResult> {
+        anyhow::bail!("session forking is not supported by this backend")
+    }
 
     /// Count exact input tokens for a formatted chat request (chat template + tools + tokenizer)
     /// without touching GPU state or KV caches (`POST /v1/messages/count_tokens`).
@@ -830,7 +1059,7 @@ fn parse_qwen4_xml_block_checked(block: &str, tools: Option<&[Value]>) -> (Vec<(
             truncated = true;
             break;
         };
-        let fn_name = block[fn_start..fn_start + rel_gt].trim();
+        let raw_fn_name = block[fn_start..fn_start + rel_gt].trim();
         let body_start = fn_start + rel_gt + 1;
         let Some(fn_end) = find_closing_function(block, body_start) else {
             truncated = true;
@@ -839,9 +1068,10 @@ fn parse_qwen4_xml_block_checked(block: &str, tools: Option<&[Value]>) -> (Vec<(
         let fn_body = &block[body_start..fn_end];
         cursor = fn_end + FN_CLOSE.len();
 
-        if fn_name.is_empty() {
+        if raw_fn_name.is_empty() {
             continue;
         }
+        let fn_name = normalize_dotted_tool_name(raw_fn_name, tools);
 
         let mut args_map = serde_json::Map::new();
         let mut p_cursor = 0usize;
@@ -861,7 +1091,7 @@ fn parse_qwen4_xml_block_checked(block: &str, tools: Option<&[Value]>) -> (Vec<(
             p_cursor = val_end + PARAM_CLOSE.len();
 
             if !param_name.is_empty() {
-                let (hints, prop_schema) = lookup_param_schema(tools, fn_name, param_name);
+                let (hints, prop_schema) = lookup_param_schema(tools, &fn_name, param_name);
                 let coerced = coerce_parameter_value(raw_val, &hints, prop_schema);
                 args_map.insert(param_name.to_string(), coerced);
             }
@@ -869,7 +1099,7 @@ fn parse_qwen4_xml_block_checked(block: &str, tools: Option<&[Value]>) -> (Vec<(
 
         let args_json =
             serde_json::to_string(&Value::Object(args_map)).unwrap_or_else(|_| "{}".to_string());
-        parsed.push((fn_name.to_string(), args_json));
+        parsed.push((fn_name, args_json));
     }
 
     (parsed, truncated)
@@ -899,14 +1129,15 @@ fn parse_json_tool_call_block(block: &str, tools: Option<&[Value]>) -> Vec<(Stri
         let Some(fn_obj) = fn_obj else {
             continue;
         };
-        let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) else {
+        let Some(raw_name) = fn_obj.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        let name = name.trim();
-        if name.is_empty() {
+        let raw_name = raw_name.trim();
+        if raw_name.is_empty() {
             continue;
         }
-        let params_schema = lookup_tool_parameters_schema(tools, name);
+        let name = normalize_dotted_tool_name(raw_name, tools);
+        let params_schema = lookup_tool_parameters_schema(tools, &name);
         let args_str = match fn_obj.get("arguments") {
             Some(Value::Object(map)) => {
                 let normalized =
@@ -926,7 +1157,7 @@ fn parse_json_tool_call_block(block: &str, tools: Option<&[Value]>) -> Vec<(Stri
             }
             _ => "{}".to_string(),
         };
-        out.push((name.to_string(), args_str));
+        out.push((name, args_str));
     }
     out
 }
@@ -1049,6 +1280,14 @@ struct ChatCompletionsRequest {
     #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    logit_bias: Option<HashMap<String, f32>>,
+    #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
     stream_options: Option<StreamOptions>,
@@ -1063,6 +1302,8 @@ struct ChatCompletionsRequest {
     #[serde(default)]
     think_leash: Option<bool>,
     #[serde(default)]
+    thinking_answer_room: Option<usize>,
+    #[serde(default)]
     logprobs: Option<bool>,
     #[serde(default)]
     top_logprobs: Option<usize>,
@@ -1076,6 +1317,43 @@ struct ChatCompletionsRequest {
     response_format: Option<Value>,
     #[serde(default)]
     pub cache_salt: Option<String>,
+}
+
+fn parse_sampling_penalties(
+    frequency_penalty: Option<f32>,
+    presence_penalty: Option<f32>,
+    repetition_penalty: Option<f32>,
+    logit_bias: Option<&HashMap<String, f32>>,
+) -> SamplingPenalties {
+    let freq = frequency_penalty
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-2.0, 2.0);
+    let pres = presence_penalty
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-2.0, 2.0);
+    let rep = repetition_penalty
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0)
+        .clamp(0.1, 10.0);
+    let mut bias_vec: Vec<(u32, f32)> = Vec::new();
+    if let Some(map) = logit_bias {
+        for (k, &v) in map {
+            if v.is_finite()
+                && let Ok(tid) = k.trim().parse::<u32>()
+            {
+                bias_vec.push((tid, v.clamp(-100.0, 100.0)));
+            }
+        }
+        bias_vec.sort_unstable_by_key(|&(tid, _)| tid);
+    }
+    SamplingPenalties {
+        frequency_penalty: freq,
+        presence_penalty: pres,
+        repetition_penalty: rep,
+        logit_bias: bias_vec,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1528,6 +1806,11 @@ impl SseState {
     }
 
     fn push_chunk(&mut self, chunk: GenChunk) {
+        if let Some((done, total)) = parse_prefill_progress(&chunk) {
+            self.pending_events
+                .push_back(sse_prefill_progress_event(done, total));
+            return;
+        }
         if chunk.prompt_tokens > 0 {
             self.last_prompt_tokens = chunk.prompt_tokens;
         }
@@ -3141,6 +3424,7 @@ pub fn build_router_with_server_config(
         .route("/v1/global-sam/stats", get(handle_global_sam_stats))
         .route("/v1/global-sam/reset", post(handle_global_sam_reset))
         .route("/v1/cache/reset", post(handle_cache_reset))
+        .route("/v1/sessions/fork", post(handle_session_fork))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/completions", post(handle_completions))
         .route("/v1/responses", post(handle_responses))
@@ -3344,6 +3628,71 @@ async fn handle_global_sam_reset(State(state): State<ServerState>) -> Json<Value
     }))
 }
 
+#[derive(Debug, Deserialize)]
+struct SessionForkRequest {
+    #[serde(alias = "source_session_id", alias = "source")]
+    src_id: String,
+    #[serde(alias = "target_session_id", alias = "target")]
+    dst_id: String,
+}
+
+async fn handle_session_fork(
+    State(state): State<ServerState>,
+    Json(req): Json<SessionForkRequest>,
+) -> Response {
+    if req.src_id.trim().is_empty() || req.dst_id.trim().is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "src_id and dst_id must be non-empty",
+        );
+    }
+    let backend = Arc::clone(&state.backend);
+    let src_id = req.src_id;
+    let dst_id = req.dst_id;
+    match tokio::task::spawn_blocking(move || backend.fork_session(&src_id, &dst_id)).await {
+        Ok(Ok(res)) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "src_id": res.src_id,
+                "dst_id": res.dst_id,
+                "cow_cloned": res.cow_cloned,
+                "file_bytes": res.file_bytes,
+                "token_count": res.token_count,
+            })),
+        )
+            .into_response(),
+        Ok(Err(err)) => {
+            let msg = format!("{err:#}");
+            let status = if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                match io_err.kind() {
+                    std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                    std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                }
+            } else if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("encrypt-cache") || msg.contains("invalid session id") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            let err_type = if status == StatusCode::INTERNAL_SERVER_ERROR {
+                "server_error"
+            } else {
+                "invalid_request_error"
+            };
+            error_response(status, err_type, msg)
+        }
+        Err(join_err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            format!("session fork task failed: {join_err}"),
+        ),
+    }
+}
+
 async fn handle_cache_reset(State(state): State<ServerState>) -> Json<Value> {
     state.result_cache.clear();
     state.global_sam.reset();
@@ -3470,6 +3819,7 @@ async fn handle_chat_completions(
         .iter()
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
+    let _ = populate_tool_call_names(&mut raw_messages);
 
     let mut messages: Vec<(String, String)> = req
         .messages
@@ -3538,6 +3888,12 @@ async fn handle_chat_completions(
     };
 
     let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let penalties = parse_sampling_penalties(
+        req.frequency_penalty,
+        req.presence_penalty,
+        req.repetition_penalty,
+        req.logit_bias.as_ref(),
+    );
     let is_stream = req.stream.unwrap_or(false);
     let raw_response_format = req.response_format;
     let cache_salt = req.cache_salt;
@@ -3553,9 +3909,11 @@ async fn handle_chat_completions(
         max_tokens,
         temperature,
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
+        penalties: penalties.clone(),
         enable_thinking,
         reasoning_effort,
         think_leash: req.think_leash.unwrap_or(state.think_leash_default),
+        thinking_answer_room: req.thinking_answer_room,
         logprobs: want_logprobs,
         top_logprobs: top_logprobs_k,
         is_aux_request,
@@ -3565,6 +3923,7 @@ async fn handle_chat_completions(
     };
 
     let cache_key = if !want_logprobs
+        && !penalties.is_active()
         && is_result_cache_eligible(
             state.result_cache.is_enabled(),
             is_stream,
@@ -3716,6 +4075,9 @@ async fn handle_chat_completions(
         while let Some(item) = rx.recv().await {
             match item {
                 Ok(chunk) => {
+                    if parse_prefill_progress(&chunk).is_some() {
+                        continue;
+                    }
                     full_text.push_str(&chunk.text);
                     if let Some(lps) = chunk.token_logprobs {
                         collected_logprobs.extend(lps);
@@ -3883,6 +4245,14 @@ struct CompletionsRequest {
     #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    logit_bias: Option<HashMap<String, f32>>,
+    #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
     echo: Option<bool>,
@@ -3952,6 +4322,12 @@ async fn handle_completions(
     let want_logprobs = req.logprobs.is_some();
     let top_logprobs_k = req.logprobs.unwrap_or(0).min(20);
 
+    let penalties = parse_sampling_penalties(
+        req.frequency_penalty,
+        req.presence_penalty,
+        req.repetition_penalty,
+        req.logit_bias.as_ref(),
+    );
     let gen_req = GenRequest {
         messages: vec![("user".to_string(), raw_prompt.clone())],
         raw_messages: Vec::new(),
@@ -3962,9 +4338,11 @@ async fn handle_completions(
         max_tokens,
         temperature,
         top_p,
+        penalties,
         enable_thinking: false,
         reasoning_effort: None,
         think_leash: false,
+        thinking_answer_room: None,
         logprobs: want_logprobs,
         top_logprobs: top_logprobs_k,
         is_aux_request: false,
@@ -4026,14 +4404,18 @@ async fn handle_completions(
         let mut initially_done = false;
         match first_peek {
             FirstChunkPeek::Chunk(chunk) => {
-                let payload = json!({
-                    "id": req_id,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": model_name,
-                    "choices": [{ "text": chunk.text, "index": 0, "logprobs": Value::Null, "finish_reason": chunk.finish_reason }]
-                });
-                initial_events.push_back(Event::default().data(payload.to_string()));
+                if let Some((done, total)) = parse_prefill_progress(&chunk) {
+                    initial_events.push_back(sse_prefill_progress_event(done, total));
+                } else {
+                    let payload = json!({
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{ "text": chunk.text, "index": 0, "logprobs": Value::Null, "finish_reason": chunk.finish_reason }]
+                    });
+                    initial_events.push_back(Event::default().data(payload.to_string()));
+                }
             }
             FirstChunkPeek::Closed => {
                 initially_done = true;
@@ -4057,14 +4439,18 @@ async fn handle_completions(
                     }
                     match rx.recv().await {
                         Some(Ok(chunk)) => {
-                            let payload = json!({
-                                "id": id,
-                                "object": "text_completion",
-                                "created": created,
-                                "model": model,
-                                "choices": [{ "text": chunk.text, "index": 0, "logprobs": Value::Null, "finish_reason": chunk.finish_reason }]
-                            });
-                            pending.push_back(Event::default().data(payload.to_string()));
+                            if let Some((done, total)) = parse_prefill_progress(&chunk) {
+                                pending.push_back(sse_prefill_progress_event(done, total));
+                            } else {
+                                let payload = json!({
+                                    "id": id,
+                                    "object": "text_completion",
+                                    "created": created,
+                                    "model": model,
+                                    "choices": [{ "text": chunk.text, "index": 0, "logprobs": Value::Null, "finish_reason": chunk.finish_reason }]
+                                });
+                                pending.push_back(Event::default().data(payload.to_string()));
+                            }
                         }
                         Some(Err(err)) => {
                             done = true;
@@ -4093,6 +4479,9 @@ async fn handle_completions(
         while let Some(item) = rx.recv().await {
             match item {
                 Ok(chunk) => {
+                    if parse_prefill_progress(&chunk).is_some() {
+                        continue;
+                    }
                     full_text.push_str(&chunk.text);
                     if chunk.finish_reason.is_some() {
                         finish_reason = chunk.finish_reason;
@@ -4171,6 +4560,14 @@ struct ResponsesRequest {
     temperature: Option<f32>,
     #[serde(default)]
     top_p: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    logit_bias: Option<HashMap<String, f32>>,
     #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
@@ -4265,6 +4662,7 @@ pub fn normalize_responses_input(
     if raw.is_empty() {
         return Err("input must contain at least one message");
     }
+    let _ = populate_tool_call_names(&mut raw);
     Ok((raw, simple))
 }
 
@@ -4552,6 +4950,11 @@ impl ResponsesSseState {
     }
 
     fn push_chunk(&mut self, chunk: GenChunk) {
+        if let Some((done, total)) = parse_prefill_progress(&chunk) {
+            self.queue
+                .push_back(sse_prefill_progress_event(done, total));
+            return;
+        }
         if chunk.prompt_tokens > 0 {
             self.prompt_tokens = chunk.prompt_tokens;
         }
@@ -4783,9 +5186,11 @@ async fn handle_responses(
         max_tokens,
         temperature,
         top_p,
+        penalties: SamplingPenalties::default(),
         enable_thinking,
         reasoning_effort,
         think_leash: req.think_leash.unwrap_or(state.think_leash_default),
+        thinking_answer_room: None,
         logprobs: false,
         top_logprobs: 0,
         is_aux_request,
@@ -4881,6 +5286,9 @@ async fn handle_responses(
         while let Some(item) = rx.recv().await {
             match item {
                 Ok(chunk) => {
+                    if parse_prefill_progress(&chunk).is_some() {
+                        continue;
+                    }
                     full_text.push_str(&chunk.text);
                     if chunk.finish_reason.is_some() {
                         finish_reason = chunk.finish_reason;
@@ -5268,6 +5676,7 @@ fn convert_anthropic_messages(
         }
     }
 
+    let _ = populate_tool_call_names(&mut raw);
     (raw, simple)
 }
 
@@ -5463,9 +5872,11 @@ async fn handle_anthropic_messages(
         max_tokens,
         temperature,
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
+        penalties: SamplingPenalties::default(),
         enable_thinking,
         reasoning_effort,
         think_leash: state.think_leash_default,
+        thinking_answer_room: None,
         logprobs: false,
         top_logprobs: 0,
         is_aux_request,
@@ -5523,6 +5934,9 @@ async fn handle_anthropic_messages(
         while let Some(item) = rx.recv().await {
             match item {
                 Ok(chunk) => {
+                    if parse_prefill_progress(&chunk).is_some() {
+                        continue;
+                    }
                     full_text.push_str(&chunk.text);
                     if let Some(fr) = chunk.finish_reason {
                         finish_reason = fr;
@@ -5977,16 +6391,21 @@ async fn handle_anthropic_messages(
     };
     match first_peek {
         FirstChunkPeek::Chunk(chunk) => {
-            if chunk.prompt_tokens > 0 {
-                init.prompt_tokens = chunk.prompt_tokens;
+            if let Some((done, total)) = parse_prefill_progress(&chunk) {
+                init.queue
+                    .push_back(sse_prefill_progress_event(done, total));
+            } else {
+                if chunk.prompt_tokens > 0 {
+                    init.prompt_tokens = chunk.prompt_tokens;
+                }
+                if chunk.completion_tokens > 0 {
+                    init.completion_tokens = chunk.completion_tokens;
+                }
+                if let Some(fr) = chunk.finish_reason {
+                    init.finish_reason = fr;
+                }
+                init.process_delta(&chunk.text);
             }
-            if chunk.completion_tokens > 0 {
-                init.completion_tokens = chunk.completion_tokens;
-            }
-            if let Some(fr) = chunk.finish_reason {
-                init.finish_reason = fr;
-            }
-            init.process_delta(&chunk.text);
         }
         FirstChunkPeek::Closed => init.finish(),
         FirstChunkPeek::Pending | FirstChunkPeek::Err(_) => {}
@@ -6002,6 +6421,10 @@ async fn handle_anthropic_messages(
             }
             match st.rx.recv().await {
                 Some(Ok(chunk)) => {
+                    if let Some((done, total)) = parse_prefill_progress(&chunk) {
+                        st.queue.push_back(sse_prefill_progress_event(done, total));
+                        continue;
+                    }
                     if chunk.prompt_tokens > 0 {
                         st.prompt_tokens = chunk.prompt_tokens;
                     }
@@ -6267,6 +6690,7 @@ async fn handle_ollama_chat(
         .iter()
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
+    let _ = populate_tool_call_names(&mut raw_messages);
     let mut messages: Vec<(String, String)> = req
         .messages
         .into_iter()
@@ -6301,9 +6725,11 @@ async fn handle_ollama_chat(
         max_tokens,
         temperature,
         top_p,
+        penalties: SamplingPenalties::default(),
         enable_thinking,
         reasoning_effort: None,
         think_leash: state.think_leash_default,
+        thinking_answer_room: None,
         logprobs: false,
         top_logprobs: 0,
         is_aux_request,
@@ -6332,6 +6758,9 @@ async fn handle_ollama_chat(
         while let Some(item) = rx.recv().await {
             match item {
                 Ok(chunk) => {
+                    if parse_prefill_progress(&chunk).is_some() {
+                        continue;
+                    }
                     full_text.push_str(&chunk.text);
                     if chunk.finish_reason.is_some() {
                         finish_reason = chunk.finish_reason;
@@ -6653,16 +7082,18 @@ async fn handle_ollama_chat(
     };
     match first_peek {
         FirstChunkPeek::Chunk(chunk) => {
-            if chunk.prompt_tokens > 0 {
-                init.prompt_tokens = chunk.prompt_tokens;
+            if parse_prefill_progress(&chunk).is_none() {
+                if chunk.prompt_tokens > 0 {
+                    init.prompt_tokens = chunk.prompt_tokens;
+                }
+                if chunk.completion_tokens > 0 {
+                    init.completion_tokens = chunk.completion_tokens;
+                }
+                if let Some(fr) = chunk.finish_reason {
+                    init.finish_reason = fr;
+                }
+                init.process_delta(&chunk.text);
             }
-            if chunk.completion_tokens > 0 {
-                init.completion_tokens = chunk.completion_tokens;
-            }
-            if let Some(fr) = chunk.finish_reason {
-                init.finish_reason = fr;
-            }
-            init.process_delta(&chunk.text);
         }
         FirstChunkPeek::Closed => init.finish(),
         FirstChunkPeek::Pending | FirstChunkPeek::Err(_) => {}
@@ -6678,6 +7109,9 @@ async fn handle_ollama_chat(
             }
             match st.rx.recv().await {
                 Some(Ok(chunk)) => {
+                    if parse_prefill_progress(&chunk).is_some() {
+                        continue;
+                    }
                     if chunk.prompt_tokens > 0 {
                         st.prompt_tokens = chunk.prompt_tokens;
                     }
@@ -6758,9 +7192,11 @@ async fn handle_ollama_generate(
         max_tokens,
         temperature,
         top_p,
+        penalties: SamplingPenalties::default(),
         enable_thinking,
         reasoning_effort: None,
         think_leash: state.think_leash_default,
+        thinking_answer_room: None,
         logprobs: false,
         top_logprobs: 0,
         is_aux_request,
@@ -6789,6 +7225,9 @@ async fn handle_ollama_generate(
         while let Some(item) = rx.recv().await {
             match item {
                 Ok(chunk) => {
+                    if parse_prefill_progress(&chunk).is_some() {
+                        continue;
+                    }
                     full_text.push_str(&chunk.text);
                     if chunk.finish_reason.is_some() {
                         finish_reason = chunk.finish_reason;
@@ -6865,26 +7304,28 @@ async fn handle_ollama_generate(
     };
     match first_peek {
         FirstChunkPeek::Chunk(chunk) => {
-            if chunk.prompt_tokens > 0 {
-                init.prompt_tokens = chunk.prompt_tokens;
-            }
-            if chunk.completion_tokens > 0 {
-                init.completion_tokens = chunk.completion_tokens;
-            }
-            if let Some(fr) = chunk.finish_reason {
-                init.finish_reason = fr;
-            }
-            if !chunk.text.is_empty() {
-                let created_at = format_rfc3339_utc(unix_timestamp());
-                let mut line = json!({
-                    "model": init.model,
-                    "created_at": created_at,
-                    "response": chunk.text,
-                    "done": false,
-                })
-                .to_string();
-                line.push('\n');
-                init.queue.push_back(line);
+            if parse_prefill_progress(&chunk).is_none() {
+                if chunk.prompt_tokens > 0 {
+                    init.prompt_tokens = chunk.prompt_tokens;
+                }
+                if chunk.completion_tokens > 0 {
+                    init.completion_tokens = chunk.completion_tokens;
+                }
+                if let Some(fr) = chunk.finish_reason {
+                    init.finish_reason = fr;
+                }
+                if !chunk.text.is_empty() {
+                    let created_at = format_rfc3339_utc(unix_timestamp());
+                    let mut line = json!({
+                        "model": init.model,
+                        "created_at": created_at,
+                        "response": chunk.text,
+                        "done": false,
+                    })
+                    .to_string();
+                    line.push('\n');
+                    init.queue.push_back(line);
+                }
             }
         }
         FirstChunkPeek::Closed => {
@@ -6921,6 +7362,9 @@ async fn handle_ollama_generate(
         loop {
             match st.rx.recv().await {
                 Some(Ok(chunk)) => {
+                    if parse_prefill_progress(&chunk).is_some() {
+                        continue;
+                    }
                     if chunk.prompt_tokens > 0 {
                         st.prompt_tokens = chunk.prompt_tokens;
                     }
@@ -9514,9 +9958,11 @@ mod tests {
             max_tokens: 64,
             temperature: 0.0,
             top_p: 1.0,
+            penalties: SamplingPenalties::default(),
             enable_thinking: false,
             reasoning_effort: None,
             think_leash: false,
+            thinking_answer_room: None,
             logprobs: false,
             top_logprobs: 0,
             is_aux_request: false,
@@ -9866,5 +10312,343 @@ mod tests {
             Some(&rf),
             "raw_response_format must be forwarded intact onto GenRequest"
         );
+    }
+
+    #[test]
+    fn utf8_stream_buffer_flushes_split_multibyte_sequences_safely() {
+        let mut buf = Utf8StreamBuffer::new();
+        assert!(buf.is_empty());
+
+        // Split 2-byte (`é` = C3 A9), 3-byte (`中` = E4 B8 AD), and 4-byte (`🚀` = F0 9F 9A 80)
+        // UTF-8 sequences across individual bytes & chunks.
+        let src = "Hi é 中 🚀!";
+        let bytes = src.as_bytes();
+        let mut out = String::new();
+        for &b in bytes {
+            out.push_str(&buf.push_bytes(&[b]));
+        }
+        out.push_str(&buf.finish());
+        assert_eq!(out, src);
+        assert!(buf.is_empty());
+
+        // Partial 4-byte emoji held cleanly until final byte arrives.
+        let rocket = "🚀".as_bytes();
+        assert_eq!(buf.push_bytes(&rocket[..2]), "");
+        assert_eq!(buf.pending_len(), 2);
+        assert_eq!(buf.push_bytes(&rocket[2..3]), "");
+        assert_eq!(buf.pending_len(), 3);
+        assert_eq!(buf.push_bytes(&rocket[3..]), "🚀");
+        assert!(buf.is_empty());
+
+        // Invalid byte emits U+FFFD without stalling valid following UTF-8.
+        assert_eq!(buf.push_bytes(&[0xFF, b'o', b'k']), "\u{FFFD}ok");
+        // Trailing incomplete sequence flushes lossily on finish().
+        assert_eq!(buf.push_bytes(&[0xF0, 0x9F]), "");
+        assert_eq!(buf.finish(), "\u{FFFD}");
+    }
+
+    #[test]
+    fn tool_call_id_name_map_populates_500_calls_in_linear_pass() {
+        let mut msgs: Vec<Value> = Vec::with_capacity(1001);
+        msgs.push(json!({"role": "user", "content": "Run 500 tool calls"}));
+        let mut tcs = Vec::with_capacity(500);
+        for i in 0..500usize {
+            let name = format!("tool_{}", i % 17);
+            tcs.push(json!({
+                "id": format!("call_{i}"),
+                "type": "function",
+                "function": { "name": name, "arguments": "{}" }
+            }));
+        }
+        msgs.push(json!({
+            "role": "assistant",
+            "content": Value::Null,
+            "tool_calls": tcs,
+        }));
+        for i in 0..500usize {
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("call_{i}"),
+                "content": format!("result_{i}")
+            }));
+        }
+
+        let map = populate_tool_call_names(&mut msgs);
+        assert_eq!(map.len(), 500);
+        for i in 0..500usize {
+            let expected = format!("tool_{}", i % 17);
+            assert_eq!(map.get(&format!("call_{i}")).map(String::as_str), Some(expected.as_str()));
+            assert_eq!(msgs[2 + i]["name"], expected);
+        }
+    }
+
+    #[test]
+    fn dotted_tool_name_normalization_resolves_unambiguous_and_rejects_collisions() {
+        let tools_unambiguous = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "write",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "line": { "type": "integer" } }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": { "name": "read", "parameters": { "type": "object" } }
+            }),
+        ];
+        // Unambiguous prefix/suffix dotted forms normalize to `write`.
+        assert_eq!(
+            normalize_dotted_tool_name("write.command", Some(&tools_unambiguous)),
+            "write"
+        );
+        assert_eq!(
+            normalize_dotted_tool_name("functions.write", Some(&tools_unambiguous)),
+            "write"
+        );
+        // Unknown dotted name stays untouched.
+        assert_eq!(
+            normalize_dotted_tool_name("unknown.command", Some(&tools_unambiguous)),
+            "unknown.command"
+        );
+
+        // Collision: both `write` AND `command` are declared -> ambiguous, stay unchanged!
+        let tools_collision = vec![
+            json!({ "type": "function", "function": { "name": "write" } }),
+            json!({ "type": "function", "function": { "name": "command" } }),
+        ];
+        assert_eq!(
+            normalize_dotted_tool_name("write.command", Some(&tools_collision)),
+            "write.command"
+        );
+
+        // Exact declared dotted tool name stays unchanged even if prefix is also declared.
+        let tools_exact = vec![
+            json!({ "type": "function", "function": { "name": "write" } }),
+            json!({ "type": "function", "function": { "name": "write.command" } }),
+        ];
+        assert_eq!(
+            normalize_dotted_tool_name("write.command", Some(&tools_exact)),
+            "write.command"
+        );
+
+        // End-to-end XML & JSON tool-call parsing normalizes `write.command` -> `write` AND
+        // coerces integer parameter `line` using `write`'s schema!
+        let xml = "<tool_call><function=write.command><parameter=line>42</parameter></function></tool_call>";
+        let (_, xml_calls) = parse_qwen4_tool_calls_with_tools(xml, Some(&tools_unambiguous));
+        assert_eq!(xml_calls.len(), 1);
+        assert_eq!(xml_calls[0].name, "write");
+        assert_eq!(xml_calls[0].arguments, "{\"line\":42}");
+
+        let json_tc = "<tool_call>{\"name\":\"write.command\",\"arguments\":{\"line\":42.0}}</tool_call>";
+        let (_, json_calls) = parse_qwen4_tool_calls_with_tools(json_tc, Some(&tools_unambiguous));
+        assert_eq!(json_calls.len(), 1);
+        assert_eq!(json_calls[0].name, "write");
+        assert_eq!(json_calls[0].arguments, "{\"line\":42}");
+    }
+
+    #[tokio::test]
+    async fn chat_completions_parses_penalties_logit_bias_and_streams_prefill_progress() {
+        struct CapturePenaltiesAndProgressBackend {
+            captured: Arc<std::sync::Mutex<Option<GenRequest>>>,
+        }
+
+        impl InferenceBackend for CapturePenaltiesAndProgressBackend {
+            fn model_id(&self) -> &str {
+                "test-penalties"
+            }
+
+            fn generate_stream(
+                &self,
+                req: GenRequest,
+                tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                *self.captured.lock().unwrap() = Some(req);
+                let _ = tx.send(Ok(prefill_progress_chunk(512, 2048)));
+                let _ = tx.send(Ok(prefill_progress_chunk(1024, 2048)));
+                let _ = tx.send(Ok(GenChunk {
+                    text: "hello".to_string(),
+                    finish_reason: None,
+                    prompt_tokens: 2048,
+                    completion_tokens: 1,
+                    tok_per_sec: 100.0,
+                    token_logprobs: None,
+                }));
+                let _ = tx.send(Ok(GenChunk {
+                    text: String::new(),
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: 2048,
+                    completion_tokens: 1,
+                    tok_per_sec: 100.0,
+                    token_logprobs: None,
+                }));
+                Ok(())
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let state = ServerState {
+            backend: Arc::new(CapturePenaltiesAndProgressBackend {
+                captured: Arc::clone(&captured),
+            }),
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
+            think_leash_default: false,
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        let req_body = json!({
+            "model": "test-penalties",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+            "frequency_penalty": 0.4,
+            "presence_penalty": 0.2,
+            "repetition_penalty": 1.15,
+            "logit_bias": { "42": -100.0, "7": 2.5 },
+            "thinking_answer_room": 128
+        });
+        let resp = handle_chat_completions(
+            State(state.clone()),
+            Json(serde_json::from_value(req_body).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            body.contains(": prefill 512/2048"),
+            "expected SSE prefill progress comment in body:\n{body}"
+        );
+        assert!(
+            body.contains(": prefill 1024/2048"),
+            "expected second SSE prefill progress comment in body:\n{body}"
+        );
+        assert!(body.contains("hello"));
+        assert!(!body.contains(PREFILL_PROGRESS_MARKER));
+
+        let gen_req = captured.lock().unwrap().clone().unwrap();
+        assert!(gen_req.penalties.is_active());
+        assert!((gen_req.penalties.frequency_penalty - 0.4).abs() < 1e-6);
+        assert!((gen_req.penalties.presence_penalty - 0.2).abs() < 1e-6);
+        assert!((gen_req.penalties.repetition_penalty - 1.15).abs() < 1e-6);
+        assert_eq!(gen_req.penalties.logit_bias, vec![(7, 2.5), (42, -100.0)]);
+        assert_eq!(gen_req.thinking_answer_room, Some(128));
+
+        // Non-streaming path ignores prefill progress chunks cleanly and preserves finish_reason="stop".
+        let req_non_stream = json!({
+            "model": "test-penalties",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let resp2 = handle_chat_completions(
+            State(state),
+            Json(serde_json::from_value(req_non_stream).unwrap()),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes2 = axum::body::to_bytes(resp2.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let val2: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(val2["choices"][0]["message"]["content"], "hello");
+        assert_eq!(val2["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[tokio::test]
+    async fn sessions_fork_endpoint_returns_ok_and_maps_errors() {
+        struct ForkBackend;
+        impl InferenceBackend for ForkBackend {
+            fn model_id(&self) -> &str {
+                "test-fork"
+            }
+            fn generate_stream(
+                &self,
+                _req: GenRequest,
+                _tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn fork_session(
+                &self,
+                src_id: &str,
+                dst_id: &str,
+            ) -> Result<crate::checkpoint::SessionForkResult> {
+                if src_id == "missing" {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "source session 'missing' not found",
+                    )
+                    .into());
+                }
+                if src_id == "encrypted" {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "cannot fork session via APFS clonefile while --encrypt-cache is enabled",
+                    )
+                    .into());
+                }
+                Ok(crate::checkpoint::SessionForkResult {
+                    src_id: src_id.to_string(),
+                    dst_id: dst_id.to_string(),
+                    dst_path: PathBuf::from(format!("{dst_id}.pupcp")),
+                    cow_cloned: true,
+                    file_bytes: 4096,
+                    token_count: 512,
+                })
+            }
+        }
+
+        let state = ServerState {
+            backend: Arc::new(ForkBackend),
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
+            think_leash_default: false,
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        let ok_resp = handle_session_fork(
+            State(state.clone()),
+            Json(serde_json::from_value(json!({"src_id": "base", "dst_id": "fork1"})).unwrap()),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let ok_val: Value = serde_json::from_slice(&ok_bytes).unwrap();
+        assert_eq!(ok_val["status"], "ok");
+        assert_eq!(ok_val["src_id"], "base");
+        assert_eq!(ok_val["dst_id"], "fork1");
+        assert_eq!(ok_val["cow_cloned"], true);
+        assert_eq!(ok_val["token_count"], 512);
+
+        let nf_resp = handle_session_fork(
+            State(state.clone()),
+            Json(serde_json::from_value(json!({"src_id": "missing", "dst_id": "fork2"})).unwrap()),
+        )
+        .await;
+        assert_eq!(nf_resp.status(), StatusCode::NOT_FOUND);
+
+        let enc_resp = handle_session_fork(
+            State(state),
+            Json(serde_json::from_value(json!({"src_id": "encrypted", "dst_id": "fork3"})).unwrap()),
+        )
+        .await;
+        assert_eq!(enc_resp.status(), StatusCode::BAD_REQUEST);
     }
 }

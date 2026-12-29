@@ -48,7 +48,7 @@ use rayon::prelude::*;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::mpsc;
 
-use crate::dflash::resolve_shortlist_base_tiles;
+use crate::dflash::{ThinkGearProfile, ThinkGearTracker, resolve_shortlist_base_tiles};
 use crate::gguf::{
     DEFAULT_GLIMMER_BOS_ID, DEFAULT_GLIMMER_EOM_ID, DEFAULT_GLIMMER_EOS_ID,
     DEFAULT_GLIMMER_EOT_ID, DEFAULT_GLIMMER_MASK_ID, GgmlType, GgufFile, GgufSsdReader,
@@ -152,7 +152,7 @@ const GLIMMER_GREEDY_PROB_SHARPNESS: f32 = 2.8;
 
 const EMBED_CACHE_SETS: usize = 256; // 2-way -> 512 rows (~6.8 MiB for H=6656 bf16)
 const EMBED_CACHE_WAYS: usize = 2;
-const SELECTOR_CACHE_SETS: usize = 2048; // 2-way -> 4,096 rows (~2.0 MiB/table for R=256 bf16)
+const SELECTOR_CACHE_SETS: usize = 4096; // 2-way -> 8,192 INT8 rows (~2.07 MiB/table for R=256, 2x BF16 capacity)
 const SELECTOR_CACHE_WAYS: usize = 2;
 const SELECTOR_MAX_RANK: usize = 256;
 const EMPTY_CACHE_TAG: u32 = u32::MAX;
@@ -445,6 +445,44 @@ pub fn glimmer_prefill_cb_layers() -> usize {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(GLIMMER_DEFAULT_PREFILL_CB_LAYERS)
+}
+
+/// Parse a `GLIMMER_SKIP_DRAFT_LAYER` value string against `total_layers` (`5`):
+/// - `""`, `"0"`, `"false"`, `"no"`, `"off"`, `"none"` => `None` (default 5-layer drafter)
+/// - `"1"`, `"true"`, `"yes"`, `"on"`, `"d1"` => `Some(1)` (drop quiet `D1` -> 4-layer drafter)
+/// - Explicit layer index `"2".."4"` or `"d0".."d4"` => `Some(idx)` when `< total_layers`
+pub fn parse_glimmer_skip_draft_layer_str(raw: &str, total_layers: usize) -> Option<usize> {
+    if total_layers <= 1 {
+        return None;
+    }
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "" | "0" | "false" | "no" | "off" | "none" => None,
+        "1" | "true" | "yes" | "on" => (1 < total_layers).then_some(1),
+        other => {
+            let trimmed = other
+                .strip_prefix("blk.")
+                .or_else(|| other.strip_prefix('d'))
+                .unwrap_or(other);
+            trimmed.parse::<usize>().ok().filter(|&idx| idx < total_layers)
+        }
+    }
+}
+
+/// Resolve opt-in DFlash-2 draft layer skip (`GLIMMER_SKIP_DRAFT_LAYER`, default `None`).
+/// Set `GLIMMER_SKIP_DRAFT_LAYER=1` to drop quiet `D1` (`active_layers = [0, 2, 3, 4]`),
+/// saving ~170–250 MiB Metal RAM (weights + 20% smaller KV ring) and -20% draft body compute
+/// with 100% lossless target verification parity.
+pub fn glimmer_skip_draft_layer() -> Option<usize> {
+    let raw = std::env::var("GLIMMER_SKIP_DRAFT_LAYER").ok()?;
+    parse_glimmer_skip_draft_layer_str(&raw, GLIMMER_DFLASH_LAYERS)
+}
+
+/// Map `total_layers` (5) and optional `skip_layer` into the ordered list of active draft layer
+/// indices (`[0, 1, 2, 3, 4]` when `None`, `[0, 2, 3, 4]` when `Some(1)`).
+pub fn resolve_dflash_active_layers(total_layers: usize, skip_layer: Option<usize>) -> Vec<usize> {
+    let skip = skip_layer.filter(|&s| s < total_layers && total_layers > 1);
+    (0..total_layers).filter(|&l| Some(l) != skip).collect()
 }
 
 // =============================================================================
@@ -993,6 +1031,149 @@ pub fn partition_kv_splits_bk16(
     out
 }
 
+/// Symmetric row-wise INT8 quantization (`1 B/elem` + `f32` absmax/127 scale) from an `f32`
+/// `CandidateSelector` row (`orochi` v0.3.3). Returns `scale` (`0.0` for all-zero rows).
+#[inline]
+pub fn quantize_selector_row_f32_to_int8(src: &[f32], dst_q: &mut [i8]) -> f32 {
+    let rank = src.len().min(dst_q.len());
+    let mut absmax = 0.0f32;
+    for &v in &src[..rank] {
+        let a = v.abs();
+        if a.is_finite() && a > absmax {
+            absmax = a;
+        }
+    }
+    if absmax <= 0.0 || !absmax.is_finite() {
+        dst_q[..rank].fill(0);
+        return 0.0;
+    }
+    let scale = absmax / 127.0;
+    let inv_scale = 127.0 / absmax;
+    for r in 0..rank {
+        let v = src[r];
+        dst_q[r] = if v.is_finite() {
+            (v * inv_scale).round().clamp(-127.0, 127.0) as i8
+        } else {
+            0
+        };
+    }
+    scale
+}
+
+/// Symmetric row-wise INT8 quantization (`1 B/elem` + `f32` absmax/127 scale) directly from a
+/// BF16 `CandidateSelector` row (`2 B/elem` -> `1 B/elem + f32 scale`, ~2x smaller cache footprint).
+#[inline]
+pub fn quantize_selector_row_bf16_to_int8(src_bf16: &[u16], dst_q: &mut [i8]) -> f32 {
+    let rank = src_bf16.len().min(dst_q.len());
+    let mut tmp = [0.0f32; SELECTOR_MAX_RANK];
+    let mut absmax = 0.0f32;
+    for r in 0..rank {
+        let v = bf16_to_f32(src_bf16[r]);
+        tmp[r] = v;
+        let a = v.abs();
+        if a.is_finite() && a > absmax {
+            absmax = a;
+        }
+    }
+    if absmax <= 0.0 || !absmax.is_finite() {
+        dst_q[..rank].fill(0);
+        return 0.0;
+    }
+    let scale = absmax / 127.0;
+    let inv_scale = 127.0 / absmax;
+    for r in 0..rank {
+        let v = tmp[r];
+        dst_q[r] = if v.is_finite() {
+            (v * inv_scale).round().clamp(-127.0, 127.0) as i8
+        } else {
+            0
+        };
+    }
+    scale
+}
+
+/// 4-way unrolled FMA dot product between a pre-scaled FP32 query vector and a row-wise symmetric
+/// INT8 cached `CandidateSelector` successor vector (`scale * sum_r scaled[r] * q[r]`).
+#[inline]
+pub fn selector_int8_dot_f32(scaled: &[f32], q: &[i8], scale: f32) -> f32 {
+    let rank = scaled.len().min(q.len());
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+    let mut r = 0usize;
+    while r + 4 <= rank {
+        acc0 = scaled[r].mul_add(q[r] as f32, acc0);
+        acc1 = scaled[r + 1].mul_add(q[r + 1] as f32, acc1);
+        acc2 = scaled[r + 2].mul_add(q[r + 2] as f32, acc2);
+        acc3 = scaled[r + 3].mul_add(q[r + 3] as f32, acc3);
+        r += 4;
+    }
+    let mut sum = (acc0 + acc1) + (acc2 + acc3);
+    while r < rank {
+        sum = scaled[r].mul_add(q[r] as f32, sum);
+        r += 1;
+    }
+    sum * scale
+}
+
+fn lattice_walk_with_scores_core<FP, FS>(
+    s_slots: usize,
+    k_cands: usize,
+    rank: usize,
+    anchor_id: u32,
+    cand_ids: &[u32],
+    cand_logits: &[f32],
+    h_proj_bf16: &[u16],
+    mut load_pred_scaled: FP,
+    mut dot_succ: FS,
+) -> Result<(Vec<u32>, Vec<f32>)>
+where
+    FP: FnMut(u32, &[u16], &mut [f32]) -> Result<()>,
+    FS: FnMut(u32, &[f32]) -> Result<f32>,
+{
+    if rank == 0 || rank > SELECTOR_MAX_RANK {
+        bail!("Unsupported selector rank {rank}");
+    }
+    if cand_ids.len() < s_slots * k_cands || cand_logits.len() < s_slots * k_cands {
+        bail!("Selector candidate slices too short for S={s_slots}, K={k_cands}");
+    }
+    if h_proj_bf16.len() < s_slots * rank {
+        bail!("Selector h_proj slice too short for S={s_slots}, R={rank}");
+    }
+
+    let mut out = vec![0u32; s_slots];
+    let mut scores = vec![0.0f32; s_slots * k_cands];
+    let mut pred_id = anchor_id;
+    let mut scaled = [0.0f32; SELECTOR_MAX_RANK];
+
+    for s in 0..s_slots {
+        let hp = &h_proj_bf16[s * rank..(s + 1) * rank];
+        load_pred_scaled(pred_id, hp, &mut scaled[..rank])?;
+
+        let slot_off = s * k_cands;
+        let mut best_c = 0usize;
+        let mut best_sc = f32::NEG_INFINITY;
+
+        for c in 0..k_cands {
+            let cid = cand_ids[slot_off + c];
+            let bi = dot_succ(cid, &scaled[..rank])?;
+            let total = cand_logits[slot_off + c] + bi;
+            scores[slot_off + c] = total;
+            if c == 0 || total > best_sc {
+                best_sc = total;
+                best_c = c;
+            }
+        }
+
+        let chosen = cand_ids[slot_off + best_c];
+        out[s] = chosen;
+        pred_id = chosen;
+    }
+
+    Ok((out, scores))
+}
+
 /// Pure CPU bilinear lattice walk returning both the chosen token IDs `[S]` AND the full
 /// post-selector scores `[S * K]` (`cand_logits + bilinear_score`) for calibrated probability estimation.
 pub fn lattice_walk_with_scores_from_rows<FP, FS>(
@@ -1010,37 +1191,25 @@ where
     FP: FnMut(u32, &mut [u16]) -> Result<()>,
     FS: FnMut(u32, &mut [u16]) -> Result<()>,
 {
-    if rank == 0 || rank > SELECTOR_MAX_RANK {
-        bail!("Unsupported selector rank {rank}");
-    }
-    if cand_ids.len() < s_slots * k_cands || cand_logits.len() < s_slots * k_cands {
-        bail!("Selector candidate slices too short for S={s_slots}, K={k_cands}");
-    }
-    if h_proj_bf16.len() < s_slots * rank {
-        bail!("Selector h_proj slice too short for S={s_slots}, R={rank}");
-    }
-
-    let mut out = vec![0u32; s_slots];
-    let mut scores = vec![0.0f32; s_slots * k_cands];
-    let mut pred_id = anchor_id;
     let mut pred_bf16 = [0u16; SELECTOR_MAX_RANK];
     let mut succ_bf16 = [0u16; SELECTOR_MAX_RANK];
-    let mut scaled = [0.0f32; SELECTOR_MAX_RANK];
-
-    for s in 0..s_slots {
-        load_pred_bf16(pred_id, &mut pred_bf16[..rank])?;
-        let hp = &h_proj_bf16[s * rank..(s + 1) * rank];
-        for r in 0..rank {
-            let prod = bf16_to_f32(pred_bf16[r]) * bf16_to_f32(hp[r]);
-            scaled[r] = bf16_to_f32(f32_to_bf16_rne(prod));
-        }
-
-        let slot_off = s * k_cands;
-        let mut best_c = 0usize;
-        let mut best_sc = f32::NEG_INFINITY;
-
-        for c in 0..k_cands {
-            let cid = cand_ids[slot_off + c];
+    lattice_walk_with_scores_core(
+        s_slots,
+        k_cands,
+        rank,
+        anchor_id,
+        cand_ids,
+        cand_logits,
+        h_proj_bf16,
+        |pred_id, hp, scaled| {
+            load_pred_bf16(pred_id, &mut pred_bf16[..rank])?;
+            for r in 0..rank {
+                let prod = bf16_to_f32(pred_bf16[r]) * bf16_to_f32(hp[r]);
+                scaled[r] = bf16_to_f32(f32_to_bf16_rne(prod));
+            }
+            Ok(())
+        },
+        |cid, scaled| {
             load_succ_bf16(cid, &mut succ_bf16[..rank])?;
             let mut acc0 = 0.0f32;
             let mut acc1 = 0.0f32;
@@ -1059,20 +1228,9 @@ where
                 bi = scaled[r].mul_add(bf16_to_f32(succ_bf16[r]), bi);
                 r += 1;
             }
-            let total = cand_logits[slot_off + c] + bi;
-            scores[slot_off + c] = total;
-            if c == 0 || total > best_sc {
-                best_sc = total;
-                best_c = c;
-            }
-        }
-
-        let chosen = cand_ids[slot_off + best_c];
-        out[s] = chosen;
-        pred_id = chosen;
-    }
-
-    Ok((out, scores))
+            Ok(bi)
+        },
+    )
 }
 
 /// Pure CPU bilinear lattice walk over BF16-decoded `[R]` predecessor/successor rows
@@ -1658,11 +1816,80 @@ pub fn build_unified_draft_tree_from_rows<FP, FS, FStage2>(
     sam_suffix: Option<&[u32]>,
     mut load_pred_bf16: FP,
     mut load_succ_bf16: FS,
-    mut score_stage2: FStage2,
+    score_stage2: FStage2,
 ) -> Result<(GlimmerDraftTree, bool)>
 where
     FP: FnMut(u32, &mut [u16]) -> Result<()>,
     FS: FnMut(u32, &mut [u16]) -> Result<()>,
+    FStage2: FnMut(&mut [u32], &mut [f32], &mut [u16]) -> Result<()>,
+{
+    let mut pred_row = [0u16; SELECTOR_MAX_RANK];
+    let mut succ_row = [0u16; SELECTOR_MAX_RANK];
+    build_unified_draft_tree_core(
+        cand_ids,
+        cand_logits,
+        h_proj_bf16,
+        rank,
+        anchor_id,
+        tree_temp,
+        max_depth,
+        max_nodes,
+        lazy_stage1_depth,
+        rest_chance,
+        sam_suffix,
+        |node_tok, hp, scaled| {
+            load_pred_bf16(node_tok, &mut pred_row[..rank])?;
+            for r in 0..rank {
+                let prod = bf16_to_f32(pred_row[r]) * bf16_to_f32(hp[r]);
+                scaled[r] = bf16_to_f32(f32_to_bf16_rne(prod));
+            }
+            Ok(())
+        },
+        |cid, scaled| {
+            load_succ_bf16(cid, &mut succ_row[..rank])?;
+            let mut acc0 = 0.0f32;
+            let mut acc1 = 0.0f32;
+            let mut acc2 = 0.0f32;
+            let mut acc3 = 0.0f32;
+            let mut r = 0usize;
+            while r + 4 <= rank {
+                acc0 = scaled[r].mul_add(bf16_to_f32(succ_row[r]), acc0);
+                acc1 = scaled[r + 1].mul_add(bf16_to_f32(succ_row[r + 1]), acc1);
+                acc2 = scaled[r + 2].mul_add(bf16_to_f32(succ_row[r + 2]), acc2);
+                acc3 = scaled[r + 3].mul_add(bf16_to_f32(succ_row[r + 3]), acc3);
+                r += 4;
+            }
+            let mut dot = (acc0 + acc1) + (acc2 + acc3);
+            while r < rank {
+                dot = scaled[r].mul_add(bf16_to_f32(succ_row[r]), dot);
+                r += 1;
+            }
+            Ok(dot)
+        },
+        score_stage2,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_unified_draft_tree_core<FP, FS, FStage2>(
+    cand_ids: &mut [u32],
+    cand_logits: &mut [f32],
+    h_proj_bf16: &mut [u16],
+    rank: usize,
+    anchor_id: u32,
+    tree_temp: f32,
+    max_depth: usize,
+    max_nodes: usize,
+    lazy_stage1_depth: usize,
+    rest_chance: f32,
+    sam_suffix: Option<&[u32]>,
+    mut load_pred_scaled: FP,
+    mut dot_succ: FS,
+    mut score_stage2: FStage2,
+) -> Result<(GlimmerDraftTree, bool)>
+where
+    FP: FnMut(u32, &[u16], &mut [f32]) -> Result<()>,
+    FS: FnMut(u32, &[f32]) -> Result<f32>,
     FStage2: FnMut(&mut [u32], &mut [f32], &mut [u16]) -> Result<()>,
 {
     if rank == 0 || rank > SELECTOR_MAX_RANK {
@@ -1693,8 +1920,6 @@ where
         return Ok((tree, false));
     }
 
-    let mut pred_row = [0u16; SELECTOR_MAX_RANK];
-    let mut succ_row = [0u16; SELECTOR_MAX_RANK];
     let mut scaled = [0.0f32; SELECTOR_MAX_RANK];
 
     #[derive(Clone, Copy)]
@@ -1746,12 +1971,8 @@ where
             return Ok(empty);
         }
 
-        load_pred_bf16(node_tok, &mut pred_row[..rank])?;
         let hp = &h_proj_s[s * rank..(s + 1) * rank];
-        for r in 0..rank {
-            let prod = bf16_to_f32(pred_row[r]) * bf16_to_f32(hp[r]);
-            scaled[r] = bf16_to_f32(f32_to_bf16_rne(prod));
-        }
+        load_pred_scaled(node_tok, hp, &mut scaled[..rank])?;
 
         let c_base = s * GLIMMER_DFLASH_TOPK;
         let mut raw_scores = [f32::NEG_INFINITY; GLIMMER_DFLASH_TOPK];
@@ -1766,24 +1987,7 @@ where
                 unary_best_c = Some(c);
             }
             let cid = cand_ids_s[c_base + c];
-            load_succ_bf16(cid, &mut succ_row[..rank])?;
-            let mut acc0 = 0.0f32;
-            let mut acc1 = 0.0f32;
-            let mut acc2 = 0.0f32;
-            let mut acc3 = 0.0f32;
-            let mut r = 0usize;
-            while r + 4 <= rank {
-                acc0 = scaled[r].mul_add(bf16_to_f32(succ_row[r]), acc0);
-                acc1 = scaled[r + 1].mul_add(bf16_to_f32(succ_row[r + 1]), acc1);
-                acc2 = scaled[r + 2].mul_add(bf16_to_f32(succ_row[r + 2]), acc2);
-                acc3 = scaled[r + 3].mul_add(bf16_to_f32(succ_row[r + 3]), acc3);
-                r += 4;
-            }
-            let mut dot = (acc0 + acc1) + (acc2 + acc3);
-            while r < rank {
-                dot = scaled[r].mul_add(bf16_to_f32(succ_row[r]), dot);
-                r += 1;
-            }
+            let dot = dot_succ(cid, &scaled[..rank])?;
             let raw = ul + dot;
             raw_scores[c] = raw;
             let cal = if raw.is_finite() {
@@ -7164,7 +7368,7 @@ impl GlimmerDFlashShortlist {
     }
 }
 
-/// Bounded 2-way set-associative CPU BF16 cache (`4,096` rows × `256` BF16 = `2.0 MiB` per table).
+/// Bounded 2-way set-associative CPU BF16 hot-row cache (exact selector ranking, default).
 struct Bf16RowCache {
     rank: usize,
     tags: Vec<u32>,
@@ -7176,11 +7380,11 @@ struct Bf16RowCache {
 
 impl Bf16RowCache {
     fn new(rank: usize) -> Self {
-        let slots = SELECTOR_CACHE_SETS * SELECTOR_CACHE_WAYS;
+        let slots = (SELECTOR_CACHE_SETS / 2) * SELECTOR_CACHE_WAYS;
         Self {
             rank,
             tags: vec![EMPTY_CACHE_TAG; slots],
-            victim: vec![0u8; SELECTOR_CACHE_SETS],
+            victim: vec![0u8; SELECTOR_CACHE_SETS / 2],
             data: vec![0u16; slots * rank],
             hits: 0,
             misses: 0,
@@ -7189,14 +7393,16 @@ impl Bf16RowCache {
 
     #[inline]
     fn contains(&self, tok: u32) -> bool {
-        let set = (tok as usize) & (SELECTOR_CACHE_SETS - 1);
+        let sets = SELECTOR_CACHE_SETS / 2;
+        let set = (tok as usize) & (sets - 1);
         let base = set * SELECTOR_CACHE_WAYS;
         self.tags[base] == tok || self.tags[base + 1] == tok
     }
 
     #[inline]
     fn get(&mut self, tok: u32) -> Option<&[u16]> {
-        let set = (tok as usize) & (SELECTOR_CACHE_SETS - 1);
+        let sets = SELECTOR_CACHE_SETS / 2;
+        let set = (tok as usize) & (sets - 1);
         let base = set * SELECTOR_CACHE_WAYS;
         if self.tags[base] == tok {
             self.victim[set] = 1;
@@ -7215,10 +7421,262 @@ impl Bf16RowCache {
     }
 
     #[inline]
-    fn insert(&mut self, tok: u32, row: &[u16]) {
+    fn pick_slot(&mut self, tok: u32) -> usize {
+        let sets = SELECTOR_CACHE_SETS / 2;
+        let set = (tok as usize) & (sets - 1);
+        let base = set * SELECTOR_CACHE_WAYS;
+        if self.tags[base] == tok {
+            self.victim[set] = 1;
+            return base;
+        }
+        if self.tags[base + 1] == tok {
+            self.victim[set] = 0;
+            return base + 1;
+        }
+        if self.tags[base] == EMPTY_CACHE_TAG {
+            self.tags[base] = tok;
+            self.victim[set] = 1;
+            return base;
+        }
+        if self.tags[base + 1] == EMPTY_CACHE_TAG {
+            self.tags[base + 1] = tok;
+            self.victim[set] = 0;
+            return base + 1;
+        }
+        let way = self.victim[set] as usize;
+        self.victim[set] = (way ^ 1) as u8;
+        let slot = base + way;
+        self.tags[slot] = tok;
+        slot
+    }
+
+    fn insert_bf16(&mut self, tok: u32, row: &[u16]) -> &[u16] {
+        let slot = self.pick_slot(tok);
+        let off = slot * self.rank;
+        self.data[off..off + self.rank].copy_from_slice(&row[..self.rank]);
+        &self.data[off..off + self.rank]
+    }
+
+    fn insert_f32(&mut self, tok: u32, row: &[f32]) {
+        let slot = self.pick_slot(tok);
+        let off = slot * self.rank;
+        for (dst, &val) in self.data[off..off + self.rank]
+            .iter_mut()
+            .zip(row.iter().take(self.rank))
+        {
+            *dst = half::bf16::from_f32(val).to_bits();
+        }
+    }
+
+    fn byte_size(&self) -> usize {
+        self.tags.len() * std::mem::size_of::<u32>()
+            + self.victim.len() * std::mem::size_of::<u8>()
+            + self.data.len() * std::mem::size_of::<u16>()
+    }
+}
+
+/// Exact BF16 (default) or opt-in 2×-capacity INT8 (`GLIMMER_SELECTOR_INT8=1`) row cache.
+enum SelectorRowCache {
+    Bf16(Bf16RowCache),
+    Int8(Int8RowCache),
+}
+
+impl SelectorRowCache {
+    fn new(rank: usize, use_int8: bool) -> Self {
+        if use_int8 {
+            Self::Int8(Int8RowCache::new(rank))
+        } else {
+            Self::Bf16(Bf16RowCache::new(rank))
+        }
+    }
+
+    #[inline]
+    fn contains(&self, tok: u32) -> bool {
+        match self {
+            Self::Bf16(c) => c.contains(tok),
+            Self::Int8(c) => c.contains(tok),
+        }
+    }
+
+    fn byte_size(&self) -> usize {
+        match self {
+            Self::Bf16(c) => c.byte_size(),
+            Self::Int8(c) => c.byte_size(),
+        }
+    }
+
+    #[inline]
+    fn add_misses(&mut self, n: u64) {
+        match self {
+            Self::Bf16(c) => c.misses += n,
+            Self::Int8(c) => c.misses += n,
+        }
+    }
+
+    #[inline]
+    fn insert_f32(&mut self, tok: u32, row: &[f32]) {
+        match self {
+            Self::Bf16(c) => c.insert_f32(tok, row),
+            Self::Int8(c) => {
+                c.insert_f32(tok, row);
+            }
+        }
+    }
+
+    #[inline]
+    fn scale_pred_row(
+        &mut self,
+        pid: u32,
+        hp: &[u16],
+        scaled: &mut [f32],
+        ssd: &GgufSsdReader,
+        pred_tensor: &GgufTensorInfo,
+        cold_bf16: &mut [u16],
+        rank: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Bf16(c) => {
+                let row = if let Some(hit) = c.get(pid) {
+                    hit
+                } else {
+                    let row_bytes = rank * 2;
+                    let off = ssd.data_start() + pred_tensor.offset + (pid as u64) * (row_bytes as u64);
+                    ssd.pread_exact_at(off, bytemuck::cast_slice_mut(&mut cold_bf16[..rank]))?;
+                    c.insert_bf16(pid, &cold_bf16[..rank])
+                };
+                for r in 0..rank {
+                    let prod = bf16_to_f32(row[r]) * bf16_to_f32(hp[r]);
+                    scaled[r] = bf16_to_f32(f32_to_bf16_rne(prod));
+                }
+                Ok(())
+            }
+            Self::Int8(c) => {
+                let (q, scale) = if let Some(hit) = c.get(pid) {
+                    hit
+                } else {
+                    let row_bytes = rank * 2;
+                    let off = ssd.data_start() + pred_tensor.offset + (pid as u64) * (row_bytes as u64);
+                    ssd.pread_exact_at(off, bytemuck::cast_slice_mut(&mut cold_bf16[..rank]))?;
+                    c.insert_bf16(pid, &cold_bf16[..rank])
+                };
+                for r in 0..rank {
+                    scaled[r] = (q[r] as f32 * scale) * bf16_to_f32(hp[r]);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    fn dot_succ_row(
+        &mut self,
+        sid: u32,
+        scaled: &[f32],
+        ssd: &GgufSsdReader,
+        succ_tensor: &GgufTensorInfo,
+        cold_bf16: &mut [u16],
+        rank: usize,
+    ) -> Result<f32> {
+        match self {
+            Self::Bf16(c) => {
+                let row = if let Some(hit) = c.get(sid) {
+                    hit
+                } else {
+                    let row_bytes = rank * 2;
+                    let off = ssd.data_start() + succ_tensor.offset + (sid as u64) * (row_bytes as u64);
+                    ssd.pread_exact_at(off, bytemuck::cast_slice_mut(&mut cold_bf16[..rank]))?;
+                    c.insert_bf16(sid, &cold_bf16[..rank])
+                };
+                let mut acc = 0.0f32;
+                for r in 0..rank {
+                    acc += scaled[r] * bf16_to_f32(row[r]);
+                }
+                Ok(acc)
+            }
+            Self::Int8(c) => {
+                let (q, scale) = if let Some(hit) = c.get(sid) {
+                    hit
+                } else {
+                    let row_bytes = rank * 2;
+                    let off = ssd.data_start() + succ_tensor.offset + (sid as u64) * (row_bytes as u64);
+                    ssd.pread_exact_at(off, bytemuck::cast_slice_mut(&mut cold_bf16[..rank]))?;
+                    c.insert_bf16(sid, &cold_bf16[..rank])
+                };
+                Ok(selector_int8_dot_f32(scaled, q, scale))
+            }
+        }
+    }
+}
+
+/// Bounded 2-way set-associative CPU INT8 hot-row cache (`8,192` rows × (`256` i8 + `f32` scale)
+/// ≈ `2.07 MiB` per table — 2× more cached predecessor/successor vectors inside the same L2/L3
+/// cache budget as the previous `4,096`-row BF16 cache, 100% target-lossless, `orochi` v0.3.3).
+struct Int8RowCache {
+    rank: usize,
+    tags: Vec<u32>,
+    victim: Vec<u8>,
+    scales: Vec<f32>,
+    data: Vec<i8>,
+    hits: u64,
+    misses: u64,
+}
+
+impl Int8RowCache {
+    fn new(rank: usize) -> Self {
+        let slots = SELECTOR_CACHE_SETS * SELECTOR_CACHE_WAYS;
+        Self {
+            rank,
+            tags: vec![EMPTY_CACHE_TAG; slots],
+            victim: vec![0u8; SELECTOR_CACHE_SETS],
+            scales: vec![0.0f32; slots],
+            data: vec![0i8; slots * rank],
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.tags.len()
+    }
+
+    #[inline]
+    fn row_payload_bytes(&self) -> usize {
+        self.rank + std::mem::size_of::<f32>()
+    }
+
+    #[inline]
+    fn contains(&self, tok: u32) -> bool {
         let set = (tok as usize) & (SELECTOR_CACHE_SETS - 1);
         let base = set * SELECTOR_CACHE_WAYS;
-        let slot = if self.tags[base] == tok {
+        self.tags[base] == tok || self.tags[base + 1] == tok
+    }
+
+    #[inline]
+    fn get(&mut self, tok: u32) -> Option<(&[i8], f32)> {
+        let set = (tok as usize) & (SELECTOR_CACHE_SETS - 1);
+        let base = set * SELECTOR_CACHE_WAYS;
+        if self.tags[base] == tok {
+            self.victim[set] = 1;
+            self.hits += 1;
+            let off = base * self.rank;
+            return Some((&self.data[off..off + self.rank], self.scales[base]));
+        }
+        if self.tags[base + 1] == tok {
+            self.victim[set] = 0;
+            self.hits += 1;
+            let off = (base + 1) * self.rank;
+            return Some((&self.data[off..off + self.rank], self.scales[base + 1]));
+        }
+        self.misses += 1;
+        None
+    }
+
+    #[inline]
+    fn pick_slot(&mut self, tok: u32) -> usize {
+        let set = (tok as usize) & (SELECTOR_CACHE_SETS - 1);
+        let base = set * SELECTOR_CACHE_WAYS;
+        if self.tags[base] == tok {
             self.victim[set] = 1;
             base
         } else if self.tags[base + 1] == tok {
@@ -7234,27 +7692,54 @@ impl Bf16RowCache {
             let w = self.victim[set] as usize;
             self.victim[set] = (w ^ 1) as u8;
             base + w
-        };
+        }
+    }
+
+    #[inline]
+    fn insert_f32(&mut self, tok: u32, row: &[f32]) -> (&[i8], f32) {
+        let slot = self.pick_slot(tok);
         self.tags[slot] = tok;
         let off = slot * self.rank;
-        self.data[off..off + self.rank].copy_from_slice(&row[..self.rank]);
+        let scale = quantize_selector_row_f32_to_int8(
+            &row[..self.rank],
+            &mut self.data[off..off + self.rank],
+        );
+        self.scales[slot] = scale;
+        (&self.data[off..off + self.rank], scale)
+    }
+
+    #[inline]
+    fn insert_bf16(&mut self, tok: u32, row: &[u16]) -> (&[i8], f32) {
+        let slot = self.pick_slot(tok);
+        self.tags[slot] = tok;
+        let off = slot * self.rank;
+        let scale = quantize_selector_row_bf16_to_int8(
+            &row[..self.rank],
+            &mut self.data[off..off + self.rank],
+        );
+        self.scales[slot] = scale;
+        (&self.data[off..off + self.rank], scale)
     }
 
     fn byte_size(&self) -> usize {
-        self.tags.len() * 4 + self.victim.len() + self.data.len() * 2
+        self.tags.len() * std::mem::size_of::<u32>()
+            + self.victim.len()
+            + self.scales.len() * std::mem::size_of::<f32>()
+            + self.data.len()
     }
 }
 
-/// SSD-streamed BF16 `selector_predecessor` / `selector_successor` reader + bounded 4 MiB CPU cache
-/// (saves `206.9 MB` of Metal RAM while running the `15 x 16 x 256` lattice walk in `< 0.1 ms`).
+/// SSD-streamed BF16 `selector_predecessor` / `selector_successor` reader + bounded ~4.1 MiB
+/// row-wise symmetric INT8 CPU hot-row cache (`8,192` rows/table = 2× capacity vs BF16, saving
+/// `206.9 MB` of Metal RAM while running the `15 x 16 x 256` lattice walk in `< 0.1 ms`).
 struct GlimmerSsdSelector {
     ssd: GgufSsdReader,
     pred_tensor: GgufTensorInfo,
     succ_tensor: GgufTensorInfo,
     rank: usize,
     vocab_size: usize,
-    pred_cache: Bf16RowCache,
-    succ_cache: Bf16RowCache,
+    pred_cache: SelectorRowCache,
+    succ_cache: SelectorRowCache,
 }
 
 impl GlimmerSsdSelector {
@@ -7278,14 +7763,18 @@ impl GlimmerSsdSelector {
             );
         }
         let ssd = GgufSsdReader::open(gguf)?;
+        let use_int8 = std::env::var("GLIMMER_SELECTOR_INT8")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
         Ok(Self {
             ssd,
             pred_tensor,
             succ_tensor,
             rank,
             vocab_size,
-            pred_cache: Bf16RowCache::new(rank),
-            succ_cache: Bf16RowCache::new(rank),
+            pred_cache: SelectorRowCache::new(rank, use_int8),
+            succ_cache: SelectorRowCache::new(rank, use_int8),
         })
     }
 
@@ -7311,19 +7800,15 @@ impl GlimmerSsdSelector {
         }
         missing.sort_unstable();
         missing.dedup();
-        self.succ_cache.misses += missing.len() as u64;
+        self.succ_cache.add_misses(missing.len() as u64);
 
         let rank = self.rank;
         let mut fetched_f32 = vec![0.0f32; missing.len() * rank];
         self.ssd
             .read_bf16_rows_f32(&self.succ_tensor, &missing, &mut fetched_f32)?;
-        let mut row_bf16 = [0u16; SELECTOR_MAX_RANK];
         for (i, &sid) in missing.iter().enumerate() {
             let src = &fetched_f32[i * rank..(i + 1) * rank];
-            for r in 0..rank {
-                row_bf16[r] = f32_to_bf16_rne(src[r]);
-            }
-            self.succ_cache.insert(sid, &row_bf16[..rank]);
+            self.succ_cache.insert_f32(sid, src);
         }
         Ok(())
     }
@@ -7352,8 +7837,10 @@ impl GlimmerSsdSelector {
         let succ_cache = &mut self.succ_cache;
 
         let clamp = |t: u32| if (t as usize) < vocab_size { t } else { 0 };
+        let mut pred_cold_bf16 = [0u16; SELECTOR_MAX_RANK];
+        let mut succ_cold_bf16 = [0u16; SELECTOR_MAX_RANK];
 
-        let (chosen, scores_flat) = lattice_walk_with_scores_from_rows(
+        let (chosen, scores_flat) = lattice_walk_with_scores_core(
             GLIMMER_DFLASH_NUM_PROPOSALS,
             GLIMMER_DFLASH_TOPK,
             rank,
@@ -7361,29 +7848,28 @@ impl GlimmerSsdSelector {
             cand_ids,
             cand_logits,
             h_proj_bf16,
-            |pid, dst| {
+            |pid, hp, scaled| {
                 let pid = clamp(pid);
-                if let Some(hit) = pred_cache.get(pid) {
-                    dst.copy_from_slice(hit);
-                    return Ok(());
-                }
-                let row_bytes = rank * 2;
-                let off = ssd.data_start() + pred_tensor.offset + (pid as u64) * (row_bytes as u64);
-                ssd.pread_exact_at(off, bytemuck::cast_slice_mut(dst))?;
-                pred_cache.insert(pid, dst);
-                Ok(())
+                pred_cache.scale_pred_row(
+                    pid,
+                    hp,
+                    scaled,
+                    ssd,
+                    &pred_tensor,
+                    &mut pred_cold_bf16,
+                    rank,
+                )
             },
-            |sid, dst| {
+            |sid, scaled| {
                 let sid = clamp(sid);
-                if let Some(hit) = succ_cache.get(sid) {
-                    dst.copy_from_slice(hit);
-                    return Ok(());
-                }
-                let row_bytes = rank * 2;
-                let off = ssd.data_start() + succ_tensor.offset + (sid as u64) * (row_bytes as u64);
-                ssd.pread_exact_at(off, bytemuck::cast_slice_mut(dst))?;
-                succ_cache.insert(sid, dst);
-                Ok(())
+                succ_cache.dot_succ_row(
+                    sid,
+                    scaled,
+                    ssd,
+                    &succ_tensor,
+                    &mut succ_cold_bf16,
+                    rank,
+                )
             },
         )?;
 
@@ -7435,8 +7921,10 @@ impl GlimmerSsdSelector {
         let succ_cache = std::cell::RefCell::new(&mut self.succ_cache);
 
         let clamp = |t: u32| if (t as usize) < vocab_size { t } else { 0 };
+        let mut pred_cold_bf16 = [0u16; SELECTOR_MAX_RANK];
+        let mut succ_cold_bf16 = [0u16; SELECTOR_MAX_RANK];
 
-        build_unified_draft_tree_from_rows(
+        build_unified_draft_tree_core(
             cand_ids,
             cand_logits,
             h_proj_bf16,
@@ -7448,32 +7936,29 @@ impl GlimmerSsdSelector {
             lazy_stage1_depth,
             rest_chance,
             sam_suffix,
-            |pid, dst| {
+            |pid, hp, scaled| {
                 let pid = clamp(pid);
-                if let Some(hit) = pred_cache.get(pid) {
-                    dst.copy_from_slice(hit);
-                    return Ok(());
-                }
-                let row_bytes = rank * 2;
-                let off =
-                    ssd.data_start() + pred_tensor.offset + (pid as u64) * (row_bytes as u64);
-                ssd.pread_exact_at(off, bytemuck::cast_slice_mut(dst))?;
-                pred_cache.insert(pid, dst);
-                Ok(())
+                pred_cache.scale_pred_row(
+                    pid,
+                    hp,
+                    scaled,
+                    ssd,
+                    pred_tensor,
+                    &mut pred_cold_bf16,
+                    rank,
+                )
             },
-            |sid, dst| {
+            |sid, scaled| {
                 let sid = clamp(sid);
                 let mut sc = succ_cache.borrow_mut();
-                if let Some(hit) = sc.get(sid) {
-                    dst.copy_from_slice(hit);
-                    return Ok(());
-                }
-                let row_bytes = rank * 2;
-                let off =
-                    ssd.data_start() + succ_tensor.offset + (sid as u64) * (row_bytes as u64);
-                ssd.pread_exact_at(off, bytemuck::cast_slice_mut(dst))?;
-                sc.insert(sid, dst);
-                Ok(())
+                sc.dot_succ_row(
+                    sid,
+                    scaled,
+                    ssd,
+                    succ_tensor,
+                    &mut succ_cold_bf16,
+                    rank,
+                )
             },
             |c_ids, c_logits, h_proj| {
                 score_stage2(c_ids, c_logits, h_proj)?;
@@ -7493,16 +7978,12 @@ impl GlimmerSsdSelector {
                     if !missing.is_empty() {
                         missing.sort_unstable();
                         missing.dedup();
-                        sc.misses += missing.len() as u64;
+                        sc.add_misses(missing.len() as u64);
                         let mut fetched_f32 = vec![0.0f32; missing.len() * rank];
                         ssd.read_bf16_rows_f32(succ_tensor, &missing, &mut fetched_f32)?;
-                        let mut row_bf16 = [0u16; SELECTOR_MAX_RANK];
                         for (i, &sid) in missing.iter().enumerate() {
                             let src = &fetched_f32[i * rank..(i + 1) * rank];
-                            for r in 0..rank {
-                                row_bf16[r] = f32_to_bf16_rne(src[r]);
-                            }
-                            sc.insert(sid, &row_bf16[..rank]);
+                            sc.insert_f32(sid, src);
                         }
                     }
                 }
@@ -8078,8 +8559,37 @@ fn nvfp25_dual_transcode_gguf_into(
     Ok(gscale)
 }
 
+#[derive(Clone, Copy)]
+struct BodyRef {
+    seg: u8,
+    off: usize,
+}
+
+impl BodyRef {
+    #[inline]
+    const fn at(off: usize) -> Self {
+        Self { seg: 0, off }
+    }
+
+    #[inline]
+    const fn seg(seg: u8, off: usize) -> Self {
+        Self { seg, off }
+    }
+
+    #[inline]
+    const fn add(self, delta: usize) -> Self {
+        Self {
+            seg: self.seg,
+            off: self.off + delta,
+        }
+    }
+}
+
 enum DFlashBodyStorage {
     Mapped(MappedMetalSlice),
+    /// Per-segment zero-copy mmap used when skipping a draft layer (`GLIMMER_SKIP_DRAFT_LAYER`)
+    /// on raw Q4_K GGUFs so the skipped layer's ~170–250 MiB is never mapped into Metal.
+    MappedSegments(Vec<MappedMetalSlice>),
     NvfpSlab(MtlBuffer),
 }
 
@@ -8088,22 +8598,27 @@ impl DFlashBodyStorage {
     fn byte_len(&self) -> usize {
         match self {
             Self::Mapped(m) => m.byte_len,
+            Self::MappedSegments(segs) => segs.iter().map(|m| m.byte_len).sum(),
             Self::NvfpSlab(b) => b.len(),
         }
     }
 
     #[inline]
-    fn bind(&self, rel_off: usize) -> (&ProtocolObject<dyn MTLBuffer>, usize) {
+    fn bind(&self, r: BodyRef) -> (&ProtocolObject<dyn MTLBuffer>, usize) {
         match self {
-            Self::Mapped(m) => (m.buf.raw(), m.inner_offset + rel_off),
-            Self::NvfpSlab(b) => (b.raw(), rel_off),
+            Self::Mapped(m) => (m.buf.raw(), m.inner_offset + r.off),
+            Self::MappedSegments(segs) => {
+                let m = &segs[r.seg as usize];
+                (m.buf.raw(), m.inner_offset + r.off)
+            }
+            Self::NvfpSlab(b) => (b.raw(), r.off),
         }
     }
 }
 
 #[derive(Clone, Copy)]
 enum DFlashProjWeight {
-    Q4k(usize),
+    Q4k(BodyRef),
     Nvfp3 {
         base_off: usize,
         hi_off: usize,
@@ -8119,30 +8634,74 @@ enum DFlashProjWeight {
 
 #[derive(Clone, Copy)]
 struct GlimmerDFlashLayerOffsets {
-    attn_norm: usize,
-    attn_conv_base_s0: usize,
-    attn_conv_base_s1: usize,
-    attn_conv_proj: usize,
+    attn_norm: BodyRef,
+    attn_conv_base_s0: BodyRef,
+    attn_conv_base_s1: BodyRef,
+    attn_conv_proj: BodyRef,
     attn_q: DFlashProjWeight,
     attn_k: DFlashProjWeight,
     attn_v: DFlashProjWeight,
-    attn_q_norm: usize,
-    attn_k_norm: usize,
+    attn_q_norm: BodyRef,
+    attn_k_norm: BodyRef,
     attn_output: DFlashProjWeight,
-    ffn_norm: usize,
-    ffn_conv_base_s0: usize,
-    ffn_conv_base_s1: usize,
-    ffn_conv_proj: usize,
+    ffn_norm: BodyRef,
+    ffn_conv_base_s0: BodyRef,
+    ffn_conv_base_s1: BodyRef,
+    ffn_conv_proj: BodyRef,
     ffn_gate: DFlashProjWeight,
     ffn_up: DFlashProjWeight,
     ffn_down: DFlashProjWeight,
 }
 
-/// Per-session DFlash-2 circular context KV ring (`[8, 2032, 128]` BF16 × 5 layers) +
+/// Geometry descriptor for allocating [`GlimmerDFlashRingState`] (supports both default 5-layer
+/// and opt-in 4-layer `GLIMMER_SKIP_DRAFT_LAYER=1` layouts).
+#[derive(Debug, Clone)]
+pub struct GlimmerDFlashRingLayout {
+    pub active_layers: Vec<usize>,
+    pub ring_cap: usize,
+    pub n_kv_heads: usize,
+    pub n_heads: usize,
+    pub head_dim: usize,
+    pub hidden: usize,
+    pub inter: usize,
+    pub block_size: usize,
+    pub num_proposals: usize,
+    pub conv_proj_dim: usize,
+    pub use_shortlist: bool,
+    pub vocab_size: usize,
+    pub selector_rank: usize,
+}
+
+impl GlimmerDFlashRingLayout {
+    /// Standard Muse Glimmer DFlash-2 geometry with optional draft layer skip (`skip_layer = Some(1)` -> 4L).
+    pub fn glimmer_default(skip_layer: Option<usize>) -> Self {
+        let active_layers = resolve_dflash_active_layers(GLIMMER_DFLASH_LAYERS, skip_layer);
+        let hidden = 6656;
+        let conv_groups = hidden / 16;
+        Self {
+            active_layers,
+            ring_cap: 2048 - GLIMMER_DFLASH_BLOCK_SIZE,
+            n_kv_heads: 8,
+            n_heads: 32,
+            head_dim: 128,
+            hidden,
+            inter: 19_968,
+            block_size: GLIMMER_DFLASH_BLOCK_SIZE,
+            num_proposals: GLIMMER_DFLASH_NUM_PROPOSALS,
+            conv_proj_dim: 2 * 2 * conv_groups,
+            use_shortlist: false,
+            vocab_size: 202_048,
+            selector_rank: 256,
+        }
+    }
+}
+
+/// Per-session DFlash-2 circular context KV ring (`[8, 2032, 128]` BF16 × `active_layers.len()`) +
 /// pre-allocated GPU scratch buffers for zero-allocation block drafting.
 pub struct GlimmerDFlashRingState {
-    pub ring_k: [MtlBuffer; GLIMMER_DFLASH_LAYERS],
-    pub ring_v: [MtlBuffer; GLIMMER_DFLASH_LAYERS],
+    pub ring_k: Vec<MtlBuffer>,
+    pub ring_v: Vec<MtlBuffer>,
+    pub active_layers: Vec<usize>,
     pub ring_cap: usize,
     pub ctx_len: usize,
     pub write_head: usize,
@@ -8169,7 +8728,7 @@ pub struct GlimmerDFlashRingState {
     mlp_mid: MtlBuffer,
     mlp_out: MtlBuffer,
 
-    // Context append scratch (`ctx_k` / `ctx_v` hold all 5 layers concurrently!)
+    // Context append scratch (`ctx_k` / `ctx_v` hold all active layers concurrently!)
     ctx_h: MtlBuffer,
     ctx_h_norm: MtlBuffer,
     ctx_k: MtlBuffer,
@@ -8192,40 +8751,62 @@ impl GlimmerDFlashRingState {
         drafter: &GlimmerDFlashDrafter,
         max_chunk: usize,
     ) -> Result<Self> {
+        let layout = GlimmerDFlashRingLayout {
+            active_layers: drafter.active_layers.clone(),
+            ring_cap: drafter.ring_cap,
+            n_kv_heads: drafter.n_kv_heads,
+            n_heads: drafter.n_heads,
+            head_dim: drafter.head_dim,
+            hidden: drafter.hidden,
+            inter: drafter.inter,
+            block_size: drafter.block_size,
+            num_proposals: drafter.num_proposals,
+            conv_proj_dim: 2 * drafter.conv_taps * drafter.conv_groups,
+            use_shortlist: drafter.use_shortlist,
+            vocab_size: drafter.vocab_size,
+            selector_rank: drafter.selector_rank,
+        };
+        Self::new_for_layout(device, &layout, max_chunk)
+    }
+
+    pub fn new_for_layout(
+        device: &ProtocolObject<dyn MTLDevice>,
+        layout: &GlimmerDFlashRingLayout,
+        max_chunk: usize,
+    ) -> Result<Self> {
         let max_chunk = max_chunk.clamp(16, GLIMMER_DFLASH_DEFAULT_MAX_CHUNK);
-        let ring_cap = drafter.ring_cap;
-        let n_kv = drafter.n_kv_heads;
-        let n_q = drafter.n_heads;
-        let d = drafter.head_dim;
-        let h = drafter.hidden;
-        let inter = drafter.inter;
-        let blk = drafter.block_size;
-        let props = drafter.num_proposals;
-        let conv_proj_dim = 2 * drafter.conv_taps * drafter.conv_groups;
+        let n_active = layout.active_layers.len();
+        if n_active == 0 {
+            bail!("GlimmerDFlashRingState requires at least 1 active draft layer");
+        }
+        let ring_cap = layout.ring_cap;
+        let n_kv = layout.n_kv_heads;
+        let n_q = layout.n_heads;
+        let d = layout.head_dim;
+        let h = layout.hidden;
+        let inter = layout.inter;
+        let blk = layout.block_size;
+        let props = layout.num_proposals;
+        let conv_proj_dim = layout.conv_proj_dim;
 
         let ring_bytes = n_kv * ring_cap * d * 2;
-        let mut rk_vec = Vec::with_capacity(GLIMMER_DFLASH_LAYERS);
-        let mut rv_vec = Vec::with_capacity(GLIMMER_DFLASH_LAYERS);
-        for _ in 0..GLIMMER_DFLASH_LAYERS {
-            rk_vec.push(MtlBuffer::alloc(device, ring_bytes)?);
-            rv_vec.push(MtlBuffer::alloc(device, ring_bytes)?);
+        let mut ring_k = Vec::with_capacity(n_active);
+        let mut ring_v = Vec::with_capacity(n_active);
+        for _ in 0..n_active {
+            ring_k.push(MtlBuffer::alloc(device, ring_bytes)?);
+            ring_v.push(MtlBuffer::alloc(device, ring_bytes)?);
         }
-        let ring_k: [MtlBuffer; GLIMMER_DFLASH_LAYERS] = rk_vec
-            .try_into()
-            .map_err(|_| anyhow!("Failed to initialize Glimmer DFlash ring_k"))?;
-        let ring_v: [MtlBuffer; GLIMMER_DFLASH_LAYERS] = rv_vec
-            .try_into()
-            .map_err(|_| anyhow!("Failed to initialize Glimmer DFlash ring_v"))?;
 
-        let draft_logits_cols = if drafter.use_shortlist {
+        let draft_logits_cols = if layout.use_shortlist {
             GLIMMER_SHORTLIST_MAX_TILES * 16
         } else {
-            drafter.vocab_size
+            layout.vocab_size
         };
 
         Ok(Self {
             ring_k,
             ring_v,
+            active_layers: layout.active_layers.clone(),
             ring_cap,
             ctx_len: 0,
             write_head: 0,
@@ -8256,17 +8837,31 @@ impl GlimmerDFlashRingState {
 
             ctx_h: MtlBuffer::alloc(device, max_chunk * h * 2)?,
             ctx_h_norm: MtlBuffer::alloc(device, max_chunk * h * 2)?,
-            ctx_k: MtlBuffer::alloc(device, GLIMMER_DFLASH_LAYERS * max_chunk * n_kv * d * 2)?,
-            ctx_v: MtlBuffer::alloc(device, GLIMMER_DFLASH_LAYERS * max_chunk * n_kv * d * 2)?,
+            ctx_k: MtlBuffer::alloc(device, n_active * max_chunk * n_kv * d * 2)?,
+            ctx_v: MtlBuffer::alloc(device, n_active * max_chunk * n_kv * d * 2)?,
 
             mask_embed_bf16: None,
 
             draft_logits: MtlBuffer::alloc(device, props * draft_logits_cols * 4)?,
             cand_ids: MtlBuffer::alloc(device, props * GLIMMER_DFLASH_TOPK * 4)?,
             cand_logits: MtlBuffer::alloc(device, props * GLIMMER_DFLASH_TOPK * 4)?,
-            h_proj: MtlBuffer::alloc(device, props * drafter.selector_rank * 2)?,
+            h_proj: MtlBuffer::alloc(device, props * layout.selector_rank * 2)?,
             last_slot_scores: [[0.0f32; GLIMMER_DFLASH_TOPK]; GLIMMER_DFLASH_NUM_PROPOSALS],
         })
+    }
+
+    /// Total bytes allocated for the circular context KV ring (`ring_k` + `ring_v`).
+    pub fn kv_ring_bytes(&self) -> usize {
+        self.ring_k
+            .iter()
+            .chain(self.ring_v.iter())
+            .map(|b| b.len())
+            .sum()
+    }
+
+    /// Total bytes allocated for context-append KV scratch (`ctx_k` + `ctx_v`).
+    pub fn ctx_kv_bytes(&self) -> usize {
+        self.ctx_k.len() + self.ctx_v.len()
     }
 
     pub fn reset(&mut self) {
@@ -8373,11 +8968,16 @@ pub struct GlimmerDFlashDrafter {
     /// are transcoded at load time into compact `NVFP3-DUAL` (3.50 bpw) + `NVFP2.5-DUAL` (2.50 bpw)
     /// inside a single Metal slab (`-486 MB` RAM, 100% target-lossless).
     pub nvfp_dual_active: bool,
+    /// Ordered original GGUF layer indices loaded and executed (`[0, 1, 2, 3, 4]` by default,
+    /// or `[0, 2, 3, 4]` when `GLIMMER_SKIP_DRAFT_LAYER=1` drops quiet `D1`).
+    pub active_layers: Vec<usize>,
+    /// Optional skipped draft layer index (`Some(1)` when `GLIMMER_SKIP_DRAFT_LAYER=1`).
+    pub skipped_layer: Option<usize>,
 
     fc_weight: DFlashProjWeight,
-    enc_norm_off: usize,
-    output_norm_off: usize,
-    layers: [GlimmerDFlashLayerOffsets; GLIMMER_DFLASH_LAYERS],
+    enc_norm_off: BodyRef,
+    output_norm_off: BodyRef,
+    layers: Vec<GlimmerDFlashLayerOffsets>,
 }
 
 impl GlimmerDFlashDrafter {
@@ -8459,6 +9059,8 @@ impl GlimmerDFlashDrafter {
         let apply_target_scale = parse_env_bool("GLIMMER_DFLASH_APPLY_TARGET_SCALE").unwrap_or(false);
         let gate0_dtype = gguf.tensor("blk.0.ffn_gate.weight").ok().map(|t| t.dtype);
         let use_nvfp_dual = glimmer_dflash_nvfp_dual_enabled_for_dtype(gate0_dtype);
+        let skipped_layer = glimmer_skip_draft_layer();
+        let active_layers = resolve_dflash_active_layers(n_layers, skipped_layer);
 
         let selector_hidden = gguf.map_tensor_metal("selector_hidden.weight", device)?;
         let ssd_selector = Mutex::new(GlimmerSsdSelector::open(&gguf)?);
@@ -8605,16 +9207,24 @@ impl GlimmerDFlashDrafter {
                             dst_off: off,
                             len,
                         });
-                        Ok((op_idx, DFlashProjWeight::Q4k(off)))
+                        Ok((op_idx, DFlashProjWeight::Q4k(BodyRef::at(off))))
                     }
                 };
 
                 let fc_in_dim = gguf.tensor("fc.weight")?.n_cols();
                 let (fc_op_idx, mut fc_w) = plan_proj("fc.weight", false, &mut alloc64, &mut ops)?;
-                let enc_norm_off =
-                    plan_raw("enc.output_norm.weight", GgmlType::F32, &mut alloc64, &mut ops)?;
-                let output_norm_off =
-                    plan_raw("output_norm.weight", GgmlType::F32, &mut alloc64, &mut ops)?;
+                let enc_norm_off = BodyRef::at(plan_raw(
+                    "enc.output_norm.weight",
+                    GgmlType::F32,
+                    &mut alloc64,
+                    &mut ops,
+                )?);
+                let output_norm_off = BodyRef::at(plan_raw(
+                    "output_norm.weight",
+                    GgmlType::F32,
+                    &mut alloc64,
+                    &mut ops,
+                )?);
 
                 struct LayerOpRefs {
                     q: usize,
@@ -8625,70 +9235,70 @@ impl GlimmerDFlashDrafter {
                     up: usize,
                     down: usize,
                 }
-                let mut layer_vec = Vec::with_capacity(GLIMMER_DFLASH_LAYERS);
-                let mut layer_op_refs = Vec::with_capacity(GLIMMER_DFLASH_LAYERS);
+                let mut layer_vec = Vec::with_capacity(active_layers.len());
+                let mut layer_op_refs = Vec::with_capacity(active_layers.len());
 
-                for l in 0..GLIMMER_DFLASH_LAYERS {
-                    let attn_norm = plan_raw(
+                for &l in &active_layers {
+                    let attn_norm = BodyRef::at(plan_raw(
                         &format!("blk.{l}.attn_norm.weight"),
                         GgmlType::F32,
                         &mut alloc64,
                         &mut ops,
-                    )?;
-                    let attn_conv_base_s0 = plan_raw(
+                    )?);
+                    let attn_conv_base_s0 = BodyRef::at(plan_raw(
                         &format!("blk.{l}.attn_conv_base"),
                         GgmlType::F32,
                         &mut alloc64,
                         &mut ops,
-                    )?;
-                    let attn_conv_proj = plan_raw(
+                    )?);
+                    let attn_conv_proj = BodyRef::at(plan_raw(
                         &format!("blk.{l}.attn_conv_proj.weight"),
                         GgmlType::BF16,
                         &mut alloc64,
                         &mut ops,
-                    )?;
+                    )?);
                     let (q_op, attn_q) =
                         plan_proj(&format!("blk.{l}.attn_q.weight"), false, &mut alloc64, &mut ops)?;
                     let (k_op, attn_k) =
                         plan_proj(&format!("blk.{l}.attn_k.weight"), false, &mut alloc64, &mut ops)?;
                     let (v_op, attn_v) =
                         plan_proj(&format!("blk.{l}.attn_v.weight"), false, &mut alloc64, &mut ops)?;
-                    let attn_q_norm = plan_raw(
+                    let attn_q_norm = BodyRef::at(plan_raw(
                         &format!("blk.{l}.attn_q_norm.weight"),
                         GgmlType::F32,
                         &mut alloc64,
                         &mut ops,
-                    )?;
-                    let attn_k_norm = plan_raw(
+                    )?);
+                    let attn_k_norm = BodyRef::at(plan_raw(
                         &format!("blk.{l}.attn_k_norm.weight"),
                         GgmlType::F32,
                         &mut alloc64,
                         &mut ops,
-                    )?;
+                    )?);
                     let (o_op, attn_output) = plan_proj(
                         &format!("blk.{l}.attn_output.weight"),
                         false,
                         &mut alloc64,
                         &mut ops,
                     )?;
-                    let ffn_norm = plan_raw(
+                    let ffn_norm = BodyRef::at(plan_raw(
                         &format!("blk.{l}.ffn_norm.weight"),
                         GgmlType::F32,
                         &mut alloc64,
                         &mut ops,
-                    )?;
-                    let ffn_conv_base_s0 = plan_raw(
+                    )?);
+                    let ffn_conv_base_s0 = BodyRef::at(plan_raw(
                         &format!("blk.{l}.ffn_conv_base"),
                         GgmlType::F32,
                         &mut alloc64,
                         &mut ops,
-                    )?;
-                    let ffn_conv_proj = plan_raw(
+                    )?);
+                    let ffn_conv_proj = BodyRef::at(plan_raw(
                         &format!("blk.{l}.ffn_conv_proj.weight"),
                         GgmlType::BF16,
                         &mut alloc64,
                         &mut ops,
-                    )?;
+                    )?);
                     let (gate_op, ffn_gate) =
                         plan_proj(&format!("blk.{l}.ffn_gate.weight"), true, &mut alloc64, &mut ops)?;
                     let (up_op, ffn_up) =
@@ -8703,7 +9313,7 @@ impl GlimmerDFlashDrafter {
                     layer_vec.push(GlimmerDFlashLayerOffsets {
                         attn_norm,
                         attn_conv_base_s0,
-                        attn_conv_base_s1: attn_conv_base_s0 + conv_side_stride,
+                        attn_conv_base_s1: attn_conv_base_s0.add(conv_side_stride),
                         attn_conv_proj,
                         attn_q,
                         attn_k,
@@ -8713,7 +9323,7 @@ impl GlimmerDFlashDrafter {
                         attn_output,
                         ffn_norm,
                         ffn_conv_base_s0,
-                        ffn_conv_base_s1: ffn_conv_base_s0 + conv_side_stride,
+                        ffn_conv_base_s1: ffn_conv_base_s0.add(conv_side_stride),
                         ffn_conv_proj,
                         ffn_gate,
                         ffn_up,
@@ -8832,14 +9442,15 @@ impl GlimmerDFlashDrafter {
                     set_gscale(&mut layer.ffn_down, gscales[refs.down]);
                 }
 
-                let layers: [GlimmerDFlashLayerOffsets; GLIMMER_DFLASH_LAYERS] = layer_vec
-                    .try_into()
-                    .map_err(|_| anyhow!("Failed to initialize DFlash layer table"))?;
-
                 let saved_mb = (body_span_bytes as f64 - cursor as f64) / (1024.0 * 1024.0);
+                let skip_note = match skipped_layer {
+                    Some(sl) => format!(" | layers={}/{} (skip=D{sl})", active_layers.len(), n_layers),
+                    None => String::new(),
+                };
                 eprintln!(
-                    "[glimmer-dflash] NVFP-Dual transcoded in {:.1} ms | body {:.1} MiB -> {:.1} MiB (saved {:.1} MiB)",
+                    "[glimmer-dflash] NVFP-Dual transcoded in {:.1} ms{} | body {:.1} MiB -> {:.1} MiB (saved {:.1} MiB)",
                     t0.elapsed().as_secs_f64() * 1000.0,
+                    skip_note,
                     body_span_bytes as f64 / (1024.0 * 1024.0),
                     cursor as f64 / (1024.0 * 1024.0),
                     saved_mb,
@@ -8851,14 +9462,116 @@ impl GlimmerDFlashDrafter {
                     fc_in_dim,
                     enc_norm_off,
                     output_norm_off,
-                    layers,
+                    layer_vec,
                     true,
+                )
+            } else if let Some(skip_idx) = skipped_layer {
+                // Opt-in lossless 4-layer drafter (`GLIMMER_SKIP_DRAFT_LAYER=1`):
+                // map `fc`, norms, and each active layer as separate zero-copy Metal segments so
+                // the skipped layer's ~170-250 MiB is NEVER mapped into Metal RAM!
+                let check_dt = |name: &str, expected_dt: GgmlType| -> Result<&GgufTensorInfo> {
+                    let info = gguf.tensor(name)?;
+                    if info.dtype != expected_dt {
+                        bail!(
+                            "DFlash tensor '{name}' expected {expected_dt:?}, got {:?}",
+                            info.dtype
+                        );
+                    }
+                    Ok(info)
+                };
+
+                let fc_info = check_dt("fc.weight", GgmlType::Q4_K)?;
+                let fc_in_dim = fc_info.n_cols();
+                let _ = check_dt("enc.output_norm.weight", GgmlType::F32)?;
+                let _ = check_dt("output_norm.weight", GgmlType::F32)?;
+
+                let mut segs: Vec<MappedMetalSlice> = Vec::with_capacity(3 + active_layers.len());
+                segs.push(gguf.map_tensor_metal("fc.weight", device)?);
+                segs.push(gguf.map_tensor_metal("enc.output_norm.weight", device)?);
+                segs.push(gguf.map_tensor_metal("output_norm.weight", device)?);
+
+                let mut layer_vec = Vec::with_capacity(active_layers.len());
+                for &l in &active_layers {
+                    let names: [(String, GgmlType); 15] = [
+                        (format!("blk.{l}.attn_norm.weight"), GgmlType::F32),
+                        (format!("blk.{l}.attn_conv_base"), GgmlType::F32),
+                        (format!("blk.{l}.attn_conv_proj.weight"), GgmlType::BF16),
+                        (format!("blk.{l}.attn_q.weight"), GgmlType::Q4_K),
+                        (format!("blk.{l}.attn_k.weight"), GgmlType::Q4_K),
+                        (format!("blk.{l}.attn_v.weight"), GgmlType::Q4_K),
+                        (format!("blk.{l}.attn_q_norm.weight"), GgmlType::F32),
+                        (format!("blk.{l}.attn_k_norm.weight"), GgmlType::F32),
+                        (format!("blk.{l}.attn_output.weight"), GgmlType::Q4_K),
+                        (format!("blk.{l}.ffn_norm.weight"), GgmlType::F32),
+                        (format!("blk.{l}.ffn_conv_base"), GgmlType::F32),
+                        (format!("blk.{l}.ffn_conv_proj.weight"), GgmlType::BF16),
+                        (format!("blk.{l}.ffn_gate.weight"), GgmlType::Q4_K),
+                        (format!("blk.{l}.ffn_up.weight"), GgmlType::Q4_K),
+                        (format!("blk.{l}.ffn_down.weight"), GgmlType::Q4_K),
+                    ];
+                    let mut spans = Vec::with_capacity(15);
+                    for (name, dt) in &names {
+                        let info = check_dt(name, *dt)?;
+                        spans.push((info.offset, info.n_bytes));
+                    }
+                    let (min_off, span_bytes) = compute_layer_span(&spans)?;
+                    let seg_idx = segs.len() as u8;
+                    segs.push(gguf.map_range_metal(
+                        gguf.data_start + min_off,
+                        span_bytes,
+                        device,
+                    )?);
+                    let r = |idx: usize| -> BodyRef {
+                        BodyRef::seg(seg_idx, (spans[idx].0 - min_off) as usize)
+                    };
+                    let attn_conv_base_s0 = r(1);
+                    let ffn_conv_base_s0 = r(10);
+                    layer_vec.push(GlimmerDFlashLayerOffsets {
+                        attn_norm: r(0),
+                        attn_conv_base_s0,
+                        attn_conv_base_s1: attn_conv_base_s0.add(conv_side_stride),
+                        attn_conv_proj: r(2),
+                        attn_q: DFlashProjWeight::Q4k(r(3)),
+                        attn_k: DFlashProjWeight::Q4k(r(4)),
+                        attn_v: DFlashProjWeight::Q4k(r(5)),
+                        attn_q_norm: r(6),
+                        attn_k_norm: r(7),
+                        attn_output: DFlashProjWeight::Q4k(r(8)),
+                        ffn_norm: r(9),
+                        ffn_conv_base_s0,
+                        ffn_conv_base_s1: ffn_conv_base_s0.add(conv_side_stride),
+                        ffn_conv_proj: r(11),
+                        ffn_gate: DFlashProjWeight::Q4k(r(12)),
+                        ffn_up: DFlashProjWeight::Q4k(r(13)),
+                        ffn_down: DFlashProjWeight::Q4k(r(14)),
+                    });
+                }
+
+                let mapped_bytes: usize = segs.iter().map(|s| s.byte_len).sum();
+                let saved_mb =
+                    (body_span_bytes.saturating_sub(mapped_bytes)) as f64 / (1024.0 * 1024.0);
+                eprintln!(
+                    "[glimmer-dflash] Opt-in 4L drafter (skip=D{skip_idx}, active={:?}) | body {:.1} MiB -> {:.1} MiB (saved {:.1} MiB weights + 20% KV ring)",
+                    active_layers,
+                    body_span_bytes as f64 / (1024.0 * 1024.0),
+                    mapped_bytes as f64 / (1024.0 * 1024.0),
+                    saved_mb,
+                );
+
+                (
+                    DFlashBodyStorage::MappedSegments(segs),
+                    DFlashProjWeight::Q4k(BodyRef::seg(0, 0)),
+                    fc_in_dim,
+                    BodyRef::seg(1, 0),
+                    BodyRef::seg(2, 0),
+                    layer_vec,
+                    false,
                 )
             } else {
                 let body =
                     gguf.map_range_metal(gguf.data_start + body_min_off, body_span_bytes, device)?;
 
-                let rel = |name: &str, expected_dt: GgmlType| -> Result<(usize, &GgufTensorInfo)> {
+                let rel = |name: &str, expected_dt: GgmlType| -> Result<(BodyRef, &GgufTensorInfo)> {
                     let info = gguf.tensor(name)?;
                     if info.dtype != expected_dt {
                         bail!(
@@ -8871,7 +9584,7 @@ impl GlimmerDFlashDrafter {
                         .checked_sub(body_min_off)
                         .ok_or_else(|| anyhow!("DFlash tensor '{name}' outside body span"))?
                         as usize;
-                    Ok((off, info))
+                    Ok((BodyRef::at(off), info))
                 };
 
                 let (fc_off, fc_info) = rel("fc.weight", GgmlType::Q4_K)?;
@@ -8879,8 +9592,8 @@ impl GlimmerDFlashDrafter {
                 let (enc_norm_off, _) = rel("enc.output_norm.weight", GgmlType::F32)?;
                 let (output_norm_off, _) = rel("output_norm.weight", GgmlType::F32)?;
 
-                let mut layer_vec = Vec::with_capacity(GLIMMER_DFLASH_LAYERS);
-                for l in 0..GLIMMER_DFLASH_LAYERS {
+                let mut layer_vec = Vec::with_capacity(active_layers.len());
+                for &l in &active_layers {
                     let (attn_norm, _) = rel(&format!("blk.{l}.attn_norm.weight"), GgmlType::F32)?;
                     let (attn_conv_base_s0, _) =
                         rel(&format!("blk.{l}.attn_conv_base"), GgmlType::F32)?;
@@ -8907,7 +9620,7 @@ impl GlimmerDFlashDrafter {
                     layer_vec.push(GlimmerDFlashLayerOffsets {
                         attn_norm,
                         attn_conv_base_s0,
-                        attn_conv_base_s1: attn_conv_base_s0 + conv_side_stride,
+                        attn_conv_base_s1: attn_conv_base_s0.add(conv_side_stride),
                         attn_conv_proj,
                         attn_q: DFlashProjWeight::Q4k(attn_q),
                         attn_k: DFlashProjWeight::Q4k(attn_k),
@@ -8917,7 +9630,7 @@ impl GlimmerDFlashDrafter {
                         attn_output: DFlashProjWeight::Q4k(attn_output),
                         ffn_norm,
                         ffn_conv_base_s0,
-                        ffn_conv_base_s1: ffn_conv_base_s0 + conv_side_stride,
+                        ffn_conv_base_s1: ffn_conv_base_s0.add(conv_side_stride),
                         ffn_conv_proj,
                         ffn_gate: DFlashProjWeight::Q4k(ffn_gate),
                         ffn_up: DFlashProjWeight::Q4k(ffn_up),
@@ -8925,17 +9638,13 @@ impl GlimmerDFlashDrafter {
                     });
                 }
 
-                let layers: [GlimmerDFlashLayerOffsets; GLIMMER_DFLASH_LAYERS] = layer_vec
-                    .try_into()
-                    .map_err(|_| anyhow!("Failed to initialize DFlash layer table"))?;
-
                 (
                     DFlashBodyStorage::Mapped(body),
                     DFlashProjWeight::Q4k(fc_off),
                     fc_in_dim,
                     enc_norm_off,
                     output_norm_off,
-                    layers,
+                    layer_vec,
                     false,
                 )
             };
@@ -8971,10 +9680,12 @@ impl GlimmerDFlashDrafter {
             use_shortlist,
             apply_target_scale,
             nvfp_dual_active,
+            active_layers,
+            skipped_layer,
             fc_weight,
             enc_norm_off,
             output_norm_off,
-            layers,
+            layers: layers,
         })
     }
 
@@ -8988,7 +9699,7 @@ impl GlimmerDFlashDrafter {
     }
 
     #[inline]
-    fn body_bind(&self, rel_off: usize) -> (&ProtocolObject<dyn MTLBuffer>, usize) {
+    fn body_bind(&self, rel_off: BodyRef) -> (&ProtocolObject<dyn MTLBuffer>, usize) {
         self.body.bind(rel_off)
     }
 
@@ -9100,9 +9811,9 @@ impl GlimmerDFlashDrafter {
                 };
                 let bufs = [
                     (x_buf, x_off),
-                    self.body_bind(base_off),
-                    self.body_bind(hi_off),
-                    self.body_bind(sc_off),
+                    self.body_bind(BodyRef::at(base_off)),
+                    self.body_bind(BodyRef::at(hi_off)),
+                    self.body_bind(BodyRef::at(sc_off)),
                     (y_buf, y_off),
                 ];
                 if b == 1 {
@@ -9154,8 +9865,8 @@ impl GlimmerDFlashDrafter {
                 };
                 let bufs = [
                     (x_buf, x_off),
-                    self.body_bind(base_off),
-                    self.body_bind(sc_off),
+                    self.body_bind(BodyRef::at(base_off)),
+                    self.body_bind(BodyRef::at(sc_off)),
                     (y_buf, y_off),
                 ];
                 if b <= 16 {
@@ -9749,10 +10460,10 @@ impl GlimmerDFlashDrafter {
                     pso_fused,
                     &[
                         (ring.conv_out.raw(), 0),
-                        self.body_bind(g_base),
-                        self.body_bind(g_sc),
-                        self.body_bind(u_base),
-                        self.body_bind(u_sc),
+                        self.body_bind(BodyRef::at(g_base)),
+                        self.body_bind(BodyRef::at(g_sc)),
+                        self.body_bind(BodyRef::at(u_base)),
+                        self.body_bind(BodyRef::at(u_sc)),
                         (ring.mlp_mid.raw(), 0),
                     ],
                     &[(6, bytemuck::bytes_of(&sp))],
@@ -10426,12 +11137,14 @@ impl GlimmerDecodeStats {
 struct GlimmerRuntime {
     engine: GlimmerEngine,
     state: GlimmerState,
+    tokenizer: Arc<GlimmerTokenizer>,
     drafter: Option<GlimmerDFlashDrafter>,
     df_ring: Option<GlimmerDFlashRingState>,
     df_shortlist: Option<GlimmerDFlashShortlist>,
     context_copy_only: bool,
     timing: GlimmerTimingModel,
     dp_budget: GlimmerDpBudgetSelector,
+    think_gear: ThinkGearTracker,
     sam: SuffixAutomatonDrafter,
     global_sam: Option<Arc<GlobalSamCache>>,
     fed_tokens: Vec<u32>,
@@ -10523,17 +11236,20 @@ impl GlimmerRuntime {
 
         let timing = GlimmerTimingModel::new(engine.is_streamed());
         let dp_budget = GlimmerDpBudgetSelector::new(engine.is_streamed());
+        let think_gear = ThinkGearTracker::new(ThinkGearProfile::Glimmer);
         let sam = SuffixAutomatonDrafter::new();
 
         let rt = Self {
             engine,
             state,
+            tokenizer: tokenizer.clone(),
             drafter,
             df_ring,
             df_shortlist,
             context_copy_only,
             timing,
             dp_budget,
+            think_gear,
             sam,
             global_sam: None,
             fed_tokens: Vec::new(),
@@ -10585,13 +11301,18 @@ impl GlimmerRuntime {
                 rt.state.kv_bytes() as f64 / (1024.0 * 1024.0),
                 kv_tag,
                 if let Some(ref dr) = rt.drafter {
+                    let layer_note = match dr.skipped_layer {
+                        Some(sl) => format!(", layers={}/5(skip=D{sl})", dr.active_layers.len()),
+                        None => String::new(),
+                    };
                     format!(
-                        "on(k={}, weights={}, vocab={}, rope={}, tap={})",
+                        "on(k={}, weights={}, vocab={}, rope={}, tap={}{})",
                         dflash_k,
                         if dr.nvfp_dual_active { "nvfp-dual" } else { "q4k" },
                         if dr.use_shortlist { "shortlist" } else { "full202k" },
                         if dr.rope_is_neox { "neox" } else { "norm" },
                         if rt.engine.tap_after { "after" } else { "before" },
+                        layer_note,
                     )
                 } else if rt.context_copy_only {
                     "context-copy-only(sam 7->15, 0 MB)".to_string()
@@ -10620,11 +11341,26 @@ impl GlimmerRuntime {
         self.fed_tokens.clear();
         self.sam.reset();
         self.timing.reset_sequence();
+        self.think_gear.reset();
         if let Some(ref mut r) = self.df_ring {
             r.reset();
         }
         if let Some(ref mut sl) = self.df_shortlist {
             sl.reset();
+        }
+    }
+
+    /// Feed newly emitted token IDs into the 4-gear reasoning-phase tracker (`ThinkGearTracker`).
+    /// On a `</think>` / `to=user` burst transition, immediately clears any `<think>` cooldown.
+    #[inline]
+    fn observe_think_gear_tokens(&mut self, toks: &[u32]) {
+        if !self.think_gear.is_enabled() || toks.is_empty() {
+            return;
+        }
+        if let Ok(piece) = self.tokenizer.decode(toks, false)
+            && self.think_gear.observe_text(&piece)
+        {
+            self.timing.skip_draft_remaining = 0;
         }
     }
 
@@ -10957,10 +11693,25 @@ impl GlimmerRuntime {
         let mut pending_taps = 0usize;
         let mut cur_tok = first_tok;
 
+        // Seed 4-gear reasoning-phase tracker from prompt tail + first token (`<think>` / `to=self` vs `</think>` / `to=user`).
+        self.think_gear.reset();
+        if self.think_gear.is_enabled() {
+            let tail_n = self.fed_tokens.len().min(32);
+            let mut seed_toks = Vec::with_capacity(tail_n + 1);
+            seed_toks.extend_from_slice(&self.fed_tokens[self.fed_tokens.len() - tail_n..]);
+            seed_toks.push(first_tok);
+            self.observe_think_gear_tokens(&seed_toks);
+        }
+
         while tokens.len() < max_tokens && self.state.seq_pos + 1 < self.state.max_seq {
             let remaining = max_tokens - tokens.len();
             let room_kv = self.state.max_seq.saturating_sub(self.state.seq_pos + 1);
-            let max_k = self.dflash_k.min(remaining).min(room_kv);
+            let base_max_k = self.dflash_k.min(remaining).min(room_kv);
+            let max_k = if df_active && self.think_gear.is_enabled() {
+                base_max_k.min(self.think_gear.max_draft_k())
+            } else {
+                base_max_k
+            };
 
             if copy_only_active && max_k > 0 {
                 // Zero-RAM ContextCopyOnly speculation (`VibeCodyH/glimmer15-16gb-mac`):
@@ -11190,6 +11941,7 @@ impl GlimmerRuntime {
                 };
                 cycles += 1;
                 tokens.push(next_tok);
+                self.observe_think_gear_tokens(&[next_tok]);
                 if stop_on_eos && eos_set.contains(&next_tok) {
                     hit_eos = true;
                     break;
@@ -11274,11 +12026,12 @@ impl GlimmerRuntime {
 
                 let m_opt = if auto_adaptive {
                     if use_dp_budget {
-                        self.dp_budget.select_width_tree(
-                            &tree,
-                            max_nodes,
-                            self.timing.cal_factor(),
-                        )
+                        let cal = if self.think_gear.is_bursting() {
+                            self.timing.cal_factor().max(0.95)
+                        } else {
+                            self.timing.cal_factor()
+                        };
+                        self.dp_budget.select_width_tree(&tree, max_nodes, cal)
                     } else {
                         choose_optimal_glimmer_tree_m(&tree, max_nodes, &self.timing)
                     }
@@ -11335,6 +12088,7 @@ impl GlimmerRuntime {
                     }
                     cycles += 1;
                     tokens.push(next_tok);
+                    self.observe_think_gear_tokens(&[next_tok]);
                     if stop_on_eos && eos_set.contains(&next_tok) {
                         hit_eos = true;
                         break;
@@ -11395,12 +12149,13 @@ impl GlimmerRuntime {
 
                 let k_eff = if auto_adaptive {
                     if use_dp_budget {
+                        let cal = if self.think_gear.is_bursting() {
+                            self.timing.cal_factor().max(0.95)
+                        } else {
+                            self.timing.cal_factor()
+                        };
                         self.dp_budget
-                            .select_width_chain(
-                                &slot_probs,
-                                max_k + 1,
-                                self.timing.cal_factor(),
-                            )
+                            .select_width_chain(&slot_probs, max_k + 1, cal)
                             .saturating_sub(1)
                     } else {
                         choose_optimal_glimmer_k(&slot_probs, max_k, &self.timing)
@@ -11458,6 +12213,7 @@ impl GlimmerRuntime {
                     }
                     cycles += 1;
                     tokens.push(next_tok);
+                    self.observe_think_gear_tokens(&[next_tok]);
                     if stop_on_eos && eos_set.contains(&next_tok) {
                         hit_eos = true;
                         break;
@@ -11605,6 +12361,9 @@ impl GlimmerRuntime {
             if use_shortlist && let Some(ref mut sl) = self.df_shortlist {
                 sl.observe_tokens(&emitted_toks);
             }
+
+            self.think_gear.observe_acceptance(k_draft, n_acc);
+            self.observe_think_gear_tokens(&emitted_toks);
 
             cycles += 1;
             total_accepted += n_acc;
@@ -17104,5 +17863,206 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn glimmer_skip_draft_layer_active_mapping_and_ring_sizing() {
+        // 1. Env string parser semantics
+        assert_eq!(parse_glimmer_skip_draft_layer_str("", 5), None);
+        assert_eq!(parse_glimmer_skip_draft_layer_str("0", 5), None);
+        assert_eq!(parse_glimmer_skip_draft_layer_str("false", 5), None);
+        assert_eq!(parse_glimmer_skip_draft_layer_str("off", 5), None);
+        assert_eq!(parse_glimmer_skip_draft_layer_str("1", 5), Some(1));
+        assert_eq!(parse_glimmer_skip_draft_layer_str("true", 5), Some(1));
+        assert_eq!(parse_glimmer_skip_draft_layer_str("D1", 5), Some(1));
+        assert_eq!(parse_glimmer_skip_draft_layer_str("2", 5), Some(2));
+        assert_eq!(parse_glimmer_skip_draft_layer_str("blk.3", 5), Some(3));
+        assert_eq!(parse_glimmer_skip_draft_layer_str("4", 5), Some(4));
+        assert_eq!(parse_glimmer_skip_draft_layer_str("5", 5), None);
+
+        // 2. Active-layer mapping
+        assert_eq!(resolve_dflash_active_layers(5, None), vec![0, 1, 2, 3, 4]);
+        assert_eq!(resolve_dflash_active_layers(5, Some(1)), vec![0, 2, 3, 4]);
+        assert_eq!(resolve_dflash_active_layers(5, Some(3)), vec![0, 1, 2, 4]);
+        assert_eq!(resolve_dflash_active_layers(5, Some(9)), vec![0, 1, 2, 3, 4]);
+
+        // 3. Real Metal ring-buffer allocation sizing: 5L (`skip=None`) vs 4L (`skip=Some(1)`)
+        let device = objc2_metal::MTLCreateSystemDefaultDevice().expect("Metal device required");
+        let layout_5l = GlimmerDFlashRingLayout::glimmer_default(None);
+        let layout_4l = GlimmerDFlashRingLayout::glimmer_default(Some(1));
+
+        let ring_5l = GlimmerDFlashRingState::new_for_layout(&device, &layout_5l, 128).unwrap();
+        let ring_4l = GlimmerDFlashRingState::new_for_layout(&device, &layout_4l, 128).unwrap();
+
+        assert_eq!(ring_5l.active_layers, vec![0, 1, 2, 3, 4]);
+        assert_eq!(ring_4l.active_layers, vec![0, 2, 3, 4]);
+        assert_eq!(ring_5l.ring_k.len(), 5);
+        assert_eq!(ring_5l.ring_v.len(), 5);
+        assert_eq!(ring_4l.ring_k.len(), 4);
+        assert_eq!(ring_4l.ring_v.len(), 4);
+
+        // Exact 20.0% smaller KV ring & context-append KV scratch
+        assert_eq!(ring_4l.kv_ring_bytes() * 5, ring_5l.kv_ring_bytes() * 4);
+        assert_eq!(ring_4l.ctx_kv_bytes() * 5, ring_5l.ctx_kv_bytes() * 4);
+        let saved_ring_bytes = ring_5l.resident_bytes() - ring_4l.resident_bytes();
+        let expected_per_layer =
+            (8 * (2048 - 16) * 128 * 2 * 2) + (128 * 8 * 128 * 2 * 2);
+        assert_eq!(saved_ring_bytes, expected_per_layer);
+    }
+
+    #[test]
+    fn glimmer_selector_int8_cache_footprint_and_top16_recall() {
+        let rank = 256usize;
+        let mut pred_cache = Int8RowCache::new(rank);
+        let mut succ_cache = Int8RowCache::new(rank);
+
+        // 1. Capacity & memory footprint check: 8,192 INT8 rows (2x BF16's 4,096) in ~2.07 MiB/table
+        assert_eq!(pred_cache.capacity(), 8192);
+        assert_eq!(pred_cache.row_payload_bytes(), 260); // 256 B i8 + 4 B f32 scale vs 512 B BF16
+        assert!(
+            pred_cache.byte_size() < 2_250_000,
+            "Int8RowCache exceeded L2/L3 budget: {} B",
+            pred_cache.byte_size()
+        );
+
+        // 2. Deterministic synthetic Gaussian-like CandidateSelector vectors (R=256)
+        let mut seed = 0x5EED_C0DE_1234_5678u64;
+        let mut next_gauss = || -> f32 {
+            // Sum of 6 uniforms (Irwin-Hall approximation to N(0, 0.5))
+            let mut sum = 0.0f32;
+            for _ in 0..6 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+                sum += u - 0.5;
+            }
+            sum * 0.45
+        };
+
+        let n_tokens = 256usize;
+        let mut pred_bf16 = vec![vec![0u16; rank]; n_tokens];
+        let mut succ_bf16 = vec![vec![0u16; rank]; n_tokens];
+        for t in 0..n_tokens {
+            for r in 0..rank {
+                pred_bf16[t][r] = f32_to_bf16_rne(next_gauss());
+                succ_bf16[t][r] = f32_to_bf16_rne(next_gauss());
+            }
+            pred_cache.insert_bf16(t as u32, &pred_bf16[t]);
+            succ_cache.insert_bf16(t as u32, &succ_bf16[t]);
+        }
+
+        // Verify all 256 inserted rows hit cleanly in the 2-way set-associative cache
+        for t in 0..n_tokens {
+            assert!(pred_cache.contains(t as u32));
+            assert!(succ_cache.contains(t as u32));
+        }
+
+        // 3. Evaluate 120 query slots x 64 candidates: compare top-16 recall & top-1 match vs BF16 ref
+        let n_queries = 120usize;
+        let n_cands = 64usize;
+        let top_k = 16usize;
+        let mut total_top16_overlap = 0usize;
+        let mut top1_matches = 0usize;
+
+        for q_idx in 0..n_queries {
+            let pid = (q_idx * 7) % n_tokens;
+            let mut hp_bf16 = vec![0u16; rank];
+            for r in 0..rank {
+                hp_bf16[r] = f32_to_bf16_rne(next_gauss());
+            }
+
+            // BF16 reference scaled query
+            let mut scaled_bf16 = vec![0.0f32; rank];
+            for r in 0..rank {
+                let prod = bf16_to_f32(pred_bf16[pid][r]) * bf16_to_f32(hp_bf16[r]);
+                scaled_bf16[r] = bf16_to_f32(f32_to_bf16_rne(prod));
+            }
+
+            // INT8 cached scaled query
+            let (pq, pscale) = pred_cache.get(pid as u32).unwrap();
+            let mut scaled_int8 = vec![0.0f32; rank];
+            for r in 0..rank {
+                scaled_int8[r] = (pq[r] as f32 * pscale) * bf16_to_f32(hp_bf16[r]);
+            }
+
+            let mut ref_scores: Vec<(usize, f32)> = Vec::with_capacity(n_cands);
+            let mut int8_scores: Vec<(usize, f32)> = Vec::with_capacity(n_cands);
+
+            for c in 0..n_cands {
+                let sid = (q_idx * 13 + c * 3) % n_tokens;
+                // Add realistic unary logit spread alongside bilinear score
+                let unary = next_gauss() * 1.5;
+
+                let mut dot_ref = 0.0f32;
+                for r in 0..rank {
+                    dot_ref = scaled_bf16[r].mul_add(bf16_to_f32(succ_bf16[sid][r]), dot_ref);
+                }
+                let (sq, sscale) = succ_cache.get(sid as u32).unwrap();
+                let dot_q8 = selector_int8_dot_f32(&scaled_int8, sq, sscale);
+
+                ref_scores.push((c, unary + dot_ref));
+                int8_scores.push((c, unary + dot_q8));
+            }
+
+            ref_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+            int8_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+            if ref_scores[0].0 == int8_scores[0].0 {
+                top1_matches += 1;
+            }
+            let ref_top16: HashSet<usize> = ref_scores[..top_k].iter().map(|&(c, _)| c).collect();
+            let overlap = int8_scores[..top_k]
+                .iter()
+                .filter(|&&(c, _)| ref_top16.contains(&c))
+                .count();
+            total_top16_overlap += overlap;
+        }
+
+        let top16_recall =
+            (total_top16_overlap as f64) / ((n_queries * top_k) as f64);
+        let top1_acc = (top1_matches as f64) / (n_queries as f64);
+        assert!(
+            top16_recall >= 0.98,
+            "INT8 selector top-16 recall below 98%: {:.2}%",
+            top16_recall * 100.0
+        );
+        assert!(
+            top1_acc >= 0.98,
+            "INT8 selector top-1 match below 98%: {:.2}%",
+            top1_acc * 100.0
+        );
+    }
+
+    #[test]
+    fn glimmer_think_gear_transitions_and_burst() {
+        let mut gear = ThinkGearTracker::with_enabled(ThinkGearProfile::Glimmer, true);
+        assert_eq!(gear.max_verify_width(), 16);
+        assert_eq!(gear.max_draft_k(), 15);
+
+        // Enter Muse Glimmer reasoning channel (`to=self`)
+        assert!(!gear.observe_text("<|start|>assistant to=self<|message|>"));
+        assert_eq!(gear.max_verify_width(), 12);
+
+        // Low acceptance tightens verify width to 8 -> 5 (`k = 7 -> 4`)
+        gear.observe_acceptance(11, 1);
+        assert_eq!(gear.max_verify_width(), 8);
+        gear.observe_acceptance(7, 0);
+        assert_eq!(gear.max_verify_width(), 5);
+        assert_eq!(gear.max_draft_k(), 4);
+
+        // Transition to user channel (`to=user`) immediately bursts to full verify width 16 (`k = 15`)
+        assert!(gear.observe_text("<|eom|><|start|>assistant to=user<|message|>"));
+        assert_eq!(gear.max_verify_width(), 16);
+        assert_eq!(gear.max_draft_k(), 15);
+        assert!(gear.is_bursting());
+
+        // High acceptance post-burst sustains full width 16 (`k = 15`)
+        for _ in 0..5 {
+            gear.observe_acceptance(15, 13);
+        }
+        assert!(!gear.is_bursting());
+        assert_eq!(gear.max_verify_width(), 16);
+        assert_eq!(gear.max_draft_k(), 15);
     }
 }

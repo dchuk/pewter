@@ -132,6 +132,26 @@ pub fn ane_split_pct_from_env(default_pct: usize) -> usize {
     }
 }
 
+/// Relative GPU probe drift threshold (`10%`) beyond which a saved ANE split calibration
+/// is considered stale (e.g., saved while the Mac was busy or thermal-throttled) and must
+/// be recalibrated (`incoai/splash` `#1531`).
+pub const ANE_PROBE_RECALIBRATE_DRIFT: f64 = 0.10;
+
+/// Returns `true` when the live GPU probe time (`live_ms`) diverges by more than 10% from
+/// the saved calibration baseline (`saved_ms`) in either direction (`live_ms > saved_ms * 1.10`
+/// or `saved_ms > live_ms * 1.10`), or when either measurement is non-finite / non-positive.
+///
+/// Prevents a calibration captured on a busy/throttled Mac from locking in a suboptimal
+/// `ane_split_pct` once the machine becomes idle (or vice versa).
+#[inline]
+pub fn should_recalibrate_ane_probe(saved_ms: f64, live_ms: f64) -> bool {
+    if !saved_ms.is_finite() || !live_ms.is_finite() || saved_ms <= 0.0 || live_ms <= 0.0 {
+        return true;
+    }
+    let threshold = 1.0 + ANE_PROBE_RECALIBRATE_DRIFT;
+    live_ms > saved_ms * threshold || saved_ms > live_ms * threshold
+}
+
 // =============================================================================
 // 2. Dynamic `AppleNeuralEngine.framework` Runtime
 // =============================================================================
@@ -1851,6 +1871,30 @@ mod tests {
         assert_eq!(parse_ane_split_pct("invalid", 42), 42);
         assert_eq!(parse_ane_split_pct("invalid", 5), MIN_ANE_SPLIT_PCT);
         assert_eq!(parse_ane_split_pct("invalid", 95), MAX_ANE_SPLIT_PCT);
+    }
+
+    #[test]
+    fn ane_probe_recalibration_guard_detects_busy_mac_drift() {
+        // Stable within +/-10% -> reuse saved calibration.
+        assert!(!should_recalibrate_ane_probe(10.0, 10.0));
+        assert!(!should_recalibrate_ane_probe(10.0, 10.9));
+        assert!(!should_recalibrate_ane_probe(10.0, 9.2));
+        assert!(!should_recalibrate_ane_probe(10.0, 11.0));
+
+        // >10% slowdown (live Mac is busier than saved baseline) -> recalibrate.
+        assert!(should_recalibrate_ane_probe(10.0, 11.1));
+        assert!(should_recalibrate_ane_probe(10.0, 15.0));
+
+        // >10% speedup (saved baseline was captured on a busy Mac, now idle) -> recalibrate.
+        assert!(should_recalibrate_ane_probe(10.0, 9.0));
+        assert!(should_recalibrate_ane_probe(15.0, 10.0));
+
+        // Invalid / non-positive / non-finite measurements always trigger recalibration.
+        assert!(should_recalibrate_ane_probe(0.0, 10.0));
+        assert!(should_recalibrate_ane_probe(10.0, 0.0));
+        assert!(should_recalibrate_ane_probe(-1.0, 10.0));
+        assert!(should_recalibrate_ane_probe(f64::NAN, 10.0));
+        assert!(should_recalibrate_ane_probe(10.0, f64::INFINITY));
     }
 
     #[test]

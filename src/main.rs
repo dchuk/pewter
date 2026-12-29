@@ -63,6 +63,7 @@ mod tui;
 #[allow(dead_code)]
 mod tune;
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -88,8 +89,8 @@ use crate::model::{LogitsMode, PupEngine};
 use crate::pack::PackOptions;
 use crate::prompt_lookup::{GlobalSamCache, GlobalSamConfig, propose_prompt_lookup};
 use crate::sampling::{
-    Rng64, SamplingParams, adaptive_slru_p_min, sample_dflash_drafts, sample_from_logits,
-    truncate_draft_by_confidence, verify_speculative_exact,
+    Rng64, SamplingParams, SamplingPenalties, adaptive_slru_p_min, sample_dflash_drafts,
+    sample_from_logits, truncate_draft_by_confidence, verify_speculative_exact,
 };
 use crate::server::{
     GenChunk, GenRequest, InferenceBackend, StuckDetectorConfig, StuckDetectorMode, TokenLogprob,
@@ -268,6 +269,9 @@ enum Command {
         /// Opt-in reasoning-spiral early-stop leash: cleanly closes runaway `<think>` loops and resumes the answer (also via `PEWTER_THINK_LEASH=1`)
         #[arg(long)]
         think_leash: bool,
+        /// Reserve N trailing tokens out of `--max-tokens` for the visible answer by cleanly closing `<think>` when remaining tokens reach N (`0` = disabled; also via `PEWTER_THINKING_ANSWER_ROOM`)
+        #[arg(long, default_value_t = 0)]
+        thinking_answer_room: usize,
         #[arg(long)]
         raw: bool,
         /// Sampling temperature (0.0 = exact greedy; > 0.0 uses lossless Leviathan-Chen rejection sampling under DFlash2)
@@ -332,6 +336,9 @@ enum Command {
         /// Opt-in reasoning-spiral early-stop leash: cleanly closes runaway `<think>` loops and resumes the answer (also via `PEWTER_THINK_LEASH=1`)
         #[arg(long)]
         think_leash: bool,
+        /// Reserve N trailing tokens out of `--max-tokens` for the visible answer by cleanly closing `<think>` when remaining tokens reach N (`0` = disabled; also via `PEWTER_THINKING_ANSWER_ROOM`)
+        #[arg(long, default_value_t = 0)]
+        thinking_answer_room: usize,
         /// Sampling temperature (0.0 = greedy; > 0.0 uses lossless Leviathan-Chen rejection sampling under DFlash2)
         #[arg(long, default_value_t = 0.0)]
         temperature: f32,
@@ -506,6 +513,9 @@ enum Command {
         /// Opt-in reasoning-spiral early-stop leash: cleanly closes runaway `<think>` loops and resumes the answer (also via `PEWTER_THINK_LEASH=1`)
         #[arg(long)]
         think_leash: bool,
+        /// Reserve N trailing tokens out of `--max-tokens` for the visible answer by cleanly closing `<think>` when remaining tokens reach N (`0` = disabled; also via `PEWTER_THINKING_ANSWER_ROOM`)
+        #[arg(long, default_value_t = 0)]
+        thinking_answer_room: usize,
         /// KV cache compression mode for Neutrino-2 (k4v2, k3v2, k2qjl, fp16, auto)
         #[arg(long)]
         kv_mode: Option<String>,
@@ -790,6 +800,10 @@ struct RuntimeBundle {
     adaptive_draft: bool,
     /// Optional `--dflash-p-min` override (`None` = auto via `adaptive_slru_p_min`, `Some(0.0)` = disabled, `Some(p > 0.0)` = fixed threshold).
     dflash_p_min: Option<f32>,
+    /// Reserved trailing answer-room token budget when inside `<think>` (`0` = disabled).
+    thinking_answer_room: usize,
+    /// Estimated chip prefill throughput (tok/s) used for time-thresholded short-chat parking skip.
+    estimated_prefill_tps: f64,
     lm_head_bits: u8,
     lm_q_or_ql_off: usize,
     lm_qh_off: usize,
@@ -943,13 +957,20 @@ impl RuntimeBundle {
             );
         }
 
+        let tune_profile = load_tune_profile(&engine.ctx.device_name());
         let prefill_chunk_size = if expert_cache_mib.is_some() {
             1024
         } else {
-            load_tune_profile(&engine.ctx.device_name())
+            tune_profile
+                .as_ref()
                 .map(|p| p.prefill_chunk_size.clamp(128, 512))
                 .unwrap_or(512)
         };
+        let estimated_prefill_tps = tune_profile
+            .as_ref()
+            .map(|p| p.pp512_chunk512_tps.max(p.pp512_chunk256_tps))
+            .filter(|&tps| tps.is_finite() && tps > 0.0)
+            .unwrap_or(0.0);
 
         Ok(Self {
             engine,
@@ -960,6 +981,8 @@ impl RuntimeBundle {
             df_shortlist,
             adaptive_draft,
             dflash_p_min: None,
+            thinking_answer_room: crate::think_leash::thinking_answer_room_from_env(),
+            estimated_prefill_tps,
             lm_head_bits,
             lm_q_or_ql_off,
             lm_qh_off,
@@ -1060,9 +1083,13 @@ impl RuntimeBundle {
         use_dflash: bool,
         emit_last: bool,
         sampling: SamplingParams,
+        penalties: Option<&SamplingPenalties>,
         rng: &mut Rng64,
         mut grammar: Option<&mut JsonGrammarState>,
         is_cancelled: &dyn Fn() -> bool,
+        progress_base: usize,
+        progress_total: usize,
+        mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
     ) -> Result<u32> {
         if is_cancelled() {
             let _ = self.engine.flush_pending_gdn(&mut self.state);
@@ -1179,6 +1206,7 @@ impl RuntimeBundle {
             if is_last && emit_last {
                 let vocab = self.engine.manifest.vocab_size;
                 let valid_v = self.engine.manifest.valid_vocab;
+                let active_penalties = penalties.filter(|p| p.is_active());
                 if let Some(ref mut gst) = grammar {
                     let logits = out.logits_slice(&self.state, vocab);
                     let eos_ids = self.tokenizer.eos_token_ids();
@@ -1195,6 +1223,11 @@ impl RuntimeBundle {
                     } else {
                         first_tok = *out.argmax_ids.last().unwrap_or(&eos_ids[0]);
                     }
+                } else if let Some(pen) = active_penalties {
+                    let mut adj = out.logits_slice(&self.state, vocab)[..valid_v].to_vec();
+                    let empty_counts = HashMap::new();
+                    pen.apply_to_logits(&mut adj, &empty_counts);
+                    first_tok = sample_from_logits(&adj, sampling, rng);
                 } else if sampling.is_greedy() {
                     first_tok = *out
                         .argmax_ids
@@ -1206,6 +1239,12 @@ impl RuntimeBundle {
                 }
             }
             pos = end;
+            if !is_last
+                && progress_total > 0
+                && let Some(ref mut cb) = on_progress
+            {
+                cb(progress_base + pos, progress_total);
+            }
         }
         Ok(first_tok)
     }
@@ -1228,9 +1267,11 @@ impl RuntimeBundle {
             reuse_prefix,
             sys_prefix_len,
             sampling,
+            None,
             rng,
             grammar,
             &|| false,
+            None,
         )
     }
 
@@ -1243,9 +1284,11 @@ impl RuntimeBundle {
         reuse_prefix: bool,
         sys_prefix_len: Option<usize>,
         sampling: SamplingParams,
+        penalties: Option<&SamplingPenalties>,
         rng: &mut Rng64,
         grammar: Option<&mut JsonGrammarState>,
         is_cancelled: &dyn Fn() -> bool,
+        mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
     ) -> Result<(u32, f64, usize)> {
         if is_cancelled() {
             anyhow::bail!(server::CLIENT_DISCONNECTED_ERR);
@@ -1281,8 +1324,14 @@ impl RuntimeBundle {
         {
             self.fed_tokens.len()
         } else if reuse_prefix && self.checkpoint_bank.is_enabled() {
-            // Save the outgoing live session before switching contexts so returning to it is instant.
-            if self.fed_tokens.len() >= 128 && !self.checkpoint_bank.has_exact(&self.fed_tokens) {
+            // Save the outgoing live session before switching contexts so returning to it is instant,
+            // skipping short-chat tails whose estimated re-prefill time is `< PEWTER_PARK_MIN_PREFILL_MS`.
+            if self.fed_tokens.len() >= 128
+                && !self.checkpoint_bank.has_exact(&self.fed_tokens)
+                && !self
+                    .checkpoint_bank
+                    .should_skip_park_for_short_tail(&self.fed_tokens, self.estimated_prefill_tps)
+            {
                 self.engine.flush_pending_gdn(&mut self.state)?;
                 self.checkpoint_bank.capture_and_store(
                     &self.fed_tokens,
@@ -1341,15 +1390,23 @@ impl RuntimeBundle {
             None
         };
 
+        let total_prompt = prompt_ids.len();
         let first_tok = if let Some(sys_n) = split_sys {
             let _ = self.prefill_slice_cancellable(
                 &prompt_ids[reused..sys_n],
                 use_dflash,
                 false,
                 sampling,
+                None,
                 rng,
                 None,
                 is_cancelled,
+                reused,
+                total_prompt,
+                match on_progress {
+                    Some(ref mut f) => Some(&mut **f),
+                    None => None,
+                },
             )?;
             self.engine.flush_pending_gdn(&mut self.state)?;
             self.checkpoint_bank.capture_and_store(
@@ -1365,9 +1422,13 @@ impl RuntimeBundle {
                 use_dflash,
                 true,
                 sampling,
+                penalties,
                 rng,
                 grammar,
                 is_cancelled,
+                sys_n,
+                total_prompt,
+                on_progress,
             )?
         } else {
             self.prefill_slice_cancellable(
@@ -1375,13 +1436,27 @@ impl RuntimeBundle {
                 use_dflash,
                 true,
                 sampling,
+                penalties,
                 rng,
                 grammar,
                 is_cancelled,
+                reused,
+                total_prompt,
+                on_progress,
             )?
         };
 
         let pp_sec = t0.elapsed().as_secs_f64();
+        let newly_prefilled = total_prompt.saturating_sub(reused);
+        if newly_prefilled >= 64 && pp_sec > 1e-4 {
+            let measured_tps = newly_prefilled as f64 / pp_sec;
+            if self.estimated_prefill_tps <= 0.0 {
+                self.estimated_prefill_tps = measured_tps;
+            } else {
+                self.estimated_prefill_tps =
+                    0.7 * self.estimated_prefill_tps + 0.3 * measured_tps;
+            }
+        }
         if let Some(ref store) = self.telemetry {
             store.finish_prefill(prompt_ids.len(), reused, pp_sec);
         }
@@ -1510,9 +1585,11 @@ impl RuntimeBundle {
             use_dflash,
             stop_on_eos,
             sampling,
+            None,
             rng,
             grammar,
             think_leash,
+            None,
             prompt_starts_in_think,
             &|| false,
             |tid| {
@@ -1523,7 +1600,8 @@ impl RuntimeBundle {
     }
 
     /// Stoppable variant of [`Self::decode_with_sampling_leashed`] supporting immediate
-    /// client-disconnect cancellation across both Phase 1 (before leash) and Phase 2 (after leash).
+    /// client-disconnect cancellation across both Phase 1 (before leash) and Phase 2 (after leash),
+    /// `--thinking-answer-room` budget reservation, and optional [`SamplingPenalties`].
     #[allow(clippy::too_many_arguments)]
     fn decode_with_sampling_leashed_stoppable<F>(
         &mut self,
@@ -1532,9 +1610,11 @@ impl RuntimeBundle {
         use_dflash: bool,
         stop_on_eos: bool,
         sampling: SamplingParams,
+        penalties: Option<&SamplingPenalties>,
         rng: &mut Rng64,
         grammar: Option<&mut JsonGrammarState>,
         think_leash: bool,
+        answer_room_override: Option<usize>,
         prompt_starts_in_think: bool,
         is_cancelled: &dyn Fn() -> bool,
         mut on_token: F,
@@ -1543,51 +1623,63 @@ impl RuntimeBundle {
         F: FnMut(u32) -> bool,
     {
         let leash_cfg = crate::think_leash::ThinkLeashConfig::from_env().with_enabled(think_leash);
-        if !leash_cfg.enabled || grammar.is_some() {
-            return self.decode_with_sampling_stoppable(
+        let eff_answer_room = answer_room_override.unwrap_or(self.thinking_answer_room);
+        if (!leash_cfg.enabled && eff_answer_room == 0) || grammar.is_some() {
+            return self.decode_with_sampling_ex(
                 first_tok,
                 max_tokens,
                 use_dflash,
                 stop_on_eos,
                 sampling,
+                penalties,
                 rng,
                 grammar,
-                on_token,
+                None,
+                |tid, _| on_token(tid),
             );
         }
 
         let tok_ref = self.tokenizer.clone();
-        let mut leash = crate::think_leash::ThinkLeashDetector::new(leash_cfg, prompt_starts_in_think);
+        let mut leash = crate::think_leash::ThinkLeashDetector::new(leash_cfg, prompt_starts_in_think)
+            .with_answer_room(eff_answer_room);
         let mut seen_ids = Vec::with_capacity(max_tokens.min(1024));
         let mut seen_text = String::new();
         let mut tripped: Option<crate::think_leash::ThinkLeashTrip> = None;
         let mut cancelled = false;
         let fed_before_phase1 = self.fed_tokens.len();
 
-        let mut phase1 = self.decode_with_sampling_stoppable(
+        let mut phase1 = self.decode_with_sampling_ex(
             first_tok,
             max_tokens,
             use_dflash,
             stop_on_eos,
             sampling,
+            penalties,
             rng,
             None,
-            |tid| {
+            None,
+            |tid, _| {
                 if !on_token(tid) {
                     cancelled = true;
                     return false;
                 }
                 if !tok_ref.is_eos(tid) {
                     seen_ids.push(tid);
-                    if leash.is_active()
-                        && let Ok(full) = tok_ref.decode(&seen_ids, false)
-                        && full.len() > seen_text.len()
-                        && full.starts_with(&seen_text)
-                    {
-                        let delta = &full[seen_text.len()..];
-                        let trip = leash.feed_delta(delta);
-                        seen_text = full;
-                        if let Some(t) = trip {
+                    if leash.is_active() {
+                        if let Ok(full) = tok_ref.decode(&seen_ids, false)
+                            && full.len() > seen_text.len()
+                            && full.starts_with(&seen_text)
+                        {
+                            let delta = &full[seen_text.len()..];
+                            let trip = leash.feed_delta(delta);
+                            seen_text = full;
+                            if let Some(t) = trip {
+                                tripped = Some(t);
+                                return false;
+                            }
+                        }
+                        let remaining = max_tokens.saturating_sub(seen_ids.len());
+                        if let Some(t) = leash.check_answer_room(remaining) {
                             tripped = Some(t);
                             return false;
                         }
@@ -1664,23 +1756,29 @@ impl RuntimeBundle {
             use_dflash && self.drafter.is_some(),
             true,
             sampling,
+            penalties,
             rng,
             None,
             is_cancelled,
+            0,
+            0,
+            None,
         ) {
             Ok(tok) => tok,
             Err(err) if server::is_client_disconnected_error(&err) => return Ok(phase1),
             Err(err) => return Err(err),
         };
-        let phase2 = self.decode_with_sampling_stoppable(
+        let phase2 = self.decode_with_sampling_ex(
             resume_tok,
             rem_after_close,
             use_dflash,
             stop_on_eos,
             sampling,
+            penalties,
             rng,
             None,
-            on_token,
+            None,
+            |tid, _| on_token(tid),
         )?;
         phase1.tokens.extend_from_slice(&phase2.tokens);
         phase1.elapsed_sec += t_resume.elapsed().as_secs_f64();
@@ -1711,6 +1809,7 @@ impl RuntimeBundle {
             use_dflash,
             stop_on_eos,
             sampling,
+            None,
             rng,
             grammar,
             None,
@@ -1726,6 +1825,7 @@ impl RuntimeBundle {
         use_dflash: bool,
         stop_on_eos: bool,
         sampling: SamplingParams,
+        penalties: Option<&SamplingPenalties>,
         rng: &mut Rng64,
         mut grammar: Option<&mut JsonGrammarState>,
         logprobs_top_k: Option<usize>,
@@ -1776,8 +1876,14 @@ impl RuntimeBundle {
         let mut total_accepted = 0usize;
         let mut total_drafted = 0usize;
         let is_greedy = sampling.is_greedy();
+        let active_penalties = penalties.filter(|p| p.is_active());
 
-        if use_dflash && self.drafter.is_some() && grammar.is_none() && logprobs_top_k.is_none() {
+        if use_dflash
+            && self.drafter.is_some()
+            && grammar.is_none()
+            && logprobs_top_k.is_none()
+            && active_penalties.is_none()
+        {
             if let Some(ref mut sl) = self.df_shortlist {
                 sl.observe_tokens(&[cur_tok]);
             }
@@ -2161,7 +2267,8 @@ impl RuntimeBundle {
                         break;
                     }
                 }
-                let final_keep = if hit_eos { emitted_kept.min(keep) } else { keep };
+                let final_keep =
+                    compute_spec_final_keep(keep, emitted_kept, hit_eos || generated.len() >= max_tokens);
 
                 // Enqueue GPU rollback asynchronously on primary `queue` so it overlaps concurrently
                 // with disjoint DFlash2 `append_context_hidden` / `append_and_propose` on `aux_queue`.
@@ -2240,6 +2347,18 @@ impl RuntimeBundle {
                 rb_cb.waitUntilCompleted();
             }
         } else {
+            let mut pen_counts: HashMap<u32, u32> = if active_penalties.is_some() {
+                let mut m = HashMap::with_capacity(max_tokens.min(512));
+                *m.entry(first_tok).or_insert(0) += 1;
+                m
+            } else {
+                HashMap::new()
+            };
+            let mut pen_logits: Vec<f32> = if active_penalties.is_some() {
+                Vec::with_capacity(valid_vocab)
+            } else {
+                Vec::new()
+            };
             while generated.len() < max_tokens {
                 cycles += 1;
                 let out = self.engine.forward_step(
@@ -2266,12 +2385,21 @@ impl RuntimeBundle {
                     } else {
                         eos_ids[0]
                     }
+                } else if let Some(pen) = active_penalties {
+                    let logits = out.logits_slice(&self.state, vocab_stride);
+                    pen_logits.clear();
+                    pen_logits.extend_from_slice(&logits[..valid_vocab]);
+                    pen.apply_to_logits(&mut pen_logits, &pen_counts);
+                    sample_from_logits(&pen_logits, sampling, rng)
                 } else if is_greedy {
                     out.argmax_ids[0]
                 } else {
                     let logits = out.logits_slice(&self.state, vocab_stride);
                     sample_from_logits(&logits[..valid_vocab], sampling, rng)
                 };
+                if active_penalties.is_some() {
+                    *pen_counts.entry(nxt).or_insert(0) += 1;
+                }
                 let tok_lp = logprobs_top_k.map(|k| {
                     let logits = out.logits_slice(&self.state, vocab_stride);
                     let tok_ref = &self.tokenizer;
@@ -2303,6 +2431,17 @@ impl RuntimeBundle {
             total_accepted,
             total_drafted,
         })
+    }
+}
+
+/// Compute exact committed speculative `final_keep` so KV/GDN rollback and `fed_tokens`
+/// remain 100% synchronized (`fed_tokens.len() == state.seq_pos`) on EOS or `max_tokens` stops.
+#[inline]
+fn compute_spec_final_keep(keep: usize, emitted_kept: usize, stopped_early: bool) -> usize {
+    if stopped_early {
+        emitted_kept.min(keep)
+    } else {
+        keep
     }
 }
 
@@ -2411,6 +2550,20 @@ impl InferenceBackend for PupsServerBackend {
         }
     }
 
+    fn fork_session(
+        &self,
+        src_id: &str,
+        dst_id: &str,
+    ) -> Result<crate::checkpoint::SessionForkResult> {
+        let mut guard = self
+            .bundle
+            .lock()
+            .map_err(|_| anyhow!("Runtime mutex poisoned"))?;
+        let res = guard.checkpoint_bank.fork_session_cow(src_id, dst_id)?;
+        guard.sync_checkpoint_telemetry();
+        Ok(res)
+    }
+
     fn generate_stream(
         &self,
         req: GenRequest,
@@ -2469,17 +2622,23 @@ impl InferenceBackend for PupsServerBackend {
             JsonGrammarState::new_with_thinking(spec, effective_thinking, json_think_budget)
         });
         // Skip DFlash-2 prompt-row absorption & propose_block when `max_tokens <= 1`
-        // (only the prefill's first token is emitted; TensorFold #7057).
+        // (only the prefill's first token is emitted; TensorFold #7057) or when penalties are active.
+        let penalties_opt = req.penalties.is_active().then_some(&req.penalties);
         let use_df = req.use_dflash
             && guard.drafter.is_some()
             && grammar_st.is_none()
             && !req.logprobs
+            && penalties_opt.is_none()
             && req.max_tokens > 1;
         let sampling = SamplingParams {
             temperature: req.temperature,
             top_p: req.top_p,
         };
         let mut rng = Rng64::from_entropy();
+        let tx_progress = tx.clone();
+        let mut progress_cb = |done: usize, total: usize| {
+            let _ = tx_progress.send(Ok(server::prefill_progress_chunk(done, total)));
+        };
 
         let (first_tok, pp_sec, reused_toks) = match guard.prefill_impl_cancellable(
             &prompt_ids,
@@ -2487,9 +2646,11 @@ impl InferenceBackend for PupsServerBackend {
             !req.is_aux_request,
             sys_prefix_len,
             sampling,
+            penalties_opt,
             &mut rng,
             grammar_st.as_mut(),
             &|| tx.is_closed(),
+            Some(&mut progress_cb),
         ) {
             Ok(v) => v,
             Err(err) if server::is_client_disconnected_error(&err) => {
@@ -2524,6 +2685,7 @@ impl InferenceBackend for PupsServerBackend {
                 false,
                 true,
                 sampling,
+                penalties_opt,
                 &mut rng,
                 grammar_st.as_mut(),
                 Some(req.top_logprobs),
@@ -2574,9 +2736,11 @@ impl InferenceBackend for PupsServerBackend {
                 use_df,
                 true,
                 sampling,
+                penalties_opt,
                 &mut rng,
                 grammar_st.as_mut(),
                 req.think_leash,
+                req.thinking_answer_room,
                 effective_thinking,
                 &|| tx.is_closed(),
                 |tid| {
@@ -3076,6 +3240,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             max_seq: None,
             thinking: false,
             think_leash: false,
+            thinking_answer_room: 0,
             temperature: 0.0,
             top_p: 0.95,
             kv_mode: None,
@@ -3114,6 +3279,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             result_cache_max_entries: crate::server::DEFAULT_RESULT_CACHE_MAX_ENTRIES,
             result_cache_max_mib: 32,
             think_leash: false,
+            thinking_answer_room: 0,
             kv_mode: None,
             kv_blk_skip: false,
             prefill_chunk: None,
@@ -3308,6 +3474,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             max_seq,
             thinking,
             think_leash,
+            thinking_answer_room,
             raw,
             temperature,
             top_p,
@@ -3402,6 +3569,9 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 max_seq,
             )?;
             bundle.dflash_p_min = dflash_p_min;
+            if thinking_answer_room > 0 {
+                bundle.thinking_answer_room = thinking_answer_room;
+            }
             let text_in = if raw {
                 prompt
             } else {
@@ -3466,6 +3636,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             max_seq,
             thinking,
             think_leash,
+            thinking_answer_room,
             temperature,
             top_p,
             kv_mode,
@@ -3559,6 +3730,9 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 max_seq,
             )?;
             bundle.dflash_p_min = dflash_p_min;
+            if thinking_answer_room > 0 {
+                bundle.thinking_answer_room = thinking_answer_room;
+            }
             let sampling = SamplingParams { temperature, top_p };
             let mut rng = Rng64::from_entropy();
             let mut history: Vec<(String, String)> = Vec::new();
@@ -3865,6 +4039,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             result_cache_max_entries,
             result_cache_max_mib,
             think_leash,
+            thinking_answer_room,
             kv_mode,
             kv_blk_skip,
             prefill_chunk,
@@ -3993,6 +4168,9 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                         tui,
                     )?;
                     bundle.dflash_p_min = dflash_p_min;
+                    if thinking_answer_room > 0 {
+                        bundle.thinking_answer_room = thinking_answer_room;
+                    }
                     let disk_dir = if session_disk_mib > 0 {
                         Some(session_cache_dir)
                     } else {
@@ -4157,6 +4335,8 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 pp512_chunk512_tps: tps512,
                 dflash_adaptive_tps: tps_adapt,
                 dflash_fixed8_tps: tps_fixed,
+                ane_split_pct: None,
+                ane_gpu_probe_ms: None,
             };
             let out_path = default_tune_profile_path(&chip_name);
             save_tune_profile(&out_path, &profile)?;
@@ -4732,5 +4912,89 @@ mod pups_think_leash {
         // 4. Already-synced edge case: no duplicate prepended.
         let pf_synced = build_think_leash_prefill_tokens(&[401, 402], 10, 12, &close_ids);
         assert_eq!(pf_synced, close_ids.to_vec());
+    }
+
+    #[test]
+    fn speculative_eos_acceptance_leaves_fed_tokens_synced_with_seq_pos() {
+        // Regression test (`annul` #267): verify speculative EOS acceptance across every slot
+        // position (draft[0] = EOS, mid-burst draft[j] = EOS, bonus = EOS, and mid-burst max_tokens)
+        // leaves `fed_tokens.len() == seq_pos` with zero off-by-1 prefix-cache drift!
+        const EOS: u32 = 151645;
+        let run_case = |prompt_len: usize,
+                        cur_tok: u32,
+                        drafts: &[u32],
+                        n_acc: usize,
+                        next_tok: u32,
+                        max_tokens: usize|
+         -> (usize, usize, Vec<u32>, Vec<u32>) {
+            let mut fed_tokens: Vec<u32> = (1..=prompt_len as u32).collect();
+            let mut seq_pos = prompt_len;
+            let snap_seq_pos = seq_pos;
+
+            let k_draft = drafts.len();
+            let verify_len = 1 + k_draft;
+            let mut verify_toks = vec![cur_tok];
+            verify_toks.extend_from_slice(drafts);
+
+            // Simulated forward_step advances seq_pos by `verify_len`.
+            seq_pos += verify_len;
+            assert_eq!(seq_pos, snap_seq_pos + verify_len);
+
+            let keep = n_acc + 1;
+            let mut emitted = Vec::with_capacity(keep);
+            emitted.extend_from_slice(&drafts[..n_acc]);
+            emitted.push(next_tok);
+
+            let mut generated = vec![cur_tok];
+            let mut hit_eos = false;
+            let mut emitted_kept = 0usize;
+            for tok in emitted {
+                if generated.len() >= max_tokens {
+                    break;
+                }
+                generated.push(tok);
+                emitted_kept += 1;
+                if tok == EOS {
+                    hit_eos = true;
+                    break;
+                }
+            }
+
+            let final_keep =
+                compute_spec_final_keep(keep, emitted_kept, hit_eos || generated.len() >= max_tokens);
+            // Simulated rollback_async restores `seq_pos = snap_seq_pos + final_keep`.
+            seq_pos = snap_seq_pos + final_keep;
+            fed_tokens.extend_from_slice(&verify_toks[..final_keep]);
+
+            (fed_tokens.len(), seq_pos, fed_tokens, generated)
+        };
+
+        // Case 1: Early speculative draft[0] is accepted and is EOS (draft[1] after EOS must be rolled back).
+        let (fed_len, seq_pos, fed, emitted_toks) = run_case(10, 50, &[EOS, 52, 53], 2, 54, 32);
+        assert_eq!(fed_len, seq_pos, "draft[0]=EOS must keep fed_tokens.len() == seq_pos");
+        assert_eq!(seq_pos, 11); // 10 prompt + cur_tok(50); EOS itself is NOT fed into prefix cache
+        assert_eq!(fed.last().copied(), Some(50));
+        assert_eq!(emitted_toks, vec![50, EOS]);
+
+        // Case 2: Mid-burst draft[1] is accepted and is EOS (n_acc=3, drafts=[51, EOS, 53]).
+        let (fed_len, seq_pos, fed, emitted_toks) = run_case(10, 50, &[51, EOS, 53], 3, 54, 32);
+        assert_eq!(fed_len, seq_pos, "mid-burst draft=EOS must keep fed_tokens.len() == seq_pos");
+        assert_eq!(seq_pos, 12); // 10 prompt + [50, 51]
+        assert_eq!(&fed[10..], &[50, 51]);
+        assert_eq!(emitted_toks, vec![50, 51, EOS]);
+
+        // Case 3: Bonus token (`next_tok`) is EOS after 2 accepted non-EOS drafts.
+        let (fed_len, seq_pos, fed, emitted_toks) = run_case(10, 50, &[51, 52, 53], 2, EOS, 32);
+        assert_eq!(fed_len, seq_pos, "bonus=EOS must keep fed_tokens.len() == seq_pos");
+        assert_eq!(seq_pos, 13); // 10 prompt + [50, 51, 52]
+        assert_eq!(&fed[10..], &[50, 51, 52]);
+        assert_eq!(emitted_toks, vec![50, 51, 52, EOS]);
+
+        // Case 4: Mid-burst `max_tokens` truncation (max_tokens=2, keep=4) rolls back un-emitted tokens cleanly.
+        let (fed_len, seq_pos, fed, emitted_toks) = run_case(10, 50, &[51, 52, 53], 3, 54, 2);
+        assert_eq!(fed_len, seq_pos, "mid-burst max_tokens must keep fed_tokens.len() == seq_pos");
+        assert_eq!(seq_pos, 11); // 10 prompt + [50]; un-emitted [51, 52, 53] rolled back
+        assert_eq!(&fed[10..], &[50]);
+        assert_eq!(emitted_toks, vec![50, 51]);
     }
 }

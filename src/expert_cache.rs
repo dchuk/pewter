@@ -288,6 +288,12 @@ const SLOW_EMA_KEEP: f32 = 0.999;
 const SLOW_EMA_SCORE_WEIGHT: f32 = 0.05;
 const PROFILE_LOAD_LAYER_CAP: f32 = 8.0;
 const ONE_HIT_MAX_SCORE: f32 = 1.0 + SLOW_EMA_SCORE_WEIGHT + 1e-3;
+/// 2-zone `HOT + STAGE` promotion thresholds (`zach0028/oxil` `1e6be1d469`):
+/// promote a resident `STAGE` slot to `HOT` on its 2nd resident hit or strong DLFU score `>= 1.8`.
+const HOT_PROMOTE_SCORE: f32 = 1.8;
+const HOT_PROMOTE_RESIDENT_HITS: u16 = 2;
+/// Default zero-I/O `PACER/H-OPT` eviction-shield horizon (`~8` decode steps).
+pub const PACER_DEFAULT_HORIZON_STEPS: u64 = 8;
 const PROFILE_MIN_ACCESSES_TO_SAVE: u64 = 1024;
 const PROFILE_MAGIC: &[u8; 8] = b"PWEF0001";
 const PROFILE_VERSION: u32 = 1;
@@ -1306,14 +1312,22 @@ impl ExpertFreqProfile {
 }
 
 // =============================================================================
-// Per-Layer Partitioned Exact Dual-Decay W-TinyLFU Persistent Cache Policy
+// Per-Layer Partitioned 2-Zone (HOT + STAGE) W-TinyLFU + PACER/H-OPT Policy
 // =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotZone {
+    Stage,
+    Hot,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct PersistSlot {
     slot: u32,
     expert: u16, // `u16::MAX` when free
     last_epoch: u64,
+    zone: SlotZone,
+    resident_hits: u16,
 }
 
 struct PartitionAccessPlan {
@@ -1325,7 +1339,8 @@ struct PartitionAccessPlan {
     bypassed_misses: Vec<u16>,
 }
 
-/// Exact per-layer partitioned dual-decay W-TinyLFU metadata covering `[0..base_persist_cap)`
+/// Exact per-layer partitioned dual-decay 2-zone (`HOT + STAGE`) W-TinyLFU metadata with
+/// zero-I/O `PACER/H-OPT` future-hint eviction shielding, covering `[0..base_persist_cap)`
 /// plus any dynamically absorbed tail bypass slots in `[base_persist_cap..max_slots)`.
 struct PartitionPolicy {
     num_layers: usize,
@@ -1346,6 +1361,14 @@ struct PartitionPolicy {
     slow_ema: Vec<f32>,
     /// Per-session raw access counts (`[num_layers * 256]` = `20 KB`) to guard tight stale-victim admission.
     raw_hits: Vec<u16>,
+    /// Per-layer decode step counter for `PACER/H-OPT` hint expiry.
+    layer_step: Vec<u64>,
+    /// Zero-I/O `PACER/H-OPT` eviction-shield deadline (`[num_layers][256]` = `80 KB`):
+    /// resident expert `e` at `layer` is shielded while `hint_until_step[layer][e] >= cur_step`.
+    hint_until_step: Vec<[u64; 256]>,
+    /// Opt-in 2-zone `HOT + STAGE` & `PACER/H-OPT` eviction priority (`PEWTER_SLRU_PACER=1`,
+    /// default `false` — A/B verified on 1536 MiB SLRU where pure dual-decay W-TinyLFU wins).
+    pacer_enabled: bool,
     decay_cadence: u64,
     freq_ops: u64,
     epoch: u64,
@@ -1378,6 +1401,8 @@ impl PartitionPolicy {
                     slot: slot as u32,
                     expert: u16::MAX,
                     last_epoch: 0,
+                    zone: SlotZone::Stage,
+                    resident_hits: 0,
                 });
                 slot_owner[slot] = (l as u16, i as u16);
             }
@@ -1387,6 +1412,10 @@ impl PartitionPolicy {
         debug_assert_eq!(total_assigned, persist_cap);
 
         let decay_cadence = effective_tinylfu_decay(num_layers);
+        let pacer_enabled = std::env::var("PEWTER_SLRU_PACER")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
         Self {
             num_layers,
             max_slots,
@@ -1399,9 +1428,137 @@ impl PartitionPolicy {
             fast_ema: vec![0.0f32; num_layers * 256],
             slow_ema: vec![0.0f32; num_layers * 256],
             raw_hits: vec![0u16; num_layers * 256],
+            layer_step: vec![0u64; num_layers],
+            hint_until_step: vec![[0u64; 256]; num_layers],
+            pacer_enabled,
             decay_cadence,
             freq_ops: 0,
             epoch: 0,
+        }
+    }
+
+    #[inline]
+    fn hot_quota_for_cap(cap_l: usize) -> usize {
+        if cap_l <= 1 {
+            cap_l
+        } else {
+            ((cap_l * 3) / 4).max(1).min(cap_l - 1)
+        }
+    }
+
+    /// Record zero-I/O `PACER/H-OPT` eviction-shield hints for `eids` at `layer` valid for
+    /// `horizon_steps` future layer accesses. Returns the count of currently-resident experts
+    /// at `layer` shielded by this call.
+    fn hint_future_experts(&mut self, layer: u16, eids: &[u16], horizon_steps: u64) -> usize {
+        let l = layer as usize;
+        if l >= self.num_layers || horizon_steps == 0 || eids.is_empty() {
+            return 0;
+        }
+        let expiry = self.layer_step[l].saturating_add(horizon_steps);
+        let mut shielded_resident = 0usize;
+        let mut seen = [0u64; 4];
+        for &e in eids {
+            let eu = e as usize;
+            if eu >= 256 {
+                continue;
+            }
+            let w = eu >> 6;
+            let bit = 1u64 << (eu & 63);
+            if (seen[w] & bit) != 0 {
+                continue;
+            }
+            seen[w] |= bit;
+            if self.hint_until_step[l][eu] < expiry {
+                self.hint_until_step[l][eu] = expiry;
+            }
+            if self.layer_exp_to_slot[l][eu] != UNMAPPED_SLOT {
+                shielded_resident += 1;
+            }
+        }
+        shielded_resident
+    }
+
+    /// Returns `true` if `(layer, expert)` has an active `PACER/H-OPT` future-hint shield
+    /// that will protect it on the next access step.
+    #[inline]
+    fn is_hint_protected(&self, layer: u16, expert: u16) -> bool {
+        let l = layer as usize;
+        let eu = expert as usize;
+        l < self.num_layers && eu < 256 && self.hint_until_step[l][eu] > self.layer_step[l]
+    }
+
+    /// Inspect the current 2-zone status (`Some(SlotZone::Hot | SlotZone::Stage)`) of a resident expert.
+    #[cfg(test)]
+    fn slot_zone_of(&self, layer: u16, expert: u16) -> Option<SlotZone> {
+        let l = layer as usize;
+        let eu = expert as usize;
+        if l >= self.num_layers || eu >= 256 {
+            return None;
+        }
+        let slot = self.layer_exp_to_slot[l][eu];
+        if slot == UNMAPPED_SLOT {
+            return None;
+        }
+        let (owner_l, local_idx) = self.slot_owner[slot as usize];
+        if owner_l as usize == l && (local_idx as usize) < self.layer_slots[l].len() {
+            Some(self.layer_slots[l][local_idx as usize].zone)
+        } else {
+            None
+        }
+    }
+
+    /// Promote `layer_slots[l][local_idx]` from `STAGE` to `HOT` when it has either reached
+    /// `HOT_PROMOTE_RESIDENT_HITS` resident hits (`2nd` resident hit) or strong DLFU score
+    /// `>= HOT_PROMOTE_SCORE` (`1.8`), while enforcing the per-layer 75% `HOT` quota cap by
+    /// demoting the coldest unhinted `HOT` slot back to `STAGE` if needed.
+    fn maybe_promote_to_hot(&mut self, l: usize, local_idx: usize, score: f32, cur_step: u64) {
+        if l >= self.num_layers || local_idx >= self.layer_slots[l].len() {
+            return;
+        }
+        let ent = self.layer_slots[l][local_idx];
+        if ent.expert == u16::MAX || ent.zone == SlotZone::Hot {
+            return;
+        }
+        if ent.resident_hits < HOT_PROMOTE_RESIDENT_HITS && score < HOT_PROMOTE_SCORE {
+            return;
+        }
+        let cap_l = self.layer_slots[l].len();
+        let hot_quota = Self::hot_quota_for_cap(cap_l);
+        if hot_quota == 0 {
+            return;
+        }
+        let mut hot_count = 0usize;
+        let mut demote_unhinted: Option<(usize, f32, u64)> = None;
+        for (idx, cand) in self.layer_slots[l].iter().enumerate() {
+            if cand.expert == u16::MAX || cand.zone != SlotZone::Hot {
+                continue;
+            }
+            hot_count += 1;
+            if idx == local_idx {
+                continue;
+            }
+            let ce = cand.expert as usize;
+            if ce < 256 && self.hint_until_step[l][ce] >= cur_step {
+                continue;
+            }
+            let cf = self.score_of(l as u16, cand.expert);
+            let is_colder = match demote_unhinted {
+                None => true,
+                Some((_, bf, bep)) => {
+                    cf < bf - 1e-5 || ((cf - bf).abs() <= 1e-5 && cand.last_epoch < bep)
+                }
+            };
+            if is_colder {
+                demote_unhinted = Some((idx, cf, cand.last_epoch));
+            }
+        }
+        if hot_count < hot_quota {
+            self.layer_slots[l][local_idx].zone = SlotZone::Hot;
+        } else if let Some((demote_idx, demote_score, _)) = demote_unhinted
+            && score >= demote_score - 1e-5
+        {
+            self.layer_slots[l][demote_idx].zone = SlotZone::Stage;
+            self.layer_slots[l][local_idx].zone = SlotZone::Hot;
         }
     }
 
@@ -1437,6 +1594,8 @@ impl PartitionPolicy {
                 slot: phys_slot,
                 expert: u16::MAX,
                 last_epoch: 0,
+                zone: SlotZone::Stage,
+                resident_hits: 0,
             });
             self.slot_owner[ps] = (best_l as u16, local_idx as u16);
             self.persist_cap += 1;
@@ -1574,8 +1733,13 @@ impl PartitionPolicy {
                 self.epoch += 1;
                 self.layer_slots[l][local_idx].expert = e;
                 self.layer_slots[l][local_idx].last_epoch = self.epoch;
+                self.layer_slots[l][local_idx].zone = SlotZone::Stage;
+                self.layer_slots[l][local_idx].resident_hits = 0;
                 self.layer_exp_to_slot[l][eu] = p_slot;
                 self.layer_cached_mask[l][eu >> 6] |= 1u64 << (eu & 63);
+                let sc = self.score_of(l as u16, e);
+                let cur_step = self.layer_step[l];
+                self.maybe_promote_to_hot(l, local_idx, sc, cur_step);
                 assignments.push((l as u16, e, p_slot));
             }
         }
@@ -1643,8 +1807,13 @@ impl PartitionPolicy {
                     self.epoch += 1;
                     self.layer_slots[l][local_idx].expert = e;
                     self.layer_slots[l][local_idx].last_epoch = self.epoch;
+                    self.layer_slots[l][local_idx].zone = SlotZone::Stage;
+                    self.layer_slots[l][local_idx].resident_hits = 0;
                     self.layer_exp_to_slot[l][eu] = p_slot;
                     self.layer_cached_mask[l][eu >> 6] |= 1u64 << (eu & 63);
+                    let sc = self.score_of(l as u16, e);
+                    let cur_step = self.layer_step[l];
+                    self.maybe_promote_to_hot(l, local_idx, sc, cur_step);
                     sync_core.push((l as u16, e, p_slot));
                 } else {
                     // Leave unmapped until background warm-start finishes loading bytes into `p_slot`.
@@ -1680,8 +1849,13 @@ impl PartitionPolicy {
             self.epoch += 1;
             ent.expert = expert;
             ent.last_epoch = self.epoch;
+            ent.zone = SlotZone::Stage;
+            ent.resident_hits = 0;
             self.layer_exp_to_slot[l][eu] = p_slot;
             self.layer_cached_mask[l][eu >> 6] |= 1u64 << (eu & 63);
+            let sc = self.score_of(layer, expert);
+            let cur_step = self.layer_step[l];
+            self.maybe_promote_to_hot(l, local_idx as usize, sc, cur_step);
             committed += 1;
         }
         committed
@@ -1713,7 +1887,8 @@ impl PartitionPolicy {
             .unwrap_or([0u64; 4])
     }
 
-    /// Resolve persistent hits, exact W-TinyLFU admissions, and transient bypasses for `layer`.
+    /// Resolve persistent hits, 2-zone (`HOT + STAGE`) promotion, `PACER/H-OPT` eviction-hint
+    /// shielding, exact W-TinyLFU admissions, and transient bypasses for `layer`.
     fn plan_access(
         &mut self,
         layer: u16,
@@ -1721,6 +1896,12 @@ impl PartitionPolicy {
         slot_map: &mut [u32; 256],
     ) -> PartitionAccessPlan {
         let l = layer as usize;
+        let cur_step = if l < self.num_layers {
+            self.layer_step[l] = self.layer_step[l].saturating_add(1);
+            self.layer_step[l]
+        } else {
+            0
+        };
         let mut pinned_mask = [0u64; 4];
         for &e in unique_experts {
             if e < 256 {
@@ -1759,7 +1940,11 @@ impl PartitionPolicy {
                 self.epoch += 1;
                 let (owner_l, local_idx) = self.slot_owner[existing as usize];
                 debug_assert_eq!(owner_l as usize, l);
-                self.layer_slots[l][local_idx as usize].last_epoch = self.epoch;
+                let li = local_idx as usize;
+                self.layer_slots[l][li].last_epoch = self.epoch;
+                self.layer_slots[l][li].resident_hits =
+                    self.layer_slots[l][li].resident_hits.saturating_add(1);
+                self.maybe_promote_to_hot(l, li, f_new, cur_step);
                 slot_map[eu] = existing;
                 continue;
             }
@@ -1775,25 +1960,53 @@ impl PartitionPolicy {
                 let p_slot = self.layer_slots[l][free_idx].slot;
                 self.layer_slots[l][free_idx].expert = e;
                 self.layer_slots[l][free_idx].last_epoch = self.epoch;
+                self.layer_slots[l][free_idx].zone = SlotZone::Stage;
+                self.layer_slots[l][free_idx].resident_hits = 0;
                 self.layer_exp_to_slot[l][eu] = p_slot;
                 self.layer_cached_mask[l][word] |= bit;
+                self.maybe_promote_to_hot(l, free_idx, f_new, cur_step);
                 slot_map[eu] = p_slot;
                 admitted_misses.push((e, p_slot));
                 continue;
             }
 
-            // 2. Partition full: exact scan (27..115 entries, < 80 ns) tracking BOTH:
-            //    - `best_victim`: minimum `(score, last_epoch)` non-pinned resident slot
-            //    - `stale_victim`: lowest-score non-pinned slot whose age exceeds `stale_threshold`
-            //      (so a stale old-domain expert cannot hide behind continuous f32 score differences!)
+            // 2. Partition full: exact 2-zone (`HOT + STAGE`) + `PACER/H-OPT` victim scan:
+            //    - Priority 0: unhinted `STAGE` slot (lowest score, oldest epoch)
+            //    - Priority 1: unhinted `HOT` slot (lowest score, oldest epoch)
+            //    - Stale fallback: stale unhinted `STAGE` before stale unhinted `HOT`
+            //    - Priority 2/3 (`hinted STAGE` / `hinted HOT`): NEVER evicted while ANY unhinted
+            //      victim exists; only considered if 100% of non-pinned slots are future-hinted!
             let cap_l = self.layer_slots[l].len();
             let stale_threshold = if cap_l >= 64 {
                 (cap_l as u64) * 16
             } else {
                 (self.num_layers as u64) * (cap_l as u64) * 6
             };
-            let mut best_victim: Option<(usize, f32, u64)> = None;
-            let mut stale_victim: Option<(usize, f32, u64)> = None;
+            let mut stage_unhinted: Option<(usize, f32, u64)> = None;
+            let mut hot_unhinted: Option<(usize, f32, u64)> = None;
+            let mut stage_hinted: Option<(usize, f32, u64)> = None;
+            let mut hot_hinted: Option<(usize, f32, u64)> = None;
+            let mut stale_stage_unhinted: Option<(usize, f32, u64)> = None;
+            let mut stale_hot_unhinted: Option<(usize, f32, u64)> = None;
+
+            #[inline]
+            fn update_min(
+                slot: &mut Option<(usize, f32, u64)>,
+                idx: usize,
+                vf: f32,
+                last_epoch: u64,
+            ) {
+                let is_better = match *slot {
+                    None => true,
+                    Some((_, bf, bep)) => {
+                        vf < bf - 1e-5 || ((vf - bf).abs() <= 1e-5 && last_epoch < bep)
+                    }
+                };
+                if is_better {
+                    *slot = Some((idx, vf, last_epoch));
+                }
+            }
+
             for (idx, ent) in self.layer_slots[l].iter().enumerate() {
                 let ve = ent.expert as usize;
                 if ve >= 256 {
@@ -1803,56 +2016,68 @@ impl PartitionPolicy {
                     continue;
                 }
                 let vf = self.score_of(layer, ent.expert);
-                let is_better = match best_victim {
-                    None => true,
-                    Some((_, bf, bep)) => {
-                        vf < bf - 1e-5 || ((vf - bf).abs() <= 1e-5 && ent.last_epoch < bep)
-                    }
-                };
-                if is_better {
-                    best_victim = Some((idx, vf, ent.last_epoch));
-                }
-                if self.epoch.saturating_sub(ent.last_epoch) > stale_threshold {
-                    let is_better_stale = match stale_victim {
-                        None => true,
-                        Some((_, sf, sep)) => {
-                            vf < sf - 1e-5 || ((vf - sf).abs() <= 1e-5 && ent.last_epoch < sep)
+                let is_hinted = self.pacer_enabled && self.hint_until_step[l][ve] >= cur_step;
+                let is_hot = self.pacer_enabled && ent.zone == SlotZone::Hot;
+                match (is_hinted, is_hot) {
+                    (false, false) => {
+                        update_min(&mut stage_unhinted, idx, vf, ent.last_epoch);
+                        if self.epoch.saturating_sub(ent.last_epoch) > stale_threshold {
+                            update_min(&mut stale_stage_unhinted, idx, vf, ent.last_epoch);
                         }
-                    };
-                    if is_better_stale {
-                        stale_victim = Some((idx, vf, ent.last_epoch));
                     }
+                    (false, true) => {
+                        update_min(&mut hot_unhinted, idx, vf, ent.last_epoch);
+                        if self.epoch.saturating_sub(ent.last_epoch) > stale_threshold {
+                            update_min(&mut stale_hot_unhinted, idx, vf, ent.last_epoch);
+                        }
+                    }
+                    (true, false) => update_min(&mut stage_hinted, idx, vf, ent.last_epoch),
+                    (true, true) => update_min(&mut hot_hinted, idx, vf, ent.last_epoch),
                 }
             }
 
-            // 3. Dual-decay W-TinyLFU admission gate:
-            //    - Tight caches (`cap_l < 64`, e.g. 1024/1536 MiB): enforce W-TinyLFU's 1-hit wonder
-            //      filter (`has_admit_evidence`: hit >= 2x this session OR backed by persisted warm
-            //      profile!) so decayed resident slots are NEVER evicted by one-off cold tail misses!
-            //      Once repeat evidence exists, admit over `best_victim` if `f_new > f_victim`, else
-            //      evict `stale_victim` when `tight_stale_admit_enabled()` is on.
-            //    - Roomy caches (`cap_l >= 64`, e.g. 4096 MiB = 115 slots/layer >> 43 experts):
-            //      allow `f_new >= f_victim` or any stale victim so domain shifts warm immediately.
+            // 3. Dual-decay W-TinyLFU + 2-zone `HOT + STAGE` + `PACER/H-OPT` admission gate:
             let has_admit_evidence = raw_new >= 2 || f_new > ONE_HIT_MAX_SCORE;
-            let admit = if cap_l >= 64 {
-                if let Some((victim_idx, f_victim, _)) = best_victim
-                    && f_new >= f_victim - 1e-5
+            let roomy = cap_l >= 64;
+            let beats = |f_victim: f32| -> bool {
+                if roomy {
+                    f_new >= f_victim - 1e-5
+                } else {
+                    f_new > f_victim + 1e-5
+                }
+            };
+            let has_any_unhinted = stage_unhinted.is_some() || hot_unhinted.is_some();
+
+            let admit = if !roomy && !has_admit_evidence {
+                None
+            } else if let Some((victim_idx, f_victim, _)) = stage_unhinted
+                && beats(f_victim)
+            {
+                Some(victim_idx)
+            } else if let Some((victim_idx, f_victim, _)) = hot_unhinted
+                && beats(f_victim)
+            {
+                Some(victim_idx)
+            } else if (roomy || tight_stale_admit_enabled()) && stale_stage_unhinted.is_some() {
+                stale_stage_unhinted.map(|(idx, _, _)| idx)
+            } else if (roomy || tight_stale_admit_enabled()) && stale_hot_unhinted.is_some() {
+                stale_hot_unhinted.map(|(idx, _, _)| idx)
+            } else if !has_any_unhinted {
+                if let Some((victim_idx, f_victim, _)) = stage_hinted
+                    && beats(f_victim)
+                {
+                    Some(victim_idx)
+                } else if let Some((victim_idx, f_victim, _)) = hot_hinted
+                    && f_new > f_victim + 1e-5
                 {
                     Some(victim_idx)
                 } else {
-                    stale_victim.map(|(idx, _, _)| idx)
+                    None
                 }
-            } else if !has_admit_evidence {
-                None
-            } else if let Some((victim_idx, f_victim, _)) = best_victim
-                && f_new > f_victim + 1e-5
-            {
-                Some(victim_idx)
-            } else if tight_stale_admit_enabled() {
-                stale_victim.map(|(idx, _, _)| idx)
             } else {
                 None
             };
+
             if let Some(victim_idx) = admit {
                 let victim_e = self.layer_slots[l][victim_idx].expert as usize;
                 let victim_slot = self.layer_slots[l][victim_idx].slot;
@@ -1862,8 +2087,11 @@ impl PartitionPolicy {
                 self.epoch += 1;
                 self.layer_slots[l][victim_idx].expert = e;
                 self.layer_slots[l][victim_idx].last_epoch = self.epoch;
+                self.layer_slots[l][victim_idx].zone = SlotZone::Stage;
+                self.layer_slots[l][victim_idx].resident_hits = 0;
                 self.layer_exp_to_slot[l][eu] = victim_slot;
                 self.layer_cached_mask[l][word] |= bit;
+                self.maybe_promote_to_hot(l, victim_idx, f_new, cur_step);
                 slot_map[eu] = victim_slot;
                 admitted_misses.push((e, victim_slot));
             } else {
@@ -1902,31 +2130,40 @@ impl PartitionPolicy {
             }
         }
 
-        // Pass 2: evict the global lowest-`(score, last_epoch)` slot across all other layers.
-        let mut best: Option<(usize, usize, f32, u64)> = None;
+        // Pass 2: evict the global lowest-`(tier, score, last_epoch)` slot across all other layers,
+        // preferring unhinted `STAGE` < unhinted `HOT` < hinted `STAGE` < hinted `HOT`.
+        let mut best: Option<(usize, usize, u8, f32, u64)> = None;
         for step in 0..self.num_layers {
             let ol = (start_other + step) % self.num_layers;
             if ol == cur {
                 continue;
             }
+            let ol_step = self.layer_step[ol];
             for (idx, ent) in self.layer_slots[ol].iter().enumerate() {
                 if already_borrowed.contains(&ent.slot) {
                     continue;
                 }
+                let ve = ent.expert as usize;
+                let is_hinted = self.pacer_enabled && ve < 256 && self.hint_until_step[ol][ve] > ol_step;
+                let is_hot = self.pacer_enabled && ent.zone == SlotZone::Hot;
+                let tier = ((is_hinted as u8) << 1) | (is_hot as u8);
                 let vf = self.score_of(ol as u16, ent.expert);
                 let is_better = match best {
                     None => true,
-                    Some((_, _, bf, bep)) => {
-                        vf < bf - 1e-5 || ((vf - bf).abs() <= 1e-5 && ent.last_epoch < bep)
+                    Some((_, _, bt, bf, bep)) => {
+                        tier < bt
+                            || (tier == bt
+                                && (vf < bf - 1e-5
+                                    || ((vf - bf).abs() <= 1e-5 && ent.last_epoch < bep)))
                     }
                 };
                 if is_better {
-                    best = Some((ol, idx, vf, ent.last_epoch));
+                    best = Some((ol, idx, tier, vf, ent.last_epoch));
                 }
             }
         }
 
-        if let Some((ol, idx, _, _)) = best {
+        if let Some((ol, idx, _, _, _)) = best {
             let ent = &mut self.layer_slots[ol][idx];
             let old_e = ent.expert as usize;
             let slot = ent.slot;
@@ -1936,6 +2173,8 @@ impl PartitionPolicy {
             }
             ent.expert = u16::MAX;
             ent.last_epoch = 0;
+            ent.zone = SlotZone::Stage;
+            ent.resident_hits = 0;
             return Ok(slot);
         }
 
@@ -1957,6 +2196,8 @@ impl PartitionPolicy {
                     }
                     ent.expert = u16::MAX;
                     ent.last_epoch = 0;
+                    ent.zone = SlotZone::Stage;
+                    ent.resident_hits = 0;
                 }
             }
         }
@@ -2108,7 +2349,8 @@ fn blend_router_and_coact(
 
 /// Fast CPU BF16 weight-stationary `router_w [256, 2048] @ x [rows, 2048]` lookahead scorer.
 /// Scores `1 <= rows <= 8` tokens in parallel on the `50 µs` hybrid [`SpinPool`], takes top-8
-/// experts per token, filters out cached Layer-`L+1` experts, blends with `coact_cands` (when
+/// experts per token, records already-cached predicted experts into a zero-I/O `PACER/H-OPT`
+/// hint bitmask, filters out cached Layer-`L+1` experts, blends with `coact_cands` (when
 /// `PUPS_EXPERT_COACT=1`), and ranks up to `prefetch_max` uncached experts.
 fn score_router_lookahead_batch(
     x_bf16: &[u16],
@@ -2118,7 +2360,7 @@ fn score_router_lookahead_batch(
     coact_cands: &[(u16, u32)],
     spin_pool: &SpinPool,
     x_f32: &mut Vec<f32>,
-) -> ([(u16, bool); PREFETCH_MAX_EXPERTS], usize) {
+) -> ([(u16, bool); PREFETCH_MAX_EXPERTS], usize, [u64; 4]) {
     let rows = rows.clamp(1, LOOKAHEAD_MAX_T);
     debug_assert!(x_bf16.len() >= rows * ROUTER_HIDDEN_DIM);
     debug_assert!(router_w.len() >= 256 * ROUTER_HIDDEN_DIM);
@@ -2185,9 +2427,11 @@ fn score_router_lookahead_batch(
         }
     });
 
-    // Top-8 per token, aggregate `(token_hit_count, max_logit)` across all uncached experts.
+    // Top-8 per token, aggregate `(token_hit_count, max_logit)` across uncached experts and
+    // record predicted-resident experts in `cached_hit_mask` for zero-I/O `PACER/H-OPT` shielding.
     let mut hit_counts = [0u16; 256];
     let mut max_logits = [f32::NEG_INFINITY; 256];
+    let mut cached_hit_mask = [0u64; 4];
     for t in 0..rows {
         let mut scores = [(f32::NEG_INFINITY, 0u16); 256];
         for (e, slot) in scores.iter_mut().enumerate() {
@@ -2196,8 +2440,11 @@ fn score_router_lookahead_batch(
         scores.select_nth_unstable_by(7, |a, b| b.0.total_cmp(&a.0));
         for &(logit, e) in &scores[..8] {
             let eu = e as usize;
-            let is_cached = (cached_mask[eu >> 6] & (1u64 << (eu & 63))) != 0;
-            if !is_cached {
+            let bit = 1u64 << (eu & 63);
+            let is_cached = (cached_mask[eu >> 6] & bit) != 0;
+            if is_cached {
+                cached_hit_mask[eu >> 6] |= bit;
+            } else {
                 hit_counts[eu] += 1;
                 if logit > max_logits[eu] {
                     max_logits[eu] = logit;
@@ -2213,7 +2460,48 @@ fn score_router_lookahead_batch(
         }
     }
 
-    blend_router_and_coact(&ranked, coact_cands, effective_prefetch_max())
+    let (out, cnt) = blend_router_and_coact(&ranked, coact_cands, effective_prefetch_max());
+    (out, cnt, cached_hit_mask)
+}
+
+/// Pure medium-prompt (`9 <= T < 64`) frequency-ordered next-layer prefetch ranker
+/// (`incoai/splash` `359368b898`):
+/// - Filters out experts already resident in `cached_mask`.
+/// - Orders uncached candidates by:
+///   1. `prompt_loads_next[e]` descending (exact per-layer medium-prompt activation frequency)
+///   2. `coact_scores[e]` descending (online `L -> L+1` co-activation consensus)
+///   3. `ema_scores[e]` descending (dual-decay warm-start / session EMA score)
+///   4. ascending expert ID `e` (deterministic tie-break & sequential NVMe locality)
+fn rank_medium_prompt_prefetch_order(
+    prompt_loads_next: &[u32; 256],
+    cached_mask: &[u64; 4],
+    coact_scores: &[u32; 256],
+    ema_scores: &[f32; 256],
+    cap: usize,
+) -> Vec<u16> {
+    let cap = cap.min(PREFETCH_MAX_EXPERTS);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut cands: Vec<(u32, u32, f32, u16)> = Vec::with_capacity(64);
+    for e in 0..256usize {
+        if (cached_mask[e >> 6] & (1u64 << (e & 63))) != 0 {
+            continue;
+        }
+        let pl = prompt_loads_next[e];
+        let cs = coact_scores[e];
+        let em = ema_scores[e];
+        if pl > 0 || cs >= COACT_BUMP as u32 || em > 0.0 {
+            cands.push((pl, cs, em, e as u16));
+        }
+    }
+    cands.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    cands.into_iter().take(cap).map(|(_, _, _, e)| e).collect()
 }
 
 struct PrefetchJobState {
@@ -2227,6 +2515,9 @@ struct PrefetchShared {
     slab: Arc<SlabBacking>,
     bank_bases: [usize; 2],
     banks: [TransientBank; 2],
+    /// Lock-free per-layer 256-bit hint masks populated by background `RouterLookahead` for
+    /// predicted-resident experts so `plan_split_experts` shields them with zero extra SSD I/O.
+    router_hint_masks: Vec<[AtomicU64; 4]>,
     latest_gen: AtomicU64,
     demand_io_active: Arc<AtomicU32>,
     coact_prefetches: Arc<AtomicU64>,
@@ -2240,9 +2531,11 @@ struct PrefetchEngine {
 }
 
 impl PrefetchEngine {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         fd: libc::c_int,
         experts_base_offset: u64,
+        num_layers: usize,
         slab: Arc<SlabBacking>,
         bank_bases: [usize; 2],
         io_pool: Arc<rayon::ThreadPool>,
@@ -2253,10 +2546,14 @@ impl PrefetchEngine {
             (bank_bases[1] + TRANSIENT_BANK_SLOTS) * EXPERT_STRIDE_BYTES <= slab.len(),
             "Transient bypass banks exceed slab_buf capacity"
         );
+        let router_hint_masks: Vec<[AtomicU64; 4]> = (0..num_layers.max(1))
+            .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
+            .collect();
         let shared = Arc::new(PrefetchShared {
             slab,
             bank_bases,
             banks: [TransientBank::new(), TransientBank::new()],
+            router_hint_masks,
             latest_gen: AtomicU64::new(0),
             demand_io_active,
             coact_prefetches,
@@ -2454,7 +2751,7 @@ impl PrefetchEngine {
                                     256 * ROUTER_HIDDEN_DIM,
                                 )
                             };
-                            let (tagged, cnt) = score_router_lookahead_batch(
+                            let (tagged, cnt, cached_hit_mask) = score_router_lookahead_batch(
                                 &x_bf16,
                                 rows,
                                 router_w,
@@ -2463,6 +2760,15 @@ impl PrefetchEngine {
                                 &spin_pool,
                                 &mut x_f32_scratch,
                             );
+                            if let Some(layer_hints) =
+                                worker_shared.router_hint_masks.get(next_layer as usize)
+                            {
+                                for (dst, &bits) in layer_hints.iter().zip(cached_hit_mask.iter()) {
+                                    if bits != 0 {
+                                        dst.fetch_or(bits, Ordering::Relaxed);
+                                    }
+                                }
+                            }
                             x_bf16.clear();
                             worker_shared.job_mu.lock().unwrap().recycle_x_bf16 = Some(x_bf16);
                             (tagged, cnt, l2_cands, l2_count)
@@ -2646,6 +2952,20 @@ impl PrefetchEngine {
         self.shared.job_cv.notify_one();
     }
 
+    /// Drain any lock-free `PACER/H-OPT` router-lookahead hint bits recorded for `layer`.
+    #[inline]
+    fn take_router_hints(&self, layer: u16) -> [u64; 4] {
+        let Some(mask) = self.shared.router_hint_masks.get(layer as usize) else {
+            return [0u64; 4];
+        };
+        [
+            mask[0].swap(0, Ordering::Relaxed),
+            mask[1].swap(0, Ordering::Relaxed),
+            mask[2].swap(0, Ordering::Relaxed),
+            mask[3].swap(0, Ordering::Relaxed),
+        ]
+    }
+
     #[cfg(test)]
     fn wait_idle(&self) {
         let mut st = self.shared.job_mu.lock().unwrap();
@@ -2796,6 +3116,9 @@ pub struct BoundedExpertCache {
     predictor: TransitionPredictor,
     coact: CoActivationTable,
     coact_enabled: bool,
+    /// Per-layer expert activation frequency table (`[num_layers][256]` = `40 KB`) for
+    /// medium-prompt (`9 <= t_len < 64`) frequency-ordered next-layer prefetch (`incoai/splash`).
+    prompt_loads: Vec<[u32; 256]>,
     last_layer: Option<u16>,
     last_top1: Option<u16>,
     last_active_experts: [u16; 64],
@@ -2973,9 +3296,11 @@ impl BoundedExpertCache {
         }
 
         let coact_prefetches = Arc::new(AtomicU64::new(0));
+        let eff_layers = num_layers.max(1);
         let prefetch = Some(PrefetchEngine::start(
             fd,
             experts_base_offset,
+            eff_layers,
             Arc::clone(&slab_backing),
             bank_bases,
             Arc::clone(&io_pool),
@@ -2983,7 +3308,6 @@ impl BoundedExpertCache {
             Arc::clone(&coact_prefetches),
         ));
 
-        let eff_layers = num_layers.max(1);
         Ok(Self {
             fd,
             experts_base_offset,
@@ -2996,6 +3320,7 @@ impl BoundedExpertCache {
             predictor: TransitionPredictor::new(eff_layers),
             coact: CoActivationTable::new(eff_layers),
             coact_enabled: expert_coact_enabled(),
+            prompt_loads: vec![[0u32; 256]; eff_layers],
             last_layer: None,
             last_top1: None,
             last_active_experts: [0u16; 64],
@@ -3380,6 +3705,127 @@ impl BoundedExpertCache {
         }
     }
 
+    /// Zero-I/O `PACER/H-OPT` eviction-hint protection (`zach0028/oxil` `1e6be1d469`):
+    /// shields `eids` at `layer` from eviction for `horizon_steps` future decode steps
+    /// without issuing any extra SSD reads. Returns the number of currently-resident experts
+    /// at `layer` shielded by this call.
+    pub fn hint_future_experts(&mut self, layer: u16, eids: &[u16], horizon_steps: u64) -> usize {
+        self.policy.hint_future_experts(layer, eids, horizon_steps)
+    }
+
+    /// Accumulate per-layer expert activation frequencies for medium prompts (`9 <= t_len < 64`)
+    /// from `(tile_e, tile_cnt)` tile descriptors produced by `pup_moe_prefill_counting_sort_tiles`.
+    pub fn record_prompt_loads(&mut self, layer: u16, tile_e: &[u16], tile_cnt: &[u16]) {
+        let l = layer as usize;
+        if l >= self.prompt_loads.len() {
+            return;
+        }
+        let loads = &mut self.prompt_loads[l];
+        for (&e, &cnt) in tile_e.iter().zip(tile_cnt.iter()) {
+            let eu = e as usize;
+            if eu < 256 && cnt > 0 {
+                loads[eu] = loads[eu].saturating_add(cnt as u32);
+            }
+        }
+    }
+
+    /// Inspect accumulated medium-prompt activation counts (`[256]`) for `layer`.
+    #[inline]
+    pub fn prompt_loads_for_layer(&self, layer: u16) -> Option<&[u32; 256]> {
+        self.prompt_loads.get(layer as usize)
+    }
+
+    /// Reset per-layer medium-prompt activation frequency counters (`[num_layers][256]`).
+    pub fn reset_prompt_loads(&mut self) {
+        for row in &mut self.prompt_loads {
+            row.fill(0);
+        }
+    }
+
+    /// Frequency-ordered next-layer (`cur_layer + 1`) expert prefetch for medium prompts
+    /// (`9 <= t_len < 64`, `incoai/splash` `359368b898`), respecting `HighPrioIoGuard` / `HUSH`:
+    /// - Shields top resident next-layer experts via zero-I/O `hint_future_experts`.
+    /// - Orders uncached next-layer experts by `(prompt_loads[L+1], coact_score, ema_score)`
+    ///   and submits them to the HUSH-yielding background `PrefetchEngine`.
+    /// - Returns the number of uncached next-layer experts queued for background prefetch.
+    pub fn trigger_medium_prompt_prefetch(
+        &mut self,
+        cur_layer: u16,
+        cur_layer_active: &[u16],
+    ) -> usize {
+        let next_l = (cur_layer as usize) + 1;
+        if next_l >= self.num_layers {
+            return 0;
+        }
+        let next_layer = next_l as u16;
+        let cached_mask = self.policy.cached_mask(next_layer);
+
+        let mut coact_scores = [0u32; 256];
+        if self.coact_enabled && !cur_layer_active.is_empty() {
+            let mut raw = [(0u16, 0u32); PREFETCH_MAX_EXPERTS];
+            let n_raw = self
+                .coact
+                .predict_next_layer(cur_layer as usize, cur_layer_active, &mut raw);
+            for &(e, sc) in &raw[..n_raw] {
+                if (e as usize) < 256 && sc >= COACT_BUMP as u32 {
+                    coact_scores[e as usize] = sc;
+                }
+            }
+        }
+
+        let mut ema_scores = [0.0f32; 256];
+        for (e, slot) in ema_scores.iter_mut().enumerate() {
+            *slot = self.policy.score_of(next_layer, e as u16);
+        }
+
+        // Shield top already-resident high-frequency experts for `next_layer` (zero SSD I/O).
+        let loads_next = self.prompt_loads[next_l];
+        let mut resident_hot = [0u16; 16];
+        let mut n_res_hot = 0usize;
+        let mut res_ranked: Vec<(u32, u16)> = Vec::new();
+        for (e, &cnt) in loads_next.iter().enumerate() {
+            if cnt > 0 && (cached_mask[e >> 6] & (1u64 << (e & 63))) != 0 {
+                res_ranked.push((cnt, e as u16));
+            }
+        }
+        if !res_ranked.is_empty() {
+            res_ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for &(_, e) in res_ranked.iter().take(resident_hot.len()) {
+                resident_hot[n_res_hot] = e;
+                n_res_hot += 1;
+            }
+            self.policy.hint_future_experts(
+                next_layer,
+                &resident_hot[..n_res_hot],
+                PACER_DEFAULT_HORIZON_STEPS,
+            );
+        }
+
+        // Respect `HighPrioIoGuard` / `HUSH`: background `PrefetchEngine` yields immediately
+        // whenever `is_high_prio_nvme_active()` or `demand_io_active > 0`; if high-prio NVMe I/O
+        // is already in flight right now, avoid waking prefetch workers unnecessarily.
+        if is_high_prio_nvme_active() {
+            NVME_HIGH_PRIO_PREEMPT_COUNT.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+
+        let cap = effective_prefetch_max().min(PREFETCH_MAX_EXPERTS);
+        let ordered = rank_medium_prompt_prefetch_order(
+            &loads_next,
+            &cached_mask,
+            &coact_scores,
+            &ema_scores,
+            cap,
+        );
+        if ordered.is_empty() {
+            return 0;
+        }
+        if let Some(ref pf) = self.prefetch {
+            pf.submit_list(next_layer, &ordered, false);
+        }
+        ordered.len()
+    }
+
     /// Ensure every expert in `unique_experts` for `layer` is resident in `slab_buf`
     /// without kicking off a redundant `TransitionPredictor` prefetch (use when the caller
     /// immediately invokes [`Self::trigger_router_lookahead_batch`] for `layer + 1`).
@@ -3474,12 +3920,35 @@ impl BoundedExpertCache {
         // Join & commit any background `< 512` warm-start before touching persistent slots.
         self.finish_bg_warm_start();
 
-        // 1. Preempt any unstarted prefetch reads so workers stop claiming new slots in `bank`.
+        // 1. Preempt any unstarted prefetch reads so workers stop claiming new slots in `bank`,
+        //    and drain any zero-I/O `PACER/H-OPT` router-lookahead hints recorded for `layer`.
         if let Some(ref pf) = self.prefetch {
             pf.cancel_pending();
+            let hint_mask = pf.take_router_hints(layer);
+            if hint_mask.iter().any(|&w| w != 0) {
+                let mut hinted = [0u16; 64];
+                let mut n_hinted = 0usize;
+                for (w, &bits_orig) in hint_mask.iter().enumerate() {
+                    let mut bits = bits_orig;
+                    while bits != 0 && n_hinted < hinted.len() {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        hinted[n_hinted] = ((w << 6) | tz) as u16;
+                        n_hinted += 1;
+                    }
+                }
+                if n_hinted > 0 {
+                    self.policy.hint_future_experts(
+                        layer,
+                        &hinted[..n_hinted],
+                        PACER_DEFAULT_HORIZON_STEPS,
+                    );
+                }
+            }
         }
 
-        // 2. Update online transition predictors for `prev_layer -> layer`.
+        // 2. Update online transition predictors for `prev_layer -> layer`, and apply zero-I/O
+        //    `PACER/H-OPT` eviction-shield hints to predicted `layer + 1` co-activated experts.
         if let (Some(prev_l), Some(prev_e)) = (self.last_layer, self.last_top1)
             && layer == prev_l.saturating_add(1)
             && !unique_experts.is_empty()
@@ -3496,6 +3965,33 @@ impl BoundedExpertCache {
                 )
             {
                 self.coact_updates.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if self.coact_enabled
+            && ((layer as usize) + 1) < self.num_layers
+            && !unique_experts.is_empty()
+            && unique_experts.len() <= COACT_TOP_K
+        {
+            let mut raw = [(0u16, 0u32); COACT_TOP_K];
+            let n_raw = self
+                .coact
+                .predict_next_layer(layer as usize, unique_experts, &mut raw);
+            if n_raw > 0 {
+                let mut coact_hint_ids = [0u16; COACT_TOP_K];
+                let mut n_h = 0usize;
+                for &(e, sc) in &raw[..n_raw] {
+                    if sc >= COACT_BUMP as u32 {
+                        coact_hint_ids[n_h] = e;
+                        n_h += 1;
+                    }
+                }
+                if n_h > 0 {
+                    self.policy.hint_future_experts(
+                        layer + 1,
+                        &coact_hint_ids[..n_h],
+                        PACER_DEFAULT_HORIZON_STEPS,
+                    );
+                }
             }
         }
 
@@ -4243,6 +4739,9 @@ impl Drop for BoundedExpertCache {
         advise_reusable_vec(&mut self.policy.slow_ema);
         advise_reusable_vec(&mut self.policy.raw_hits);
         advise_reusable_vec(&mut self.policy.slot_owner);
+        advise_reusable_vec(&mut self.policy.layer_step);
+        advise_reusable_vec(&mut self.policy.hint_until_step);
+        advise_reusable_vec(&mut self.prompt_loads);
         advise_reusable_vec(&mut self.predictor.co_next);
         advise_reusable_vec(&mut self.coact.rows);
         if self.fd >= 0 {
@@ -4380,6 +4879,7 @@ mod tests {
             let engine = PrefetchEngine::start(
                 fd,
                 0,
+                2,
                 Arc::clone(&slab),
                 bank_bases,
                 pool,
@@ -5551,5 +6051,282 @@ mod tests {
         // 3. Smoke-test live OS thermal state poll (never panics and returns valid QD >= 1)
         let live_qd = thermal_adjusted_prefetch_qd(PREFETCH_QD);
         assert!((1..=PREFETCH_QD).contains(&live_qd));
+    }
+
+    #[test]
+    fn hot_stage_two_zone_promotion_on_second_hit_and_dlfu_threshold() {
+        // 4 layers, 112 total slots -> 16 persistent slots = 4 slots/layer (`hot_quota = 3`, `stage >= 1`).
+        let num_layers = 4usize;
+        let max_slots = TRANSIENT_TOTAL_SLOTS + 16;
+        let mut policy = PartitionPolicy::new(num_layers, max_slots);
+        assert_eq!(policy.layer_slots[0].len(), 4);
+        assert_eq!(PartitionPolicy::hot_quota_for_cap(4), 3);
+
+        let mut slot_map = [UNMAPPED_SLOT; 256];
+
+        // 1. Admit 4 experts [10, 11, 12, 13] into free slots -> all start in `STAGE` (score ~1.05 < 1.8).
+        let p0 = policy.plan_access(0, &[10, 11, 12, 13], &mut slot_map);
+        assert_eq!(p0.admitted_misses.len(), 4);
+        for &e in &[10u16, 11, 12, 13] {
+            assert_eq!(
+                policy.slot_zone_of(0, e),
+                Some(SlotZone::Stage),
+                "newly admitted expert {e} should enter STAGE"
+            );
+        }
+
+        // 2. Strong DLFU (`>= 1.8`) promotion: artificially decay expert 10 slightly below 1.8 then hit once
+        //    so score crosses `>= 1.8` on its 1st resident hit -> promotes to `HOT` immediately!
+        policy.fast_ema[10] = 0.85;
+        policy.slow_ema[10] = 0.85;
+        let _ = policy.plan_access(0, &[10], &mut slot_map);
+        assert!(policy.score_of(0, 10) >= HOT_PROMOTE_SCORE);
+        assert_eq!(
+            policy.slot_zone_of(0, 10),
+            Some(SlotZone::Hot),
+            "strong DLFU >= 1.8 must promote directly to HOT"
+        );
+
+        // 3. 2nd resident hit promotion (even when decayed score < 1.8):
+        //    Reset expert 11's EMA low so its 1st resident hit stays < 1.8 (remains STAGE),
+        //    then lower slightly again so 2nd resident hit also has score < 1.8 -> promotes via 2nd hit!
+        policy.fast_ema[11] = 0.2;
+        policy.slow_ema[11] = 0.0;
+        let _ = policy.plan_access(0, &[11], &mut slot_map); // 1st resident hit (score ~1.25 < 1.8)
+        assert_eq!(
+            policy.slot_zone_of(0, 11),
+            Some(SlotZone::Stage),
+            "1st resident hit with score < 1.8 must stay in STAGE"
+        );
+        policy.fast_ema[11] = 0.2;
+        policy.slow_ema[11] = 0.0;
+        let _ = policy.plan_access(0, &[11], &mut slot_map); // 2nd resident hit -> promotes to HOT!
+        assert_eq!(
+            policy.slot_zone_of(0, 11),
+            Some(SlotZone::Hot),
+            "2nd resident hit must promote STAGE -> HOT"
+        );
+
+        // 4. Quota cap enforcement: promote expert 12 (fills 3/3 HOT quota), then promote expert 13
+        //    with higher score than expert 11 -> must demote coldest unhinted HOT (11) to keep HOT <= 3!
+        let _ = policy.plan_access(0, &[12], &mut slot_map);
+        let _ = policy.plan_access(0, &[12], &mut slot_map);
+        assert_eq!(policy.slot_zone_of(0, 12), Some(SlotZone::Hot));
+
+        for _ in 0..4 {
+            let _ = policy.plan_access(0, &[13], &mut slot_map);
+        }
+        assert_eq!(policy.slot_zone_of(0, 13), Some(SlotZone::Hot));
+        let hot_cnt = policy.layer_slots[0]
+            .iter()
+            .filter(|ent| ent.zone == SlotZone::Hot)
+            .count();
+        assert_eq!(hot_cnt, 3, "HOT count must respect 75% quota cap (3/4)");
+        assert_eq!(
+            policy.slot_zone_of(0, 11),
+            Some(SlotZone::Stage),
+            "coldest unhinted HOT slot (11) should be demoted to STAGE when HOT quota is full"
+        );
+    }
+
+    #[test]
+    fn pacer_hopt_eviction_hint_shields_hot_slots_for_horizon_without_extra_io() {
+        // 4 layers, 112 total slots -> 16 persistent slots = 4 slots/layer.
+        let num_layers = 4usize;
+        let max_slots = TRANSIENT_TOTAL_SLOTS + 16;
+        let mut policy = PartitionPolicy::new(num_layers, max_slots);
+        policy.pacer_enabled = true;
+        let mut slot_map = [UNMAPPED_SLOT; 256];
+
+        // Fill layer 0 with [1, 2, 3, 4]. Promote [1, 2] to HOT, keep [3, 4] in STAGE.
+        let _ = policy.plan_access(0, &[1, 2, 3, 4], &mut slot_map);
+        let _ = policy.plan_access(0, &[1, 2], &mut slot_map);
+        let _ = policy.plan_access(0, &[1, 2], &mut slot_map);
+        assert_eq!(policy.slot_zone_of(0, 1), Some(SlotZone::Hot));
+        assert_eq!(policy.slot_zone_of(0, 2), Some(SlotZone::Hot));
+        assert_eq!(policy.slot_zone_of(0, 3), Some(SlotZone::Stage));
+        assert_eq!(policy.slot_zone_of(0, 4), Some(SlotZone::Stage));
+
+        // Deliberately lower HOT expert 1's score BELOW STAGE experts 3 & 4 so score-only LRU/LFU
+        // would evict expert 1! Then shield expert 1 with PACER/H-OPT for 8 decode steps.
+        policy.fast_ema[1] = 0.5;
+        policy.slow_ema[1] = 0.0;
+        policy.fast_ema[3] = 1.4;
+        policy.slow_ema[3] = 0.0;
+        policy.fast_ema[4] = 1.5;
+        policy.slow_ema[4] = 0.0;
+
+        let shielded = policy.hint_future_experts(0, &[1, 99], PACER_DEFAULT_HORIZON_STEPS);
+        assert_eq!(
+            shielded, 1,
+            "only resident expert 1 should count as currently-resident shielded"
+        );
+        assert!(policy.is_hint_protected(0, 1));
+
+        // Build repeat evidence for incoming candidates [50..58] with rising scores and hammer
+        // layer 0 for 8 steps: hinted HOT expert 1 (score 0.5) MUST survive all 8 steps while
+        // unhinted STAGE victims absorb every eviction!
+        for step_i in 0..PACER_DEFAULT_HORIZON_STEPS {
+            let cand = 50u16 + (step_i as u16);
+            policy.fast_ema[cand as usize] = 3.0 + (step_i as f32);
+            policy.raw_hits[cand as usize] = 2;
+            let plan = policy.plan_access(0, &[cand], &mut slot_map);
+            assert_eq!(
+                plan.admitted_misses.len(),
+                1,
+                "step {}: high-score candidate {cand} should evict an unhinted STAGE victim",
+                step_i + 1
+            );
+            assert!(
+                policy.is_cached(0, 1),
+                "step {}: PACER/H-OPT hinted HOT expert 1 must NOT be evicted while unhinted victims exist",
+                step_i + 1
+            );
+        }
+
+        // After 8 decode steps, the hint expires on step 9!
+        assert!(
+            !policy.is_hint_protected(0, 1),
+            "PACER/H-OPT hint must expire cleanly after horizon_steps=8"
+        );
+        // Make all other resident slots have high scores so expired expert 1 (score 0.5) is now evicted.
+        for ent in &policy.layer_slots[0] {
+            if ent.expert != 1 && ent.expert < 256 {
+                policy.fast_ema[ent.expert as usize] = 20.0;
+            }
+        }
+        policy.fast_ema[80] = 5.0;
+        policy.raw_hits[80] = 3;
+        let p_after = policy.plan_access(0, &[80], &mut slot_map);
+        assert_eq!(p_after.admitted_misses.len(), 1);
+        assert!(
+            !policy.is_cached(0, 1),
+            "once PACER/H-OPT horizon expires, cold expert 1 becomes evictable again"
+        );
+    }
+
+    #[test]
+    fn medium_prompt_frequency_ordering_and_high_prio_io_guard_respect() {
+        // 1. Pure frequency-ordering check (`rank_medium_prompt_prefetch_order`):
+        let mut prompt_loads = [0u32; 256];
+        prompt_loads[5] = 40; // already cached -> must be skipped!
+        prompt_loads[12] = 32;
+        prompt_loads[7] = 18;
+        prompt_loads[20] = 18; // tied with 7 on prompt_loads -> broken by coact score!
+        prompt_loads[3] = 9;
+
+        let mut cached_mask = [0u64; 4];
+        cached_mask[5 >> 6] |= 1u64 << (5 & 63); // mark expert 5 resident
+
+        let mut coact_scores = [0u32; 256];
+        coact_scores[20] = 1024; // breaks 18-vs-18 tie ahead of expert 7
+        coact_scores[99] = 512; // coact-only candidate (prompt_loads == 0)
+
+        let mut ema_scores = [0.0f32; 256];
+        ema_scores[44] = 4.5; // EMA-only fallback candidate
+        ema_scores[45] = 2.0;
+
+        let ordered = rank_medium_prompt_prefetch_order(
+            &prompt_loads,
+            &cached_mask,
+            &coact_scores,
+            &ema_scores,
+            6,
+        );
+        assert_eq!(
+            ordered,
+            vec![12, 20, 7, 3, 99, 44],
+            "medium-prompt prefetch must skip cached experts and order by (prompt_loads, coact, ema)"
+        );
+
+        // 2. End-to-end `BoundedExpertCache` test: record_prompt_loads + trigger_medium_prompt_prefetch
+        //    respecting `HighPrioIoGuard` / HUSH and prefetching exact ordered experts on drop!
+        let Ok(ctx) = crate::metal::MetalContext::new() else {
+            return;
+        };
+        let scratch_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let tmp = scratch_dir.join(format!("med_prompt_pf_test_{}.bin", std::process::id()));
+
+        let l1_targets: [u16; 3] = [14, 27, 63];
+        let make_pat = |exp: u16| -> Vec<u8> {
+            let mut v = vec![0u8; EXPERT_STRIDE_BYTES];
+            for (i, b) in v.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(29).wrapping_add(exp as usize)) & 0xFF) as u8;
+            }
+            v
+        };
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .unwrap();
+            for &e in &l1_targets {
+                let off = (LAYER_EXPERTS_BYTES as u64) + (e as u64) * (EXPERT_STRIDE_BYTES as u64);
+                f.seek(SeekFrom::Start(off)).unwrap();
+                f.write_all(&make_pat(e)).unwrap();
+            }
+            f.flush().unwrap();
+        }
+
+        {
+            let mut cache =
+                BoundedExpertCache::open_with_layers(&tmp, 0, 4, 1, &ctx.device).unwrap();
+
+            // Record medium-prompt tile loads for layer 1: expert 63 (24 toks) > 14 (12 toks) > 27 (6 toks).
+            cache.record_prompt_loads(1, &[14, 27, 63, 63], &[12, 6, 16, 8]);
+            let loads = cache.prompt_loads_for_layer(1).unwrap();
+            assert_eq!(loads[63], 24);
+            assert_eq!(loads[14], 12);
+            assert_eq!(loads[27], 6);
+
+            // While HighPrioIoGuard is held, medium-prompt prefetch MUST yield/defer (0 queued, preempt count++).
+            let preempt_before = high_prio_nvme_preempt_count();
+            {
+                let _hp = enter_high_prio_nvme_io();
+                let queued_blocked = cache.trigger_medium_prompt_prefetch(0, &[1, 2, 3]);
+                assert_eq!(
+                    queued_blocked, 0,
+                    "medium-prompt prefetch must respect active HighPrioIoGuard"
+                );
+            }
+            assert!(high_prio_nvme_preempt_count() >= preempt_before + 1);
+
+            // Once HighPrioIoGuard drops, medium-prompt prefetch queues all 3 uncached layer-1 experts!
+            let queued = cache.trigger_medium_prompt_prefetch(0, &[1, 2, 3]);
+            assert_eq!(queued, 3);
+            if let Some(ref pf) = cache.prefetch {
+                pf.wait_idle();
+                let bank1 = pf.shared.banks[1].slots.lock().unwrap();
+                for &e in &l1_targets {
+                    assert!(
+                        bank1
+                            .iter()
+                            .any(|&st| st == BankSlotState::Ready(pack_key(1, e))),
+                        "expected medium-prompt prefetched layer-1 expert {e} Ready in transient bank 1"
+                    );
+                }
+            }
+
+            // Zero-I/O `BoundedExpertCache::hint_future_experts` works without increasing misses.
+            let (_, misses_before, _) = cache.stats();
+            let mut sm = [UNMAPPED_SLOT; 256];
+            cache
+                .ensure_experts_no_auto_prefetch(1, &[63], &mut sm)
+                .unwrap();
+            let (_, misses_after_load, _) = cache.stats();
+            assert_eq!(misses_after_load, misses_before + 1);
+            let shielded = cache.hint_future_experts(1, &[63, 14], PACER_DEFAULT_HORIZON_STEPS);
+            assert_eq!(shielded, 1, "expert 63 is resident in persistent SLRU");
+            let (_, misses_after_hint, _) = cache.stats();
+            assert_eq!(
+                misses_after_hint, misses_after_load,
+                "hint_future_experts must perform zero SSD I/O"
+            );
+        }
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

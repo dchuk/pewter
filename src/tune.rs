@@ -19,6 +19,10 @@ pub struct ChipTuneProfile {
     pub pp512_chunk512_tps: f64,
     pub dflash_adaptive_tps: f64,
     pub dflash_fixed8_tps: f64,
+    #[serde(default)]
+    pub ane_split_pct: Option<usize>,
+    #[serde(default)]
+    pub ane_gpu_probe_ms: Option<f64>,
 }
 
 pub fn chip_slug(chip_name: &str) -> String {
@@ -70,5 +74,34 @@ mod tests {
     fn chip_slug_normalizes_apple_silicon_names() {
         assert_eq!(chip_slug("Apple M1 Pro"), "apple_m1_pro");
         assert_eq!(chip_slug("Apple M4 Max"), "apple_m4_max");
+    }
+
+    #[test]
+    fn tune_profile_deserializes_legacy_json_and_roundtrips_ane_fields() {
+        // Legacy profile JSON without `ane_split_pct` or `ane_gpu_probe_ms` must default to None.
+        let legacy_json = r#"{
+            "chip_name": "Apple M3 Max",
+            "gpu_cores": 40,
+            "prefill_chunk_size": 512,
+            "adaptive_draft": true,
+            "recommended_engram": "ssd",
+            "recommended_embed": "ssd",
+            "pp512_chunk256_tps": 900.0,
+            "pp512_chunk512_tps": 1150.0,
+            "dflash_adaptive_tps": 85.0,
+            "dflash_fixed8_tps": 80.0
+        }"#;
+        let legacy: ChipTuneProfile = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.ane_split_pct, None);
+        assert_eq!(legacy.ane_gpu_probe_ms, None);
+
+        // Updated profile with ANE calibration probe fields round-trips intact.
+        let mut with_ane = legacy;
+        with_ane.ane_split_pct = Some(37);
+        with_ane.ane_gpu_probe_ms = Some(12.45);
+        let serialized = serde_json::to_string(&with_ane).unwrap();
+        let decoded: ChipTuneProfile = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(decoded.ane_split_pct, Some(37));
+        assert_eq!(decoded.ane_gpu_probe_ms, Some(12.45));
     }
 }

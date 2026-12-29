@@ -152,6 +152,27 @@ struct InkArgmaxParams {
     uint pad2;
 };
 
+struct InkShortlistLmParams {
+    uint  K_short;
+    uint  H;
+    float softcap;
+    uint  pad0;
+};
+
+struct InkLmBatchParams {
+    uint  M;
+    uint  K;
+    uint  B;
+    float softcap;
+};
+
+struct InkArgmaxBatchParams {
+    uint vocab_unpadded;
+    uint n_rows;
+    uint row_stride;
+    uint pad0;
+};
+
 // Packed 21,504-byte IQ codebook table matching `gguf::build_iq_tables_gpu_bytes()`.
 struct InkIqTables {
     uint2  iq2xxs_grid[256];
@@ -248,6 +269,10 @@ static inline float ink_sigmoid_f32(float x) {
 
 static inline float ink_tanh_f32(float x) {
     return metal::precise::tanh(metal::clamp(x, -20.0f, 20.0f));
+}
+
+static inline float ink_apply_softcap(float v, float softcap) {
+    return (softcap > 0.0f) ? (softcap * ink_tanh_f32(v / softcap)) : v;
 }
 
 static inline float ink_situ_f32(float g, float u, float beta, float lb) {
@@ -684,6 +709,17 @@ kernel void ink_bf16_to_f32_vec(
 {
     if (gid < n) {
         y[gid] = float(x[gid]);
+    }
+}
+
+kernel void ink_copy_f32_vec(
+    const device float* x [[buffer(0)]],
+    device float*       y [[buffer(1)]],
+    constant uint&      n [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n) {
+        y[gid] = x[gid];
     }
 }
 
@@ -4493,6 +4529,284 @@ kernel void ink_argmax_f32(
         const uint  w = metal::simd_min((v == m) ? i : 0xFFFFFFFFu);
         if (ln == 0u) {
             out_id[0] = w;
+        }
+    }
+}
+
+// =============================================================================
+// 13. Short-Vocab Self-Speculative LM Head (`koshibatRL/dram-per-token` 141c02db)
+//     - Zero-RAM row-indexed shortlist GEMV over `shortlist_ids[K_short]`
+//     - Batched full-vocab `M = 1..8` Q8_0 LM head (companion to `iq_*`/`q4k_*`)
+//     - Shortlist GPU argmax (maps winning slot -> vocab ID)
+//     - Batched per-row GPU argmax (`M = 1..16` rows in one dispatch, 0-ULP parity)
+// =============================================================================
+
+template <uint FMT>
+static inline void ink_lm_head_shortlist_impl(
+    const device bfloat*          x,
+    const device uchar*           w,
+    const device uint*            shortlist_ids,
+    constant InkIqTables*         tbl,
+    device float*                 out_logits,
+    constant InkShortlistLmParams& p,
+    uint tgid,
+    uint sg,
+    uint lane)
+{
+    const uint sub = lane >> 4u;
+    const uint l16 = lane & 15u;
+    const uint s0  = (tgid * 4u + sg * 2u + sub) * 2u;
+    if (s0 >= p.K_short) return;
+    const uint s1  = metal::min(s0 + 1u, p.K_short - 1u);
+
+    const uint row0 = shortlist_ids[s0];
+    const uint row1 = shortlist_ids[s1];
+
+    const uint  n_sb  = p.H >> 8u;
+    const ulong blk_b = ulong(ink_moe_block_bytes(FMT));
+    const ulong row_b = ulong(n_sb) * blk_b;
+    const device uchar* w0 = w + ulong(row0) * row_b;
+    const device uchar* w1 = w + ulong(row1) * row_b;
+
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    for (uint sb = 0u; sb < n_sb; ++sb) {
+        const ulong sb_off = ulong(sb) * blk_b;
+        const device bfloat* xb = x + ulong(sb) * 256ul + ulong(l16) * 16ul;
+        const float4 x0 = ink_ld_bf4(xb +  0u);
+        const float4 x1 = ink_ld_bf4(xb +  4u);
+        const float4 x2 = ink_ld_bf4(xb +  8u);
+        const float4 x3 = ink_ld_bf4(xb + 12u);
+
+        float4 d0, d1, d2, d3;
+        ink_dequant16_sb<FMT>(w0 + sb_off, tbl, l16, d0, d1, d2, d3);
+        a0 += metal::dot(d0, x0) + metal::dot(d1, x1) + metal::dot(d2, x2) + metal::dot(d3, x3);
+
+        ink_dequant16_sb<FMT>(w1 + sb_off, tbl, l16, d0, d1, d2, d3);
+        a1 += metal::dot(d0, x0) + metal::dot(d1, x1) + metal::dot(d2, x2) + metal::dot(d3, x3);
+    }
+
+    a0 = ink_hw_sum(a0);
+    a1 = ink_hw_sum(a1);
+    if (l16 == 0u) {
+        out_logits[s0] = ink_apply_softcap(a0, p.softcap);
+        if (s0 + 1u < p.K_short) {
+            out_logits[s1] = ink_apply_softcap(a1, p.softcap);
+        }
+    }
+}
+
+#define DEFINE_INK_LM_SHORTLIST_KERNEL(NAME, FMT)                                 \
+kernel void ink_lm_head_shortlist_##NAME(                                         \
+    const device bfloat*           x             [[buffer(0)]],                   \
+    const device uchar*            w             [[buffer(1)]],                   \
+    const device uint*             shortlist_ids [[buffer(2)]],                   \
+    constant InkIqTables*          tbl           [[buffer(3)]],                   \
+    device float*                  out_logits    [[buffer(4)]],                   \
+    constant InkShortlistLmParams& p             [[buffer(5)]],                   \
+    uint tgid [[threadgroup_position_in_grid]],                                   \
+    uint sg   [[simdgroup_index_in_threadgroup]],                                 \
+    uint lane [[thread_index_in_simdgroup]])                                      \
+{                                                                                 \
+    ink_lm_head_shortlist_impl<FMT>(x, w, shortlist_ids, tbl, out_logits, p, tgid, sg, lane); \
+}
+
+DEFINE_INK_LM_SHORTLIST_KERNEL(iq2xxs, INK_MOE_FMT_IQ2XXS)
+DEFINE_INK_LM_SHORTLIST_KERNEL(iq2xs,  INK_MOE_FMT_IQ2XS)
+DEFINE_INK_LM_SHORTLIST_KERNEL(iq2s,   INK_MOE_FMT_IQ2S)
+DEFINE_INK_LM_SHORTLIST_KERNEL(iq1s,   INK_MOE_FMT_IQ1S)
+DEFINE_INK_LM_SHORTLIST_KERNEL(iq1m,   INK_MOE_FMT_IQ1M)
+DEFINE_INK_LM_SHORTLIST_KERNEL(q4k,    INK_MOE_FMT_Q4K)
+DEFINE_INK_LM_SHORTLIST_KERNEL(q5k,    INK_MOE_FMT_Q5K)
+DEFINE_INK_LM_SHORTLIST_KERNEL(iq4xs,  INK_MOE_FMT_IQ4XS)
+DEFINE_INK_LM_SHORTLIST_KERNEL(q6k,    INK_MOE_FMT_Q6K)
+
+#undef DEFINE_INK_LM_SHORTLIST_KERNEL
+
+// Zero-RAM row-indexed Q8_0 shortlist LM head: Grid ((K_short + 7) / 8, 1, 1), TG (128, 1, 1)
+kernel void ink_lm_head_shortlist_q8_0(
+    const device bfloat*           x             [[buffer(0)]],
+    const device uchar*            w             [[buffer(1)]],
+    const device uint*             shortlist_ids [[buffer(2)]],
+    device float*                  out_logits    [[buffer(3)]],
+    constant InkShortlistLmParams& p             [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint sub = lane >> 4u;
+    const uint l16 = lane & 15u;
+    const uint s   = tgid * 8u + sg * 2u + sub;
+    if (s >= p.K_short) return;
+
+    const uint  row   = shortlist_ids[s];
+    const uint  n_blk = p.H >> 5u;
+    const device uchar* wr = w + ulong(row) * ulong(n_blk) * 34ul;
+
+    float acc = 0.0f;
+    for (uint b = l16; b < n_blk; b += 16u) {
+        const device uchar* blk = wr + ulong(b) * 34ul;
+        const float d = float(ink_ld_half(blk));
+        const device char* qs = reinterpret_cast<const device char*>(blk + 2u);
+        const device bfloat* xb = x + ulong(b) * 32ul;
+
+        float bsum = 0.0f;
+        #pragma unroll
+        for (uint g = 0u; g < 8u; ++g) {
+            const float4 xv = ink_ld_bf4(xb + g * 4u);
+            const uint o = g * 4u;
+            const float4 qv = float4(float(qs[o]), float(qs[o + 1u]), float(qs[o + 2u]), float(qs[o + 3u]));
+            bsum += metal::dot(qv, xv);
+        }
+        acc = metal::fma(d, bsum, acc);
+    }
+    acc = ink_hw_sum(acc);
+    if (l16 == 0u) {
+        out_logits[s] = ink_apply_softcap(acc, p.softcap);
+    }
+}
+
+// Batched full-vocab Q8_0 LM head (`B = 1..8`, exact FP32 accumulation, 0-ULP vs B = 1):
+// Reads each Q8_0 weight row ONCE across all `B` tokens!
+// Grid: ((M + 7) / 8, 1, 1), TG: (128, 1, 1)
+kernel void ink_lm_head_batch_q8_0(
+    const device bfloat*       x      [[buffer(0)]],
+    const device uchar*        w      [[buffer(1)]],
+    device float*              logits [[buffer(2)]],
+    constant InkLmBatchParams& p      [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint sub = lane >> 4u;
+    const uint l16 = lane & 15u;
+    const uint row = tgid * 8u + sg * 2u + sub;
+    if (row >= p.M || p.B == 0u) return;
+
+    const uint  B     = metal::min(p.B, 8u);
+    const uint  n_blk = p.K >> 5u;
+    const ulong ks    = ulong(p.K);
+    const device uchar* wr = w + ulong(row) * ulong(n_blk) * 34ul;
+
+    float acc[8];
+    #pragma unroll
+    for (uint ti = 0u; ti < 8u; ++ti) {
+        acc[ti] = 0.0f;
+    }
+
+    for (uint b = l16; b < n_blk; b += 16u) {
+        const device uchar* blk = wr + ulong(b) * 34ul;
+        const float d = float(ink_ld_half(blk));
+        const device char* qs = reinterpret_cast<const device char*>(blk + 2u);
+
+        float4 qv[8];
+        #pragma unroll
+        for (uint g = 0u; g < 8u; ++g) {
+            const uint o = g * 4u;
+            qv[g] = float4(float(qs[o]), float(qs[o + 1u]), float(qs[o + 2u]), float(qs[o + 3u]));
+        }
+
+        for (uint ti = 0u; ti < B; ++ti) {
+            const device bfloat* xb = x + ulong(ti) * ks + ulong(b) * 32ul;
+            float bsum = 0.0f;
+            #pragma unroll
+            for (uint g = 0u; g < 8u; ++g) {
+                bsum += metal::dot(qv[g], ink_ld_bf4(xb + g * 4u));
+            }
+            acc[ti] = metal::fma(d, bsum, acc[ti]);
+        }
+    }
+
+    for (uint ti = 0u; ti < B; ++ti) {
+        const float s = ink_hw_sum(acc[ti]);
+        if (l16 == 0u) {
+            logits[ulong(ti) * ulong(p.M) + ulong(row)] = ink_apply_softcap(s, p.softcap);
+        }
+    }
+}
+
+// Fast GPU argmax over shortlist logits -> writes mapped `shortlist_ids[best_slot]` to `out_id[0]`.
+// Grid: (1, 1, 1), TG: (256, 1, 1)
+kernel void ink_argmax_shortlist_f32(
+    const device float*       logits        [[buffer(0)]],
+    const device uint*        shortlist_ids [[buffer(1)]],
+    device uint*              out_id        [[buffer(2)]],
+    constant InkArgmaxParams& p             [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint ln  [[thread_index_in_simdgroup]])
+{
+    float best_v = -1e30f;
+    uint  best_i = 0u;
+    for (uint i = tid; i < p.vocab_unpadded; i += 256u) {
+        const float v = logits[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    const float sg_max = metal::simd_max(best_v);
+    const uint  sg_id  = metal::simd_min((best_v == sg_max) ? best_i : 0xFFFFFFFFu);
+
+    threadgroup float tg_v[8];
+    threadgroup uint  tg_i[8];
+    if (ln == 0u) {
+        tg_v[sg] = sg_max;
+        tg_i[sg] = sg_id;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float v = (ln < 8u) ? tg_v[ln] : -1e30f;
+        const uint  i = (ln < 8u) ? tg_i[ln] : 0xFFFFFFFFu;
+        const float m = metal::simd_max(v);
+        const uint  w = metal::simd_min((v == m) ? i : 0xFFFFFFFFu);
+        if (ln == 0u) {
+            out_id[0] = (w < p.vocab_unpadded) ? shortlist_ids[w] : 0u;
+        }
+    }
+}
+
+// Batched per-row GPU argmax over `[n_rows, vocab_unpadded]` (stride `row_stride`).
+// Exact tie-breaking parity (0-ULP) with `ink_argmax_f32`.
+// Grid: (n_rows, 1, 1), TG: (256, 1, 1)
+kernel void ink_argmax_batch_f32(
+    const device float*            logits  [[buffer(0)]],
+    device uint*                   out_ids [[buffer(1)]],
+    constant InkArgmaxBatchParams& p       [[buffer(2)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint ln  [[thread_index_in_simdgroup]])
+{
+    if (row >= p.n_rows) return;
+    const device float* r_logits = logits + ulong(row) * ulong(p.row_stride);
+
+    float best_v = -1e30f;
+    uint  best_i = 0u;
+    for (uint i = tid; i < p.vocab_unpadded; i += 256u) {
+        const float v = r_logits[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    const float sg_max = metal::simd_max(best_v);
+    const uint  sg_id  = metal::simd_min((best_v == sg_max) ? best_i : 0xFFFFFFFFu);
+
+    threadgroup float tg_v[8];
+    threadgroup uint  tg_i[8];
+    if (ln == 0u) {
+        tg_v[sg] = sg_max;
+        tg_i[sg] = sg_id;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float v = (ln < 8u) ? tg_v[ln] : -1e30f;
+        const uint  i = (ln < 8u) ? tg_i[ln] : 0xFFFFFFFFu;
+        const float m = metal::simd_max(v);
+        const uint  w = metal::simd_min((v == m) ? i : 0xFFFFFFFFu);
+        if (ln == 0u) {
+            out_ids[row] = w;
         }
     }
 }

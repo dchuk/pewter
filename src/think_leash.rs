@@ -95,6 +95,18 @@ impl ThinkLeashConfig {
     }
 }
 
+/// Default reserved answer tokens when `--thinking-answer-room` / `PEWTER_THINKING_ANSWER_ROOM`
+/// is unset (`0` = disabled).
+pub const DEFAULT_THINKING_ANSWER_ROOM: usize = 0;
+
+/// Parse `PEWTER_THINKING_ANSWER_ROOM` (`0` disables; default `0`).
+pub fn thinking_answer_room_from_env() -> usize {
+    std::env::var("PEWTER_THINKING_ANSWER_ROOM")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_THINKING_ANSWER_ROOM)
+}
+
 /// Diagnostic payload returned the moment [`ThinkLeashDetector`] trips.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThinkLeashTrip {
@@ -106,6 +118,7 @@ pub struct ThinkLeashTrip {
 /// Incremental reasoning-spiral detector operating on streamed text deltas.
 pub struct ThinkLeashDetector {
     cfg: ThinkLeashConfig,
+    answer_room: usize,
     in_think: bool,
     closed: bool,
     tripped: bool,
@@ -123,6 +136,7 @@ impl ThinkLeashDetector {
     pub fn new(cfg: ThinkLeashConfig, prompt_starts_in_think: bool) -> Self {
         Self {
             cfg,
+            answer_room: DEFAULT_THINKING_ANSWER_ROOM,
             in_think: prompt_starts_in_think,
             closed: false,
             tripped: false,
@@ -133,10 +147,55 @@ impl ThinkLeashDetector {
         }
     }
 
-    /// Returns `true` if the detector is active and has not yet seen `</think>` or tripped.
+    /// Reserve `answer_room` trailing tokens out of `max_tokens` for the visible answer:
+    /// if the model is still inside `<think>` when remaining tokens reach `<= answer_room`,
+    /// [`Self::check_answer_room`] trips cleanly so the caller injects `</think>`.
+    pub fn with_answer_room(mut self, answer_room: usize) -> Self {
+        self.answer_room = answer_room;
+        self
+    }
+
+    /// Configured reserved answer-room token count (`0` = disabled).
+    #[inline]
+    pub fn answer_room(&self) -> usize {
+        self.answer_room
+    }
+
+    /// Returns `true` if the detector is currently inside an open `<think>` block.
+    #[inline]
+    pub fn is_in_think(&self) -> bool {
+        self.in_think && !self.closed && !self.tripped
+    }
+
+    /// Returns `true` if the detector is active (spiral leash or answer-room reservation)
+    /// and has not yet seen `</think>` or tripped.
     #[inline]
     pub fn is_active(&self) -> bool {
-        self.cfg.enabled && !self.closed && !self.tripped
+        (self.cfg.enabled || self.answer_room > 0) && !self.closed && !self.tripped
+    }
+
+    /// Check whether `remaining_tokens` has reached the configured `answer_room` reserve
+    /// while still inside an open `<think>` block. Returns `Some(ThinkLeashTrip)` once
+    /// and disarms the detector so the caller can cleanly inject `</think>` and finish the answer.
+    pub fn check_answer_room(&mut self, remaining_tokens: usize) -> Option<ThinkLeashTrip> {
+        if self.answer_room == 0 || !self.in_think || self.closed || self.tripped {
+            return None;
+        }
+        if remaining_tokens <= self.answer_room {
+            self.tripped = true;
+            self.in_think = false;
+            self.closed = true;
+            self.pending.clear();
+            return Some(ThinkLeashTrip {
+                reason: format!(
+                    "thinking answer-room reached (remaining={} <= reserve={})",
+                    remaining_tokens, self.answer_room
+                ),
+                reversals: self.reversals,
+                think_chars: self.think_chars,
+            });
+        }
+        None
     }
 
     /// Feed an incremental decoded text delta. Returns `Some(ThinkLeashTrip)` on the exact delta
@@ -174,6 +233,17 @@ impl ThinkLeashDetector {
         }
 
         self.think_chars += delta.chars().count();
+
+        // When only `answer_room` is active (spiral leash disabled), track `<think>`/`</think>`
+        // boundaries in O(1) memory without triggering reversal or char-cap trips.
+        if !self.cfg.enabled {
+            if self.pending.len() > THINK_CLOSE.len() * 2 {
+                let keep_from = self.pending.len() - THINK_CLOSE.len();
+                let safe = floor_char_boundary(&self.pending, keep_from);
+                self.pending.drain(..safe);
+            }
+            return None;
+        }
 
         // Drain completed sentences/lines inside `<think>` and analyze each.
         while let Some(split_pos) = find_sentence_boundary(&self.pending) {
@@ -402,5 +472,60 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn answer_room_trips_when_remaining_tokens_reach_reserve_inside_think() {
+        // Even with spiral leash disabled, `with_answer_room(64)` tracks `<think>` and trips cleanly.
+        let mut leash = ThinkLeashDetector::new(ThinkLeashConfig::default(), true)
+            .with_answer_room(64);
+        assert!(leash.is_active());
+        assert!(leash.is_in_think());
+        assert_eq!(leash.answer_room(), 64);
+
+        // Spiral phrases do NOT trip when `cfg.enabled == false`.
+        for _ in 0..10 {
+            assert!(
+                leash
+                    .feed_delta("Wait, let me double-check this step carefully.\n")
+                    .is_none()
+            );
+        }
+        // Remaining > 64 -> no trip yet.
+        assert!(leash.check_answer_room(100).is_none());
+        assert!(leash.check_answer_room(65).is_none());
+
+        // Remaining reaches 64 -> trips cleanly to reserve room for the final answer!
+        let trip = leash
+            .check_answer_room(64)
+            .expect("remaining == answer_room inside <think> must trip");
+        assert!(trip.reason.contains("answer-room"));
+        assert!(!leash.is_active());
+        assert!(!leash.is_in_think());
+        // Subsequent checks stay disarmed.
+        assert!(leash.check_answer_room(10).is_none());
+    }
+
+    #[test]
+    fn answer_room_does_not_trip_after_natural_think_close_or_outside_think() {
+        // Model closes `</think>` naturally before remaining hits answer_room -> never trips.
+        let mut leash = ThinkLeashDetector::new(ThinkLeashConfig::default(), true)
+            .with_answer_room(64);
+        assert!(leash.feed_delta("Short thought.\n</think>\nFinal answer.").is_none());
+        assert!(!leash.is_in_think());
+        assert!(!leash.is_active());
+        assert!(leash.check_answer_room(32).is_none());
+
+        // Prompt does not start in `<think>` and model never opens `<think>` -> never trips.
+        let mut non_think = ThinkLeashDetector::new(ThinkLeashConfig::default(), false)
+            .with_answer_room(64);
+        assert!(non_think.feed_delta("Direct answer with no reasoning.").is_none());
+        assert!(!non_think.is_in_think());
+        assert!(non_think.check_answer_room(16).is_none());
+
+        // Model opens `<think>` mid-stream -> then answer_room arms and trips when budget is low.
+        assert!(non_think.feed_delta("<think>\nThinking now...").is_none());
+        assert!(non_think.is_in_think());
+        assert!(non_think.check_answer_room(64).is_some());
     }
 }

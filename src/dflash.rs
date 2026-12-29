@@ -56,6 +56,10 @@ pub const MANDATORY_SPECIAL_TILES: [u32; 3] = [15_502, 15_503, 15_504];
 pub const MANDATORY_SPECIAL_TOKENS: [u32; 8] = [
     248_044, 248_046, 248_058, 248_059, 248_068, 248_069, 71_093, 52_451,
 ];
+/// Qwen4 `<think>` reasoning-open token ID.
+pub const QWEN4_THINK_OPEN_ID: u32 = 248_068;
+/// Qwen4 `</think>` reasoning-close token ID.
+pub const QWEN4_THINK_CLOSE_ID: u32 = 248_069;
 
 const DFLASH_HIDDEN: usize = 2048;
 const DFLASH_INTER: usize = 6144;
@@ -2672,6 +2676,364 @@ impl Default for DFlashAdaptiveConfig {
     }
 }
 
+// =============================================================================
+// 4-Gear Adaptive Draft Block Sizing + `</think>` Burst (`annul` PR #285)
+// =============================================================================
+
+/// 4-gear total verify widths (`1 anchor + k proposals`) for Muse Glimmer (`5 -> 8 -> 12 -> 16`).
+pub const THINK_GEAR_GLIMMER_WIDTHS: [usize; 4] = [5, 8, 12, 16];
+/// 4-gear total verify widths (`1 anchor + k proposals`) for Pack-of-Pups (`4 -> 5 -> 6 -> 8`).
+pub const THINK_GEAR_PUPS_WIDTHS: [usize; 4] = [4, 5, 6, 8];
+/// Number of protected full-width burst rounds immediately after `</think>` / `to=user`.
+const THINK_GEAR_BURST_ROUNDS: usize = 4;
+/// Unconsumed rolling tail bytes retained to detect split multi-token markers (`</think>`, `to=user`).
+const THINK_GEAR_TAIL_KEEP_BYTES: usize = 16;
+
+/// Returns `true` when 4-gear reasoning-phase adaptive draft sizing is enabled
+/// (opt-in via `PEWTER_THINK_GEAR=1`; default OFF because Pewter's FuseSpec DP &
+/// DFlashAdaptiveController already adapt per-round without double-throttling `<think>` code).
+pub fn think_gear_enabled() -> bool {
+    std::env::var("PEWTER_THINK_GEAR")
+        .ok()
+        .map(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Active reasoning phase tracked by [`ThinkGearTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkPhase {
+    /// Before any explicit reasoning or answer channel marker has been observed.
+    Unknown,
+    /// Inside `<think>...</think>` or Muse Glimmer `to=self` reasoning channel.
+    Thinking,
+    /// Post-`</think>` or Muse Glimmer `to=user` user-facing answer channel.
+    Answer,
+}
+
+/// Hardware / drafter verify-width ladder preset for [`ThinkGearTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkGearProfile {
+    /// Muse Glimmer 1.5-30B DFlash-2 (`5 -> 8 -> 12 -> 16` verify width, `k = 4 -> 7 -> 11 -> 15`).
+    Glimmer,
+    /// Pack-of-Pups DFlash-2 (`4 -> 5 -> 6 -> 8` verify width, `k = 3 -> 4 -> 5 -> 7`).
+    Pups,
+}
+
+impl ThinkGearProfile {
+    /// Total verify-width ladder (`1 anchor + k proposals`) for the 4 gears `0..=3`.
+    #[inline]
+    pub const fn widths(self) -> [usize; 4] {
+        match self {
+            Self::Glimmer => THINK_GEAR_GLIMMER_WIDTHS,
+            Self::Pups => THINK_GEAR_PUPS_WIDTHS,
+        }
+    }
+}
+
+/// Reasoning-phase 4-gear adaptive draft block sizing tracker (`Kith-Precision-Services/annul` #285).
+///
+/// Tracks `<think>` / `to=self` vs `</think>` / `to=user` phase transitions (via both special token
+/// IDs and incremental UTF-8 text chunks) alongside recent speculative acceptance:
+/// - Inside `<think>` / `to=self` with low recent acceptance, downshifts across the 4-gear ladder
+///   (`16 -> 12 -> 8 -> 5` on Glimmer, `8 -> 6 -> 5 -> 4` on Pups) to avoid wasted verify FLOPs.
+/// - On `</think>` / `to=user`, immediately bursts to full draft width (`k = 15` / `L = 16` on
+///   Glimmer, `k = 7` / `L = 8` on Pups) for the high-acceptance answer phase.
+/// - 100% target-lossless (only adjusts speculative draft/verify width).
+#[derive(Debug, Clone)]
+pub struct ThinkGearTracker {
+    profile: ThinkGearProfile,
+    enabled: bool,
+    phase: ThinkPhase,
+    gear: usize,
+    ema_acc_rate: f64,
+    ema_accepted: f64,
+    low_acc_streak: usize,
+    high_acc_streak: usize,
+    burst_rounds_remaining: usize,
+    burst_count: u64,
+    think_open_id: Option<u32>,
+    think_close_id: Option<u32>,
+    text_tail: String,
+}
+
+impl ThinkGearTracker {
+    /// Construct a tracker for `profile`, honoring `PEWTER_THINK_GEAR` (default ON).
+    pub fn new(profile: ThinkGearProfile) -> Self {
+        Self::with_enabled(profile, think_gear_enabled())
+    }
+
+    /// Construct a tracker with explicit enablement (useful for deterministic unit tests).
+    pub fn with_enabled(profile: ThinkGearProfile, enabled: bool) -> Self {
+        let (think_open_id, think_close_id) = match profile {
+            ThinkGearProfile::Pups => (Some(QWEN4_THINK_OPEN_ID), Some(QWEN4_THINK_CLOSE_ID)),
+            ThinkGearProfile::Glimmer => (None, None),
+        };
+        Self {
+            profile,
+            enabled,
+            phase: ThinkPhase::Unknown,
+            gear: 3,
+            ema_acc_rate: 0.65,
+            ema_accepted: 4.0,
+            low_acc_streak: 0,
+            high_acc_streak: 0,
+            burst_rounds_remaining: 0,
+            burst_count: 0,
+            think_open_id,
+            think_close_id,
+            text_tail: String::new(),
+        }
+    }
+
+    /// Reset per-sequence reasoning phase, gear, and acceptance history.
+    pub fn reset(&mut self) {
+        self.phase = ThinkPhase::Unknown;
+        self.gear = 3;
+        self.ema_acc_rate = 0.65;
+        self.ema_accepted = 4.0;
+        self.low_acc_streak = 0;
+        self.high_acc_streak = 0;
+        self.burst_rounds_remaining = 0;
+        self.text_tail.clear();
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[inline]
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    #[inline]
+    pub fn profile(&self) -> ThinkGearProfile {
+        self.profile
+    }
+
+    #[inline]
+    pub fn phase(&self) -> ThinkPhase {
+        self.phase
+    }
+
+    /// Current gear index in `0..=3` (`0` = tightest cap, `3` = full width).
+    #[inline]
+    pub fn gear_index(&self) -> usize {
+        if self.enabled { self.gear } else { 3 }
+    }
+
+    /// Current total verify width cap (`1 anchor + k proposals`).
+    /// Returns full width (`16` on Glimmer, `8` on Pups) when disabled.
+    #[inline]
+    pub fn max_verify_width(&self) -> usize {
+        let widths = self.profile.widths();
+        if self.enabled {
+            widths[self.gear.min(3)]
+        } else {
+            widths[3]
+        }
+    }
+
+    /// Current maximum speculative draft proposal count `k = max_verify_width - 1`.
+    #[inline]
+    pub fn max_draft_k(&self) -> usize {
+        self.max_verify_width().saturating_sub(1)
+    }
+
+    /// Returns `true` during the protected post-`</think>` / `to=user` full-width burst window.
+    #[inline]
+    pub fn is_bursting(&self) -> bool {
+        self.enabled && self.burst_rounds_remaining > 0
+    }
+
+    #[inline]
+    pub fn burst_rounds_remaining(&self) -> usize {
+        self.burst_rounds_remaining
+    }
+
+    /// Number of `</think>` / `to=user` full-width bursts triggered so far.
+    #[inline]
+    pub fn burst_count(&self) -> u64 {
+        self.burst_count
+    }
+
+    #[inline]
+    pub fn ema_acc_rate(&self) -> f64 {
+        self.ema_acc_rate
+    }
+
+    fn on_enter_think(&mut self) {
+        self.phase = ThinkPhase::Thinking;
+        self.burst_rounds_remaining = 0;
+        self.high_acc_streak = 0;
+        if self.gear > 2 {
+            self.gear = 2;
+        }
+    }
+
+    fn on_exit_think(&mut self) {
+        self.phase = ThinkPhase::Answer;
+        self.gear = 3;
+        self.burst_rounds_remaining = THINK_GEAR_BURST_ROUNDS;
+        self.low_acc_streak = 0;
+        self.high_acc_streak = 0;
+        self.ema_acc_rate = self.ema_acc_rate.max(0.70);
+        self.burst_count = self.burst_count.saturating_add(1);
+    }
+
+    /// Observe raw token IDs for special `<think>` / `</think>` markers (zero-allocation fast path).
+    /// Returns `true` if a `</think>` burst transition occurred.
+    pub fn observe_token_ids(&mut self, ids: &[u32]) -> bool {
+        if self.think_open_id.is_none() && self.think_close_id.is_none() {
+            return false;
+        }
+        let mut burst = false;
+        for &id in ids {
+            if Some(id) == self.think_open_id {
+                self.on_enter_think();
+            } else if Some(id) == self.think_close_id {
+                self.on_exit_think();
+                burst = true;
+            }
+        }
+        burst
+    }
+
+    /// Observe incremental decoded text (prompt tail or newly emitted tokens), catching `<think>`,
+    /// `to=self`, `</think>`, and `to=user` even when split across BPE token boundaries.
+    /// Returns `true` if a `</think>` / `to=user` burst transition occurred.
+    pub fn observe_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.text_tail.push_str(text);
+
+        const MARKERS: [(&str, bool); 4] = [
+            ("<think>", false),
+            ("to=self", false),
+            ("</think>", true),
+            ("to=user", true),
+        ];
+
+        let mut pos = 0usize;
+        let mut burst = false;
+        while pos < self.text_tail.len() {
+            let slice = &self.text_tail[pos..];
+            let mut earliest: Option<(usize, usize, bool)> = None;
+            for &(pat, is_close) in &MARKERS {
+                if let Some(rel) = slice.find(pat) {
+                    let cand = (rel, pat.len(), is_close);
+                    if earliest.is_none_or(|cur| cand.0 < cur.0) {
+                        earliest = Some(cand);
+                    }
+                }
+            }
+            let Some((rel, pat_len, is_close)) = earliest else {
+                break;
+            };
+            if is_close {
+                self.on_exit_think();
+                burst = true;
+            } else {
+                self.on_enter_think();
+            }
+            pos += rel + pat_len;
+        }
+
+        let min_keep_start = self
+            .text_tail
+            .len()
+            .saturating_sub(THINK_GEAR_TAIL_KEEP_BYTES);
+        let mut keep_start = pos.max(min_keep_start);
+        while keep_start < self.text_tail.len() && !self.text_tail.is_char_boundary(keep_start) {
+            keep_start += 1;
+        }
+        if keep_start > 0 {
+            self.text_tail.drain(..keep_start);
+        }
+
+        burst
+    }
+
+    /// Record a speculative verification outcome (`drafted` proposals, `accepted` matches) and
+    /// shift the 4-gear verify width accordingly.
+    pub fn observe_acceptance(&mut self, drafted: usize, accepted: usize) {
+        if drafted == 0 {
+            return;
+        }
+        let acc = accepted.min(drafted);
+        let rate = (acc as f64) / (drafted as f64);
+        const ALPHA: f64 = 0.35;
+        self.ema_acc_rate = ((1.0 - ALPHA) * self.ema_acc_rate + ALPHA * rate).clamp(0.0, 1.0);
+        self.ema_accepted = (1.0 - ALPHA) * self.ema_accepted + ALPHA * (acc as f64);
+
+        if !self.enabled {
+            return;
+        }
+
+        if self.burst_rounds_remaining > 0 {
+            self.gear = 3;
+            self.burst_rounds_remaining -= 1;
+            if rate >= 0.50 {
+                self.high_acc_streak = self.high_acc_streak.saturating_add(1);
+                self.low_acc_streak = 0;
+            }
+            return;
+        }
+
+        match self.phase {
+            ThinkPhase::Thinking => {
+                if acc == 0 || rate < 0.25 || self.ema_acc_rate < 0.30 {
+                    self.low_acc_streak = self.low_acc_streak.saturating_add(1);
+                    self.high_acc_streak = 0;
+                    if acc == 0 && self.low_acc_streak >= 2 {
+                        self.gear = 0;
+                    } else {
+                        self.gear = self.gear.saturating_sub(1);
+                    }
+                } else if rate >= 0.65 || (acc == drafted && drafted >= 3) {
+                    self.high_acc_streak = self.high_acc_streak.saturating_add(1);
+                    self.low_acc_streak = 0;
+                    if self.high_acc_streak >= 2 || (acc == drafted && drafted >= 4) {
+                        self.gear = (self.gear + 1).min(3);
+                        self.high_acc_streak = 0;
+                    }
+                } else {
+                    self.low_acc_streak = 0;
+                    self.high_acc_streak = 0;
+                }
+            }
+            ThinkPhase::Answer | ThinkPhase::Unknown => {
+                if rate < 0.20 && self.ema_acc_rate < 0.25 {
+                    self.low_acc_streak = self.low_acc_streak.saturating_add(1);
+                    self.high_acc_streak = 0;
+                    if self.low_acc_streak >= 2 {
+                        self.gear = self.gear.saturating_sub(1).max(1);
+                    }
+                } else if rate >= 0.55 || (acc == drafted && drafted >= 3) {
+                    self.high_acc_streak = self.high_acc_streak.saturating_add(1);
+                    self.low_acc_streak = 0;
+                    if rate >= 0.75 || (acc == drafted && drafted >= 4) {
+                        self.gear = 3;
+                        self.high_acc_streak = 0;
+                    } else {
+                        self.gear = (self.gear + 1).min(3);
+                    }
+                } else {
+                    self.low_acc_streak = 0;
+                    self.high_acc_streak = 0;
+                }
+            }
+        }
+    }
+}
+
 /// Adaptive DFlash-2 speculative draft-length controller combining:
 /// 1. **Zero-Probe `p_top1` Wakeup** (`observe_t1_p_top1`): while speculation is bypassed or in
 ///    cooldown, monitors target `T=1` top-1 softmax probability and immediately wakes speculation
@@ -2682,6 +3044,8 @@ impl Default for DFlashAdaptiveConfig {
 ///    `E_unique(k) = E_total * (1 - (1 - K_top / E_total)^(k + 1))` scaled by
 ///    `(1 - slru_hit_rate) * nvme_miss_cost_ms` and calibrated online via an EWMA of
 ///    `actual_ms / raw_predicted_ms`.
+/// 3. **4-Gear Reasoning-Phase Adaptive Sizing (`ThinkGearTracker`)**: tightens draft width inside
+///    low-acceptance `<think>` spans and bursts to full `L=8` (`k=7`) on `</think>` / `to=user`.
 #[derive(Debug, Clone)]
 pub struct DFlashAdaptiveController {
     cfg: DFlashAdaptiveConfig,
@@ -2695,6 +3059,7 @@ pub struct DFlashAdaptiveController {
     low_acc_streak: usize,
     last_t1_p_top1: Option<f32>,
     wakeup_count: u64,
+    think_gear: ThinkGearTracker,
 }
 
 impl Default for DFlashAdaptiveController {
@@ -2722,6 +3087,7 @@ impl DFlashAdaptiveController {
             low_acc_streak: 0,
             last_t1_p_top1: None,
             wakeup_count: 0,
+            think_gear: ThinkGearTracker::new(ThinkGearProfile::Pups),
             cfg,
         }
     }
@@ -2735,6 +3101,49 @@ impl DFlashAdaptiveController {
         self.cooldown_remaining = 0;
         self.low_acc_streak = 0;
         self.last_t1_p_top1 = None;
+        self.think_gear.reset();
+    }
+
+    /// Inspect the embedded 4-gear reasoning-phase tracker.
+    #[inline]
+    pub fn think_gear(&self) -> &ThinkGearTracker {
+        &self.think_gear
+    }
+
+    /// Mutably access the embedded 4-gear reasoning-phase tracker.
+    #[inline]
+    pub fn think_gear_mut(&mut self) -> &mut ThinkGearTracker {
+        &mut self.think_gear
+    }
+
+    fn apply_think_burst_wakeup(&mut self) {
+        if self.think_gear.is_enabled() {
+            self.bypass_active = false;
+            self.cooldown_remaining = 0;
+            self.low_acc_streak = 0;
+            self.ema_alpha = self.ema_alpha.max(0.72);
+            self.ema_acc = self.ema_acc.max(4.5);
+        }
+    }
+
+    /// Observe generated or prompt token IDs for `<think>` / `</think>` transitions.
+    /// On `</think>` burst, immediately clears bypass/cooldown and lifts priors to burst at `L=8`.
+    pub fn observe_token_ids(&mut self, ids: &[u32]) -> bool {
+        let burst = self.think_gear.observe_token_ids(ids);
+        if burst {
+            self.apply_think_burst_wakeup();
+        }
+        burst
+    }
+
+    /// Observe incremental text for `<think>` / `to=self` vs `</think>` / `to=user` transitions.
+    /// On `</think>` / `to=user` burst, immediately clears bypass/cooldown to burst at full width.
+    pub fn observe_text(&mut self, text: &str) -> bool {
+        let burst = self.think_gear.observe_text(text);
+        if burst {
+            self.apply_think_burst_wakeup();
+        }
+        burst
     }
 
     /// Enable or disable the MoE/SLRU unique-expert saturation cost model.
@@ -2887,6 +3296,7 @@ impl DFlashAdaptiveController {
         if draft_k == 0 {
             return;
         }
+        self.think_gear.observe_acceptance(draft_k, accepted);
         let acc = accepted.min(draft_k);
         let trials = (acc + 1).min(draft_k).max(1);
         let alpha_cyc = (acc as f64) / (trials as f64);
@@ -3030,7 +3440,15 @@ impl DFlashAdaptiveController {
         if max_k == 0 || self.is_bypassed() {
             return 0;
         }
-        let cap = max_k.min(DFLASH_NUM_PROPOSALS);
+        let mut cap = max_k.min(DFLASH_NUM_PROPOSALS);
+        if self.think_gear.is_enabled() {
+            if self.think_gear.is_bursting() {
+                return cap;
+            }
+            if self.think_gear.phase() == ThinkPhase::Thinking {
+                cap = cap.min(self.think_gear.max_draft_k());
+            }
+        }
         if !self.cfg.moe_slru_cost_mode {
             return if self.ema_acc < 1.8 {
                 3.min(cap)
@@ -3059,7 +3477,10 @@ impl DFlashAdaptiveController {
         if max_k == 0 || self.is_bypassed() {
             return 0;
         }
-        let cap = max_k.min(slot_probs.len()).min(DFLASH_NUM_PROPOSALS);
+        let mut cap = max_k.min(slot_probs.len()).min(DFLASH_NUM_PROPOSALS);
+        if self.think_gear.is_enabled() && self.think_gear.phase() == ThinkPhase::Thinking {
+            cap = cap.min(self.think_gear.max_draft_k());
+        }
         let mut best_k = 0usize;
         let mut best_tps = f64::NEG_INFINITY;
         for k in 0..=cap {
@@ -4112,5 +4533,110 @@ mod tests {
             trials,
             ssd_drafter.ssd_selector_cache_stats(),
         );
+    }
+
+    #[test]
+    fn think_gear_4_gear_transitions_and_close_think_burst() {
+        // 1. Glimmer profile: 5 -> 8 -> 12 -> 16 verify width ladder + `to=self` / `to=user` split tokens
+        let mut g = ThinkGearTracker::with_enabled(ThinkGearProfile::Glimmer, true);
+        assert_eq!(g.phase(), ThinkPhase::Unknown);
+        assert_eq!(g.max_verify_width(), 16);
+        assert_eq!(g.max_draft_k(), 15);
+
+        // Enter thinking via split BPE chunks "to", "=", "self"
+        assert!(!g.observe_text("assistant "));
+        assert!(!g.observe_text("to"));
+        assert!(!g.observe_text("="));
+        assert!(!g.observe_text("self<|message|>"));
+        assert_eq!(g.phase(), ThinkPhase::Thinking);
+        assert_eq!(g.max_verify_width(), 12); // stepped down from 16 -> 12 on enter
+
+        // Low recent acceptance inside thinking downshifts 12 -> 8 -> 5
+        g.observe_acceptance(11, 1);
+        assert_eq!(g.max_verify_width(), 8);
+        assert_eq!(g.max_draft_k(), 7);
+
+        g.observe_acceptance(7, 0);
+        assert_eq!(g.max_verify_width(), 5);
+        assert_eq!(g.max_draft_k(), 4);
+
+        // Sustained high acceptance inside thinking climbs back up 5 -> 8 -> 12 -> 16
+        g.observe_acceptance(4, 4);
+        assert_eq!(g.max_verify_width(), 8);
+        g.observe_acceptance(7, 7);
+        assert_eq!(g.max_verify_width(), 12);
+        g.observe_acceptance(11, 11);
+        assert_eq!(g.max_verify_width(), 16);
+
+        // Drop back to tightest gear 5 on low acceptance inside <think>
+        g.observe_acceptance(15, 0);
+        g.observe_acceptance(11, 0);
+        assert_eq!(g.max_verify_width(), 5);
+        assert_eq!(g.burst_count(), 0);
+
+        // Transition to `to=user` immediately bursts to full width 16 (k = 15)!
+        assert!(!g.observe_text("<|eom|><|start|>assistant to"));
+        assert!(g.observe_text("=user<|message|>"));
+        assert_eq!(g.phase(), ThinkPhase::Answer);
+        assert_eq!(g.max_verify_width(), 16);
+        assert_eq!(g.max_draft_k(), 15);
+        assert!(g.is_bursting());
+        assert_eq!(g.burst_count(), 1);
+
+        // Subsequent non-marker text must NOT re-trigger a second burst
+        assert!(!g.observe_text("Here is the final answer."));
+        assert_eq!(g.burst_count(), 1);
+
+        // High acceptance after burst keeps full width 16
+        for _ in 0..6 {
+            g.observe_acceptance(15, 12);
+        }
+        assert!(!g.is_bursting());
+        assert_eq!(g.max_verify_width(), 16);
+        assert_eq!(g.max_draft_k(), 15);
+
+        // 2. Pups profile + DFlashAdaptiveController integration via `<think>` / `</think>` IDs
+        let mut ctrl = DFlashAdaptiveController::new();
+        ctrl.think_gear_mut().set_enabled(true);
+        assert_eq!(ctrl.choose_k_draft(7), 7);
+
+        // Enter `<think>` (Qwen4 token ID 248_068)
+        assert!(!ctrl.observe_token_ids(&[QWEN4_THINK_OPEN_ID]));
+        assert_eq!(ctrl.think_gear().phase(), ThinkPhase::Thinking);
+        assert_eq!(ctrl.think_gear().max_verify_width(), 6);
+
+        // Low acceptance tightens verify width to L=4 (k=3) and even engages bypass after 2x 0-acc
+        ctrl.observe_spec_outcome(5, 1);
+        assert_eq!(ctrl.think_gear().max_verify_width(), 5);
+        ctrl.observe_spec_outcome(4, 0);
+        assert_eq!(ctrl.think_gear().max_verify_width(), 4);
+        assert_eq!(ctrl.choose_k_draft(7), 3);
+
+        ctrl.observe_spec_outcome(3, 0);
+        assert!(ctrl.is_bypassed());
+        assert_eq!(ctrl.choose_k_draft(7), 0);
+
+        // `</think>` (Qwen4 token ID 248_069) clears bypass and immediately bursts to full L=8 (k=7)!
+        assert!(ctrl.observe_token_ids(&[QWEN4_THINK_CLOSE_ID]));
+        assert_eq!(ctrl.think_gear().phase(), ThinkPhase::Answer);
+        assert!(!ctrl.is_bypassed());
+        assert!(ctrl.think_gear().is_bursting());
+        assert_eq!(ctrl.think_gear().max_verify_width(), 8);
+        assert_eq!(ctrl.choose_k_draft(7), 7);
+
+        // 3. Opt-out (`PEWTER_THINK_GEAR=0` -> enabled=false) always returns full width
+        let mut off = ThinkGearTracker::with_enabled(ThinkGearProfile::Glimmer, false);
+        off.observe_text("<think>");
+        off.observe_acceptance(15, 0);
+        off.observe_acceptance(15, 0);
+        assert_eq!(off.max_verify_width(), 16);
+        assert_eq!(off.max_draft_k(), 15);
+        assert!(!off.is_bursting());
+
+        // 4. Empty `<think></think>` prompt ends in Answer phase (full width)
+        let mut empty_think = ThinkGearTracker::with_enabled(ThinkGearProfile::Pups, true);
+        assert!(empty_think.observe_text("<|im_start|>assistant\n<think></think>"));
+        assert_eq!(empty_think.phase(), ThinkPhase::Answer);
+        assert_eq!(empty_think.max_verify_width(), 8);
     }
 }

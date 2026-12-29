@@ -14,9 +14,12 @@ use aes_gcm::aead::{Aead, OsRng, Payload, rand_core::RngCore};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::ffi::CString;
 use std::fs;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +29,241 @@ pub const DEFAULT_PREFIX_CACHE_SLOTS: usize = 4;
 
 /// Default disk budget (MiB) for NVMe-parked conversation checkpoints (`0` disables disk parking).
 pub const DEFAULT_SESSION_DISK_MIB: usize = 2048;
+
+/// Default rolling 24-hour SSD endurance write budget in GiB (`PEWTER_SSD_WRITE_BUDGET_GIB`).
+pub const DEFAULT_SSD_WRITE_BUDGET_GIB: u64 = 50;
+
+/// Rolling window duration (24 hours in seconds) for SSD TBW endurance tracking.
+pub const SSD_WRITE_WINDOW_SECS: u64 = 24 * 60 * 60;
+
+/// Minimum APFS free space (8 GiB) required to spill checkpoints to SSD; below this threshold
+/// SSD spills pause cleanly and degrade to RAM-only operation (`haseebeqx/mist` `a891bdf9`).
+pub const MIN_APFS_FREE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Default minimum estimated unshared-tail prefill time (ms) required before parking a short
+/// conversation checkpoint (`PEWTER_PARK_MIN_PREFILL_MS`, `enigma-labz` `2559716590`).
+pub const DEFAULT_PARK_MIN_PREFILL_MS: f64 = 500.0;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+}
+
+/// Parse `PEWTER_SSD_WRITE_BUDGET_GIB` into bytes (default `50 GiB`; `0` pauses all SSD spills).
+pub fn parse_ssd_write_budget_bytes(raw: Option<&str>) -> u64 {
+    const GIB: f64 = (1024u64 * 1024 * 1024) as f64;
+    match raw {
+        Some(v) => match v.trim().parse::<f64>() {
+            Ok(gib) if gib.is_finite() && gib >= 0.0 => (gib * GIB).round() as u64,
+            _ => DEFAULT_SSD_WRITE_BUDGET_GIB * 1024 * 1024 * 1024,
+        },
+        None => DEFAULT_SSD_WRITE_BUDGET_GIB * 1024 * 1024 * 1024,
+    }
+}
+
+/// Read `PEWTER_SSD_WRITE_BUDGET_GIB` from environment (default `50 GiB/24h`).
+pub fn ssd_write_budget_bytes_from_env() -> u64 {
+    let raw = std::env::var("PEWTER_SSD_WRITE_BUDGET_GIB").ok();
+    parse_ssd_write_budget_bytes(raw.as_deref())
+}
+
+/// Parse `PEWTER_PARK_MIN_PREFILL_MS` (default `500.0` ms; `0.0` disables short-chat parking skip).
+pub fn parse_park_min_prefill_ms(raw: Option<&str>) -> f64 {
+    match raw {
+        Some(v) => match v.trim().parse::<f64>() {
+            Ok(ms) if ms.is_finite() && ms >= 0.0 => ms,
+            _ => DEFAULT_PARK_MIN_PREFILL_MS,
+        },
+        None => DEFAULT_PARK_MIN_PREFILL_MS,
+    }
+}
+
+/// Read `PEWTER_PARK_MIN_PREFILL_MS` from environment (default `500.0` ms).
+pub fn park_min_prefill_ms_from_env() -> f64 {
+    let raw = std::env::var("PEWTER_PARK_MIN_PREFILL_MS").ok();
+    parse_park_min_prefill_ms(raw.as_deref())
+}
+
+/// Pure decision helper for time-thresholded short-chat checkpoint parking skip:
+/// returns `true` when re-prefilling `unshared_tail_tokens` at `prefill_tps` takes less than
+/// `min_prefill_ms`, making checkpoint copy/spill overhead pointless.
+#[inline]
+pub fn should_skip_short_chat_park(
+    unshared_tail_tokens: usize,
+    prefill_tps: f64,
+    min_prefill_ms: f64,
+) -> bool {
+    if !min_prefill_ms.is_finite() || min_prefill_ms <= 0.0 {
+        return false;
+    }
+    if unshared_tail_tokens == 0 {
+        return true;
+    }
+    if !prefill_tps.is_finite() || prefill_tps <= 0.0 {
+        return false;
+    }
+    let est_ms = (unshared_tail_tokens as f64 / prefill_tps) * 1000.0;
+    est_ms < min_prefill_ms
+}
+
+/// Rolling 24-hour SSD TBW write-budget tracker preventing excessive NVMe wear.
+#[derive(Debug, Clone)]
+pub struct RollingWriteBudget {
+    window_secs: u64,
+    budget_bytes: u64,
+    events: VecDeque<(u64, u64)>,
+    window_total_bytes: u64,
+}
+
+impl RollingWriteBudget {
+    pub fn new(budget_bytes: u64) -> Self {
+        Self {
+            window_secs: SSD_WRITE_WINDOW_SECS,
+            budget_bytes,
+            events: VecDeque::new(),
+            window_total_bytes: 0,
+        }
+    }
+
+    pub fn prune(&mut self, now_unix: u64) {
+        while let Some(&(ts, bytes)) = self.events.front() {
+            if now_unix.saturating_sub(ts) >= self.window_secs {
+                self.events.pop_front();
+                self.window_total_bytes = self.window_total_bytes.saturating_sub(bytes);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn can_write_at(&mut self, bytes: u64, now_unix: u64) -> bool {
+        self.prune(now_unix);
+        self.budget_bytes > 0 && self.window_total_bytes.saturating_add(bytes) <= self.budget_bytes
+    }
+
+    pub fn record_write_at(&mut self, bytes: u64, now_unix: u64) {
+        self.prune(now_unix);
+        if bytes > 0 {
+            self.events.push_back((now_unix, bytes));
+            self.window_total_bytes = self.window_total_bytes.saturating_add(bytes);
+        }
+    }
+
+    pub fn bytes_written_24h(&mut self, now_unix: u64) -> u64 {
+        self.prune(now_unix);
+        self.window_total_bytes
+    }
+
+    pub fn budget_bytes(&self) -> u64 {
+        self.budget_bytes
+    }
+
+    pub fn set_budget_bytes(&mut self, budget_bytes: u64) {
+        self.budget_bytes = budget_bytes;
+    }
+}
+
+/// Query available non-root filesystem free space (in bytes) for `dir` via `libc::statvfs`.
+#[cfg(unix)]
+pub fn available_disk_bytes(dir: &Path) -> std::io::Result<u64> {
+    let target = if dir.exists() {
+        dir
+    } else {
+        dir.parent().filter(|p| p.exists()).unwrap_or(Path::new("."))
+    };
+    let c_path = CString::new(target.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        )
+    })?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let block_size = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    Ok((st.f_bavail as u64).saturating_mul(block_size))
+}
+
+#[cfg(not(unix))]
+pub fn available_disk_bytes(_dir: &Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
+}
+
+/// Pure decision helper checking whether available disk space meets the APFS free-space floor.
+#[inline]
+pub fn has_sufficient_free_space(avail_bytes: u64, min_free_bytes: u64) -> bool {
+    avail_bytes >= min_free_bytes
+}
+
+/// Outcome of an O(1) APFS `clonefile()` session fork (or copy fallback on non-APFS).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionForkResult {
+    pub src_id: String,
+    pub dst_id: String,
+    pub dst_path: PathBuf,
+    pub cow_cloned: bool,
+    pub file_bytes: usize,
+    pub token_count: usize,
+}
+
+fn normalize_session_id(id: &str) -> std::io::Result<(String, String)> {
+    let trimmed = id.trim();
+    let stem = trimmed.strip_suffix(".pupcp").unwrap_or(trimmed);
+    if stem.is_empty()
+        || stem.len() > 128
+        || stem.contains('/')
+        || stem.contains('\\')
+        || stem.contains("..")
+        || stem.contains('\0')
+        || !stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid session id '{id}'"),
+        ));
+    }
+    Ok((stem.to_string(), format!("{stem}.pupcp")))
+}
+
+/// Clone `src` to `dst` via macOS APFS O(1) copy-on-write `clonefile(2)`, falling back
+/// cleanly to `fs::copy` on non-APFS filesystems (`ENOTSUP` / `EXDEV` / `ENOSYS`).
+/// Returns `Ok(true)` if `clonefile()` succeeded, `Ok(false)` if copied.
+fn clonefile_or_copy(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let c_src = CString::new(src.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid src path")
+        })?;
+        let c_dst = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid dst path")
+        })?;
+        let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0);
+        // Fall back to regular file copy only when APFS CoW cloning is unsupported across volumes/FS.
+        if matches!(raw, libc::ENOTSUP | libc::EXDEV | libc::ENOSYS | libc::EOPNOTSUPP) {
+            fs::copy(src, dst)?;
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fs::copy(src, dst)?;
+        Ok(false)
+    }
+}
 
 /// Legacy `.pupcp` v1 magic (raw FP32 GDN `ssm_state`, still readable for backward compatibility).
 const DISK_MAGIC_V1: &[u8; 8] = b"PUPCP001";
@@ -1596,6 +1834,20 @@ pub struct PrefixCheckpointBank {
     prefix_pressure_guard_override: Option<bool>,
     /// Optional explicit override for `PEWTER_PROTECT_RECENT_TURNS` (`None` reads env var).
     protect_recent_turns_override: Option<bool>,
+    /// Rolling 24-hour SSD TBW write-budget tracker (`PEWTER_SSD_WRITE_BUDGET_GIB`, default 50 GiB).
+    ssd_write_budget: RollingWriteBudget,
+    /// Minimum APFS free space (bytes) required before spilling to SSD (default 8 GiB).
+    min_free_disk_bytes: u64,
+    /// Optional deterministic test override for `available_disk_bytes`.
+    free_disk_bytes_override: Option<u64>,
+    /// Number of SSD spills paused to RAM-only due to 24h TBW budget or `< 8 GiB` free space.
+    ssd_spills_paused_endurance: u64,
+    /// Number of unhit (`hits == 0`) evicted RAM slots skipped from SSD spill under RAM-first persistence.
+    ssd_spills_skipped_cold: u64,
+    /// Number of short-chat checkpoint parks skipped because unshared tail prefill `< PEWTER_PARK_MIN_PREFILL_MS`.
+    short_chat_park_skips: u64,
+    /// Optional explicit override for `PEWTER_PARK_MIN_PREFILL_MS`.
+    park_min_prefill_ms_override: Option<f64>,
 }
 
 impl Drop for PrefixCheckpointBank {
@@ -1741,6 +1993,13 @@ impl PrefixCheckpointBank {
             protected_turn_eviction_saves: 0,
             prefix_pressure_guard_override: None,
             protect_recent_turns_override: None,
+            ssd_write_budget: RollingWriteBudget::new(ssd_write_budget_bytes_from_env()),
+            min_free_disk_bytes: MIN_APFS_FREE_BYTES,
+            free_disk_bytes_override: None,
+            ssd_spills_paused_endurance: 0,
+            ssd_spills_skipped_cold: 0,
+            short_chat_park_skips: 0,
+            park_min_prefill_ms_override: None,
         }
     }
 
@@ -2097,6 +2356,254 @@ impl PrefixCheckpointBank {
         self.protect_recent_turns_override = Some(enabled);
     }
 
+    /// Override the rolling 24h SSD TBW write budget in bytes (primarily for tests/config).
+    pub fn set_ssd_write_budget_bytes(&mut self, bytes: u64) {
+        self.ssd_write_budget.set_budget_bytes(bytes);
+    }
+
+    pub fn ssd_write_budget_bytes(&self) -> u64 {
+        self.ssd_write_budget.budget_bytes()
+    }
+
+    pub fn ssd_bytes_written_24h(&mut self) -> u64 {
+        self.ssd_write_budget.bytes_written_24h(unix_timestamp_secs())
+    }
+
+    /// Override minimum APFS free space floor in bytes (default `MIN_APFS_FREE_BYTES` = 8 GiB).
+    pub fn set_min_free_disk_bytes(&mut self, bytes: u64) {
+        self.min_free_disk_bytes = bytes;
+    }
+
+    /// Deterministic test hook to simulate low or high free disk space without filling disk.
+    pub fn set_free_disk_bytes_override(&mut self, avail: Option<u64>) {
+        self.free_disk_bytes_override = avail;
+    }
+
+    pub fn ssd_spills_paused_endurance(&self) -> u64 {
+        self.ssd_spills_paused_endurance
+    }
+
+    pub fn ssd_spills_skipped_cold(&self) -> u64 {
+        self.ssd_spills_skipped_cold
+    }
+
+    pub fn short_chat_park_skips(&self) -> u64 {
+        self.short_chat_park_skips
+    }
+
+    /// Override `PEWTER_PARK_MIN_PREFILL_MS` for this bank instance.
+    pub fn set_park_min_prefill_ms(&mut self, ms: f64) {
+        self.park_min_prefill_ms_override = Some(ms);
+    }
+
+    /// Return the length of the longest strict prefix of `tokens` already cached in RAM or on disk.
+    pub fn longest_cached_prefix_len(&self, tokens: &[u32]) -> usize {
+        if self.max_slots == 0 || tokens.is_empty() {
+            return 0;
+        }
+        let mut best = 0usize;
+        for cp in &self.slots {
+            let n = cp.tokens.len();
+            if n > best && n < tokens.len() && tokens.starts_with(&cp.tokens) {
+                best = n;
+            }
+        }
+        for ent in &self.disk_entries {
+            let n = ent.tokens.len();
+            if n > best && n < tokens.len() && tokens.starts_with(&ent.tokens) {
+                best = n;
+            }
+        }
+        best
+    }
+
+    /// Returns `true` (and increments `short_chat_park_skips`) when the unshared tail of `tokens`
+    /// has an estimated prefill time strictly below `PEWTER_PARK_MIN_PREFILL_MS` at `prefill_tps`.
+    pub fn should_skip_park_for_short_tail(&mut self, tokens: &[u32], prefill_tps: f64) -> bool {
+        let min_ms = self
+            .park_min_prefill_ms_override
+            .unwrap_or_else(park_min_prefill_ms_from_env);
+        let shared = self.longest_cached_prefix_len(tokens);
+        let tail = tokens.len().saturating_sub(shared);
+        if should_skip_short_chat_park(tail, prefill_tps, min_ms) {
+            self.short_chat_park_skips += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// List session IDs (`.pupcp` filename stems) currently parked on disk.
+    pub fn disk_session_ids(&self) -> Vec<String> {
+        self.disk_entries
+            .iter()
+            .map(|e| {
+                e.filename
+                    .strip_suffix(".pupcp")
+                    .unwrap_or(&e.filename)
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Fork a disk-parked session checkpoint `src_id` -> `dst_id` in O(1) using macOS APFS
+    /// copy-on-write `clonefile(2)` (falling back to regular copy on non-APFS filesystems).
+    ///
+    /// Fails closed when `--encrypt-cache` is enabled so per-session AEAD ciphertexts/nonces
+    /// are never duplicated across sessions.
+    pub fn fork_session_cow(
+        &mut self,
+        src_id: &str,
+        dst_id: &str,
+    ) -> std::io::Result<SessionForkResult> {
+        if self.aead_key.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot fork session via APFS clonefile while --encrypt-cache is enabled",
+            ));
+        }
+
+        let (src_stem, src_fname) = normalize_session_id(src_id)?;
+        let (dst_stem, dst_fname) = normalize_session_id(dst_id)?;
+        if src_stem == dst_stem {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "src_id and dst_id must differ",
+            ));
+        }
+
+        let dir = self
+            .session_dir
+            .clone()
+            .or_else(|| self.disk_dir.clone())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "disk session parking is disabled (no session_dir or disk_dir configured)",
+                )
+            })?;
+
+        let src_entry_idx = self
+            .disk_entries
+            .iter()
+            .position(|e| e.filename == src_fname || e.filename.strip_suffix(".pupcp") == Some(&src_stem));
+
+        let (src_path, tokens, generation, payload_len, payload_checksum) =
+            if let Some(idx) = src_entry_idx {
+                let ent = &self.disk_entries[idx];
+                (
+                    ent.path.clone(),
+                    ent.tokens.clone(),
+                    ent.generation,
+                    ent.payload_len,
+                    ent.payload_checksum,
+                )
+            } else {
+                let candidate = dir.join(&src_fname);
+                if !candidate.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("source session '{src_stem}' not found"),
+                    ));
+                }
+                let (toks, _) = read_checkpoint_header(&candidate, None)?;
+                (candidate, toks, 0, 0, 0)
+            };
+
+        if !src_path.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("source session file '{}' missing on disk", src_path.display()),
+            ));
+        }
+
+        // Fail-closed if the underlying file is encrypted (`PUPCP003`) even if bank key is unset.
+        {
+            let mut magic = [0u8; 8];
+            let mut f = fs::File::open(&src_path)?;
+            f.read_exact(&mut magic)?;
+            if &magic == PUPCP_MAGIC_ENC {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "cannot fork encrypted PUPCP003 session via APFS clonefile",
+                ));
+            }
+        }
+
+        let dst_path = dir.join(&dst_fname);
+        let tmp_dst = dir.join(format!("{dst_stem}.pupcp.fork.tmp"));
+        let _ = fs::remove_file(&tmp_dst);
+        let cow_cloned = match clonefile_or_copy(&src_path, &tmp_dst) {
+            Ok(cow) => {
+                if let Err(e) = fs::rename(&tmp_dst, &dst_path) {
+                    let _ = fs::remove_file(&tmp_dst);
+                    return Err(e);
+                }
+                cow
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_dst);
+                return Err(e);
+            }
+        };
+
+        let file_bytes = fs::metadata(&dst_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        self.tick += 1;
+        let now_unix = unix_timestamp_secs();
+        let token_count = tokens.len();
+
+        let new_entry = DiskEntry {
+            tokens,
+            path: dst_path.clone(),
+            filename: dst_fname.clone(),
+            file_bytes,
+            last_used_tick: self.tick,
+            generation,
+            payload_len,
+            payload_checksum,
+            last_used_unix: now_unix,
+        };
+        if let Some(pos) = self
+            .disk_entries
+            .iter()
+            .position(|e| e.filename == dst_fname)
+        {
+            self.disk_entries[pos] = new_entry;
+        } else {
+            self.disk_entries.push(new_entry);
+        }
+        if self.session_dir.is_some() {
+            let _ = self.flush_session_index();
+        }
+
+        Ok(SessionForkResult {
+            src_id: src_stem,
+            dst_id: dst_stem,
+            dst_path,
+            cow_cloned,
+            file_bytes,
+            token_count,
+        })
+    }
+
+    fn check_ssd_endurance_guards(&mut self, dir: &Path, est_bytes: u64, now_unix: u64) -> bool {
+        let avail = self
+            .free_disk_bytes_override
+            .or_else(|| available_disk_bytes(dir).ok())
+            .unwrap_or(u64::MAX);
+        if !has_sufficient_free_space(avail, self.min_free_disk_bytes) {
+            self.ssd_spills_paused_endurance += 1;
+            return false;
+        }
+        if !self.ssd_write_budget.can_write_at(est_bytes, now_unix) {
+            self.ssd_spills_paused_endurance += 1;
+            return false;
+        }
+        true
+    }
+
     #[inline]
     fn is_prefix_pressure_guard_enabled(&self) -> bool {
         self.prefix_pressure_guard_override
@@ -2209,7 +2716,11 @@ impl PrefixCheckpointBank {
                 self.protected_turn_eviction_saves += 1;
             }
             let removed = self.slots.remove(victim_idx);
-            self.park_to_disk(&removed);
+            if self.session_dir.is_some() || removed.pinned || removed.hits >= 1 {
+                self.park_to_disk(&removed);
+            } else if self.disk_dir.is_some() && self.max_disk_bytes > 0 {
+                self.ssd_spills_skipped_cold += 1;
+            }
             freed_bytes += removed.byte_size;
             evicted += 1;
         }
@@ -2252,9 +2763,15 @@ impl PrefixCheckpointBank {
             return;
         }
 
-        if let Some(ref sdir) = self.session_dir {
+        let now_unix = unix_timestamp_secs();
+        let est_bytes = cp.byte_size as u64;
+
+        if let Some(sdir) = self.session_dir.clone() {
             // Fail-closed: never persist ephemeral-key encrypted files into persistent session_dir.
             if self.aead_key.is_some() {
+                return;
+            }
+            if !self.check_ssd_endurance_guards(&sdir, est_bytes, now_unix) {
                 return;
             }
             let generation = self.next_generation;
@@ -2269,6 +2786,8 @@ impl PrefixCheckpointBank {
             if let Ok((file_bytes, payload_len, payload_checksum)) =
                 save_persistent_checkpoint_file(&path, cp, generation, self.model_fingerprint_hash)
             {
+                self.ssd_write_budget
+                    .record_write_at(file_bytes as u64, now_unix);
                 self.tick += 1;
                 self.disk_entries.push(DiskEntry {
                     tokens: cp.tokens.clone(),
@@ -2279,7 +2798,7 @@ impl PrefixCheckpointBank {
                     generation,
                     payload_len,
                     payload_checksum,
-                    last_used_unix: unix_timestamp_secs(),
+                    last_used_unix: now_unix,
                 });
                 self.enforce_disk_budget();
                 let _ = self.flush_session_index();
@@ -2287,9 +2806,12 @@ impl PrefixCheckpointBank {
             return;
         }
 
-        let Some(ref dir) = self.disk_dir else {
+        let Some(dir) = self.disk_dir.clone() else {
             return;
         };
+        if !self.check_ssd_endurance_guards(&dir, est_bytes, now_unix) {
+            return;
+        }
         let fname = format!("{:016x}_{}.pupcp", fnv1a_tokens(&cp.tokens), cp.tokens.len());
         let path = dir.join(&fname);
         let nonce_opt = self.aead_key.as_ref().map(|_| {
@@ -2305,6 +2827,8 @@ impl PrefixCheckpointBank {
             _ => None,
         };
         if let Ok(file_bytes) = save_checkpoint_file(&path, cp, aead_ref) {
+            self.ssd_write_budget
+                .record_write_at(file_bytes as u64, now_unix);
             self.tick += 1;
             self.disk_entries.push(DiskEntry {
                 tokens: cp.tokens.clone(),
@@ -2406,7 +2930,13 @@ impl PrefixCheckpointBank {
                     self.protected_turn_eviction_saves += 1;
                 }
                 let evicted = self.slots.swap_remove(i);
-                self.park_to_disk(&evicted);
+                // RAM-first selective persistence: only spill evicted slots to SSD when
+                // reused (`hits >= 1`), pinned, or explicitly persisted via `--session-dir`.
+                if self.session_dir.is_some() || evicted.pinned || evicted.hits >= 1 {
+                    self.park_to_disk(&evicted);
+                } else if self.disk_dir.is_some() && self.max_disk_bytes > 0 {
+                    self.ssd_spills_skipped_cold += 1;
+                }
             }
         }
         self.slots.push(cp);
@@ -3670,5 +4200,190 @@ mod tests {
         assert!(plain_bank.has_exact(&short_aux));
         assert!(plain_bank.has_exact(&incoming));
         assert_eq!(plain_bank.protected_turn_eviction_saves(), 0);
+    }
+
+    #[test]
+    fn ssd_endurance_write_budget_and_apfs_free_space_guard_pause_spills() {
+        // 1. Rolling 24h TBW budget window tracks and expires old writes cleanly.
+        let mut budget = RollingWriteBudget::new(1000);
+        assert!(budget.can_write_at(600, 10_000));
+        budget.record_write_at(600, 10_000);
+        assert_eq!(budget.bytes_written_24h(10_000), 600);
+        assert!(!budget.can_write_at(500, 10_050)); // 600 + 500 > 1000
+        assert!(budget.can_write_at(400, 10_050));
+        // After 24h elapses, old event prunes and full budget is restored.
+        assert!(budget.can_write_at(900, 10_000 + SSD_WRITE_WINDOW_SECS));
+        assert_eq!(budget.bytes_written_24h(10_000 + SSD_WRITE_WINDOW_SECS), 0);
+
+        // Env parser defaults to 50 GiB.
+        assert_eq!(
+            parse_ssd_write_budget_bytes(None),
+            DEFAULT_SSD_WRITE_BUDGET_GIB * 1024 * 1024 * 1024
+        );
+        assert_eq!(parse_ssd_write_budget_bytes(Some("0")), 0);
+        assert_eq!(
+            parse_ssd_write_budget_bytes(Some("10")),
+            10 * 1024 * 1024 * 1024
+        );
+
+        // Live statvfs on workspace returns a positive byte count.
+        let avail = available_disk_bytes(Path::new(".")).expect("statvfs must succeed");
+        assert!(avail > 0);
+        assert!(!has_sufficient_free_space(MIN_APFS_FREE_BYTES - 1, MIN_APFS_FREE_BYTES));
+        assert!(has_sufficient_free_space(MIN_APFS_FREE_BYTES, MIN_APFS_FREE_BYTES));
+
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_ssd_endurance_guard");
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. `< 8 GiB` free space pauses SSD spills cleanly to RAM-only.
+        let mut low_space_bank = PrefixCheckpointBank::with_disk_parking(2, Some(dir.clone()), 64);
+        low_space_bank.set_prefix_pressure_guard(false);
+        low_space_bank.set_free_disk_bytes_override(Some(MIN_APFS_FREE_BYTES - 1024));
+        low_space_bank.capture_and_store(&[1, 2, 3, 4], true, &state, None, None);
+        assert_eq!(low_space_bank.len(), 1, "RAM slot must still be stored");
+        assert_eq!(low_space_bank.disk_len(), 0, "SSD spill must pause when free < 8 GiB");
+        assert_eq!(low_space_bank.ssd_spills_paused_endurance(), 1);
+
+        // 3. Exhausted 24h TBW budget pauses SSD spills cleanly to RAM-only.
+        let mut low_budget_bank = PrefixCheckpointBank::with_disk_parking(2, Some(dir.clone()), 64);
+        low_budget_bank.set_prefix_pressure_guard(false);
+        low_budget_bank.set_free_disk_bytes_override(Some(100 * 1024 * 1024 * 1024));
+        low_budget_bank.set_ssd_write_budget_bytes(1024); // smaller than 1 checkpoint
+        low_budget_bank.capture_and_store(&[5, 6, 7, 8], true, &state, None, None);
+        assert_eq!(low_budget_bank.len(), 1);
+        assert_eq!(low_budget_bank.disk_len(), 0, "SSD spill must pause when 24h TBW budget exceeded");
+        assert_eq!(low_budget_bank.ssd_spills_paused_endurance(), 1);
+
+        // 4. RAM-first selective persistence: cold (0-hit) evicted RAM slot does NOT spill to SSD,
+        //    whereas a hot (`hits >= 1`) evicted RAM slot DOES spill to SSD!
+        let mut sel_bank = PrefixCheckpointBank::with_disk_parking(1, Some(dir.clone()), 64);
+        sel_bank.set_prefix_pressure_guard(false);
+        sel_bank.set_free_disk_bytes_override(Some(100 * 1024 * 1024 * 1024));
+        let cold_toks = vec![10u32, 11, 12, 13];
+        let hot_toks = vec![20u32, 21, 22, 23];
+        let third_toks = vec![30u32, 31, 32, 33];
+
+        sel_bank.capture_and_store(&cold_toks, false, &state, None, None);
+        // Evict cold_toks (hits == 0) by inserting hot_toks -> must NOT spill to SSD!
+        sel_bank.capture_and_store(&hot_toks, false, &state, None, None);
+        assert_eq!(sel_bank.disk_len(), 0, "unhit evicted slot must stay RAM-only");
+        assert_eq!(sel_bank.ssd_spills_skipped_cold(), 1);
+
+        // Restore hot_toks once (`hits` becomes 1), then evict it -> MUST spill to SSD!
+        let mut restore_state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        let idx = sel_bank.find_longest_prefix(&[20, 21, 22, 23, 24]).unwrap();
+        let _ = sel_bank.restore(idx, &mut restore_state, None, None);
+        sel_bank.capture_and_store(&third_toks, false, &state, None, None);
+        assert_eq!(sel_bank.disk_len(), 1, "reused (`hits >= 1`) evicted slot must spill to SSD");
+        assert!(sel_bank.ssd_bytes_written_24h() > 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apfs_clonefile_session_fork_cow_and_encrypt_fail_closed() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state.seq_pos = 12;
+        state.gdn[0].ssm_state.as_mut_slice::<f32>(16)[3] = 6.25;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_apfs_fork_cow");
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. Plain bank parks a session checkpoint and forks it via O(1) APFS `clonefile()`.
+        let toks = vec![101u32, 102, 103, 104, 105];
+        let mut bank = PrefixCheckpointBank::with_disk_parking(2, Some(dir.clone()), 64);
+        bank.set_prefix_pressure_guard(false);
+        bank.set_free_disk_bytes_override(Some(100 * 1024 * 1024 * 1024));
+        bank.capture_and_store(&toks, true, &state, None, None);
+        assert_eq!(bank.disk_len(), 1);
+
+        let src_id = bank.disk_session_ids()[0].clone();
+        let fork = bank
+            .fork_session_cow(&src_id, "branch_agent_1")
+            .expect("APFS clonefile session fork must succeed");
+        assert_eq!(fork.src_id, src_id);
+        assert_eq!(fork.dst_id, "branch_agent_1");
+        assert!(fork.dst_path.is_file());
+        assert_eq!(fork.token_count, toks.len());
+        assert!(fork.file_bytes > 0);
+        assert_eq!(bank.disk_len(), 2);
+
+        // Verify forked file restores bit-exactly into a clean ModelState!
+        let mut restored_state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        let restored_toks = restore_disk_streamed(&fork.dst_path, &mut restored_state, None, None)
+            .expect("forked checkpoint must restore cleanly");
+        assert_eq!(restored_toks, toks);
+        assert_eq!(restored_state.seq_pos, 12);
+        assert_eq!(restored_state.gdn[0].ssm_state.as_slice::<f32>(16)[3], 6.25);
+
+        // 2. Fail-closed when `--encrypt-cache` is enabled!
+        let enc_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_apfs_fork_enc");
+        let _ = fs::remove_dir_all(&enc_dir);
+        let mut enc_bank = PrefixCheckpointBank::with_encryption(2, Some(enc_dir.clone()), 64, true);
+        enc_bank.set_prefix_pressure_guard(false);
+        enc_bank.set_free_disk_bytes_override(Some(100 * 1024 * 1024 * 1024));
+        enc_bank.capture_and_store(&toks, true, &state, None, None);
+        let enc_src_id = enc_bank.disk_session_ids()[0].clone();
+        let err = enc_bank
+            .fork_session_cow(&enc_src_id, "branch_forbidden")
+            .expect_err("fork_session_cow must fail closed when --encrypt-cache is enabled");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // 3. Reject path traversal & identical src/dst IDs.
+        assert!(bank.fork_session_cow("../escape", "dst").is_err());
+        assert!(bank.fork_session_cow(&src_id, &src_id).is_err());
+        assert!(bank.fork_session_cow("nonexistent_session", "dst").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&enc_dir);
+    }
+
+    #[test]
+    fn short_chat_parking_skip_respects_prefill_time_threshold() {
+        assert_eq!(parse_park_min_prefill_ms(None), DEFAULT_PARK_MIN_PREFILL_MS);
+        assert_eq!(parse_park_min_prefill_ms(Some("0")), 0.0);
+        assert_eq!(parse_park_min_prefill_ms(Some("250")), 250.0);
+
+        // At 1000 tok/s: 200-token tail = 200 ms < 500 ms -> skip!
+        assert!(should_skip_short_chat_park(200, 1000.0, 500.0));
+        // At 1000 tok/s: 600-token tail = 600 ms >= 500 ms -> keep (do not skip)!
+        assert!(!should_skip_short_chat_park(600, 1000.0, 500.0));
+        // Threshold 0 disables skipping.
+        assert!(!should_skip_short_chat_park(10, 1000.0, 0.0));
+        // Unknown chip prefill speed (0.0) never skips.
+        assert!(!should_skip_short_chat_park(10, 0.0, 500.0));
+
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        let mut bank = PrefixCheckpointBank::new(4);
+        bank.set_prefix_pressure_guard(false);
+        bank.set_park_min_prefill_ms(500.0);
+
+        let sys: Vec<u32> = (0..1000).collect();
+        bank.capture_and_store(&sys, true, &state, None, None);
+
+        // Conversation with 1000-tok shared system prompt + 100-tok tail -> tail = 100ms at 1000 tok/s -> skip!
+        let mut short_chat = sys.clone();
+        short_chat.extend(10_000..10_100);
+        assert!(bank.should_skip_park_for_short_tail(&short_chat, 1000.0));
+        assert_eq!(bank.short_chat_park_skips(), 1);
+
+        // Conversation with 1000-tok shared system prompt + 800-tok tail -> tail = 800ms >= 500ms -> park!
+        let mut long_chat = sys;
+        long_chat.extend(20_000..20_800);
+        assert!(!bank.should_skip_park_for_short_tail(&long_chat, 1000.0));
+        assert_eq!(bank.short_chat_park_skips(), 1);
     }
 }

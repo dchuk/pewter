@@ -7,6 +7,7 @@
 
 use crate::dflash::DFLASH_NUM_PROPOSALS;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DFLASH_TOPK: usize = 16;
@@ -42,6 +43,98 @@ impl SamplingParams {
     #[inline]
     pub fn is_greedy(&self) -> bool {
         !self.temperature.is_finite() || self.temperature <= 1e-5
+    }
+}
+
+/// OpenAI / HuggingFace sampling penalties and token `logit_bias`, kept separate from
+/// [`SamplingParams`] so default greedy GPU argmax has zero overhead when inactive.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SamplingPenalties {
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
+    pub repetition_penalty: f32,
+    pub logit_bias: Vec<(u32, f32)>,
+}
+
+impl Default for SamplingPenalties {
+    fn default() -> Self {
+        Self {
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            repetition_penalty: 1.0,
+            logit_bias: Vec::new(),
+        }
+    }
+}
+
+impl SamplingPenalties {
+    /// Returns `true` if any penalty or `logit_bias` entry will modify logits.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        (self.frequency_penalty.is_finite() && self.frequency_penalty.abs() > 1e-6)
+            || (self.presence_penalty.is_finite() && self.presence_penalty.abs() > 1e-6)
+            || (self.repetition_penalty.is_finite()
+                && self.repetition_penalty > 0.0
+                && (self.repetition_penalty - 1.0).abs() > 1e-6)
+            || !self.logit_bias.is_empty()
+    }
+
+    /// Apply repetition, frequency, presence penalties (for previously generated token `counts`)
+    /// and per-token `logit_bias` in-place to `logits`.
+    pub fn apply_to_logits(&self, logits: &mut [f32], counts: &HashMap<u32, u32>) {
+        if !self.is_active() || logits.is_empty() {
+            return;
+        }
+        let freq = if self.frequency_penalty.is_finite() {
+            self.frequency_penalty
+        } else {
+            0.0
+        };
+        let pres = if self.presence_penalty.is_finite() {
+            self.presence_penalty
+        } else {
+            0.0
+        };
+        let rep = if self.repetition_penalty.is_finite() && self.repetition_penalty > 0.0 {
+            self.repetition_penalty
+        } else {
+            1.0
+        };
+        let has_rep = (rep - 1.0).abs() > 1e-6;
+        let has_fp = freq.abs() > 1e-6 || pres.abs() > 1e-6;
+
+        if has_rep || has_fp {
+            for (&tok_id, &count) in counts {
+                if count == 0 {
+                    continue;
+                }
+                let idx = tok_id as usize;
+                if idx >= logits.len() {
+                    continue;
+                }
+                let l = &mut logits[idx];
+                if !l.is_finite() {
+                    continue;
+                }
+                if has_rep {
+                    if *l > 0.0 {
+                        *l /= rep;
+                    } else {
+                        *l *= rep;
+                    }
+                }
+                if has_fp {
+                    *l -= (count as f32) * freq + pres;
+                }
+            }
+        }
+
+        for &(tok_id, bias) in &self.logit_bias {
+            let idx = tok_id as usize;
+            if idx < logits.len() && bias.is_finite() {
+                logits[idx] += bias.clamp(-100.0, 100.0);
+            }
+        }
     }
 }
 
@@ -1118,5 +1211,50 @@ mod tests {
             .map(|(&p, &c)| (p - (c as f32 / trials as f32)).abs())
             .sum();
         assert!(l1 < 0.02, "sparse sample_from_logits L1 error too large: {l1:.4}");
+    }
+
+    #[test]
+    fn sampling_penalties_default_is_inactive_and_noop() {
+        let p = SamplingPenalties::default();
+        assert!(!p.is_active());
+        let mut logits = vec![1.0, -2.0, 3.5, 0.0];
+        let orig = logits.clone();
+        let mut counts = HashMap::new();
+        counts.insert(0, 5);
+        counts.insert(2, 2);
+        p.apply_to_logits(&mut logits, &counts);
+        assert_eq!(logits, orig);
+    }
+
+    #[test]
+    fn sampling_penalties_apply_frequency_presence_repetition_and_logit_bias() {
+        let mut counts = HashMap::new();
+        counts.insert(1, 3); // positive logit token repeated 3x
+        counts.insert(2, 2); // negative logit token repeated 2x
+        counts.insert(99, 4); // out-of-bounds token safely ignored
+
+        let p = SamplingPenalties {
+            frequency_penalty: 0.5,
+            presence_penalty: 0.25,
+            repetition_penalty: 2.0,
+            logit_bias: vec![(0, 1.5), (3, -100.0), (500, 10.0)],
+        };
+        assert!(p.is_active());
+
+        let mut logits = vec![2.0, 4.0, -1.5, 3.0];
+        p.apply_to_logits(&mut logits, &counts);
+
+        // Token 0: untouched by penalties, +1.5 logit_bias -> 3.5
+        assert!((logits[0] - 3.5).abs() < 1e-6, "tok0={}", logits[0]);
+        // Token 1: positive 4.0 / 2.0 = 2.0, then -(3*0.5 + 0.25) = 2.0 - 1.75 = 0.25
+        assert!((logits[1] - 0.25).abs() < 1e-6, "tok1={}", logits[1]);
+        // Token 2: negative -1.5 * 2.0 = -3.0, then -(2*0.5 + 0.25) = -3.0 - 1.25 = -4.25
+        assert!((logits[2] - (-4.25)).abs() < 1e-6, "tok2={}", logits[2]);
+        // Token 3: +(-100.0) logit_bias -> -97.0
+        assert!((logits[3] - (-97.0)).abs() < 1e-6, "tok3={}", logits[3]);
+
+        // Greedy selection after penalties/bias now picks token 0 (3.5) instead of formerly highest token 1 (4.0).
+        let mut rng = Rng64::new(1);
+        assert_eq!(sample_from_logits(&logits, SamplingParams::default(), &mut rng), 0);
     }
 }
