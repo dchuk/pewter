@@ -2,6 +2,8 @@
 
 This document is the canonical A/B engineering ledger for **`pewter`**, modeled on [`DeeStiz/quench`](https://github.com/DeeStiz/quench)'s `docs/experiments.md` and `docs/speedup-candidates.md`. Every kernel, quantization, speculative decoding, ANE, and memory-streaming optimization is judged by **paired alternating fresh-process A/B measurements** with strict greedy output parity and zero-PII system telemetry.
 
+> **Companion Optimization Catalog & Combination Matrix:** See [`docs/TECHNIQUES.md`](TECHNIQUES.md) (generated from [`benchmarks/techniques.json`](../benchmarks/techniques.json) via [`scripts/render-techniques.py`](../scripts/render-techniques.py)) for the permanent registry of every discovered, queued, shipped, opt-in, and rejected optimization across all upstream radar sweeps, plus multi-technique synergies, conflicts, and "Revisit When" triggers. Use `./scripts/bench-ab.py --combo-arm` to test combinations (`baseline`, `A`, `B`, `A+B`) in rotating rounds.
+
 > **Why keep a Rejected & Opt-In Ledger?** On Apple Silicon, clever GPU optimizations frequently regress Apple7 (M1) while helping Apple9+ (M3/M4), or add speculative miss-tax that outweighs saved matmul bytes. Recording negative and opt-in results prevents repeating already-disproven experiments.
 
 ---

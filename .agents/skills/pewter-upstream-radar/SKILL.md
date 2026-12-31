@@ -134,9 +134,9 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
 
 1. Partition the discovered GitHub repositories into **3–5 balanced domain
    batches** (~4–6 repos per subagent), e.g.:
-   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `ashhart/TensorFold`, `mrv777/TensorFold`, `Kith-Precision-Services/annul`, `1picassoai/orochi`, `AtomicBot-ai/atomic-engine`, `Neroued/ninfer`, `a2o-labs/zipsr-mlx`, `Anemll/anemll-forge`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `DeeStiz/quench`, `oxinfer`, `nanoattention`, `mist`
+   - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `ashhart/TensorFold`, `mrv777/TensorFold`, `Kith-Precision-Services/annul`, `1picassoai/orochi`, `AtomicBot-ai/atomic-engine`, `Neroued/ninfer`, `a2o-labs/zipsr-mlx`, `Anemll/anemll-forge`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `DeeStiz/quench`, `oy-ai/konyok`, `beamivalice/sushi`, `AmaLS367/AmaFloat`, `oxinfer`, `nanoattention`, `mist`
    - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `andginja/spark.cu`, `VibeCodyH/glimmer15-16gb-mac`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`, `b-ostrov/PreCog-kv`, plus HuggingFace availability check for `nvidia/FuseSpec-*` checkpoints (`arXiv:2612.37709v1`)
-   - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `NakliTechie/mlx-nvme`, `oxil`
+   - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `NakliTechie/mlx-nvme`, `oxil`, `Zefan-Cai/LastKV`
    - *Batch D (Serving, Launchers & Telemetry):* `jundot/omlx`, `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`
 2. Spawn one subagent per batch **in parallel** (using `invoke_subagent` with a
    network-capable agent type such as `self`, or `run_workflow` for large repo
@@ -192,8 +192,13 @@ Present a concise, actionable report grouped into three tiers:
 3. **Quiet / No Actionable Changes:** Compact 1-line list of checked repos with
    zero relevant updates since `last_checked_utc`.
 
-### 6. Update the Cursor & Respect Hygiene
+### 6. Update the Catalog, Cursor & Respect Hygiene
 
+- Persist every newly surfaced high/medium-ROI idea (and any verified upstream
+  negative evidence) in `benchmarks/techniques.json` with a stable kebab-case
+  `id`, `status` (`discovered`, `queued`, or `rejected`), `chip_scope`,
+  `synergies`, `conflicts`, and `revisit_when` trigger, then regenerate
+  `docs/TECHNIQUES.md` via `./scripts/render-techniques.py`.
 - Update `~/.cache/pewter/upstream_radar_state.json` with the new UTC timestamp
   and short slugs of newly surfaced ideas.
 - Whenever surfaced ideas are later implemented in `pewter`, update `README.md`

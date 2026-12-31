@@ -53,6 +53,8 @@ CSV_COLUMNS: Tuple[str, ...] = (
     "thermal_end",
     "swap_delta_mib",
     "notes",
+    "technique_ids",
+    "active_flags",
 )
 
 KNOWN_PRESETS: Tuple[str, ...] = (
@@ -110,6 +112,17 @@ class RunResult:
     swap_delta_mib: Optional[float]
     stdout_preview: str = ""
     stderr_tail: str = ""
+    technique_ids: str = ""
+    active_flags: str = ""
+
+
+@dataclass
+class ComboArmSpec:
+    name: str
+    technique_ids: List[str]
+    env_overrides: Dict[str, str]
+    extra_args: List[str]
+    active_flags: str
 
 
 @dataclass
@@ -511,6 +524,43 @@ def parse_env_pairs(pairs: Optional[Sequence[str]]) -> Dict[str, str]:
     return out
 
 
+def format_active_flags(env_overrides: Dict[str, str], extra_args: Sequence[str]) -> str:
+    parts = [f"{k}={v}" for k, v in sorted(env_overrides.items())]
+    if extra_args:
+        parts.append(" ".join(extra_args))
+    return ";".join(parts)
+
+
+def parse_combo_arm_spec(raw: str) -> ComboArmSpec:
+    """Parse NAME|TECH_ID1+TECH_ID2|ENV_OR_CLI_TOKENS into a ComboArmSpec."""
+    parts = raw.split("|", 2)
+    if len(parts) != 3:
+        raise ValueError(
+            f"Invalid --combo-arm '{raw}' (expected 'NAME|TECH_IDS|ENV_OR_ARGS', "
+            f"e.g. 'seqlock|ane-seqlock-pingpong|PEWTER_ANE_SEQLOCK=1')"
+        )
+    name = parts[0].strip()
+    if not name or name == "baseline":
+        raise ValueError(f"Invalid combo arm name '{name}' (must be non-empty and not 'baseline')")
+    tech_ids = [t.strip() for t in re.split(r"[+,;]", parts[1]) if t.strip()]
+    tokens = shlex.split(parts[2]) if parts[2].strip() else []
+    env_overrides: Dict[str, str] = {}
+    extra_args: List[str] = []
+    for tok in tokens:
+        if re.match(r"^[A-Z][A-Z0-9_]*=", tok):
+            k, v = tok.split("=", 1)
+            env_overrides[k] = v
+        else:
+            extra_args.append(tok)
+    return ComboArmSpec(
+        name=name,
+        technique_ids=tech_ids,
+        env_overrides=env_overrides,
+        extra_args=extra_args,
+        active_flags=format_active_flags(env_overrides, extra_args),
+    )
+
+
 def build_arm_commands(args: argparse.Namespace) -> Tuple[List[str], List[str]]:
     shared_args = shlex.split(args.args) if args.args else []
     extra_a = shlex.split(args.args_a) if args.args_a else []
@@ -548,6 +598,8 @@ def execute_arm(
     metric_mode: str,
     parity_mode: str,
     use_shell: bool = False,
+    technique_ids: str = "",
+    active_flags: str = "",
 ) -> RunResult:
     env = os.environ.copy()
     env.update(env_overrides)
@@ -630,6 +682,8 @@ def execute_arm(
         swap_delta_mib=swap_delta,
         stdout_preview=" | ".join(preview)[:120],
         stderr_tail=" | ".join(stderr_lines)[:200],
+        technique_ids=technique_ids,
+        active_flags=active_flags,
     )
 
 
@@ -939,6 +993,8 @@ def format_csv_rows(
                         f"{r.swap_delta_mib:.2f}" if r.swap_delta_mib is not None else ""
                     ),
                     "notes": notes,
+                    "technique_ids": r.technique_ids,
+                    "active_flags": r.active_flags,
                 }
             )
     return rows
@@ -947,12 +1003,132 @@ def format_csv_rows(
 def append_csv_rows(csv_path: Path, rows: Sequence[Dict[str, str]]) -> None:
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     need_header = (not csv_path.exists()) or csv_path.stat().st_size == 0
+    if not need_header:
+        with csv_path.open("r", encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            existing_cols = tuple(reader.fieldnames or ())
+            if existing_cols and existing_cols != CSV_COLUMNS:
+                existing_rows = list(reader)
+                with csv_path.open("w", encoding="utf-8", newline="") as out_fh:
+                    writer = csv.DictWriter(
+                        out_fh,
+                        fieldnames=list(CSV_COLUMNS),
+                        extrasaction="ignore",
+                        restval="",
+                        lineterminator="\n",
+                    )
+                    writer.writeheader()
+                    for old_row in existing_rows:
+                        writer.writerow(old_row)
     with csv_path.open("a", encoding="utf-8", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(CSV_COLUMNS), lineterminator="\n")
+        writer = csv.DictWriter(
+            fh,
+            fieldnames=list(CSV_COLUMNS),
+            extrasaction="ignore",
+            restval="",
+            lineterminator="\n",
+        )
         if need_header:
             writer.writeheader()
         for row in rows:
             writer.writerow(row)
+
+
+def render_combo_markdown_report(
+    experiment_id: str,
+    git_sha: str,
+    chip: str,
+    preset: str,
+    prompt_tag: str,
+    arm_specs: Sequence[ComboArmSpec],
+    per_arm_pairs: Dict[str, List[PairSummary]],
+    per_arm_stats: Dict[str, Dict[str, Dict[str, Optional[float]]]],
+    per_arm_verdicts: Dict[str, Tuple[str, List[str]]],
+    rounds: int,
+    notes: str = "",
+) -> str:
+    lines: List[str] = [
+        f"### Combination Experiment `{experiment_id}` ({len(arm_specs)} candidate arms × {rounds} rotating rounds)",
+        "",
+        f"- **Hardware:** `{chip}` · **Git:** `{git_sha}` · **Preset:** `{preset}` · **Prompt:** `{prompt_tag}`",
+    ]
+    if notes:
+        lines.append(f"- **Notes:** {notes}")
+
+    lines.extend(
+        [
+            "",
+            "| Arm | Technique IDs | Prefill Δ | Decode Δ | TTFT Δ | Wall Δ | Wins / Rnds | Parity | Verdict |",
+            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+        ]
+    )
+    solo_decode_deltas: Dict[str, float] = {}
+    solo_prefill_deltas: Dict[str, float] = {}
+
+    for spec in arm_specs:
+        st = per_arm_stats[spec.name]
+        verdict, _ = per_arm_verdicts[spec.name]
+        pairs = per_arm_pairs[spec.name]
+        parity_vals = [p.parity_match for p in pairs if p.parity_match is not None]
+        if parity_vals:
+            par = f"`{sum(1 for v in parity_vals if v)}/{len(parity_vals)}`"
+        else:
+            par = "n/a"
+        dec_st = st["decode_tok_s"]
+        pp_st = st["prefill_tok_s"]
+        primary_st = dec_st if dec_st["pairs"] else (pp_st if pp_st["pairs"] else st["wall_s"])
+        wins_str = f"{primary_st['wins']}/{primary_st['pairs']}" if primary_st["pairs"] else "—"
+        tids_str = ", ".join(f"`{t}`" for t in spec.technique_ids) if spec.technique_ids else "—"
+        lines.append(
+            f"| `{spec.name}` | {tids_str} | **{fmt_delta(pp_st['delta_median_pct'])}** | "
+            f"**{fmt_delta(dec_st['delta_median_pct'])}** | {fmt_delta(st['ttft_ms']['delta_median_pct'])} | "
+            f"{fmt_delta(st['wall_s']['delta_median_pct'])} | {wins_str} | {par} | **{verdict}** |"
+        )
+        if len(spec.technique_ids) == 1:
+            tid = spec.technique_ids[0]
+            if dec_st["delta_median_pct"] is not None:
+                solo_decode_deltas[tid] = dec_st["delta_median_pct"]
+            if pp_st["delta_median_pct"] is not None:
+                solo_prefill_deltas[tid] = pp_st["delta_median_pct"]
+
+    # Interaction / Synergy Analysis for multi-technique arms
+    interaction_rows: List[str] = []
+    for spec in arm_specs:
+        if len(spec.technique_ids) < 2:
+            continue
+        st = per_arm_stats[spec.name]
+        for metric_label, solo_map, key in (
+            ("Decode", solo_decode_deltas, "decode_tok_s"),
+            ("Prefill", solo_prefill_deltas, "prefill_tok_s"),
+        ):
+            actual = st[key]["delta_median_pct"]
+            if actual is not None and all(tid in solo_map for tid in spec.technique_ids):
+                expected = sum(solo_map[tid] for tid in spec.technique_ids)
+                diff = actual - expected
+                if diff >= 1.0:
+                    tag = "SYNERGY"
+                elif diff <= -1.0:
+                    tag = "INTERFERENCE"
+                else:
+                    tag = "ADDITIVE"
+                interaction_rows.append(
+                    f"| `{spec.name}` ({metric_label}) | {' + '.join(f'`{t}`' for t in spec.technique_ids)} | "
+                    f"{expected:+.2f}% | **{actual:+.2f}%** | {diff:+.2f} pp | **{tag}** |"
+                )
+
+    if interaction_rows:
+        lines.extend(
+            [
+                "",
+                "#### Stacking & Interaction Analysis",
+                "",
+                "| Combo Arm | Components | Sum of Solo Δ | Actual Stacked Δ | Interaction | Classification |",
+                "| :--- | :--- | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        lines.extend(interaction_rows)
+
+    return "\n".join(lines)
 
 
 def run_self_test() -> int:
@@ -1099,7 +1275,44 @@ pewter Muse Glimmer 1.5-30B Benchmark — Apple M1 Pro
         notes="synthetic self-test (no CSV modified)",
     )
     print(md)
-    print("\n[OK] bench-ab.py self-test passed (parsers, A,B/B,A schedule, SHA-256 parity, mismatch rejection, CSV schema).")
+
+    # 4. Synthetic multi-arm combination & synergy detection test
+    combo_script = (
+        "import os, sys; "
+        "a = os.environ.get('OPT_A', '0') == '1'; "
+        "b = os.environ.get('OPT_B', '0') == '1'; "
+        "tg = 100.0 + (5.0 if a else 0.0) + (4.0 if b else 0.0) + (3.0 if (a and b) else 0.0); "
+        "sys.stdout.write('Hello greedy combo\\n'); "
+        "sys.stderr.write(f'[pewter] pp=512 (400.0 tok/s) | tg=128 ({tg:.2f} tok/s)\\n')"
+    )
+    arm_specs = [
+        parse_combo_arm_spec("opt-a|tech-a|OPT_A=1"),
+        parse_combo_arm_spec("opt-b|tech-b|OPT_B=1"),
+        parse_combo_arm_spec("opt-ab|tech-a+tech-b|OPT_A=1 OPT_B=1"),
+    ]
+    c_pairs: Dict[str, List[PairSummary]] = {s.name: [] for s in arm_specs}
+    for r in range(1, 3):
+        base_r = execute_arm([py_exe, "-c", combo_script], {}, r, "rot", "baseline", "baseline", None, 10.0, "auto", "auto")
+        for s in arm_specs:
+            cand_r = execute_arm(
+                [py_exe, "-c", combo_script], s.env_overrides, r, "rot", s.name, s.name, None, 10.0, "auto", "auto",
+                technique_ids=";".join(s.technique_ids), active_flags=s.active_flags,
+            )
+            c_pairs[s.name].append(compute_pair_summary(base_r, cand_r))
+    c_stats = {
+        s.name: {
+            "prefill_tok_s": aggregate_metric(c_pairs[s.name], "prefill_tok_s", True),
+            "decode_tok_s": aggregate_metric(c_pairs[s.name], "decode_tok_s", True),
+            "ttft_ms": aggregate_metric(c_pairs[s.name], "ttft_ms", False),
+            "wall_s": aggregate_metric(c_pairs[s.name], "wall_s", False),
+        }
+        for s in arm_specs
+    }
+    c_verdicts = {s.name: evaluate_verdict(c_pairs[s.name], c_stats[s.name], 2.0) for s in arm_specs}
+    combo_md = render_combo_markdown_report("self-test-combo", "deadbee", "Apple Silicon", "pups-fast", "synth", arm_specs, c_pairs, c_stats, c_verdicts, 2)
+    assert "SYNERGY" in combo_md
+    print("\n" + combo_md)
+    print("\n[OK] bench-ab.py self-test passed (parsers, A,B/B,A schedule, combo synergy detection, SHA-256 parity, CSV schema).")
     return 0
 
 
@@ -1136,6 +1349,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-gain-pct", type=float, default=2.0, help="Minimum median paired gain %% for ACCEPT (default: 2.0)")
 
     p.add_argument("--experiment-id", default=None, help="Experiment ID slug (default: exp-<UTC timestamp>)")
+    p.add_argument("--technique-id", action="append", default=[], help="Technique ID(s) from benchmarks/techniques.json tested by candidate (repeatable)")
+    p.add_argument(
+        "--combo-arm",
+        action="append",
+        default=[],
+        metavar="NAME|TECH_IDS|ENV_OR_ARGS",
+        help="Multi-arm combination sweep spec (repeatable; runs baseline + all combo arms in rotating order and computes synergy)",
+    )
     p.add_argument("--preset", default=None, help="Preset label for CSV/table (auto-detected if omitted)")
     p.add_argument("--prompt-tag", default="default", help="Prompt/workload tag (e.g. pp512-tg128, code-lru)")
     p.add_argument("--notes", default="", help="Freeform notes stored in CSV and summary")
@@ -1168,6 +1389,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         shared_env = parse_env_pairs(args.env)
         base_env = {**shared_env, **parse_env_pairs(args.baseline_env)}
         cand_env = {**shared_env, **parse_env_pairs(args.candidate_env)}
+        combo_arms = [parse_combo_arm_spec(spec) for spec in args.combo_arm]
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -1175,6 +1397,138 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     git_sha = detect_git_sha(args.cwd)
     preset = args.preset or detect_preset_from_cmd(base_cmd)
     experiment_id = args.experiment_id or dt.datetime.now(dt.timezone.utc).strftime("exp-%Y%m%dT%H%M%SZ")
+    cand_tech_ids = ";".join(t.strip() for t in args.technique_id if t.strip())
+    base_active_flags = format_active_flags(parse_env_pairs(args.baseline_env), shlex.split(args.args_a) if args.args_a else [])
+    cand_active_flags = format_active_flags(parse_env_pairs(args.candidate_env), shlex.split(args.args_b) if args.args_b else [])
+
+    if combo_arms:
+        if args.dry_run:
+            tel = sample_telemetry()
+            all_names = ["baseline"] + [s.name for s in combo_arms]
+            print(f"[dry-run] combo experiment_id : {experiment_id}")
+            print(f"[dry-run] chip / git          : {chip} | {git_sha}")
+            print(f"[dry-run] preset / tag        : {preset} | {args.prompt_tag}")
+            print(f"[dry-run] baseline            : {shlex.join(base_cmd)} env={base_env}")
+            for s in combo_arms:
+                print(f"[dry-run] arm {s.name:16s}: techs={s.technique_ids} env={s.env_overrides} args={s.extra_args}")
+            rot = [f"R{r}: {','.join(all_names[(r-1)%len(all_names):] + all_names[:(r-1)%len(all_names)])}" for r in range(1, args.rounds + 1)]
+            print(f"[dry-run] schedule            : {' | '.join(rot)}")
+            print(f"[dry-run] telemetry           : thermal={tel.thermal} | mem_pressure={tel.memory_pressure} | swap_used={fmt_opt(tel.swap_used_mib, 1, ' MiB')}")
+            return 0
+
+        def clog(msg: str) -> None:
+            if not args.quiet:
+                print(msg, file=sys.stderr, flush=True)
+
+        clog(f"[bench-ab combo] {experiment_id} | {chip} | git={git_sha} | preset={preset} | arms={len(combo_arms)+1} | rounds={args.rounds}")
+        arm_entries: List[Tuple[str, List[str], Dict[str, str], str, str]] = [
+            ("baseline", base_cmd, base_env, "", base_active_flags)
+        ]
+        for s in combo_arms:
+            arm_entries.append(
+                (s.name, base_cmd + s.extra_args, {**shared_env, **s.env_overrides}, ";".join(s.technique_ids), s.active_flags)
+            )
+        for w in range(1, args.warmup + 1):
+            clog(f"[bench-ab combo] Warmup {w}/{args.warmup}...")
+            for name, cmd, env_d, tids, aflags in arm_entries:
+                _ = execute_arm(cmd, env_d, 0, "warmup", name, name, args.cwd, args.timeout, args.metric_mode, args.parity_mode, args.shell, tids, aflags)
+                if args.cooldown > 0:
+                    time.sleep(args.cooldown)
+
+        per_arm_pairs: Dict[str, List[PairSummary]] = {s.name: [] for s in combo_arms}
+        csv_rows_combo: List[Dict[str, str]] = []
+        n_arms = len(arm_entries)
+        for r in range(1, args.rounds + 1):
+            shift = (r - 1) % n_arms
+            ordered = arm_entries[shift:] + arm_entries[:shift]
+            order_str = ",".join(e[0] for e in ordered)
+            clog(f"[bench-ab combo] Round {r}/{args.rounds} (order={order_str})...")
+            round_results: Dict[str, RunResult] = {}
+            for idx, (name, cmd, env_d, tids, aflags) in enumerate(ordered):
+                res = execute_arm(cmd, env_d, r, order_str, name, name, args.cwd, args.timeout, args.metric_mode, args.parity_mode, args.shell, tids, aflags)
+                round_results[name] = res
+                clog(f"  {name}: pp={fmt_opt(res.metrics.prefill_tok_s)} tg={fmt_opt(res.metrics.decode_tok_s)} wall={res.wall_s:.2f}s therm={res.thermal_end}")
+                if (idx < n_arms - 1 or r < args.rounds) and args.cooldown > 0:
+                    time.sleep(args.cooldown)
+            base_res = round_results["baseline"]
+            for s in combo_arms:
+                per_arm_pairs[s.name].append(compute_pair_summary(base_res, round_results[s.name]))
+            for name, _, _, _, _ in ordered:
+                rr = round_results[name]
+                par_str = "na"
+                if name != "baseline":
+                    pm = per_arm_pairs[name][-1].parity_match
+                    par_str = "true" if pm is True else ("false" if pm is False else "na")
+                csv_rows_combo.append(
+                    {
+                        "timestamp_utc": rr.timestamp_utc,
+                        "experiment_id": experiment_id,
+                        "git_sha": git_sha,
+                        "chip": chip,
+                        "preset": preset,
+                        "prompt_tag": args.prompt_tag,
+                        "round": str(r),
+                        "order": order_str,
+                        "arm": name,
+                        "prefill_tok_s": f"{rr.metrics.prefill_tok_s:.3f}" if rr.metrics.prefill_tok_s is not None else "",
+                        "decode_tok_s": f"{rr.metrics.decode_tok_s:.3f}" if rr.metrics.decode_tok_s is not None else "",
+                        "ttft_ms": f"{rr.metrics.ttft_ms:.2f}" if rr.metrics.ttft_ms is not None else "",
+                        "wall_s": f"{rr.wall_s:.4f}",
+                        "output_sha256": rr.output_sha256,
+                        "parity_match": par_str,
+                        "thermal_start": rr.thermal_start,
+                        "thermal_end": rr.thermal_end,
+                        "swap_delta_mib": f"{rr.swap_delta_mib:.2f}" if rr.swap_delta_mib is not None else "",
+                        "notes": args.notes,
+                        "technique_ids": rr.technique_ids,
+                        "active_flags": rr.active_flags,
+                    }
+                )
+
+        per_arm_stats = {
+            s.name: {
+                "prefill_tok_s": aggregate_metric(per_arm_pairs[s.name], "prefill_tok_s", True),
+                "decode_tok_s": aggregate_metric(per_arm_pairs[s.name], "decode_tok_s", True),
+                "ttft_ms": aggregate_metric(per_arm_pairs[s.name], "ttft_ms", False),
+                "wall_s": aggregate_metric(per_arm_pairs[s.name], "wall_s", False),
+            }
+            for s in combo_arms
+        }
+        per_arm_verdicts = {
+            s.name: evaluate_verdict(per_arm_pairs[s.name], per_arm_stats[s.name], min_gain_pct=args.min_gain_pct)
+            for s in combo_arms
+        }
+        print(
+            render_combo_markdown_report(
+                experiment_id, git_sha, chip, preset, args.prompt_tag,
+                combo_arms, per_arm_pairs, per_arm_stats, per_arm_verdicts, args.rounds, args.notes,
+            )
+        )
+        if not args.no_csv:
+            csv_path = Path(args.csv)
+            if not csv_path.is_absolute() and args.cwd:
+                csv_path = Path(args.cwd) / csv_path
+            append_csv_rows(csv_path, csv_rows_combo)
+            clog(f"[bench-ab combo] Appended {len(csv_rows_combo)} row(s) to {csv_path}")
+        if args.json_out:
+            Path(args.json_out).write_text(
+                json.dumps(
+                    {
+                        "experiment_id": experiment_id,
+                        "mode": "combo",
+                        "git_sha": git_sha,
+                        "chip": chip,
+                        "preset": preset,
+                        "prompt_tag": args.prompt_tag,
+                        "arms": [asdict(s) for s in combo_arms],
+                        "stats": per_arm_stats,
+                        "verdicts": {k: v[0] for k, v in per_arm_verdicts.items()},
+                    },
+                    indent=2,
+                ) + "\n",
+                encoding="utf-8",
+            )
+        return 0
 
     if args.dry_run:
         tel = sample_telemetry()
@@ -1213,18 +1567,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         order = "A,B" if (r - 1) % 2 == 0 else "B,A"
         log(f"[bench-ab] Round {r}/{args.rounds} (order={order})...")
         if order == "A,B":
-            res_a = execute_arm(base_cmd, base_env, r, order, "baseline", args.baseline_label, args.cwd, args.timeout, args.metric_mode, args.parity_mode, args.shell)
+            res_a = execute_arm(base_cmd, base_env, r, order, "baseline", args.baseline_label, args.cwd, args.timeout, args.metric_mode, args.parity_mode, args.shell, "", base_active_flags)
             log(f"  A ({args.baseline_label}): pp={fmt_opt(res_a.metrics.prefill_tok_s)} tg={fmt_opt(res_a.metrics.decode_tok_s)} wall={res_a.wall_s:.2f}s therm={res_a.thermal_end}")
             if args.cooldown > 0:
                 time.sleep(args.cooldown)
-            res_b = execute_arm(cand_cmd, cand_env, r, order, "candidate", args.candidate_label, args.cwd, args.timeout, args.metric_mode, args.parity_mode, args.shell)
+            res_b = execute_arm(cand_cmd, cand_env, r, order, "candidate", args.candidate_label, args.cwd, args.timeout, args.metric_mode, args.parity_mode, args.shell, cand_tech_ids, cand_active_flags)
             log(f"  B ({args.candidate_label}): pp={fmt_opt(res_b.metrics.prefill_tok_s)} tg={fmt_opt(res_b.metrics.decode_tok_s)} wall={res_b.wall_s:.2f}s therm={res_b.thermal_end}")
         else:
-            res_b = execute_arm(cand_cmd, cand_env, r, order, "candidate", args.candidate_label, args.cwd, args.timeout, args.metric_mode, args.parity_mode, args.shell)
+            res_b = execute_arm(cand_cmd, cand_env, r, order, "candidate", args.candidate_label, args.cwd, args.timeout, args.metric_mode, args.parity_mode, args.shell, cand_tech_ids, cand_active_flags)
             log(f"  B ({args.candidate_label}): pp={fmt_opt(res_b.metrics.prefill_tok_s)} tg={fmt_opt(res_b.metrics.decode_tok_s)} wall={res_b.wall_s:.2f}s therm={res_b.thermal_end}")
             if args.cooldown > 0:
                 time.sleep(args.cooldown)
-            res_a = execute_arm(base_cmd, base_env, r, order, "baseline", args.baseline_label, args.cwd, args.timeout, args.metric_mode, args.parity_mode, args.shell)
+            res_a = execute_arm(base_cmd, base_env, r, order, "baseline", args.baseline_label, args.cwd, args.timeout, args.metric_mode, args.parity_mode, args.shell, "", base_active_flags)
             log(f"  A ({args.baseline_label}): pp={fmt_opt(res_a.metrics.prefill_tok_s)} tg={fmt_opt(res_a.metrics.decode_tok_s)} wall={res_a.wall_s:.2f}s therm={res_a.thermal_end}")
 
         pairs.append(compute_pair_summary(res_a, res_b))

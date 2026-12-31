@@ -9,8 +9,8 @@
 - Always download HuggingFace models into the standard shared HuggingFace Hub cache (`HF_HUB_CACHE` → `$HF_HOME/hub` → `~/.cache/huggingface/hub/`), using `hf download <repo> ...` without `--local-dir`, so models are shared across `pewter`, `mlx-lm`, `omlx`, `llama.cpp`, and other local engines without duplicate downloads.
 
 ## Benchmarking & Experiment Tracking
-- Validate performance optimizations with `./scripts/bench-ab.py` using **paired alternating fresh-process runs** (`A,B` on odd rounds, `B,A` on even rounds, `--rounds 3` minimum, `--cooldown 2.0`), verifying **100% SHA-256 greedy parity** and clean macOS thermal/swap telemetry.
-- Log structured run data to `benchmarks/experiments.csv` (automatic via `scripts/bench-ab.py`) and record **both accepted wins and rejected/opt-in trials** in `docs/EXPERIMENTS.md` so future contributors do not repeat disproven experiments.
+- Validate performance optimizations with `./scripts/bench-ab.py` using **paired alternating fresh-process runs** (`A,B` on odd rounds, `B,A` on even rounds, `--rounds 3` minimum, `--cooldown 2.0`), passing `--technique-id <id>` (or repeatable `--combo-arm "NAME|TECH_IDS|FLAGS"` for multi-technique stacking/synergy sweeps), and verifying **100% SHA-256 greedy parity** and clean macOS thermal/swap telemetry.
+- Log structured run data to `benchmarks/experiments.csv` (automatic via `scripts/bench-ab.py`), record **both accepted wins and rejected/opt-in trials** in `docs/EXPERIMENTS.md`, and keep the permanent Optimization Catalog (`benchmarks/techniques.json` → `docs/TECHNIQUES.md` via `./scripts/render-techniques.py`) updated with every discovered radar technique, status change, synergy/conflict, combination result, and "Revisit When" trigger.
 - Gate Apple9+ / Apple10+ kernel paths cleanly on `MTLDevice` GPU family (`arch_gen >= 15` / `MTLGPUFamilyApple10`) so Apple7 (M1) and Apple8 (M2) never regress.
 
 ## Documentation & README Freshness

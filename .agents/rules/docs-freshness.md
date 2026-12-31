@@ -26,5 +26,10 @@ Layout rules:
 - Keep every benchmark number consistent across *Supported Models*, *Named Presets*, and *Benchmarks*.
 - Preserve the mandatory `"Powered by Neutrino, Fermion Research."` attribution and every existing GitHub URL under *Acknowledgments & Attribution*.
 
+## Optimization Catalog & Experiment Ledger
+Keep the permanent optimization knowledge base synced alongside `README.md`:
+- Whenever a radar sweep discovers a concrete technique, or an optimization is implemented, paired-A/B tested, combined (`--combo-arm`), made opt-in, or rejected, update `benchmarks/techniques.json` (including `status`, `measured`, `synergies`, `conflicts`, `revisit_when`, and `combinations`) and regenerate `docs/TECHNIQUES.md` via `./scripts/render-techniques.py`.
+- Log paired A/B verdicts in `docs/EXPERIMENTS.md` and pass `--technique-id` (or `--combo-arm`) to `./scripts/bench-ab.py` so `benchmarks/experiments.csv` captures exact technique IDs and active flags.
+
 ## Mandatory Verification Before Commit
-Run `./scripts/check-readme-hygiene.sh` and fix any reported issues before committing.
+Run `./scripts/check-readme-hygiene.sh` (which also validates `benchmarks/techniques.json` ↔ `docs/TECHNIQUES.md` sync and zero PII) and fix any reported issues before committing.

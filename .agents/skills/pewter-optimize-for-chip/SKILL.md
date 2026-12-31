@@ -101,12 +101,13 @@ Apple Silicon generation:
    speculative / new kernel path — `scripts/bench-ab.py` checks SHA-256 parity
    automatically on `pewter generate` runs).
 3. Run **>= 3 alternating fresh-process A/B pairs** (`A,B` / `B,A`) on AC power
-   using `./scripts/bench-ab.py` (which captures macOS thermal state, memory
-   pressure, and swap deltas, computes median paired deltas & wins/pairs, and
-   appends structured rows to `benchmarks/experiments.csv`):
+   using `./scripts/bench-ab.py` (pass `--technique-id <id>` for single changes
+   or repeatable `--combo-arm "NAME|TECH_IDS|FLAGS"` for multi-technique stacking
+   and synergy analysis; raw rows append to `benchmarks/experiments.csv`):
    ```bash
    ./scripts/bench-ab.py \
      --experiment-id <slug> \
+     --technique-id <tech-id> \
      --binary-a ./target/release/pewter \
      --args "bench --pups-fast --pp-len 512 --tg-len 128" \
      --candidate-env <FLAG>=1 \
@@ -117,8 +118,11 @@ Apple Silicon generation:
    paired speedup winning a majority of pairs, or meaningful RAM reduction) and
    zero parity/thermal/swap issues.
 4. Record **both accepted wins and rejected / opt-in trials** in
-   `docs/EXPERIMENTS.md` (with the pasted Markdown summary from
-   `scripts/bench-ab.py`) so dead ends are never repeated.
+   `docs/EXPERIMENTS.md` AND update `benchmarks/techniques.json` (`status`,
+   `measured`, `synergies`, `conflicts`, `revisit_when`, and `combinations` for
+   multi-flag sweeps), then regenerate `docs/TECHNIQUES.md` via
+   `./scripts/render-techniques.py` so dead ends and interaction effects are
+   permanently tracked.
 5. Run zero-PII check before committing:
    ```bash
    git grep -E '/Users/|@gmail\.com|ghp_[A-Za-z0-9]|sk-[A-Za-z0-9]{16}|hf_[A-Za-z0-9]{16}' -- . ':!target'

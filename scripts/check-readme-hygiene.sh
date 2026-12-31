@@ -105,3 +105,7 @@ print(
     f"jargon-wall & PII checks clean)."
 )
 PY
+
+if [ -f "benchmarks/techniques.json" ] && [ -x "scripts/render-techniques.py" ]; then
+  ./scripts/render-techniques.py --check
+fi
