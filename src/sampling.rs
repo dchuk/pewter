@@ -22,6 +22,31 @@ const COLLECT_MARGIN_MULT: f32 = 18.0625;
 
 thread_local! {
     static SPARSE_SCRATCH: RefCell<Vec<(u32, f32)>> = RefCell::new(Vec::with_capacity(512));
+    static BLOCK_SPARSE_SCRATCH: RefCell<[Vec<(u32, f32)>; DFLASH_NUM_PROPOSALS]> =
+        RefCell::new(std::array::from_fn(|_| Vec::with_capacity(256)));
+}
+
+/// Parse `PEWTER_BLOCK_ACCEPT` environment string (`0` / `false` / `no` / `off` disables
+/// Sun et al. 2024 exact joint block verification and reverts to token-by-token Leviathan-Chen;
+/// default `true` ON).
+#[inline]
+pub fn parse_block_accept_env_str(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        None => true,
+    }
+}
+
+/// Returns `true` when Sun et al. 2024 exact joint block speculative verification
+/// (`PEWTER_BLOCK_ACCEPT`, default `true` ON) is enabled. Set `PEWTER_BLOCK_ACCEPT=0` to revert
+/// to token-by-token Leviathan-Chen for paired A/B benchmarking.
+#[inline]
+pub fn block_accept_enabled() -> bool {
+    let raw = std::env::var("PEWTER_BLOCK_ACCEPT").ok();
+    parse_block_accept_env_str(raw.as_deref())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -466,11 +491,34 @@ pub fn sample_dflash_drafts(
     (drafts, q_probs)
 }
 
-/// Mathematically lossless Leviathan-Chen rejection sampling with residual correction `(p - q)_+`.
+/// Exact deterministic greedy verification (`temperature <= 0.0`): 0-ULP argmax match.
+#[inline]
+fn verify_speculative_greedy(
+    drafts: &[u32],
+    target_logits_all: &[f32],
+    vocab_stride: usize,
+    valid_vocab: usize,
+) -> (usize, u32) {
+    let k = drafts.len().min(DFLASH_NUM_PROPOSALS);
+    for j in 0..k {
+        let row = &target_logits_all[j * vocab_stride..j * vocab_stride + valid_vocab];
+        let target_tok = argmax_token(row);
+        if drafts[j] != target_tok {
+            return (j, target_tok);
+        }
+    }
+    let bonus_row = &target_logits_all[k * vocab_stride..k * vocab_stride + valid_vocab];
+    (k, argmax_token(bonus_row))
+}
+
+/// Mathematically lossless speculative rejection sampling dispatcher.
 ///
-/// Zero `O(V)` allocation per verify slot: computes `p_j` and the exact residual distribution
-/// `norm(max(0, p_j - q_j))` strictly over the compact sparse support of `p_j` (since any token
-/// with `p_j(t) == 0` has `max(0, p_j(t) - q_j(t)) == 0`).
+/// - When `params.is_greedy()` (`temperature <= 0.0`), runs exact deterministic greedy argmax
+///   verification (0-ULP unchanged).
+/// - When `temperature > 0.0` and `PEWTER_BLOCK_ACCEPT` is enabled (default `true` ON), runs
+///   Sun et al. 2024 (arXiv:2403.10444) exact joint block verification ([`block_accept`]).
+/// - When `PEWTER_BLOCK_ACCEPT=0`, runs token-by-token Leviathan-Chen rejection sampling
+///   ([`verify_speculative_leviathan_chen`]).
 ///
 /// - `drafts[0..k]` were drawn from `q_j` supported on `cand_ids[j][0..16]` with probabilities `q_probs[j]`.
 /// - `target_logits_all` holds `[k + 1, vocab_stride]` FP32 target logits (valid rows `0..valid_vocab`).
@@ -488,6 +536,193 @@ pub fn verify_speculative_exact(
     params: SamplingParams,
     rng: &mut Rng64,
 ) -> (usize, u32) {
+    if params.is_greedy() {
+        return verify_speculative_greedy(drafts, target_logits_all, vocab_stride, valid_vocab);
+    }
+    if block_accept_enabled() {
+        block_accept(
+            drafts,
+            cand_ids,
+            q_probs,
+            target_logits_all,
+            vocab_stride,
+            valid_vocab,
+            params,
+            rng,
+        )
+    } else {
+        verify_speculative_leviathan_chen(
+            drafts,
+            cand_ids,
+            q_probs,
+            target_logits_all,
+            vocab_stride,
+            valid_vocab,
+            params,
+            rng,
+        )
+    }
+}
+
+/// Sun et al. 2024 (arXiv:2403.10444) exact joint block speculative verification (`block_accept`).
+///
+/// Computes cumulative capped probability ratios `ratio[j+1] = min(1.0, ratio[j] * p_j(d_j) / q_j(d_j))`
+/// forward over `0..k`, tests full-block acceptance at `k` with probability `ratio[k]`, and on
+/// rejection performs a reverse scan over exact residuals `(ratio[j] * p_j - q_j)_+` with
+/// acceptance probability `Z_j / (Z_j + 1 - ratio[j])`.
+///
+/// Preserves the exact joint target distribution `p_0 * p_1 * ... * p_k` (0 approximation error)
+/// while strictly matching or improving expected accepted tokens over token-by-token
+/// Leviathan-Chen when correlated draft/target ratios compensate across consecutive slots.
+/// Zero `O(V)` heap allocation per call via thread-local sparse buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn block_accept(
+    drafts: &[u32],
+    cand_ids: &[[u32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS],
+    q_probs: &[[f32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS],
+    target_logits_all: &[f32],
+    vocab_stride: usize,
+    valid_vocab: usize,
+    params: SamplingParams,
+    rng: &mut Rng64,
+) -> (usize, u32) {
+    if params.is_greedy() {
+        return verify_speculative_greedy(drafts, target_logits_all, vocab_stride, valid_vocab);
+    }
+    let k = drafts.len().min(DFLASH_NUM_PROPOSALS);
+    if k == 0 {
+        let bonus_row = &target_logits_all[0..valid_vocab];
+        return (0, sample_from_logits(bonus_row, params, rng));
+    }
+
+    BLOCK_SPARSE_SCRATCH.with(|cell| {
+        let mut slots = cell.borrow_mut();
+
+        // Forward pass: compute sparse target distributions `p_0..p_{k-1}` and cumulative capped
+        // ratios `ratio[j+1] = min(1.0, ratio[j] * p_j(d_j) / q_j(d_j))`.
+        let mut ratios = [0.0f64; DFLASH_NUM_PROPOSALS + 1];
+        let mut p_sums = [0.0f64; DFLASH_NUM_PROPOSALS];
+        let mut q_sums = [0.0f64; DFLASH_NUM_PROPOSALS];
+        ratios[0] = 1.0;
+
+        for j in 0..k {
+            let row = &target_logits_all[j * vocab_stride..j * vocab_stride + valid_vocab];
+            compute_sparse_probs_into(row, params, &mut slots[j]);
+
+            let mut p_sum = 0.0f64;
+            for &(_, pv) in slots[j].iter() {
+                p_sum += pv as f64;
+            }
+            p_sums[j] = p_sum;
+
+            let x = drafts[j];
+            let p_x = sparse_prob_of(&slots[j], x) as f64;
+            let mut q_x = 0.0f64;
+            let mut q_sum = 0.0f64;
+            for c in 0..DFLASH_TOPK {
+                let qv = q_probs[j][c] as f64;
+                q_sum += qv;
+                if cand_ids[j][c] == x {
+                    q_x += qv;
+                }
+            }
+            q_sums[j] = q_sum;
+
+            ratios[j + 1] = if ratios[j] <= 0.0 || p_x <= 0.0 {
+                0.0
+            } else if q_x <= 0.0 {
+                1.0
+            } else {
+                (ratios[j] * (p_x / q_x)).min(1.0)
+            };
+        }
+
+        // Full-block acceptance check at position k with probability `ratios[k]`.
+        if ratios[k] >= 1.0 || (ratios[k] > 0.0 && (rng.next_f32() as f64) < ratios[k]) {
+            let bonus_row = &target_logits_all[k * vocab_stride..k * vocab_stride + valid_vocab];
+            let bonus = SPARSE_SCRATCH.with(|s_cell| {
+                let mut scratch = s_cell.borrow_mut();
+                compute_sparse_probs_into(bonus_row, params, &mut scratch);
+                sample_sparse(&scratch, rng)
+            });
+            return (k, bonus);
+        }
+
+        // Reverse scan from j = k - 1 down to 0 over exact residuals `(ratios[j] * p_j - q_j)_+`.
+        for j in (0..k).rev() {
+            let r_j = ratios[j];
+            if j > 0 && r_j <= 0.0 {
+                continue;
+            }
+
+            let mut z_j = 0.0f64;
+            for &mut (tid, ref mut p_val) in slots[j].iter_mut() {
+                let mut q_tid = 0.0f64;
+                for c in 0..DFLASH_TOPK {
+                    if cand_ids[j][c] == tid {
+                        q_tid += q_probs[j][c] as f64;
+                    }
+                }
+                let res = (r_j * (*p_val as f64) - q_tid).max(0.0);
+                *p_val = res as f32;
+                z_j += res;
+            }
+
+            let accept_here = if j == 0 {
+                true
+            } else if z_j <= 1e-15 {
+                false
+            } else {
+                // `s_j = sum(q_j - min(q_j, r_j * p_j)) = q_sum - r_j * p_sum + z_j`
+                // equals `z_j + (1 - r_j)` for normalized distributions.
+                let s_j = (q_sums[j] - r_j * p_sums[j] + z_j).max(z_j);
+                if s_j <= z_j {
+                    true
+                } else {
+                    let beta_j = (z_j / s_j).clamp(0.0, 1.0);
+                    (rng.next_f32() as f64) < beta_j
+                }
+            };
+
+            if accept_here {
+                let corrected = if z_j > 1e-12 {
+                    let inv = (1.0 / z_j) as f32;
+                    for (_, v) in slots[j].iter_mut() {
+                        *v *= inv;
+                    }
+                    sample_sparse(&slots[j], rng)
+                } else {
+                    let row = &target_logits_all[j * vocab_stride..j * vocab_stride + valid_vocab];
+                    sample_from_logits(row, params, rng)
+                };
+                return (j, corrected);
+            }
+        }
+
+        // Unreachable because j == 0 always terminates above, kept as defensive fallback.
+        let row0 = &target_logits_all[0..valid_vocab];
+        (0, sample_from_logits(row0, params, rng))
+    })
+}
+
+/// Token-by-token Leviathan-Chen rejection sampling with residual correction `(p - q)_+`.
+///
+/// Zero `O(V)` allocation per verify slot: computes `p_j` and the exact residual distribution
+/// `norm(max(0, p_j - q_j))` strictly over the compact sparse support of `p_j`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_speculative_leviathan_chen(
+    drafts: &[u32],
+    cand_ids: &[[u32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS],
+    q_probs: &[[f32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS],
+    target_logits_all: &[f32],
+    vocab_stride: usize,
+    valid_vocab: usize,
+    params: SamplingParams,
+    rng: &mut Rng64,
+) -> (usize, u32) {
+    if params.is_greedy() {
+        return verify_speculative_greedy(drafts, target_logits_all, vocab_stride, valid_vocab);
+    }
     let k = drafts.len().min(DFLASH_NUM_PROPOSALS);
     let mut n_accepted = 0usize;
 
@@ -514,7 +749,7 @@ pub fn verify_speculative_exact(
                 (p_x / q_x).min(1.0)
             };
 
-            if rng.next_f32() <= accept_prob {
+            if accept_prob >= 1.0 || (accept_prob > 0.0 && rng.next_f32() < accept_prob) {
                 n_accepted += 1;
                 continue;
             }
@@ -539,8 +774,6 @@ pub fn verify_speculative_exact(
                     *v *= inv;
                 }
                 sample_sparse(&scratch, rng)
-            } else if params.is_greedy() {
-                argmax_token(row)
             } else {
                 // Degenerate numerical fallback: resample directly from target p_j.
                 compute_sparse_probs_into(row, params, &mut scratch);
@@ -551,12 +784,8 @@ pub fn verify_speculative_exact(
 
         // All k drafts accepted -> sample bonus token from target distribution p_k.
         let bonus_row = &target_logits_all[k * vocab_stride..k * vocab_stride + valid_vocab];
-        let bonus = if params.is_greedy() {
-            argmax_token(bonus_row)
-        } else {
-            compute_sparse_probs_into(bonus_row, params, &mut scratch);
-            sample_sparse(&scratch, rng)
-        };
+        compute_sparse_probs_into(bonus_row, params, &mut scratch);
+        let bonus = sample_sparse(&scratch, rng);
         (n_accepted, bonus)
     })
 }
@@ -1256,5 +1485,315 @@ mod tests {
         // Greedy selection after penalties/bias now picks token 0 (3.5) instead of formerly highest token 1 (4.0).
         let mut rng = Rng64::new(1);
         assert_eq!(sample_from_logits(&logits, SamplingParams::default(), &mut rng), 0);
+    }
+
+    #[test]
+    fn block_accept_env_toggle_and_greedy_zero_ulp_identical() {
+        assert!(parse_block_accept_env_str(None));
+        assert!(parse_block_accept_env_str(Some("1")));
+        assert!(parse_block_accept_env_str(Some("true")));
+        assert!(!parse_block_accept_env_str(Some("0")));
+        assert!(!parse_block_accept_env_str(Some("false")));
+        assert!(!parse_block_accept_env_str(Some("NO")));
+        assert!(!parse_block_accept_env_str(Some("off")));
+
+        // Greedy (temp <= 0.0) must match 0-ULP identically across block_accept, Leviathan-Chen,
+        // and verify_speculative_exact for partial accept, 0 accept, and all-k accept.
+        let valid_vocab = 16usize;
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+        };
+        let mut cand_ids = [[0u32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+        let mut q_probs = [[0.0f32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+        for s in 0..DFLASH_NUM_PROPOSALS {
+            for c in 0..DFLASH_TOPK {
+                cand_ids[s][c] = c as u32;
+            }
+            q_probs[s][0] = 1.0;
+        }
+
+        // Target argmaxes: row 0 -> 3, row 1 -> 7, row 2 -> 11, bonus row 3 -> 14.
+        let mut logits_all = vec![-5.0f32; 4 * valid_vocab];
+        logits_all[0 * valid_vocab + 3] = 5.0;
+        logits_all[1 * valid_vocab + 7] = 5.0;
+        logits_all[2 * valid_vocab + 11] = 5.0;
+        logits_all[3 * valid_vocab + 14] = 5.0;
+
+        for (drafts, expected) in [
+            (&[3u32, 7, 11][..], (3usize, 14u32)),
+            (&[3u32, 7, 9][..], (2usize, 11u32)),
+            (&[1u32, 7, 11][..], (0usize, 3u32)),
+        ] {
+            let mut rng_a = Rng64::new(99);
+            let mut rng_b = Rng64::new(99);
+            let mut rng_c = Rng64::new(99);
+            let r_block = block_accept(
+                drafts,
+                &cand_ids,
+                &q_probs,
+                &logits_all,
+                valid_vocab,
+                valid_vocab,
+                greedy,
+                &mut rng_a,
+            );
+            let r_lc = verify_speculative_leviathan_chen(
+                drafts,
+                &cand_ids,
+                &q_probs,
+                &logits_all,
+                valid_vocab,
+                valid_vocab,
+                greedy,
+                &mut rng_b,
+            );
+            let r_exact = verify_speculative_exact(
+                drafts,
+                &cand_ids,
+                &q_probs,
+                &logits_all,
+                valid_vocab,
+                valid_vocab,
+                greedy,
+                &mut rng_c,
+            );
+            assert_eq!(r_block, expected);
+            assert_eq!(r_lc, expected);
+            assert_eq!(r_exact, expected);
+        }
+    }
+
+    #[test]
+    fn block_accept_preserves_exact_2_token_joint_and_marginal_target_distribution() {
+        // 2-token synthetic verification with:
+        // - pos 0: draft over-proposes token 0 (q0=0.8 vs p0=0.4) and omits token 19 (outside support!)
+        // - pos 1: draft under-proposes token 2 (q1=0.3 vs p1=0.7) -> correlated ratio compensation!
+        let valid_vocab = 24usize;
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+        };
+
+        let mut p0_logits = vec![-30.0f32; valid_vocab];
+        p0_logits[0] = 0.4f32.ln();
+        p0_logits[1] = 0.35f32.ln();
+        p0_logits[19] = 0.25f32.ln(); // outside 16-candidate draft support
+
+        let mut p1_logits = vec![-30.0f32; valid_vocab];
+        p1_logits[2] = 0.7f32.ln();
+        p1_logits[3] = 0.2f32.ln();
+        p1_logits[20] = 0.1f32.ln(); // outside 16-candidate draft support
+
+        let mut p2_logits = vec![-30.0f32; valid_vocab];
+        p2_logits[0] = 0.0;
+
+        let p0 = compute_probs_top_p(&p0_logits, params);
+        let p1 = compute_probs_top_p(&p1_logits, params);
+
+        let mut cand_ids = [[0u32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+        let mut cand_logits = [[-30.0f32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+        for s in 0..2 {
+            for c in 0..DFLASH_TOPK {
+                cand_ids[s][c] = c as u32;
+            }
+        }
+        cand_logits[0][0] = 0.8f32.ln();
+        cand_logits[0][1] = 0.2f32.ln();
+        cand_logits[1][2] = 0.3f32.ln();
+        cand_logits[1][3] = 0.7f32.ln();
+
+        // Analytical 2-token exactness verification over all (y0, y1) pairs!
+        let q0 = compute_probs_top_p(&cand_logits[0], params);
+        let q1 = compute_probs_top_p(&cand_logits[1], params);
+        let mut analytical_joint = vec![vec![0.0f64; valid_vocab]; valid_vocab];
+        for d0 in 0..DFLASH_TOPK {
+            let q0_d0 = q0[d0] as f64;
+            if q0_d0 <= 0.0 {
+                continue;
+            }
+            let r1 = (p0[d0] as f64 / q0_d0).min(1.0);
+            let mut z1 = 0.0f64;
+            for y1 in 0..valid_vocab {
+                let q1_y1 = if y1 < DFLASH_TOPK { q1[y1] as f64 } else { 0.0 };
+                z1 += (r1 * (p1[y1] as f64) - q1_y1).max(0.0);
+            }
+            let s1 = z1 + (1.0 - r1);
+            let beta1 = if s1 > 0.0 { z1 / s1 } else { 0.0 };
+
+            for d1 in 0..DFLASH_TOPK {
+                let q1_d1 = q1[d1] as f64;
+                if q1_d1 <= 0.0 {
+                    continue;
+                }
+                let r2 = (r1 * (p1[d1] as f64) / q1_d1).min(1.0);
+                // L = 2 emits (d0, d1)
+                analytical_joint[d0][d1] += q0_d0 * q1_d1 * r2;
+                // L = 1 emits (d0, y1 ~ residual_1)
+                if z1 > 0.0 {
+                    for y1 in 0..valid_vocab {
+                        let q1_y1 = if y1 < DFLASH_TOPK { q1[y1] as f64 } else { 0.0 };
+                        let res = (r1 * (p1[y1] as f64) - q1_y1).max(0.0);
+                        analytical_joint[d0][y1] += q0_d0 * q1_d1 * (1.0 - r2) * beta1 * (res / z1);
+                    }
+                }
+                // L = 0 resamples y0 ~ (p0 - q0)_+, then next step samples y1 ~ p1
+                let rej_to_0 = q0_d0 * q1_d1 * (1.0 - r2) * (1.0 - beta1);
+                let mut z0 = 0.0f64;
+                for y0 in 0..valid_vocab {
+                    let q0_y0 = if y0 < DFLASH_TOPK { q0[y0] as f64 } else { 0.0 };
+                    z0 += ((p0[y0] as f64) - q0_y0).max(0.0);
+                }
+                if z0 > 0.0 {
+                    for y0 in 0..valid_vocab {
+                        let q0_y0 = if y0 < DFLASH_TOPK { q0[y0] as f64 } else { 0.0 };
+                        let res0 = ((p0[y0] as f64) - q0_y0).max(0.0);
+                        for y1 in 0..valid_vocab {
+                            analytical_joint[y0][y1] += rej_to_0 * (res0 / z0) * (p1[y1] as f64);
+                        }
+                    }
+                }
+            }
+        }
+        let mut max_analytical_err = 0.0f64;
+        for y0 in 0..valid_vocab {
+            for y1 in 0..valid_vocab {
+                let target_p = (p0[y0] as f64) * (p1[y1] as f64);
+                max_analytical_err = max_analytical_err.max((analytical_joint[y0][y1] - target_p).abs());
+            }
+        }
+        assert!(
+            max_analytical_err < 1e-6,
+            "analytical 2-token block_accept distribution error too large: {max_analytical_err:.3e}"
+        );
+
+        // Monte Carlo verification of the actual `block_accept` implementation.
+        let mut logits_all = Vec::with_capacity(3 * valid_vocab);
+        logits_all.extend_from_slice(&p0_logits);
+        logits_all.extend_from_slice(&p1_logits);
+        logits_all.extend_from_slice(&p2_logits);
+
+        let mut rng = Rng64::new(2024_0310);
+        let trials = 60_000usize;
+        let mut counts_y0 = vec![0usize; valid_vocab];
+        let mut counts_y1 = vec![0usize; valid_vocab];
+        for _ in 0..trials {
+            let (drafts, q_probs) = sample_dflash_drafts(&cand_ids, &cand_logits, 2, params, &mut rng);
+            let (n_acc, next_tok) = block_accept(
+                &drafts[..2],
+                &cand_ids,
+                &q_probs,
+                &logits_all,
+                valid_vocab,
+                valid_vocab,
+                params,
+                &mut rng,
+            );
+            let (y0, y1) = match n_acc {
+                2 => (drafts[0], drafts[1]),
+                1 => (drafts[0], next_tok),
+                _ => (next_tok, sample_from_logits(&p1_logits, params, &mut rng)),
+            };
+            counts_y0[y0 as usize] += 1;
+            counts_y1[y1 as usize] += 1;
+        }
+
+        let l1_y0: f32 = p0
+            .iter()
+            .zip(counts_y0.iter())
+            .map(|(&p, &c)| (p - (c as f32 / trials as f32)).abs())
+            .sum();
+        let l1_y1: f32 = p1
+            .iter()
+            .zip(counts_y1.iter())
+            .map(|(&p, &c)| (p - (c as f32 / trials as f32)).abs())
+            .sum();
+        assert!(l1_y0 < 0.02, "block_accept marginal y0 L1 error too large: {l1_y0:.4}");
+        assert!(l1_y1 < 0.02, "block_accept marginal y1 L1 error too large: {l1_y1:.4}");
+        assert!(counts_y0[19] > 12_000, "outside-support token 19 under-sampled: {}", counts_y0[19]);
+        assert!(counts_y1[20] > 4_500, "outside-support token 20 under-sampled: {}", counts_y1[20]);
+    }
+
+    #[test]
+    fn block_accept_beats_leviathan_chen_acceptance_on_correlated_distributions() {
+        // Correlated 2-slot setup:
+        // Slot 0: draft over-proposes token 0 (q0[0]=0.8 vs p0[0]=0.4 -> ratio=0.5).
+        // Slot 1: draft under-proposes token 0 (q1[0]=0.4 vs p1[0]=0.8 -> ratio=2.0).
+        // Joint ratio on (0, 0) is 0.5 * 2.0 = 1.0, so block_accept accepts BOTH tokens with
+        // probability 1.0 whenever (0, 0) is drafted, whereas Leviathan-Chen rejects slot 0 50% of the time!
+        let valid_vocab = 16usize;
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+        };
+
+        let mut p0_logits = vec![-30.0f32; valid_vocab];
+        p0_logits[0] = 0.4f32.ln();
+        p0_logits[1] = 0.6f32.ln();
+
+        let mut p1_logits = vec![-30.0f32; valid_vocab];
+        p1_logits[0] = 0.8f32.ln();
+        p1_logits[1] = 0.2f32.ln();
+
+        let mut p2_logits = vec![-30.0f32; valid_vocab];
+        p2_logits[0] = 0.0;
+
+        let mut logits_all = Vec::with_capacity(3 * valid_vocab);
+        logits_all.extend_from_slice(&p0_logits);
+        logits_all.extend_from_slice(&p1_logits);
+        logits_all.extend_from_slice(&p2_logits);
+
+        let mut cand_ids = [[0u32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+        let mut cand_logits = [[-30.0f32; DFLASH_TOPK]; DFLASH_NUM_PROPOSALS];
+        for s in 0..2 {
+            for c in 0..DFLASH_TOPK {
+                cand_ids[s][c] = c as u32;
+            }
+        }
+        cand_logits[0][0] = 0.8f32.ln();
+        cand_logits[0][1] = 0.2f32.ln();
+        cand_logits[1][0] = 0.4f32.ln();
+        cand_logits[1][1] = 0.6f32.ln();
+
+        let trials = 25_000usize;
+        let mut rng_block = Rng64::new(777);
+        let mut rng_lc = Rng64::new(777);
+        let mut acc_block = 0usize;
+        let mut acc_lc = 0usize;
+
+        for _ in 0..trials {
+            let (d_b, q_b) = sample_dflash_drafts(&cand_ids, &cand_logits, 2, params, &mut rng_block);
+            let (n_b, _) = block_accept(
+                &d_b[..2],
+                &cand_ids,
+                &q_b,
+                &logits_all,
+                valid_vocab,
+                valid_vocab,
+                params,
+                &mut rng_block,
+            );
+            acc_block += n_b;
+
+            let (d_l, q_l) = sample_dflash_drafts(&cand_ids, &cand_logits, 2, params, &mut rng_lc);
+            let (n_l, _) = verify_speculative_leviathan_chen(
+                &d_l[..2],
+                &cand_ids,
+                &q_l,
+                &logits_all,
+                valid_vocab,
+                valid_vocab,
+                params,
+                &mut rng_lc,
+            );
+            acc_lc += n_l;
+        }
+
+        let mean_block = acc_block as f64 / trials as f64;
+        let mean_lc = acc_lc as f64 / trials as f64;
+        assert!(
+            mean_block > mean_lc + 0.10,
+            "expected block_accept ({mean_block:.4}) > Leviathan-Chen ({mean_lc:.4}) + 0.10"
+        );
     }
 }

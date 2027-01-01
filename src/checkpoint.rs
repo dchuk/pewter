@@ -427,6 +427,16 @@ pub fn model_fingerprint_hash(model_fingerprint: &str) -> u64 {
     fnv1a_bytes(model_fingerprint.as_bytes())
 }
 
+/// Extract modification time in nanoseconds since `UNIX_EPOCH` (falling back to `0`).
+#[inline]
+fn metadata_mtime_ns(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
 /// Compute a deterministic 64-bit FNV-1a hex fingerprint uniquely identifying a model build
 /// and active sequence configuration (`model_path`, file size, architecture, quantization, `max_seq`).
 pub fn compute_model_fingerprint(
@@ -450,16 +460,117 @@ pub fn compute_model_fingerprint(
     format!("{h:016x}")
 }
 
-/// Convenience wrapper around [`compute_model_fingerprint`] that reads `model_path` file size
-/// from filesystem metadata (falling back to `0` if unavailable).
+/// Compute a deterministic 64-bit FNV-1a hex fingerprint incorporating weight file `mtime_ns`
+/// (nanoseconds since `UNIX_EPOCH`) so same-size in-place weight swaps invalidate stale `.pupcp`
+/// checkpoints.
+pub fn compute_model_fingerprint_with_mtime(
+    model_path: &Path,
+    model_size_bytes: u64,
+    mtime_ns: u128,
+    arch: &str,
+    quant: &str,
+    max_seq: usize,
+) -> String {
+    let mut h = FNV1A_OFFSET_BASIS;
+    h = fnv1a_update(h, b"pewter-model-fp-v2\0");
+    h = fnv1a_update(h, model_path.to_string_lossy().as_bytes());
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, &model_size_bytes.to_le_bytes());
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, &mtime_ns.to_le_bytes());
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, arch.as_bytes());
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, quant.as_bytes());
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, &(max_seq as u64).to_le_bytes());
+    format!("{h:016x}")
+}
+
+/// Compute a deterministic 64-bit FNV-1a hex fingerprint over a directory of weight shards by
+/// hashing sorted `(filename, len, mtime_ns)` entries alongside `model_path`, `arch`, `quant`,
+/// and `max_seq`.
+pub fn compute_model_fingerprint_with_entries(
+    model_path: &Path,
+    entries: &[(&str, u64, u128)],
+    arch: &str,
+    quant: &str,
+    max_seq: usize,
+) -> String {
+    let mut sorted: Vec<(&str, u64, u128)> = entries.to_vec();
+    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+    let mut h = FNV1A_OFFSET_BASIS;
+    h = fnv1a_update(h, b"pewter-model-fp-dir-v2\0");
+    h = fnv1a_update(h, model_path.to_string_lossy().as_bytes());
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, &(sorted.len() as u64).to_le_bytes());
+    for (name, len, mtime_ns) in sorted {
+        h = fnv1a_update(h, b"\0");
+        h = fnv1a_update(h, name.as_bytes());
+        h = fnv1a_update(h, b"\0");
+        h = fnv1a_update(h, &len.to_le_bytes());
+        h = fnv1a_update(h, &mtime_ns.to_le_bytes());
+    }
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, arch.as_bytes());
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, quant.as_bytes());
+    h = fnv1a_update(h, b"\0");
+    h = fnv1a_update(h, &(max_seq as u64).to_le_bytes());
+    format!("{h:016x}")
+}
+
+/// Convenience wrapper that reads `model_path` size and modification time (`mtime_ns`) from
+/// filesystem metadata. When `model_path` is a directory of shards, hashes sorted
+/// `(filename, len, mtime_ns)` entries so in-place same-size shard swaps invalidate stale
+/// `.pupcp` checkpoints cleanly.
 pub fn compute_model_fingerprint_from_path(
     model_path: &Path,
     arch: &str,
     quant: &str,
     max_seq: usize,
 ) -> String {
-    let size = fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
-    compute_model_fingerprint(model_path, size, arch, quant, max_seq)
+    match fs::metadata(model_path) {
+        Ok(meta) if meta.is_dir() => {
+            let mut owned_entries: Vec<(String, u64, u128)> = Vec::new();
+            if let Ok(rd) = fs::read_dir(model_path) {
+                for ent in rd.flatten() {
+                    if let Ok(em) = ent.metadata()
+                        && em.is_file()
+                    {
+                        let name = ent.file_name().to_string_lossy().into_owned();
+                        owned_entries.push((name, em.len(), metadata_mtime_ns(&em)));
+                    }
+                }
+            }
+            if owned_entries.is_empty() {
+                compute_model_fingerprint_with_mtime(
+                    model_path,
+                    meta.len(),
+                    metadata_mtime_ns(&meta),
+                    arch,
+                    quant,
+                    max_seq,
+                )
+            } else {
+                let borrowed: Vec<(&str, u64, u128)> = owned_entries
+                    .iter()
+                    .map(|(n, l, m)| (n.as_str(), *l, *m))
+                    .collect();
+                compute_model_fingerprint_with_entries(model_path, &borrowed, arch, quant, max_seq)
+            }
+        }
+        Ok(meta) => compute_model_fingerprint_with_mtime(
+            model_path,
+            meta.len(),
+            metadata_mtime_ns(&meta),
+            arch,
+            quant,
+            max_seq,
+        ),
+        Err(_) => compute_model_fingerprint_with_mtime(model_path, 0, 0, arch, quant, max_seq),
+    }
 }
 
 /// 4 KiB page-aligned crash-safe Generation Header (`PUPGH001`) prefixed to persisted `.pupcp` files.
@@ -4903,5 +5014,60 @@ mod tests {
         assert!(freed_crit > 0);
         assert_eq!(bank.len(), 0);
         assert_eq!(bank.shallow_count(), 0);
+    }
+
+    #[test]
+    fn model_fingerprint_changes_when_mtime_changes_on_same_size_file_or_shard_dir() {
+        // 1. Pure helpers: same size + different mtime_ns -> distinct fingerprint.
+        let p = Path::new("weights/model.pupbin");
+        let fp_t1 = compute_model_fingerprint_with_mtime(p, 4096, 1_700_000_000_000_000_000, "qwen4", "q4", 8192);
+        let fp_t2 = compute_model_fingerprint_with_mtime(p, 4096, 1_700_000_001_000_000_000, "qwen4", "q4", 8192);
+        assert_ne!(fp_t1, fp_t2, "same-size weight swap with different mtime_ns must invalidate fingerprint");
+        assert_eq!(
+            fp_t1,
+            compute_model_fingerprint_with_mtime(p, 4096, 1_700_000_000_000_000_000, "qwen4", "q4", 8192)
+        );
+
+        // 2. Directory entries: order-independent sorting, sensitive to any shard mtime_ns change.
+        let dir_p = Path::new("weights/sharded");
+        let e_a = [("shard-00001.safetensors", 1024u64, 100u128), ("shard-00002.safetensors", 1024, 200)];
+        let e_b = [("shard-00002.safetensors", 1024u64, 200u128), ("shard-00001.safetensors", 1024, 100)];
+        let e_swapped = [("shard-00001.safetensors", 1024u64, 100u128), ("shard-00002.safetensors", 1024, 201)];
+        let fp_dir_a = compute_model_fingerprint_with_entries(dir_p, &e_a, "qwen4", "q4", 8192);
+        let fp_dir_b = compute_model_fingerprint_with_entries(dir_p, &e_b, "qwen4", "q4", 8192);
+        let fp_dir_swapped = compute_model_fingerprint_with_entries(dir_p, &e_swapped, "qwen4", "q4", 8192);
+        assert_eq!(fp_dir_a, fp_dir_b, "directory fingerprint must be independent of read_dir order");
+        assert_ne!(fp_dir_a, fp_dir_swapped, "same-size shard mtime change must invalidate directory fingerprint");
+
+        // 3. Real filesystem check inside gitignored `target/scratch/` (never `/tmp`).
+        let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_mtime_fingerprint");
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir_all(&scratch).unwrap();
+
+        let shard1 = scratch.join("model-00001.bin");
+        let shard2 = scratch.join("model-00002.bin");
+        fs::write(&shard1, b"AAAA1111").unwrap();
+        fs::write(&shard2, b"BBBB2222").unwrap();
+
+        let t1 = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_010);
+        let t2 = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_020);
+        fs::OpenOptions::new().write(true).open(&shard1).unwrap().set_modified(t1).unwrap();
+        fs::OpenOptions::new().write(true).open(&shard2).unwrap().set_modified(t1).unwrap();
+
+        let file_fp_1 = compute_model_fingerprint_from_path(&shard1, "qwen4", "q4", 4096);
+        let dir_fp_1 = compute_model_fingerprint_from_path(&scratch, "qwen4", "q4", 4096);
+
+        // Overwrite `shard1` with exact same byte length (8 bytes) and bumped mtime.
+        fs::write(&shard1, b"CCCC3333").unwrap();
+        fs::OpenOptions::new().write(true).open(&shard1).unwrap().set_modified(t2).unwrap();
+
+        let file_fp_2 = compute_model_fingerprint_from_path(&shard1, "qwen4", "q4", 4096);
+        let dir_fp_2 = compute_model_fingerprint_from_path(&scratch, "qwen4", "q4", 4096);
+
+        assert_ne!(file_fp_1, file_fp_2, "single-file fingerprint must change on same-size mtime bump");
+        assert_ne!(dir_fp_1, dir_fp_2, "shard-dir fingerprint must change on same-size shard mtime bump");
+
+        let _ = fs::remove_dir_all(&scratch);
     }
 }

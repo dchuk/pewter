@@ -85,6 +85,7 @@ struct Bf16MatmulParams {
 // =============================================================================
 // Grid:  threadgroups = ((M + 7) / 8, 1, 1), threadsPerThreadgroup = (128, 1, 1)
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void q8_gemv_t1(
     const device bfloat* x  [[buffer(0)]],
     const device uchar*  q  [[buffer(1)]],
@@ -206,6 +207,7 @@ kernel void q8_gemv_t1(
 // =============================================================================
 // Grid:  threadgroups = ((M + 7) / 8, 1, 1), threadsPerThreadgroup = (32, 1, 1)
 
+[[max_total_threads_per_threadgroup(32)]]
 kernel void q8_gemv_t1_shortk(
     const device bfloat* x  [[buffer(0)]],
     const device uchar*  q  [[buffer(1)]],
@@ -822,6 +824,149 @@ kernel void q8_gemm_prefill(
     }
 }
 
+// 3b. Apple7 Register-Prefetched Prefill Q8 MMA GEMM (`youssofal/MTPLX` `d537b0cc`,
+//     gated by `PUPS_Q8_PREFILL_OPT`, default ON; 0-ULP bit-exact parity with `q8_gemm_prefill`):
+//     Hoists `min(t0 + x_tok, p.B - 1)` / `min(r0 + w_loc, p.M - 1)` clamps & TG destination
+//     pointers outside the `k0`-loop, steps device pointers incrementally, and overlaps next-tile
+//     DRAM/L2 register prefetch with the 32 hardware `simdgroup_multiply_accumulate` ops!
+// Grid:  threadgroups = ((M + 63) / 64, (T + 31) / 32, 1), threadsPerThreadgroup = (128, 1, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void q8_gemm_prefill_opt(
+    const device bfloat* x  [[buffer(0)]],
+    const device uchar*  q  [[buffer(1)]],
+    const device half*   s  [[buffer(2)]],
+    device bfloat*       y  [[buffer(3)]],
+    constant Q8GemvParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    // 2D tile swizzle (GROUP_N = 4): all token blocks share the same 256 weight rows in L2!
+    const uint linear     = tgid.y * ntg.x + tgid.x;
+    const uint panel_size = 4u * ntg.y;
+    const uint panel      = linear / panel_size;
+    const uint in_panel   = linear % panel_size;
+    const uint n_start    = panel * 4u;
+    const uint group_w    = metal::min(4u, ntg.x - n_start);
+    const uint m_blk      = in_panel / group_w;
+    const uint n_blk      = n_start + (in_panel % group_w);
+
+    const uint t0 = m_blk * 32u;
+    const uint r0 = n_blk * 64u;
+    if (t0 >= p.B || r0 >= p.M || p.N == 0u) {
+        return;
+    }
+
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half sX[32 * 36]; // 2,304 B
+            alignas(16) half sW[32 * 72]; // 4,608 B
+        } tiles;
+        alignas(16) float c_out[4 * 128]; // 2,048 B
+    } smem;
+    threadgroup half* sX = smem.tiles.sX;
+    threadgroup half* sW = smem.tiles.sW;
+
+    simdgroup_float8x8 C[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    // Hoist clamped row indices, device pointers, and TG destination pointers outside k0-loop!
+    const uint x_tok = tid >> 2;
+    const uint x_qtr = tid & 3u;
+    const uint x_row_idx = metal::min(t0 + x_tok, p.B - 1u);
+    const device uint4* x4_row = reinterpret_cast<const device uint4*>(x)
+        + ulong(x_row_idx) * ulong(p.N >> 3) + ulong(x_qtr);
+    threadgroup half4* sx_dst4 = reinterpret_cast<threadgroup half4*>(sX + x_tok * 36u + x_qtr * 8u);
+
+    const uint w_loc = tid >> 1;
+    const uint w_hlf = tid & 1u;
+    const uint w_row_idx = metal::min(r0 + w_loc, p.M - 1u);
+    const device uint4* q4_row = reinterpret_cast<const device uint4*>(q)
+        + ulong(w_row_idx) * ulong(p.N >> 4) + ulong(w_hlf);
+    const device half* s_row = s + ulong(w_row_idx) * ulong(p.N >> 7);
+    threadgroup half* sw_col = sW + (w_hlf * 16u) * 72u + w_loc;
+
+    // Register-prefetch k0 = 0 before entering the K-loop
+    uint4 pf_xv = x4_row[0];
+    uint4 pf_qv = q4_row[0];
+    half  pf_sc = s_row[0];
+
+    for (uint k0 = 0u; k0 < p.N; k0 += 32u) {
+        sx_dst4[0] = bf4_u2_to_half4_fast(pf_xv.xy);
+        sx_dst4[1] = bf4_u2_to_half4_fast(pf_xv.zw);
+
+        const half2 sc2 = half2(pf_sc);
+        q8_dequant_u32_col_swar(pf_qv.x, sc2, sw_col +  0u * 72u, 72u);
+        q8_dequant_u32_col_swar(pf_qv.y, sc2, sw_col +  4u * 72u, 72u);
+        q8_dequant_u32_col_swar(pf_qv.z, sc2, sw_col +  8u * 72u, 72u);
+        q8_dequant_u32_col_swar(pf_qv.w, sc2, sw_col + 12u * 72u, 72u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Issue next K-tile loads into registers BEFORE 32 hardware MMA ops to hide latency!
+        const uint k_next = k0 + 32u;
+        x4_row += 4u;
+        q4_row += 2u;
+        if (k_next < p.N) {
+            pf_xv = x4_row[0];
+            pf_qv = q4_row[0];
+            pf_sc = s_row[k_next >> 7];
+        }
+
+        #pragma unroll
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 B0, B1, A0, A1;
+            simdgroup_load(B0, sW + ks * 72u + sg * 16u + 0u, 72ul);
+            simdgroup_load(B1, sW + ks * 72u + sg * 16u + 8u, 72ul);
+            simdgroup_load(A0, sX +  0u * 36u + ks, 36ul);
+            simdgroup_load(A1, sX +  8u * 36u + ks, 36ul);
+            simdgroup_multiply_accumulate(C[0][0], A0, B0, C[0][0]);
+            simdgroup_multiply_accumulate(C[0][1], A0, B1, C[0][1]);
+            simdgroup_multiply_accumulate(C[1][0], A1, B0, C[1][0]);
+            simdgroup_multiply_accumulate(C[1][1], A1, B1, C[1][1]);
+            simdgroup_load(A0, sX + 16u * 36u + ks, 36ul);
+            simdgroup_load(A1, sX + 24u * 36u + ks, 36ul);
+            simdgroup_multiply_accumulate(C[2][0], A0, B0, C[2][0]);
+            simdgroup_multiply_accumulate(C[2][1], A0, B1, C[2][1]);
+            simdgroup_multiply_accumulate(C[3][0], A1, B0, C[3][0]);
+            simdgroup_multiply_accumulate(C[3][1], A1, B1, C[3][1]);
+        }
+        if (k_next < p.N) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint y_stride = (p.out_f32 != 0u) ? p.out_f32 : p.M;
+    threadgroup float* myC = smem.c_out + sg * 128u;
+    const uint cb = r0 + sg * 16u;
+    const uint lr_off = lane >> 4;
+    const uint lc     = lane & 15u;
+    const bool col_ok = (cb + lc) < p.M;
+    for (uint bi = 0u; bi < 4u; ++bi) {
+        const uint t_base = t0 + bi * 8u;
+        simdgroup_store(C[bi][0], myC + 0u, 16ul);
+        simdgroup_store(C[bi][1], myC + 8u, 16ul);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (col_ok) {
+            #pragma unroll
+            for (uint r = 0u; r < 8u; r += 2u) {
+                const uint lr = r + lr_off;
+                if ((t_base + lr) < p.B) {
+                    y[ulong(t_base + lr) * ulong(y_stride) + ulong(cb + lc)] = bfloat(myC[lr * 16u + lc]);
+                }
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // =============================================================================
 // 4. Q8 LM Head (FP32 Logits): T=1, Small-Batch (B <= 8 MMA), and Shortlist Tiles (MMA)
 // =============================================================================
@@ -829,6 +974,7 @@ kernel void q8_gemm_prefill(
 // q8_lm_head_batch:     Grid threadgroups = ((M + 3) / 4, 1, 1), threadsPerThreadgroup = (128, 1, 1)
 // q8_lm_head_shortlist: Grid threadgroups = ((M_active * 16 + 3) / 4, 1, 1), threads = (128, 1, 1)
 
+[[max_total_threads_per_threadgroup(128)]]
 kernel void q8_lm_head_t1(
     const device bfloat* x      [[buffer(0)]],
     const device uchar*  q      [[buffer(1)]],
@@ -923,6 +1069,7 @@ kernel void q8_lm_head_t1(
 
 // Short-K zero-barrier single-SG Q8 LM head (B = 1 -> FP32 logits, K=2048).
 // Grid:  threadgroups = ((M + 7) / 8, 1, 1), threadsPerThreadgroup = (32, 1, 1)
+[[max_total_threads_per_threadgroup(32)]]
 kernel void q8_lm_head_t1_shortk(
     const device bfloat* x      [[buffer(0)]],
     const device uchar*  q      [[buffer(1)]],

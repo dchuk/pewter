@@ -2590,6 +2590,346 @@ pub const DEFAULT_MOE_TOTAL_EXPERTS: usize = 256;
 /// Default active top-K experts per token per layer (`Pack-of-Pups` = 8 experts).
 pub const DEFAULT_MOE_TOP_K: usize = 8;
 
+/// Default resident MoE bandwidth cost per expected unique expert across layers (ms).
+pub const DEFAULT_ROOFLINE_EXPERT_MS: f64 = 0.08;
+/// Default Metal GEMM / MoE SIMD tile row width (`4` rows; crossing `M > 4` incurs `tile_jump`).
+pub const DEFAULT_ROOFLINE_TILE_WIDTH: usize = 4;
+/// Default discrete step cost (ms) incurred when verify batch `M` crosses a `roofline_tile_width` boundary.
+pub const DEFAULT_ROOFLINE_TILE_JUMP_MS: f64 = 0.35;
+
+/// Parse a `PUPS_ROOFLINE_COST` env value (`"0"|"false"|"off"|"no"` disables; everything else enables).
+#[inline]
+pub fn parse_pups_roofline_cost_env(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Returns whether the MoE roofline verify cost model (`cost(M) = fixed + E*(1 - ((E - K)/E)^M) + tile_jump`)
+/// is enabled via `PUPS_ROOFLINE_COST` (defaults to `true` ON; set `PUPS_ROOFLINE_COST=0` to revert
+/// to legacy tiered / linear cost for clean paired A/B testing).
+pub fn pups_roofline_cost_enabled() -> bool {
+    std::env::var("PUPS_ROOFLINE_COST")
+        .map(|raw| parse_pups_roofline_cost_env(&raw))
+        .unwrap_or(true)
+}
+
+/// Sliding window size (`5` samples) for winsorized median latency estimation in [`PupsRoundCostTable`].
+pub const PUPS_COST_WINDOW: usize = 5;
+/// Maximum verify batch width tracked by [`PupsRoundCostTable`] (`1` serial + `7` draft slots = `8`).
+pub const PUPS_COST_MAX_WIDTH: usize = DFLASH_BLOCK_SIZE;
+/// Minimum KV context length at which the adaptive serial cutoff may disengage speculation (`32,768`).
+pub const PUPS_SERIAL_CUTOFF_MIN_KV_LEN: usize = 32_768;
+/// Relative throughput deficit (`5%`) below serial baseline that counts toward serial fallback.
+pub const PUPS_SERIAL_CUTOFF_MARGIN: f64 = 0.05;
+/// Consecutive rounds trailing serial by `>= 5%` before falling back to serial `T=1`.
+pub const PUPS_SERIAL_CUTOFF_STREAK: usize = 3;
+
+/// Map KV cache length `kv_len` to a coarse log2 bucket for adaptive serial-cutoff re-probing:
+/// `0..4096 -> 0`, `4096..8192 -> 1`, `8192..16384 -> 2`, `16384..32768 -> 3`,
+/// `32768..65536 -> 4`, `65536..131072 -> 5`, ...
+#[inline]
+pub fn pups_kv_bucket(kv_len: usize) -> usize {
+    if kv_len < 4096 {
+        0
+    } else {
+        ((usize::BITS - 1 - kv_len.leading_zeros()) as usize).saturating_sub(11)
+    }
+}
+
+/// Fixed-capacity 5-sample ring buffer computing a winsorized median immune to single/dual spikes.
+#[derive(Debug, Clone)]
+struct WinsorizedWindow5 {
+    samples: [f64; PUPS_COST_WINDOW],
+    len: usize,
+    cursor: usize,
+}
+
+impl Default for WinsorizedWindow5 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WinsorizedWindow5 {
+    const fn new() -> Self {
+        Self {
+            samples: [0.0; PUPS_COST_WINDOW],
+            len: 0,
+            cursor: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.samples = [0.0; PUPS_COST_WINDOW];
+        self.len = 0;
+        self.cursor = 0;
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push(&mut self, value: f64) {
+        if !value.is_finite() || value <= 0.0 {
+            return;
+        }
+        self.samples[self.cursor] = value;
+        self.cursor = (self.cursor + 1) % PUPS_COST_WINDOW;
+        if self.len < PUPS_COST_WINDOW {
+            self.len += 1;
+        }
+    }
+
+    /// Compute the 5-sample winsorized median (clamping min->second-min and max->second-max when
+    /// `len >= 3`, then returning the exact median of the winsorized sorted slice).
+    fn winsorized_median(&self) -> Option<f64> {
+        let n = self.len;
+        if n == 0 {
+            return None;
+        }
+        let mut buf = [0.0f64; PUPS_COST_WINDOW];
+        buf[..n].copy_from_slice(&self.samples[..n]);
+        buf[..n].sort_by(f64::total_cmp);
+        if n >= 3 {
+            buf[0] = buf[1];
+            buf[n - 1] = buf[n - 2];
+        }
+        if (n & 1) == 1 {
+            Some(buf[n / 2])
+        } else {
+            Some(0.5 * (buf[n / 2 - 1] + buf[n / 2]))
+        }
+    }
+}
+
+/// Live per-verify-width round latency table (`M = 1..=8`) with:
+/// - **5-sample winsorized median** per verify width so one-off GC/thermal/NVMe spikes cannot
+///   distort speculation gates (`beamivalice/sushi` `cost_model.zig`).
+/// - **`epoch_moved` isolation**: calling [`Self::mark_epoch_moved`] after prefill or KV eviction
+///   drops the very next timing observation so async prefill tails never poison cost estimates.
+/// - **Adaptive serial cutoff at `kv_len >= 32768`**: if speculative throughput trails serial by
+///   `>= 5%` for 3 consecutive rounds, falls back to serial `T=1` and automatically re-probes on
+///   KV-bucket transitions (or when `kv_len` shrinks below `32768`).
+#[derive(Debug, Clone)]
+pub struct PupsRoundCostTable {
+    windows: [WinsorizedWindow5; PUPS_COST_MAX_WIDTH],
+    epoch_moved: bool,
+    dropped_epoch_samples: u64,
+    last_kv_bucket: usize,
+    serial_cutoff_active: bool,
+    serial_cutoff_bucket: Option<usize>,
+    trailing_serial_streak: usize,
+    reprobe_count: u64,
+    serial_cutoff_min_kv_len: usize,
+    serial_cutoff_margin: f64,
+    serial_cutoff_streak_limit: usize,
+}
+
+impl Default for PupsRoundCostTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PupsRoundCostTable {
+    /// Construct an empty round cost table with default Pack-of-Pups serial-cutoff thresholds.
+    pub fn new() -> Self {
+        Self {
+            windows: std::array::from_fn(|_| WinsorizedWindow5::new()),
+            epoch_moved: false,
+            dropped_epoch_samples: 0,
+            last_kv_bucket: 0,
+            serial_cutoff_active: false,
+            serial_cutoff_bucket: None,
+            trailing_serial_streak: 0,
+            reprobe_count: 0,
+            serial_cutoff_min_kv_len: PUPS_SERIAL_CUTOFF_MIN_KV_LEN,
+            serial_cutoff_margin: PUPS_SERIAL_CUTOFF_MARGIN,
+            serial_cutoff_streak_limit: PUPS_SERIAL_CUTOFF_STREAK,
+        }
+    }
+
+    /// Reset per-sequence serial-cutoff and epoch state while preserving hardware timing windows.
+    pub fn reset_sequence(&mut self) {
+        self.epoch_moved = false;
+        self.last_kv_bucket = 0;
+        self.serial_cutoff_active = false;
+        self.serial_cutoff_bucket = None;
+        self.trailing_serial_streak = 0;
+    }
+
+    /// Clear all timing windows, counters, and cutoff state.
+    pub fn reset_all(&mut self) {
+        for w in &mut self.windows {
+            w.clear();
+        }
+        self.reset_sequence();
+        self.dropped_epoch_samples = 0;
+        self.reprobe_count = 0;
+    }
+
+    /// Mark that a prefill, KV cache eviction, or rollback epoch boundary just occurred.
+    ///
+    /// The very next [`Self::record_round`] observation will be discarded so async prefill tails
+    /// never poison speculation gates or serial-cutoff streaks.
+    #[inline]
+    pub fn mark_epoch_moved(&mut self) {
+        self.epoch_moved = true;
+    }
+
+    /// Returns `true` if the next timing observation will be dropped due to an epoch boundary.
+    #[inline]
+    pub fn is_epoch_moved(&self) -> bool {
+        self.epoch_moved
+    }
+
+    /// Total number of post-prefill/eviction timing observations dropped via `epoch_moved`.
+    #[inline]
+    pub fn dropped_epoch_samples(&self) -> u64 {
+        self.dropped_epoch_samples
+    }
+
+    /// Returns `true` when adaptive long-context serial cutoff (`kv_len >= 32768`) is active.
+    #[inline]
+    pub fn is_serial_cutoff_active(&self) -> bool {
+        self.serial_cutoff_active
+    }
+
+    /// Current consecutive rounds where speculative throughput trailed serial by `>= 5%`.
+    #[inline]
+    pub fn trailing_serial_streak(&self) -> usize {
+        self.trailing_serial_streak
+    }
+
+    /// Number of KV-bucket transition re-probes triggered after a serial cutoff.
+    #[inline]
+    pub fn reprobe_count(&self) -> u64 {
+        self.reprobe_count
+    }
+
+    /// Most recently observed KV length bucket.
+    #[inline]
+    pub fn last_kv_bucket(&self) -> usize {
+        self.last_kv_bucket
+    }
+
+    /// Number of retained samples (`0..=5`) for verify batch width `verify_width` (`1..=8`).
+    #[inline]
+    pub fn sample_count(&self, verify_width: usize) -> usize {
+        if verify_width == 0 || verify_width > PUPS_COST_MAX_WIDTH {
+            return 0;
+        }
+        self.windows[verify_width - 1].len()
+    }
+
+    /// 5-sample winsorized median round latency (ms) for verify batch width `verify_width` (`1..=8`).
+    #[inline]
+    pub fn median_ms(&self, verify_width: usize) -> Option<f64> {
+        if verify_width == 0 || verify_width > PUPS_COST_MAX_WIDTH {
+            return None;
+        }
+        self.windows[verify_width - 1].winsorized_median()
+    }
+
+    /// Winsorized median serial (`T=1`, `verify_width == 1`) throughput in tokens/sec, if measured.
+    #[inline]
+    pub fn serial_tps(&self) -> Option<f64> {
+        let serial_ms = self.median_ms(1)?;
+        if serial_ms > 0.0 && serial_ms.is_finite() {
+            Some(1000.0 / serial_ms)
+        } else {
+            None
+        }
+    }
+
+    /// Observe the current KV length `kv_len` and re-probe speculation if serial cutoff was active
+    /// and `kv_len` transitioned into a new KV bucket (or dropped below `32,768`).
+    ///
+    /// Returns `true` when serial cutoff was cleared (re-probe triggered).
+    pub fn observe_kv_len(&mut self, kv_len: usize) -> bool {
+        let bucket = pups_kv_bucket(kv_len);
+        self.last_kv_bucket = bucket;
+
+        if kv_len < self.serial_cutoff_min_kv_len {
+            self.trailing_serial_streak = 0;
+            if self.serial_cutoff_active {
+                self.serial_cutoff_active = false;
+                self.serial_cutoff_bucket = None;
+                return true;
+            }
+            return false;
+        }
+
+        if self.serial_cutoff_active && self.serial_cutoff_bucket != Some(bucket) {
+            self.serial_cutoff_active = false;
+            self.serial_cutoff_bucket = None;
+            self.trailing_serial_streak = 0;
+            self.reprobe_count = self.reprobe_count.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// Record one completed round (`verify_width = draft_k + 1`, `emitted_tokens >= 1`,
+    /// `actual_ms`, `kv_len`).
+    ///
+    /// - Updates KV bucket tracking (re-probing if a KV-bucket boundary was crossed).
+    /// - Drops the observation and returns `false` if [`Self::mark_epoch_moved`] was armed.
+    /// - Updates the 5-sample winsorized median window for `verify_width`.
+    /// - At `kv_len >= 32768`, compares speculative throughput against the serial (`M=1`) baseline
+    ///   and activates serial fallback after 3 consecutive rounds trailing by `>= 5%`.
+    pub fn record_round(
+        &mut self,
+        verify_width: usize,
+        emitted_tokens: usize,
+        actual_ms: f64,
+        kv_len: usize,
+    ) -> bool {
+        self.observe_kv_len(kv_len);
+
+        if self.epoch_moved {
+            self.epoch_moved = false;
+            self.dropped_epoch_samples = self.dropped_epoch_samples.saturating_add(1);
+            return false;
+        }
+
+        if verify_width == 0
+            || verify_width > PUPS_COST_MAX_WIDTH
+            || !actual_ms.is_finite()
+            || actual_ms <= 0.0
+        {
+            return false;
+        }
+
+        self.windows[verify_width - 1].push(actual_ms);
+
+        if verify_width >= 2 && kv_len >= self.serial_cutoff_min_kv_len {
+            if let Some(serial_tps) = self.serial_tps() {
+                let emitted = emitted_tokens.max(1) as f64;
+                let spec_tps = emitted * 1000.0 / actual_ms;
+                let cutoff_threshold = serial_tps * (1.0 - self.serial_cutoff_margin);
+                if spec_tps <= cutoff_threshold {
+                    self.trailing_serial_streak = self.trailing_serial_streak.saturating_add(1);
+                    if self.trailing_serial_streak >= self.serial_cutoff_streak_limit {
+                        self.serial_cutoff_active = true;
+                        self.serial_cutoff_bucket = Some(pups_kv_bucket(kv_len));
+                    }
+                } else {
+                    self.trailing_serial_streak = 0;
+                }
+            }
+        } else if kv_len < self.serial_cutoff_min_kv_len {
+            self.trailing_serial_streak = 0;
+        }
+
+        true
+    }
+}
+
 /// Compute the numerically stable top-1 softmax probability `exp(max - lse)` over a logits slice.
 ///
 /// Accumulates `log-sum-exp` in `f64` so large vocabularies (e.g. `248,320` Qwen4 tokens)
@@ -2657,6 +2997,14 @@ pub struct DFlashAdaptiveConfig {
     pub initial_alpha: f64,
     /// Initial SLRU hit-rate prior (`0.55`).
     pub initial_slru_hit_rate: f64,
+    /// Enable MoE roofline verify cost model (`PUPS_ROOFLINE_COST`, default `true` ON; `=0` reverts).
+    pub roofline_cost_enabled: bool,
+    /// Resident unified-memory bandwidth cost per expected unique MoE expert across layers (ms).
+    pub roofline_expert_ms: f64,
+    /// Metal GEMM / MoE SIMD tile row width for discrete `tile_jump` transitions (default `4`).
+    pub roofline_tile_width: usize,
+    /// Discrete step latency (ms) added for each extra `roofline_tile_width` tile boundary crossed.
+    pub roofline_tile_jump_ms: f64,
 }
 
 impl Default for DFlashAdaptiveConfig {
@@ -2678,6 +3026,10 @@ impl Default for DFlashAdaptiveConfig {
             max_cooldown_rounds: 16,
             initial_alpha: 0.72,
             initial_slru_hit_rate: 0.55,
+            roofline_cost_enabled: pups_roofline_cost_enabled(),
+            roofline_expert_ms: DEFAULT_ROOFLINE_EXPERT_MS,
+            roofline_tile_width: DEFAULT_ROOFLINE_TILE_WIDTH,
+            roofline_tile_jump_ms: DEFAULT_ROOFLINE_TILE_JUMP_MS,
         }
     }
 }
@@ -3066,6 +3418,7 @@ pub struct DFlashAdaptiveController {
     last_t1_p_top1: Option<f32>,
     wakeup_count: u64,
     think_gear: ThinkGearTracker,
+    round_cost: PupsRoundCostTable,
 }
 
 impl Default for DFlashAdaptiveController {
@@ -3094,6 +3447,7 @@ impl DFlashAdaptiveController {
             last_t1_p_top1: None,
             wakeup_count: 0,
             think_gear: ThinkGearTracker::new(ThinkGearProfile::Pups),
+            round_cost: PupsRoundCostTable::new(),
             cfg,
         }
     }
@@ -3108,6 +3462,58 @@ impl DFlashAdaptiveController {
         self.low_acc_streak = 0;
         self.last_t1_p_top1 = None;
         self.think_gear.reset();
+        self.round_cost.reset_sequence();
+    }
+
+    /// Inspect the embedded 5-sample winsorized [`PupsRoundCostTable`].
+    #[inline]
+    pub fn round_cost(&self) -> &PupsRoundCostTable {
+        &self.round_cost
+    }
+
+    /// Mutably access the embedded [`PupsRoundCostTable`].
+    #[inline]
+    pub fn round_cost_mut(&mut self) -> &mut PupsRoundCostTable {
+        &mut self.round_cost
+    }
+
+    /// Arm `epoch_moved` isolation right after prefill or KV eviction so the next timing sample
+    /// is discarded and cannot poison speculation gates.
+    #[inline]
+    pub fn mark_epoch_moved(&mut self) {
+        self.round_cost.mark_epoch_moved();
+    }
+
+    /// Observe `kv_len` for KV-bucket transition re-probing under long-context serial cutoff.
+    #[inline]
+    pub fn observe_kv_len(&mut self, kv_len: usize) -> bool {
+        self.round_cost.observe_kv_len(kv_len)
+    }
+
+    /// Record a live round timing (`draft_k` proposed, `emitted_tokens` committed, `actual_ms`,
+    /// `kv_len`) into the 5-sample winsorized [`PupsRoundCostTable`].
+    #[inline]
+    pub fn record_round_cost(
+        &mut self,
+        draft_k: usize,
+        emitted_tokens: usize,
+        actual_ms: f64,
+        kv_len: usize,
+    ) -> bool {
+        self.round_cost
+            .record_round(draft_k.saturating_add(1), emitted_tokens, actual_ms, kv_len)
+    }
+
+    /// Enable or disable the MoE roofline verify cost model (`PUPS_ROOFLINE_COST`).
+    #[inline]
+    pub fn set_roofline_cost_enabled(&mut self, enabled: bool) {
+        self.cfg.roofline_cost_enabled = enabled;
+    }
+
+    /// Returns `true` when the MoE roofline verify cost model is enabled.
+    #[inline]
+    pub fn is_roofline_cost_enabled(&self) -> bool {
+        self.cfg.roofline_cost_enabled
     }
 
     /// Inspect the embedded 4-gear reasoning-phase tracker.
@@ -3371,9 +3777,59 @@ impl DFlashAdaptiveController {
         emitted
     }
 
+    /// Discrete Metal GEMM / MoE SIMD tile-boundary jump cost (ms) for verify batch size `M`.
+    #[inline]
+    pub fn roofline_tile_jump_ms(&self, verify_batch_m: usize) -> f64 {
+        let m = verify_batch_m.max(1);
+        let tw = self.cfg.roofline_tile_width.max(1);
+        let extra_tiles = (m - 1) / tw;
+        (extra_tiles as f64) * self.cfg.roofline_tile_jump_ms.max(0.0)
+    }
+
+    /// MoE roofline verify cost model for verify batch size `M = draft_k + 1` tokens:
+    ///
+    /// `cost(M) = fixed + expert_coeff * E * (1 - ((E - K) / E)^M) + tile_jump(M)`
+    ///
+    /// where `fixed` is `base_gpu_ms` (+ `draft_overhead_ms` for `M > 1`),
+    /// `E * (1 - ((E - K) / E)^M)` is the expected unique experts activated per MoE layer,
+    /// `expert_coeff` combines resident unified-memory expert bandwidth cost (`roofline_expert_ms`)
+    /// and SLRU NVMe miss cost when `moe_slru_cost_mode` is enabled, and `tile_jump(M)` models
+    /// discrete Metal tile-width transitions (`M > 4`, `M > 8`, ...).
+    #[inline]
+    pub fn roofline_verify_cost(&self, verify_batch_m: usize, slru_hit_rate: f64) -> f64 {
+        let m = verify_batch_m.max(1);
+        let draft_k = m - 1;
+        let hit = if slru_hit_rate.is_finite() {
+            slru_hit_rate.clamp(0.0, 1.0)
+        } else {
+            self.slru_hit_rate_ewma
+        };
+        let fixed = self.cfg.base_gpu_ms
+            + if draft_k > 0 {
+                self.cfg.draft_overhead_ms
+            } else {
+                0.0
+            };
+        let e_unique = self.expected_unique_experts(draft_k);
+        let expert_coeff = self.cfg.roofline_expert_ms.max(0.0)
+            + if self.cfg.moe_slru_cost_mode {
+                (self.cfg.moe_num_layers as f64) * (1.0 - hit) * self.cfg.nvme_miss_cost_ms
+            } else {
+                0.0
+            };
+        let tile_jump = self.roofline_tile_jump_ms(m);
+        (fixed + expert_coeff * e_unique + tile_jump).max(1e-3)
+    }
+
     /// Uncalibrated step latency prediction (ms) for draft length `draft_k` and `slru_hit_rate`.
+    ///
+    /// Uses [`Self::roofline_verify_cost`] when `PUPS_ROOFLINE_COST` is enabled (default ON), or
+    /// reverts to the legacy linear GPU + SLRU NVMe formula when disabled (`PUPS_ROOFLINE_COST=0`).
     #[inline]
     pub fn raw_predicted_step_ms(&self, draft_k: usize, slru_hit_rate: f64) -> f64 {
+        if self.cfg.roofline_cost_enabled {
+            return self.roofline_verify_cost(draft_k.saturating_add(1), slru_hit_rate);
+        }
         let hit = if slru_hit_rate.is_finite() {
             slru_hit_rate.clamp(0.0, 1.0)
         } else {
@@ -3402,6 +3858,16 @@ impl DFlashAdaptiveController {
     #[inline]
     pub fn predicted_step_ms(&self, draft_k: usize) -> f64 {
         self.raw_predicted_step_ms(draft_k, self.slru_hit_rate_ewma) * self.timing_correction_ewma
+    }
+
+    /// Effective step latency (ms) used for `choose_k_draft`: prefers the live 5-sample winsorized
+    /// median in [`PupsRoundCostTable`] for verify batch `M = draft_k + 1` when populated, falling
+    /// back to the online-calibrated roofline model [`Self::predicted_step_ms`].
+    #[inline]
+    pub fn effective_step_ms(&self, draft_k: usize) -> f64 {
+        self.round_cost
+            .median_ms(draft_k.saturating_add(1))
+            .unwrap_or_else(|| self.predicted_step_ms(draft_k))
     }
 
     /// Calibrate the MoE/SLRU cost model online from an observed step duration `actual_ms`
@@ -3436,14 +3902,16 @@ impl DFlashAdaptiveController {
 
     /// Select the optimal draft length `k in 0..=max_k` (capped at `DFLASH_NUM_PROPOSALS`).
     ///
-    /// - Returns `0` immediately while bypassed/cooled-down.
-    /// - In MoE/SLRU cost mode (`set_moe_slru_cost_mode(true)`), maximizes
-    ///   `expected_emitted_tokens(k) / predicted_step_ms(k)` across `k in 0..=cap`, naturally
-    ///   shrinking draft lengths (or bypassing at `k = 0`) when SLRU hit rate is low and
-    ///   extending drafts up to `cap` when SLRU hit rate and acceptance are high.
-    /// - In resident mode, selects tiered adaptive length (`3 / 5 / cap`) based on `ema_acc`.
+    /// - Returns `0` immediately while bypassed/cooled-down or when long-context serial cutoff
+    ///   (`kv_len >= 32768`) is active.
+    /// - When `PUPS_ROOFLINE_COST` is enabled (default ON) or in MoE/SLRU cost mode, maximizes
+    ///   `expected_emitted_tokens(k) / effective_step_ms(k)` across `k in 0..=cap` using the MoE
+    ///   roofline verify cost formula (`fixed + expert_coeff * E*(1 - ((E - K)/E)^M) + tile_jump`)
+    ///   and live 5-sample winsorized round costs when observed.
+    /// - When `PUPS_ROOFLINE_COST=0` and resident mode, reverts to legacy tiered adaptive length
+    ///   (`3 / 5 / cap`) based on `ema_acc` for clean paired A/B testing.
     pub fn choose_k_draft(&self, max_k: usize) -> usize {
-        if max_k == 0 || self.is_bypassed() {
+        if max_k == 0 || self.is_bypassed() || self.round_cost.is_serial_cutoff_active() {
             return 0;
         }
         let mut cap = max_k.min(DFLASH_NUM_PROPOSALS);
@@ -3455,7 +3923,7 @@ impl DFlashAdaptiveController {
                 cap = cap.min(self.think_gear.max_draft_k());
             }
         }
-        if !self.cfg.moe_slru_cost_mode {
+        if !self.cfg.moe_slru_cost_mode && !self.cfg.roofline_cost_enabled {
             return if self.ema_acc < 1.8 {
                 3.min(cap)
             } else if self.ema_acc < 3.2 {
@@ -3468,7 +3936,12 @@ impl DFlashAdaptiveController {
         let mut best_k = 0usize;
         let mut best_tps = f64::NEG_INFINITY;
         for k in 0..=cap {
-            let tps = self.expected_emitted_tokens(k) / self.predicted_step_ms(k).max(1e-6);
+            let step_ms = if self.cfg.roofline_cost_enabled {
+                self.effective_step_ms(k)
+            } else {
+                self.predicted_step_ms(k)
+            };
+            let tps = self.expected_emitted_tokens(k) / step_ms.max(1e-6);
             if tps > best_tps + 1e-12 {
                 best_tps = tps;
                 best_k = k;
@@ -3478,9 +3951,9 @@ impl DFlashAdaptiveController {
     }
 
     /// Select optimal draft length `k in 0..=max_k` using explicit per-slot acceptance
-    /// probabilities `slot_probs` under the `expected_emitted_tokens / predicted_step_ms` model.
+    /// probabilities `slot_probs` under the `expected_emitted_tokens / effective_step_ms` model.
     pub fn choose_k_draft_with_probs(&self, slot_probs: &[f32], max_k: usize) -> usize {
-        if max_k == 0 || self.is_bypassed() {
+        if max_k == 0 || self.is_bypassed() || self.round_cost.is_serial_cutoff_active() {
             return 0;
         }
         let mut cap = max_k.min(slot_probs.len()).min(DFLASH_NUM_PROPOSALS);
@@ -3491,7 +3964,12 @@ impl DFlashAdaptiveController {
         let mut best_tps = f64::NEG_INFINITY;
         for k in 0..=cap {
             let emit = Self::expected_emitted_tokens_from_probs(slot_probs, k);
-            let tps = emit / self.predicted_step_ms(k).max(1e-6);
+            let step_ms = if self.cfg.roofline_cost_enabled {
+                self.effective_step_ms(k)
+            } else {
+                self.predicted_step_ms(k)
+            };
+            let tps = emit / step_ms.max(1e-6);
             if tps > best_tps + 1e-12 {
                 best_tps = tps;
                 best_k = k;
@@ -4644,5 +5122,222 @@ mod tests {
         assert!(empty_think.observe_text("<|im_start|>assistant\n<think></think>"));
         assert_eq!(empty_think.phase(), ThinkPhase::Answer);
         assert_eq!(empty_think.max_verify_width(), 8);
+    }
+
+    #[test]
+    fn pups_round_cost_table_winsorized_outlier_immunity() {
+        let mut tbl = PupsRoundCostTable::new();
+        assert_eq!(tbl.median_ms(1), None);
+        assert_eq!(tbl.sample_count(1), 0);
+
+        // Invalid samples (0, negative, NaN, Inf, out-of-range width) must be rejected cleanly.
+        assert!(!tbl.record_round(0, 1, 20.0, 512));
+        assert!(!tbl.record_round(PUPS_COST_MAX_WIDTH + 1, 1, 20.0, 512));
+        assert!(!tbl.record_round(1, 1, 0.0, 512));
+        assert!(!tbl.record_round(1, 1, -5.0, 512));
+        assert!(!tbl.record_round(1, 1, f64::NAN, 512));
+        assert!(!tbl.record_round(1, 1, f64::INFINITY, 512));
+        assert_eq!(tbl.sample_count(1), 0);
+
+        // 5-sample window with a massive 1000x high outlier and an impossibly tiny low outlier:
+        // sorted = [0.05, 21.0, 22.0, 23.0, 25000.0] -> winsorized = [21.0, 21.0, 22.0, 23.0, 23.0] -> median = 22.0
+        for &ms in &[22.0, 25_000.0, 21.0, 0.05, 23.0] {
+            assert!(tbl.record_round(1, 1, ms, 1024));
+        }
+        assert_eq!(tbl.sample_count(1), 5);
+        assert!((tbl.median_ms(1).unwrap() - 22.0).abs() < 1e-9);
+
+        // Even 2 simultaneous high spikes in a 5-sample window cannot shift median past normal samples:
+        // [20.0, 21.0, 21.5, 9000.0, 12000.0] -> median = 21.5
+        for &ms in &[20.0, 9000.0, 21.0, 12000.0, 21.5] {
+            assert!(tbl.record_round(4, 3, ms, 1024));
+        }
+        assert_eq!(tbl.sample_count(4), 5);
+        assert!((tbl.median_ms(4).unwrap() - 21.5).abs() < 1e-9);
+
+        // Ring buffer rolls over smoothly when > 5 samples arrive:
+        // overwrite all 5 slots of width 1 with ~30.0 ms
+        for &ms in &[29.0, 30.0, 31.0, 30.5, 29.5] {
+            assert!(tbl.record_round(1, 1, ms, 1024));
+        }
+        assert_eq!(tbl.sample_count(1), 5);
+        assert!((tbl.median_ms(1).unwrap() - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pups_round_cost_table_epoch_moved_isolation() {
+        let mut tbl = PupsRoundCostTable::new();
+        // Establish clean serial baseline (20.0 ms -> 50.0 tok/s)
+        for _ in 0..5 {
+            assert!(tbl.record_round(1, 1, 20.0, 40_000));
+        }
+        assert!((tbl.median_ms(1).unwrap() - 20.0).abs() < 1e-9);
+
+        // Arm epoch_moved right after prefill/eviction
+        tbl.mark_epoch_moved();
+        assert!(tbl.is_epoch_moved());
+        assert_eq!(tbl.dropped_epoch_samples(), 0);
+
+        // Next timing observation is a giant async prefill tail (5000 ms, 1 token) -> MUST be dropped!
+        assert!(!tbl.record_round(8, 1, 5000.0, 40_000));
+        assert!(!tbl.is_epoch_moved());
+        assert_eq!(tbl.dropped_epoch_samples(), 1);
+        assert_eq!(tbl.sample_count(8), 0);
+        assert_eq!(tbl.median_ms(8), None);
+        assert_eq!(tbl.trailing_serial_streak(), 0);
+        assert!(!tbl.is_serial_cutoff_active());
+
+        // Subsequent steady-state observation is recorded normally
+        assert!(tbl.record_round(8, 5, 30.0, 40_000));
+        assert_eq!(tbl.sample_count(8), 1);
+        assert!((tbl.median_ms(8).unwrap() - 30.0).abs() < 1e-9);
+
+        // Also verify controller wrapper delegates mark_epoch_moved() cleanly
+        let mut ctrl = DFlashAdaptiveController::new();
+        ctrl.mark_epoch_moved();
+        assert!(ctrl.round_cost().is_epoch_moved());
+        assert!(!ctrl.record_round_cost(7, 1, 9999.0, 40_000));
+        assert_eq!(ctrl.round_cost().dropped_epoch_samples(), 1);
+        assert!(ctrl.record_round_cost(7, 5, 28.0, 40_000));
+        assert!((ctrl.effective_step_ms(7) - 28.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pups_round_cost_table_adaptive_serial_cutoff_and_kv_bucket_reprobe() {
+        assert_eq!(pups_kv_bucket(0), 0);
+        assert_eq!(pups_kv_bucket(4095), 0);
+        assert_eq!(pups_kv_bucket(4096), 1);
+        assert_eq!(pups_kv_bucket(32_767), 3);
+        assert_eq!(pups_kv_bucket(32_768), 4);
+        assert_eq!(pups_kv_bucket(65_535), 4);
+        assert_eq!(pups_kv_bucket(65_536), 5);
+        assert_eq!(pups_kv_bucket(131_072), 6);
+
+        let mut ctrl = DFlashAdaptiveController::new();
+        // Establish serial baseline: 20.0 ms/tok -> 50.0 tok/s
+        for _ in 0..3 {
+            assert!(ctrl.record_round_cost(0, 1, 20.0, 16_000));
+        }
+
+        // 1. Below kv_len = 32768, slow speculative rounds must NOT trigger serial cutoff
+        for _ in 0..5 {
+            // 1 token in 40 ms -> 25 tok/s (50% slower than serial), but kv_len < 32768
+            assert!(ctrl.record_round_cost(7, 1, 40.0, 32_767));
+        }
+        assert!(!ctrl.round_cost().is_serial_cutoff_active());
+        assert!(ctrl.choose_k_draft(7) > 0);
+
+        // 2. At kv_len >= 32768, trailing by < 5% (48.0 tok/s vs 50.0 tok/s = -4%) does NOT trip cutoff
+        for _ in 0..4 {
+            // 2 tokens in 41.666 ms -> 48.0 tok/s (> 50 * 0.95 = 47.5 tok/s)
+            assert!(ctrl.record_round_cost(5, 2, 41.666, 32_768));
+        }
+        assert!(!ctrl.round_cost().is_serial_cutoff_active());
+        assert_eq!(ctrl.round_cost().trailing_serial_streak(), 0);
+
+        // 3. Two trailing rounds (>= 5% slower: 2 tokens in 44 ms = 45.45 tok/s <= 47.5) followed by
+        //    a fast round resets the streak without falling back to serial
+        assert!(ctrl.record_round_cost(5, 2, 44.0, 33_000));
+        assert!(ctrl.record_round_cost(5, 2, 44.0, 33_010));
+        assert_eq!(ctrl.round_cost().trailing_serial_streak(), 2);
+        assert!(!ctrl.round_cost().is_serial_cutoff_active());
+        assert!(ctrl.record_round_cost(5, 4, 30.0, 33_020)); // 133 tok/s -> resets streak
+        assert_eq!(ctrl.round_cost().trailing_serial_streak(), 0);
+
+        // 4. Three consecutive rounds trailing serial by >= 5% at kv_len >= 32768 -> serial fallback!
+        assert!(ctrl.record_round_cost(5, 2, 44.0, 34_000));
+        assert!(!ctrl.round_cost().is_serial_cutoff_active());
+        assert!(ctrl.record_round_cost(5, 2, 44.0, 34_010));
+        assert!(!ctrl.round_cost().is_serial_cutoff_active());
+        assert!(ctrl.record_round_cost(5, 2, 44.0, 34_020));
+        assert!(ctrl.round_cost().is_serial_cutoff_active());
+        assert_eq!(ctrl.choose_k_draft(7), 0);
+        assert_eq!(ctrl.choose_k_draft_with_probs(&[0.95; 7], 7), 0);
+
+        // Staying inside bucket 4 (32768..65535) keeps serial cutoff engaged
+        assert!(!ctrl.observe_kv_len(65_535));
+        assert!(ctrl.round_cost().is_serial_cutoff_active());
+        assert_eq!(ctrl.choose_k_draft(7), 0);
+
+        // 5. Transitioning to bucket 5 (kv_len >= 65536) automatically triggers re-probe!
+        assert!(ctrl.observe_kv_len(65_536));
+        assert!(!ctrl.round_cost().is_serial_cutoff_active());
+        assert_eq!(ctrl.round_cost().reprobe_count(), 1);
+        assert!(ctrl.choose_k_draft(7) > 0);
+
+        // 6. Trigger cutoff again in bucket 5, then shrink KV below 32768 (eviction) -> clears cutoff
+        for _ in 0..3 {
+            assert!(ctrl.record_round_cost(5, 2, 45.0, 70_000));
+        }
+        assert!(ctrl.round_cost().is_serial_cutoff_active());
+        assert!(ctrl.observe_kv_len(16_384));
+        assert!(!ctrl.round_cost().is_serial_cutoff_active());
+    }
+
+    #[test]
+    fn moe_roofline_cost_formula_monotonic_k_selection_and_env_toggle() {
+        // 1. Env parser handles ON/OFF cleanly (default ON, =0 reverts)
+        for v in ["1", "true", "TRUE", "on", "yes", ""] {
+            assert!(parse_pups_roofline_cost_env(v), "expected true for {v:?}");
+        }
+        for v in ["0", "false", "FALSE", "off", "no", " Off "] {
+            assert!(!parse_pups_roofline_cost_env(v), "expected false for {v:?}");
+        }
+
+        // 2. Verify exact roofline formula: cost(M) = fixed + coeff * E * (1 - ((E - K)/E)^M) + tile_jump(M)
+        let mut ctrl = DFlashAdaptiveController::with_config(DFlashAdaptiveConfig {
+            roofline_cost_enabled: true,
+            ..DFlashAdaptiveConfig::default()
+        });
+        assert!(ctrl.is_roofline_cost_enabled());
+
+        let e_tot = DEFAULT_MOE_TOTAL_EXPERTS as f64;
+        let k_top = DEFAULT_MOE_TOP_K as f64;
+        let p_miss = (e_tot - k_top) / e_tot;
+        for m in 1..=8usize {
+            let fixed = 22.0 + if m > 1 { 3.0 } else { 0.0 };
+            let e_unique = e_tot * (1.0 - p_miss.powi(m as i32));
+            let tile_jump = if m > 4 { DEFAULT_ROOFLINE_TILE_JUMP_MS } else { 0.0 };
+            let expected = fixed + DEFAULT_ROOFLINE_EXPERT_MS * e_unique + tile_jump;
+            let got = ctrl.roofline_verify_cost(m, 0.55);
+            assert!(
+                (got - expected).abs() < 1e-9,
+                "M={m}: got {got}, expected {expected}"
+            );
+        }
+        // Verify discrete tile_jump between M=4 and M=5
+        assert_eq!(ctrl.roofline_tile_jump_ms(4), 0.0);
+        assert!((ctrl.roofline_tile_jump_ms(5) - DEFAULT_ROOFLINE_TILE_JUMP_MS).abs() < 1e-9);
+        let step_3_to_4 = ctrl.roofline_verify_cost(4, 0.55) - ctrl.roofline_verify_cost(3, 0.55);
+        let step_4_to_5 = ctrl.roofline_verify_cost(5, 0.55) - ctrl.roofline_verify_cost(4, 0.55);
+        assert!(
+            step_4_to_5 > step_3_to_4,
+            "Tile boundary M=4->5 must show discrete jump: {step_4_to_5} <= {step_3_to_4}"
+        );
+
+        // 3. Monotonic roofline k selection across acceptance alpha in [0.05, 0.95]
+        let alphas = [0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.72, 0.85, 0.95];
+        let mut prev_k = 0usize;
+        for &a in &alphas {
+            ctrl.set_acceptance_alpha(a);
+            let k = ctrl.choose_k_draft(7);
+            assert!(
+                k >= prev_k,
+                "Non-monotonic roofline k selection: alpha={a} chose k={k} < prev_k={prev_k}"
+            );
+            prev_k = k;
+        }
+        ctrl.set_acceptance_alpha(0.08);
+        assert_eq!(ctrl.choose_k_draft(7), 0, "Very low alpha should select k=0");
+        ctrl.set_acceptance_alpha(0.90);
+        assert_eq!(ctrl.choose_k_draft(7), 7, "High alpha should select full k=7");
+
+        // 4. Clean paired A/B revert when PUPS_ROOFLINE_COST=0 (roofline_cost_enabled = false)
+        ctrl.set_roofline_cost_enabled(false);
+        assert!(!ctrl.is_roofline_cost_enabled());
+        // Resident mode legacy tiered behavior (ema_acc = 4.5 -> cap=7 even at alpha=0.08)
+        assert_eq!(ctrl.choose_k_draft(7), 7);
+        // Legacy raw_predicted_step_ms uses linear per_token_gpu_ms (22 + 2.5*3 + 3 = 32.5)
+        assert!((ctrl.raw_predicted_step_ms(3, 0.55) - 32.5).abs() < 1e-9);
     }
 }

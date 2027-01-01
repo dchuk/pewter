@@ -635,7 +635,8 @@ pub fn process_memory_gb() -> (f64, f64) {
 
 /// System unified memory `(used_gb, total_gb, avail_gb)` via `sysctl hw.memsize` + Mach `host_statistics64`.
 /// `avail_gb` uses macOS 16 KiB compressor-aware accounting:
-/// `free + purgeable + max(speculative + inactive / 2, external_page_count)`.
+/// `free + purgeable + max(inactive / 2, external_page_count)`
+/// (XNU `free_count` already includes `speculative_count`, so speculative pages are not double-counted).
 fn system_ram_gb() -> (f64, f64, f64) {
     let mut total_bytes: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
@@ -714,16 +715,41 @@ fn system_ram_gb() -> (f64, f64, f64) {
         let app_pages = (stat.internal_page_count as u64).saturating_sub(stat.purgeable_count as u64);
         let used_pages = app_pages + stat.wire_count as u64 + stat.compressor_page_count as u64;
         let used_gb = (used_pages * page_size) as f64 / 1_073_741_824.0;
-        let inactive_plus_spec =
-            ((stat.inactive_count as u64) >> 1) + (stat.speculative_count as u64);
-        let reclaimable = inactive_plus_spec.max(stat.external_page_count as u64);
-        let avail_pages =
-            (stat.free_count as u64) + (stat.purgeable_count as u64) + reclaimable;
-        let avail_gb = ((avail_pages * page_size) as f64 / 1_073_741_824.0).min(total_gb);
+        // XNU `vm_statistics64.free_count` already includes `speculative_count`
+        // (per KyaniteLabs/SandRunes PR #516 / llama.cpp#34961), so do not add it again.
+        let avail_gb = compute_macos_available_ram_gb(
+            stat.free_count,
+            stat.inactive_count,
+            stat.purgeable_count,
+            stat.external_page_count,
+            page_size,
+            total_gb,
+        );
         (used_gb.min(total_gb), total_gb, avail_gb)
     } else {
         (0.0, total_gb, 0.0)
     }
+}
+
+/// Compute compressor-aware available Unified RAM in GiB from XNU `vm_statistics64` page counters.
+///
+/// XNU's `vm_statistics64.free_count` ALREADY includes `speculative_count`, so speculative
+/// pages are intentionally omitted here to avoid double-counting available RAM.
+#[inline]
+pub fn compute_macos_available_ram_gb(
+    free_count: u32,
+    inactive_count: u32,
+    purgeable_count: u32,
+    external_page_count: u32,
+    page_size: u64,
+    total_gb: f64,
+) -> f64 {
+    let reclaimable = ((inactive_count as u64) >> 1).max(external_page_count as u64);
+    let avail_pages = (free_count as u64)
+        .saturating_add(purgeable_count as u64)
+        .saturating_add(reclaimable);
+    let avail_bytes = avail_pages.saturating_mul(page_size);
+    (avail_bytes as f64 / 1_073_741_824.0).min(total_gb)
 }
 
 /// Live compressor-aware available Unified RAM in GiB on macOS.
@@ -1071,5 +1097,47 @@ mod tests {
         let _reclaimed = release_free_host_memory();
         let avail = macos_available_ram_gb();
         assert!(avail >= 0.0 && avail.is_finite());
+    }
+
+    #[test]
+    fn macos_available_ram_does_not_double_count_speculative_pages() {
+        // 16 KiB Apple Silicon pages: 65_536 pages == 1.0 GiB.
+        const PAGE: u64 = 16_384;
+        const ONE_GIB_PAGES: u32 = 65_536;
+
+        // free_count = 4 GiB (which in XNU already contains e.g. 2 GiB speculative pages),
+        // inactive_count = 6 GiB (inactive >> 1 == 3 GiB), purgeable = 1 GiB, external = 2 GiB.
+        // Expected available = 4 + 1 + max(3, 2) = 8.0 GiB (NOT 10.0 GiB with double-counted spec).
+        let avail = compute_macos_available_ram_gb(
+            4 * ONE_GIB_PAGES,
+            6 * ONE_GIB_PAGES,
+            ONE_GIB_PAGES,
+            2 * ONE_GIB_PAGES,
+            PAGE,
+            24.0,
+        );
+        assert!((avail - 8.0).abs() < 1e-9, "expected 8.0 GiB, got {avail}");
+
+        // When external_page_count exceeds inactive/2, external_page_count wins cleanly.
+        let avail_ext = compute_macos_available_ram_gb(
+            2 * ONE_GIB_PAGES,
+            2 * ONE_GIB_PAGES, // inactive >> 1 == 1 GiB
+            ONE_GIB_PAGES,
+            5 * ONE_GIB_PAGES, // external == 5 GiB > 1 GiB
+            PAGE,
+            24.0,
+        );
+        assert!((avail_ext - 8.0).abs() < 1e-9, "expected 8.0 GiB, got {avail_ext}");
+
+        // Output is clamped to total_gb.
+        let clamped = compute_macos_available_ram_gb(
+            20 * ONE_GIB_PAGES,
+            10 * ONE_GIB_PAGES,
+            5 * ONE_GIB_PAGES,
+            5 * ONE_GIB_PAGES,
+            PAGE,
+            16.0,
+        );
+        assert!((clamped - 16.0).abs() < 1e-9, "expected clamped 16.0 GiB, got {clamped}");
     }
 }

@@ -38,8 +38,293 @@ const MAX_PREAD_CHUNK_BYTES: usize = 1024 * 1024 * 1024;
 /// Default macOS WindowServer/IOGPU working-set reserve (MiB) on `< 64 GiB` Macs.
 pub const DEFAULT_MACOS_VRAM_RESERVE_MIB: usize = 2048;
 
+/// Default bounded hot-row RAM cache budget in MiB for `SsdStream` Engram/PLE lookups
+/// (`PEWTER_ENGRAM_RAM_CACHE_MIB`, opt-in default `0` MiB; set `=32` or `=64` for long multi-turn sessions).
+pub const DEFAULT_ENGRAM_RAM_CACHE_MIB: usize = 0;
+
+/// Packed byte width of one cached Engram row: `[n_bytes, d0, sc_lo, sc_hi, raw_trits[0..28]]`.
+const ENGRAM_PACKED_ROW_BYTES: usize = 32;
+
 /// Physical RAM threshold (`64 GiB`) below which the default macOS IOGPU reserve is applied.
 pub const MACOS_VRAM_RESERVE_CUTOFF_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+pub(crate) fn parse_engram_ram_cache_mib(raw: &str) -> Option<usize> {
+    raw.trim().parse::<usize>().ok()
+}
+
+/// Configured bounded hot-row RAM cache size in MiB (`PEWTER_ENGRAM_RAM_CACHE_MIB`,
+/// default `32` MiB when `SsdStream` is active; `0` disables).
+pub fn engram_ram_cache_mib() -> usize {
+    std::env::var("PEWTER_ENGRAM_RAM_CACHE_MIB")
+        .ok()
+        .and_then(|v| parse_engram_ram_cache_mib(&v))
+        .unwrap_or(DEFAULT_ENGRAM_RAM_CACHE_MIB)
+}
+
+/// Bounded zero-allocation 2-way set-associative hot-row RAM cache backed by a single
+/// pre-allocated contiguous byte slab (`PEWTER_ENGRAM_RAM_CACHE_MIB`, default `32` MiB,
+/// `=0` disables for clean A/B testing).
+///
+/// Designed for `SsdStream` Engram/PLE and streamed embedding row lookups:
+/// - Zero per-read heap allocations (`get` copies directly into caller-provided `&mut [u8]`).
+/// - O(1) 2-way set lookup via Lemire fast-range indexing + 1-bit LRU replacement per set.
+/// - Exact hit/miss telemetry counters.
+pub struct HotRowCache {
+    row_bytes: usize,
+    num_sets: usize,
+    keys: Vec<[u32; 2]>,
+    /// Per-set packed flags: bit 0 = way 0 valid, bit 1 = way 1 valid, bit 2 = LRU way (0 or 1).
+    state: Vec<u8>,
+    /// Single pre-allocated contiguous slab of length `num_sets * 2 * row_bytes`.
+    slab: Vec<u8>,
+    hits: u64,
+    misses: u64,
+}
+
+impl HotRowCache {
+    /// Allocate a bounded 2-way set-associative cache fitting within `budget_bytes` for
+    /// fixed-width `row_bytes` payloads. `budget_bytes == 0` or `row_bytes == 0` creates a
+    /// zero-allocation disabled cache.
+    pub fn new(budget_bytes: usize, row_bytes: usize) -> Self {
+        if budget_bytes == 0 || row_bytes == 0 {
+            return Self::disabled(row_bytes);
+        }
+        let bytes_per_set = row_bytes
+            .saturating_mul(2)
+            .saturating_add(std::mem::size_of::<[u32; 2]>() + 1);
+        if bytes_per_set == 0 {
+            return Self::disabled(row_bytes);
+        }
+        let num_sets = (budget_bytes / bytes_per_set).min(u32::MAX as usize);
+        Self::with_sets(num_sets, row_bytes)
+    }
+
+    /// Allocate a bounded hot-row cache with `cache_mib` MiB budget (`0` disables).
+    pub fn with_mib(cache_mib: usize, row_bytes: usize) -> Self {
+        Self::new(cache_mib.saturating_mul(1024 * 1024), row_bytes)
+    }
+
+    /// Allocate a 2-way set-associative cache with an explicit `num_sets` count (`0` disables).
+    pub fn with_sets(num_sets: usize, row_bytes: usize) -> Self {
+        if num_sets == 0 || row_bytes == 0 {
+            return Self::disabled(row_bytes);
+        }
+        let num_sets = num_sets.min(u32::MAX as usize);
+        let slab_bytes = num_sets
+            .checked_mul(2)
+            .and_then(|slots| slots.checked_mul(row_bytes))
+            .expect("HotRowCache slab byte size overflow");
+        Self {
+            row_bytes,
+            num_sets,
+            keys: vec![[0u32; 2]; num_sets],
+            state: vec![0u8; num_sets],
+            slab: vec![0u8; slab_bytes],
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn disabled(row_bytes: usize) -> Self {
+        Self {
+            row_bytes,
+            num_sets: 0,
+            keys: Vec::new(),
+            state: Vec::new(),
+            slab: Vec::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn mix_u32(mut x: u32) -> u32 {
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x7feb_352d);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x846c_a68b);
+        x ^= x >> 16;
+        x
+    }
+
+    #[inline(always)]
+    fn set_index(&self, key: u32) -> usize {
+        // Lemire fast-range reduction: zero division, uniform over any `num_sets` in `1..=u32::MAX`.
+        let h = Self::mix_u32(key) as u64;
+        ((h.wrapping_mul(self.num_sets as u64)) >> 32) as usize
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.num_sets > 0
+    }
+
+    #[inline]
+    pub fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    #[inline]
+    pub fn num_sets(&self) -> usize {
+        self.num_sets
+    }
+
+    #[inline]
+    pub fn capacity_rows(&self) -> usize {
+        self.num_sets.saturating_mul(2)
+    }
+
+    /// Total heap bytes held by the contiguous slab and metadata tables.
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        self.slab.len()
+            + self.keys.len() * std::mem::size_of::<[u32; 2]>()
+            + self.state.len()
+    }
+
+    #[inline]
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    #[inline]
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    #[inline]
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.hits.saturating_add(self.misses);
+        if total == 0 {
+            0.0
+        } else {
+            (self.hits as f64) / (total as f64)
+        }
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    /// Invalidate all cached entries and reset hit/miss counters without reallocating the slab.
+    pub fn clear(&mut self) {
+        self.state.fill(0);
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    /// Look up `key` in O(1) with zero heap allocations.
+    ///
+    /// On hit, copies the exact `row_bytes` payload into `dst`, updates the set's LRU bit,
+    /// increments `hits`, and returns `true`. On miss (or when disabled), increments `misses`
+    /// and returns `false`.
+    #[inline]
+    pub fn get(&mut self, key: u32, dst: &mut [u8]) -> bool {
+        if self.num_sets == 0 {
+            self.misses = self.misses.saturating_add(1);
+            return false;
+        }
+        assert_eq!(
+            dst.len(),
+            self.row_bytes,
+            "HotRowCache::get dst len mismatch: {} != {}",
+            dst.len(),
+            self.row_bytes
+        );
+        let set = self.set_index(key);
+        let st = self.state[set];
+        let ks = self.keys[set];
+        let rb = self.row_bytes;
+
+        if (st & 0b001) != 0 && ks[0] == key {
+            let off = (set * 2) * rb;
+            dst.copy_from_slice(&self.slab[off..off + rb]);
+            // Way 0 became MRU -> way 1 is now LRU (bit 2 = 1).
+            self.state[set] = st | 0b100;
+            self.hits = self.hits.saturating_add(1);
+            return true;
+        }
+        if (st & 0b010) != 0 && ks[1] == key {
+            let off = (set * 2 + 1) * rb;
+            dst.copy_from_slice(&self.slab[off..off + rb]);
+            // Way 1 became MRU -> way 0 is now LRU (bit 2 = 0).
+            self.state[set] = st & !0b100;
+            self.hits = self.hits.saturating_add(1);
+            return true;
+        }
+
+        self.misses = self.misses.saturating_add(1);
+        false
+    }
+
+    /// Insert or update `key` with `src` (`src.len() == self.row_bytes`) using 2-way LRU
+    /// replacement with zero heap allocations. No-op when disabled.
+    #[inline]
+    pub fn insert(&mut self, key: u32, src: &[u8]) {
+        if self.num_sets == 0 {
+            return;
+        }
+        assert_eq!(
+            src.len(),
+            self.row_bytes,
+            "HotRowCache::insert src len mismatch: {} != {}",
+            src.len(),
+            self.row_bytes
+        );
+        let set = self.set_index(key);
+        let st = self.state[set];
+        let ks = self.keys[set];
+
+        let way = if (st & 0b001) != 0 && ks[0] == key {
+            0usize
+        } else if (st & 0b010) != 0 && ks[1] == key {
+            1usize
+        } else if (st & 0b001) == 0 {
+            0usize
+        } else if (st & 0b010) == 0 {
+            1usize
+        } else {
+            ((st >> 2) & 1) as usize
+        };
+
+        self.keys[set][way] = key;
+        let rb = self.row_bytes;
+        let off = (set * 2 + way) * rb;
+        self.slab[off..off + rb].copy_from_slice(src);
+
+        let valid_mask = st | (1u8 << way);
+        self.state[set] = if way == 0 {
+            valid_mask | 0b100
+        } else {
+            valid_mask & !0b100
+        };
+    }
+}
+
+#[inline]
+fn pack_engram_row(raw_trits: &[u8], d0: usize, sc_le: [u8; 2]) -> [u8; ENGRAM_PACKED_ROW_BYTES] {
+    let mut packed = [0u8; ENGRAM_PACKED_ROW_BYTES];
+    let n = raw_trits.len().min(ENGRAM_PACKED_ROW_BYTES - 4);
+    packed[0] = n as u8;
+    packed[1] = d0 as u8;
+    packed[2] = sc_le[0];
+    packed[3] = sc_le[1];
+    packed[4..4 + n].copy_from_slice(&raw_trits[..n]);
+    packed
+}
+
+#[inline]
+fn decode_packed_engram_row(
+    packed: &[u8; ENGRAM_PACKED_ROW_BYTES],
+    decode_row: &impl Fn(&[u8], usize, f32, &mut [u16]),
+    dst: &mut [u16],
+) {
+    let n_bytes = (packed[0] as usize).min(ENGRAM_PACKED_ROW_BYTES - 4);
+    let d0 = packed[1] as usize;
+    let sc = f16::from_le_bytes([packed[2], packed[3]]).to_f32();
+    decode_row(&packed[4..4 + n_bytes], d0, sc, dst);
+}
 
 /// Backing storage mode for the 4.42 GB Layer-2 ternary Engram table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +484,9 @@ pub(crate) struct EpochDedupIndexer {
     pos_to_unique: Vec<u32>,
     unique_decoded: Vec<u16>,
     by_shard: Vec<Vec<(u32, u32)>>,
+    ssd_misses: Vec<(u32, u32)>,
+    ssd_fetched: Vec<(u32, [u8; ENGRAM_PACKED_ROW_BYTES])>,
+    by_shard_fetched: Vec<Vec<(u32, [u8; ENGRAM_PACKED_ROW_BYTES])>>,
 }
 
 impl EpochDedupIndexer {
@@ -215,6 +503,9 @@ impl EpochDedupIndexer {
             pos_to_unique: Vec::with_capacity(cap / 2),
             unique_decoded: Vec::new(),
             by_shard: Vec::new(),
+            ssd_misses: Vec::new(),
+            ssd_fetched: Vec::new(),
+            by_shard_fetched: Vec::new(),
         }
     }
 
@@ -336,6 +627,7 @@ pub struct EngramTable {
     pub scale_bytes_per_shard: usize,
     backing: EngramBacking,
     dedup: Mutex<EpochDedupIndexer>,
+    hot_row_cache: Mutex<HotRowCache>,
     ngram_params: OnceLock<EngramNgramParams>,
     prefetch_worker: Mutex<Option<Weak<PrefetchWorkerShared>>>,
 }
@@ -470,6 +762,15 @@ impl EngramTable {
             }
         };
 
+        let hot_row_cache = match mode {
+            EngramMode::SsdStream => {
+                HotRowCache::with_mib(engram_ram_cache_mib(), ENGRAM_PACKED_ROW_BYTES)
+            }
+            EngramMode::MetalNocopy | EngramMode::CpuMmap => {
+                HotRowCache::new(0, ENGRAM_PACKED_ROW_BYTES)
+            }
+        };
+
         Ok(Self {
             mode,
             rows_per_shard,
@@ -478,9 +779,27 @@ impl EngramTable {
             scale_bytes_per_shard,
             backing,
             dedup: Mutex::new(EpochDedupIndexer::new()),
+            hot_row_cache: Mutex::new(hot_row_cache),
             ngram_params: OnceLock::new(),
             prefetch_worker: Mutex::new(None),
         })
+    }
+
+    /// Return `(hits, misses)` counters from the `SsdStream` bounded hot-row RAM cache.
+    pub fn hot_row_cache_stats(&self) -> (u64, u64) {
+        let guard = self.hot_row_cache.lock().unwrap();
+        (guard.hits(), guard.misses())
+    }
+
+    /// Number of hot rows currently fitting in the `SsdStream` bounded RAM cache (`0` if disabled).
+    pub fn hot_row_cache_capacity_rows(&self) -> usize {
+        self.hot_row_cache.lock().unwrap().capacity_rows()
+    }
+
+    /// Reconfigure the bounded `SsdStream` hot-row RAM cache budget in MiB (`0` disables).
+    pub fn set_hot_row_cache_mib(&self, cache_mib: usize) {
+        let mut guard = self.hot_row_cache.lock().unwrap();
+        *guard = HotRowCache::with_mib(cache_mib, ENGRAM_PACKED_ROW_BYTES);
     }
 
     /// Store the model's Layer-1 PLE n-gram hash parameters so [`Self::prefetch_anchor_token`]
@@ -872,6 +1191,9 @@ impl EngramTable {
             pos_to_unique,
             unique_decoded,
             by_shard,
+            ssd_misses,
+            ssd_fetched,
+            by_shard_fetched,
             ..
         } = &mut *dedup;
         let u_len = unique_keys.len();
@@ -917,105 +1239,264 @@ impl EngramTable {
                 }
             }
             EngramBacking::SsdStream(guard) => {
-                // Unified Priority NVMe Scheduler: Engram/PLE F_NOCACHE pread bursts preempt
-                // normal-priority MoE background prefetches until this tiny read burst completes.
-                let _hp_nvme = crate::expert_cache::enter_high_prio_nvme_io();
                 let fds = &guard.fds;
-                let read_one = |idx: u32, dst: &mut [u16]| -> Result<()> {
-                    let sh = (idx as usize) / rows_per_shard;
-                    let rw = (idx as usize) - sh * rows_per_shard;
-                    if sh >= fds.len() {
-                        bail!("Engram index {idx} out of bounds (shard {sh})");
-                    }
-                    let fd = fds[sh];
-                    let e0 = rw * 128;
-                    let b0 = e0 / 5;
-                    let d0 = e0 - b0 * 5;
-                    let n_bytes = (d0 + 128 + 4) / 5;
-                    let mut raw_buf = [0u8; 32];
-                    pread_exact(fd, &mut raw_buf[..n_bytes], b0 as libc::off_t)?;
-                    let mut sc_buf = [0u8; 2];
-                    pread_exact(fd, &mut sc_buf, (trits_bps + rw * 2) as libc::off_t)?;
-                    let sc = f16::from_le_bytes(sc_buf).to_f32();
-                    decode_row(&raw_buf[..n_bytes], d0, sc, dst);
-                    Ok(())
-                };
-
-                if u_len >= 64 {
-                    // Batched path: group deduplicated indices by shard, sort per-shard in
-                    // parallel for ascending NVMe offset locality, and coalesce 4KB scale reads.
-                    if by_shard.len() != fds.len() {
-                        by_shard.resize_with(fds.len(), Vec::new);
-                    }
-                    for shard_vec in by_shard.iter_mut() {
-                        shard_vec.clear();
-                    }
-                    for (u_pos, &idx) in unique_keys.iter().enumerate() {
+                let read_one_packed =
+                    |idx: u32, dst: &mut [u16]| -> Result<[u8; ENGRAM_PACKED_ROW_BYTES]> {
                         let sh = (idx as usize) / rows_per_shard;
                         let rw = (idx as usize) - sh * rows_per_shard;
                         if sh >= fds.len() {
                             bail!("Engram index {idx} out of bounds (shard {sh})");
                         }
-                        by_shard[sh].push((rw as u32, u_pos as u32));
+                        let fd = fds[sh];
+                        let e0 = rw * 128;
+                        let b0 = e0 / 5;
+                        let d0 = e0 - b0 * 5;
+                        let n_bytes = (d0 + 128 + 4) / 5;
+                        let mut raw_buf = [0u8; 32];
+                        pread_exact(fd, &mut raw_buf[..n_bytes], b0 as libc::off_t)?;
+                        let mut sc_buf = [0u8; 2];
+                        pread_exact(fd, &mut sc_buf, (trits_bps + rw * 2) as libc::off_t)?;
+                        let sc = f16::from_le_bytes(sc_buf).to_f32();
+                        decode_row(&raw_buf[..n_bytes], d0, sc, dst);
+                        Ok(pack_engram_row(&raw_buf[..n_bytes], d0, sc_buf))
+                    };
+
+                // Bounded 2-way set-associative hot-row RAM cache probe: hits skip `pread`
+                // completely (zero heap allocations, 100% bit-exact).
+                let cache_enabled = {
+                    let mut hot_cache = self.hot_row_cache.lock().unwrap();
+                    if hot_cache.is_enabled() {
+                        ssd_misses.clear();
+                        let mut packed = [0u8; ENGRAM_PACKED_ROW_BYTES];
+                        for (u, &idx) in unique_keys.iter().enumerate() {
+                            if hot_cache.get(idx, &mut packed) {
+                                decode_packed_engram_row(
+                                    &packed,
+                                    &decode_row,
+                                    &mut target_buf[u * 128..(u + 1) * 128],
+                                );
+                            } else {
+                                ssd_misses.push((u as u32, idx));
+                            }
+                        }
+                        true
+                    } else {
+                        false
                     }
+                };
 
-                    let target_ptr = target_buf.as_mut_ptr() as usize;
-
-                    by_shard
-                        .par_iter_mut()
-                        .enumerate()
-                        .try_for_each(|(sh, items)| -> Result<()> {
-                            if items.is_empty() {
-                                return Ok(());
-                            }
-                            if items.len() > 1 {
-                                items.sort_unstable_by_key(|&(rw, _)| rw);
-                            }
-                            let fd = fds[sh];
-                            let mut sc_page = [0u8; 4098];
-                            let mut sc_page_off: isize = -1;
-                            let mut raw_buf = [0u8; 32];
-                            let shard_end_sc = trits_bps + self.scale_bytes_per_shard;
-                            for &(rw_u32, u_pos_u32) in items.iter() {
-                                let rw = rw_u32 as usize;
-                                let u_pos = u_pos_u32 as usize;
-                                let e0 = rw * 128;
-                                let b0 = e0 / 5;
-                                let d0 = e0 - b0 * 5;
-                                let n_bytes = (d0 + 128 + 4) / 5;
-                                pread_exact(fd, &mut raw_buf[..n_bytes], b0 as libc::off_t)?;
-
-                                let sc_abs = trits_bps + rw * 2;
-                                let page_base = (sc_abs & !4095usize) as isize;
-                                if page_base != sc_page_off {
-                                    let avail = (shard_end_sc - page_base as usize).min(4098);
-                                    pread_exact(fd, &mut sc_page[..avail], page_base as libc::off_t)?;
-                                    sc_page_off = page_base;
-                                }
-                                let in_page = sc_abs - page_base as usize;
-                                let sc = f16::from_le_bytes([
-                                    sc_page[in_page],
-                                    sc_page[in_page + 1],
-                                ])
-                                .to_f32();
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (target_ptr as *mut u16).add(u_pos * 128),
-                                        128,
-                                    )
-                                };
-                                decode_row(&raw_buf[..n_bytes], d0, sc, dst);
-                            }
-                            Ok(())
-                        })?;
-                } else if u_len >= 8 {
-                    target_buf
-                        .par_chunks_exact_mut(128)
-                        .zip(unique_keys.par_iter())
-                        .try_for_each(|(dst, &idx)| read_one(idx, dst))?;
+                if cache_enabled && ssd_misses.is_empty() {
+                    // 100% hot-row RAM cache hit: zero NVMe syscalls!
                 } else {
-                    for (u, &idx) in unique_keys.iter().enumerate() {
-                        read_one(idx, &mut target_buf[u * 128..(u + 1) * 128])?;
+                    // Unified Priority NVMe Scheduler: Engram/PLE F_NOCACHE pread bursts preempt
+                    // normal-priority MoE background prefetches until this tiny read burst completes.
+                    let _hp_nvme = crate::expert_cache::enter_high_prio_nvme_io();
+                    let miss_count = if cache_enabled {
+                        ssd_misses.len()
+                    } else {
+                        u_len
+                    };
+
+                    if miss_count >= 64 {
+                        // Batched path: group missed indices by shard, sort per-shard in
+                        // parallel for ascending NVMe offset locality, and coalesce 4KB scale reads.
+                        if by_shard.len() != fds.len() {
+                            by_shard.resize_with(fds.len(), Vec::new);
+                        }
+                        for shard_vec in by_shard.iter_mut() {
+                            shard_vec.clear();
+                        }
+                        if cache_enabled {
+                            if by_shard_fetched.len() != fds.len() {
+                                by_shard_fetched.resize_with(fds.len(), Vec::new);
+                            }
+                            for fv in by_shard_fetched.iter_mut() {
+                                fv.clear();
+                            }
+                            for &(u_pos, idx) in ssd_misses.iter() {
+                                let sh = (idx as usize) / rows_per_shard;
+                                let rw = (idx as usize) - sh * rows_per_shard;
+                                if sh >= fds.len() {
+                                    bail!("Engram index {idx} out of bounds (shard {sh})");
+                                }
+                                by_shard[sh].push((rw as u32, u_pos));
+                            }
+                        } else {
+                            for (u_pos, &idx) in unique_keys.iter().enumerate() {
+                                let sh = (idx as usize) / rows_per_shard;
+                                let rw = (idx as usize) - sh * rows_per_shard;
+                                if sh >= fds.len() {
+                                    bail!("Engram index {idx} out of bounds (shard {sh})");
+                                }
+                                by_shard[sh].push((rw as u32, u_pos as u32));
+                            }
+                        }
+
+                        let target_ptr = target_buf.as_mut_ptr() as usize;
+                        let shard_end_sc = trits_bps + self.scale_bytes_per_shard;
+
+                        if cache_enabled {
+                            by_shard
+                                .par_iter_mut()
+                                .zip(by_shard_fetched.par_iter_mut())
+                                .enumerate()
+                                .try_for_each(|(sh, (items, fetched))| -> Result<()> {
+                                    if items.is_empty() {
+                                        return Ok(());
+                                    }
+                                    if items.len() > 1 {
+                                        items.sort_unstable_by_key(|&(rw, _)| rw);
+                                    }
+                                    fetched.reserve(items.len());
+                                    let fd = fds[sh];
+                                    let mut sc_page = [0u8; 4098];
+                                    let mut sc_page_off: isize = -1;
+                                    let mut raw_buf = [0u8; 32];
+                                    for &(rw_u32, u_pos_u32) in items.iter() {
+                                        let rw = rw_u32 as usize;
+                                        let u_pos = u_pos_u32 as usize;
+                                        let e0 = rw * 128;
+                                        let b0 = e0 / 5;
+                                        let d0 = e0 - b0 * 5;
+                                        let n_bytes = (d0 + 128 + 4) / 5;
+                                        pread_exact(fd, &mut raw_buf[..n_bytes], b0 as libc::off_t)?;
+
+                                        let sc_abs = trits_bps + rw * 2;
+                                        let page_base = (sc_abs & !4095usize) as isize;
+                                        if page_base != sc_page_off {
+                                            let avail = (shard_end_sc - page_base as usize).min(4098);
+                                            pread_exact(
+                                                fd,
+                                                &mut sc_page[..avail],
+                                                page_base as libc::off_t,
+                                            )?;
+                                            sc_page_off = page_base;
+                                        }
+                                        let in_page = sc_abs - page_base as usize;
+                                        let sc_le = [sc_page[in_page], sc_page[in_page + 1]];
+                                        let sc = f16::from_le_bytes(sc_le).to_f32();
+                                        let dst = unsafe {
+                                            std::slice::from_raw_parts_mut(
+                                                (target_ptr as *mut u16).add(u_pos * 128),
+                                                128,
+                                            )
+                                        };
+                                        decode_row(&raw_buf[..n_bytes], d0, sc, dst);
+                                        let global_idx = (sh * rows_per_shard + rw) as u32;
+                                        fetched.push((
+                                            global_idx,
+                                            pack_engram_row(&raw_buf[..n_bytes], d0, sc_le),
+                                        ));
+                                    }
+                                    Ok(())
+                                })?;
+
+                            let mut hot_cache = self.hot_row_cache.lock().unwrap();
+                            for shard_fetched in by_shard_fetched.iter() {
+                                for &(idx, ref packed) in shard_fetched {
+                                    hot_cache.insert(idx, packed);
+                                }
+                            }
+                        } else {
+                            by_shard
+                                .par_iter_mut()
+                                .enumerate()
+                                .try_for_each(|(sh, items)| -> Result<()> {
+                                    if items.is_empty() {
+                                        return Ok(());
+                                    }
+                                    if items.len() > 1 {
+                                        items.sort_unstable_by_key(|&(rw, _)| rw);
+                                    }
+                                    let fd = fds[sh];
+                                    let mut sc_page = [0u8; 4098];
+                                    let mut sc_page_off: isize = -1;
+                                    let mut raw_buf = [0u8; 32];
+                                    for &(rw_u32, u_pos_u32) in items.iter() {
+                                        let rw = rw_u32 as usize;
+                                        let u_pos = u_pos_u32 as usize;
+                                        let e0 = rw * 128;
+                                        let b0 = e0 / 5;
+                                        let d0 = e0 - b0 * 5;
+                                        let n_bytes = (d0 + 128 + 4) / 5;
+                                        pread_exact(fd, &mut raw_buf[..n_bytes], b0 as libc::off_t)?;
+
+                                        let sc_abs = trits_bps + rw * 2;
+                                        let page_base = (sc_abs & !4095usize) as isize;
+                                        if page_base != sc_page_off {
+                                            let avail = (shard_end_sc - page_base as usize).min(4098);
+                                            pread_exact(
+                                                fd,
+                                                &mut sc_page[..avail],
+                                                page_base as libc::off_t,
+                                            )?;
+                                            sc_page_off = page_base;
+                                        }
+                                        let in_page = sc_abs - page_base as usize;
+                                        let sc = f16::from_le_bytes([
+                                            sc_page[in_page],
+                                            sc_page[in_page + 1],
+                                        ])
+                                        .to_f32();
+                                        let dst = unsafe {
+                                            std::slice::from_raw_parts_mut(
+                                                (target_ptr as *mut u16).add(u_pos * 128),
+                                                128,
+                                            )
+                                        };
+                                        decode_row(&raw_buf[..n_bytes], d0, sc, dst);
+                                    }
+                                    Ok(())
+                                })?;
+                        }
+                    } else if miss_count >= 8 {
+                        if cache_enabled {
+                            let target_ptr = target_buf.as_mut_ptr() as usize;
+                            ssd_fetched.resize(miss_count, (0u32, [0u8; ENGRAM_PACKED_ROW_BYTES]));
+                            ssd_misses
+                                .par_iter()
+                                .zip(ssd_fetched.par_iter_mut())
+                                .try_for_each(|(&(u_pos, idx), slot)| -> Result<()> {
+                                    let dst = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            (target_ptr as *mut u16).add((u_pos as usize) * 128),
+                                            128,
+                                        )
+                                    };
+                                    let packed = read_one_packed(idx, dst)?;
+                                    *slot = (idx, packed);
+                                    Ok(())
+                                })?;
+                            let mut hot_cache = self.hot_row_cache.lock().unwrap();
+                            for &(idx, ref packed) in ssd_fetched.iter() {
+                                hot_cache.insert(idx, packed);
+                            }
+                        } else {
+                            target_buf
+                                .par_chunks_exact_mut(128)
+                                .zip(unique_keys.par_iter())
+                                .try_for_each(|(dst, &idx)| -> Result<()> {
+                                    let _ = read_one_packed(idx, dst)?;
+                                    Ok(())
+                                })?;
+                        }
+                    } else if cache_enabled {
+                        ssd_fetched.clear();
+                        for &(u_pos, idx) in ssd_misses.iter() {
+                            let u = u_pos as usize;
+                            let packed =
+                                read_one_packed(idx, &mut target_buf[u * 128..(u + 1) * 128])?;
+                            ssd_fetched.push((idx, packed));
+                        }
+                        let mut hot_cache = self.hot_row_cache.lock().unwrap();
+                        for &(idx, ref packed) in ssd_fetched.iter() {
+                            hot_cache.insert(idx, packed);
+                        }
+                    } else {
+                        for (u, &idx) in unique_keys.iter().enumerate() {
+                            let _ =
+                                read_one_packed(idx, &mut target_buf[u * 128..(u + 1) * 128])?;
+                        }
                     }
                 }
             }
@@ -1865,5 +2346,152 @@ mod tests {
             expected_bf16.as_slice(),
             "SsdStream anchor-cached full verify gather must be bit-exact"
         );
+    }
+
+    #[test]
+    fn hot_row_cache_hit_miss_2way_eviction_disable_and_bit_exact() {
+        assert_eq!(parse_engram_ram_cache_mib("32"), Some(32));
+        assert_eq!(parse_engram_ram_cache_mib(" 0 "), Some(0));
+        assert_eq!(parse_engram_ram_cache_mib("invalid"), None);
+
+        // 1. Zero-size disable (=0): 0 bytes allocated, always misses, insert is a no-op.
+        let mut disabled = HotRowCache::with_mib(0, 32);
+        assert!(!disabled.is_enabled());
+        assert_eq!(disabled.num_sets(), 0);
+        assert_eq!(disabled.capacity_rows(), 0);
+        assert_eq!(disabled.allocated_bytes(), 0);
+        let payload_a = [0x11u8; 32];
+        disabled.insert(7, &payload_a);
+        let mut out = [0u8; 32];
+        assert!(!disabled.get(7, &mut out));
+        assert_eq!(disabled.hits(), 0);
+        assert_eq!(disabled.misses(), 1);
+
+        // 2. Single-set (num_sets == 1) exact 2-way LRU eviction & zero per-read realloc:
+        //    All keys hash to set 0, exercising both ways and LRU victim selection deterministically.
+        let mut cache = HotRowCache::with_sets(1, 32);
+        assert!(cache.is_enabled());
+        assert_eq!(cache.capacity_rows(), 2);
+        let slab_ptr = cache.slab.as_ptr();
+
+        let p0: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(3).wrapping_add(1));
+        let p1: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(2));
+        let p2: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+
+        assert!(!cache.get(10, &mut out));
+        assert_eq!(cache.misses(), 1);
+
+        cache.insert(10, &p0); // way 0 = 10 (MRU), way 1 = empty
+        cache.insert(20, &p1); // way 1 = 20 (MRU), way 0 = 10 (LRU)
+
+        // Touch key 10 -> promotes key 10 to MRU, demotes key 20 to LRU!
+        assert!(cache.get(10, &mut out));
+        assert_eq!(out, p0, "bit-exact payload for key 10");
+        assert_eq!(cache.hits(), 1);
+
+        // Insert key 30 -> MUST evict LRU key 20 while keeping MRU key 10 resident!
+        cache.insert(30, &p2);
+        assert!(!cache.get(20, &mut out), "LRU key 20 must have been evicted");
+        assert!(cache.get(10, &mut out), "MRU key 10 must survive eviction");
+        assert_eq!(out, p0);
+        assert!(cache.get(30, &mut out), "newly inserted key 30 must hit");
+        assert_eq!(out, p2);
+        assert_eq!(cache.hits(), 3);
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.slab.as_ptr(), slab_ptr, "slab must never reallocate");
+
+        // Update existing key in place (including u32::MAX sentinel-free key).
+        cache.insert(u32::MAX, &p1); // evicts LRU key 10 (since key 30 was just read)
+        assert!(cache.get(u32::MAX, &mut out));
+        assert_eq!(out, p1);
+        assert!(cache.get(30, &mut out));
+        assert_eq!(out, p2);
+
+        // 3. Budgeted MiB constructor stays strictly <= budget_bytes.
+        let budgeted = HotRowCache::with_mib(1, 32);
+        assert!(budgeted.is_enabled());
+        assert!(budgeted.allocated_bytes() <= 1024 * 1024);
+        assert!(budgeted.capacity_rows() > 20_000);
+    }
+
+    #[test]
+    fn ssd_stream_hot_row_cache_hits_skip_pread_and_match_bit_exact() {
+        let rows_per_shard = 64usize;
+        let width = ENGRAM_DEFAULT_WIDTH;
+        let trits_bps = (rows_per_shard * width).div_ceil(5);
+        let scale_bps = rows_per_shard * 2;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("scratch")
+            .join(format!("engram_hotrow_ssd_{}", std::process::id()));
+        let lookup_dir = dir.join("lookup");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&lookup_dir).unwrap();
+        let _guard = ScratchDirGuard(dir.clone());
+
+        let mut shard_bytes = Vec::with_capacity(ENGRAM_NUM_SHARDS);
+        for s in 0..ENGRAM_NUM_SHARDS {
+            let mut buf = vec![0u8; trits_bps + scale_bps];
+            for (j, byte) in buf[..trits_bps].iter_mut().enumerate() {
+                *byte = ((s * 29 + j * 17 + 3) % 243) as u8;
+            }
+            for r in 0..rows_per_shard {
+                let sc_val = 0.06f32 + ((s * 5 + r * 7) % 23) as f32 * 0.03125;
+                let bits = f16::from_f32(sc_val).to_le_bytes();
+                buf[trits_bps + r * 2] = bits[0];
+                buf[trits_bps + r * 2 + 1] = bits[1];
+            }
+            std::fs::write(lookup_dir.join(format!("{s:03}.tern")), &buf).unwrap();
+            shard_bytes.push(buf);
+        }
+
+        let ssd_tbl = EngramTable::open(&dir, rows_per_shard, width, EngramMode::SsdStream, None)
+            .expect("open SsdStream");
+        ssd_tbl.set_hot_row_cache_mib(4); // ~114k hot rows for deterministic 100% hit test
+        assert!(ssd_tbl.hot_row_cache_capacity_rows() > 50_000);
+
+        let total_rows = (ENGRAM_NUM_SHARDS * rows_per_shard) as u32;
+        // Exercise all 3 SsdStream tiers: <8 (4 rows), 8..64 (16 rows), and >=64 (96 rows).
+        let small_batch: Vec<u32> = vec![3, 70, 512, 1025];
+        let med_batch: Vec<u32> = (0..16u32).map(|i| (i * 197 + 11) % total_rows).collect();
+        let big_batch: Vec<u32> = (0..96u32).map(|i| (i * 73 + 5) % total_rows).collect();
+
+        for batch in [&small_batch, &med_batch, &big_batch] {
+            let expected = naive_decode_synthetic(&shard_bytes, rows_per_shard, trits_bps, batch);
+
+            // First gather: populates hot-row cache via pread.
+            let mut out1 = vec![0xDEADu16; batch.len() * width];
+            ssd_tbl.gather_cpu_bf16(batch, &mut out1).unwrap();
+            assert_eq!(out1, expected);
+
+            // Second gather of identical batch: MUST hit HotRowCache 100% (0 new misses) & be bit-exact!
+            let (hits_before, misses_before) = ssd_tbl.hot_row_cache_stats();
+            let mut out2 = vec![0xBEEFu16; batch.len() * width];
+            ssd_tbl.gather_cpu_bf16(batch, &mut out2).unwrap();
+            assert_eq!(out2, expected);
+            let (hits_after, misses_after) = ssd_tbl.hot_row_cache_stats();
+            assert_eq!(
+                hits_after - hits_before,
+                batch.len() as u64,
+                "repeat gather of {} unique rows must 100% hit HotRowCache",
+                batch.len()
+            );
+            assert_eq!(
+                misses_after, misses_before,
+                "repeat gather must incur 0 HotRowCache misses (skipping pread)"
+            );
+        }
+
+        // Disabled mode (=0 MiB) still returns 100% bit-exact results.
+        ssd_tbl.set_hot_row_cache_mib(0);
+        assert_eq!(ssd_tbl.hot_row_cache_capacity_rows(), 0);
+        let expected_big =
+            naive_decode_synthetic(&shard_bytes, rows_per_shard, trits_bps, &big_batch);
+        let mut out_disabled = vec![0xCAFEu16; big_batch.len() * width];
+        ssd_tbl
+            .gather_cpu_bf16(&big_batch, &mut out_disabled)
+            .unwrap();
+        assert_eq!(out_disabled, expected_big);
     }
 }

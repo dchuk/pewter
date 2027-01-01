@@ -13,8 +13,68 @@ use crate::presets::{ModelFamily, PresetSpec};
 /// Native Apple Silicon VM page size (`16 KiB`).
 pub const APPLE_PAGE_BYTES: u64 = 16_384;
 
+/// Upper bound (`16 MiB`) on a single scratch buffer retained persistently in the reusable
+/// scratch pool across prefill/decode calls (per `Zefan-Cai/LastKV`).
+///
+/// Any temporary prefill buffer strictly larger than `16 MiB` is classified as ephemeral and
+/// released immediately post-prefill rather than remaining permanently pinned in unified RAM.
+pub const PERSISTENT_SCRATCH_POOL_CAP_BYTES: u64 = 16 * 1024 * 1024;
+
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Allocation residency classification for temporary prefill/decode scratch buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScratchBufferResidency {
+    /// Fits within [`PERSISTENT_SCRATCH_POOL_CAP_BYTES`] (`<= 16 MiB`) — safe to keep pooled
+    /// across calls for zero-allocation steady-state decode.
+    PersistentPool,
+    /// Exceeds [`PERSISTENT_SCRATCH_POOL_CAP_BYTES`] (`> 16 MiB`) — allocate ephemerally for
+    /// long-prompt prefill and release immediately post-prefill to avoid pinning unified RAM.
+    EphemeralRelease,
+}
+
+/// Classify a scratch buffer of `requested_bytes` against [`PERSISTENT_SCRATCH_POOL_CAP_BYTES`].
+#[inline]
+pub const fn classify_scratch_buffer_residency(requested_bytes: u64) -> ScratchBufferResidency {
+    classify_scratch_buffer_residency_with_cap(requested_bytes, PERSISTENT_SCRATCH_POOL_CAP_BYTES)
+}
+
+/// Classify a scratch buffer of `requested_bytes` against an explicit `cap_bytes` threshold.
+#[inline]
+pub const fn classify_scratch_buffer_residency_with_cap(
+    requested_bytes: u64,
+    cap_bytes: u64,
+) -> ScratchBufferResidency {
+    if requested_bytes > cap_bytes {
+        ScratchBufferResidency::EphemeralRelease
+    } else {
+        ScratchBufferResidency::PersistentPool
+    }
+}
+
+/// Returns `true` when a temporary buffer of `requested_bytes` exceeds
+/// [`PERSISTENT_SCRATCH_POOL_CAP_BYTES`] (`16 MiB`) and MUST be treated as ephemeral and
+/// released immediately post-prefill instead of permanently pinned.
+#[inline]
+pub const fn is_ephemeral_prefill_scratch(requested_bytes: u64) -> bool {
+    matches!(
+        classify_scratch_buffer_residency(requested_bytes),
+        ScratchBufferResidency::EphemeralRelease
+    )
+}
+
+/// Return the `16 KiB`-aligned persistent pool bytes retained after prefill for a scratch buffer
+/// of `requested_bytes`: retains `align_16k(requested_bytes)` when `<= 16 MiB`, or `0`
+/// (ephemeral release post-prefill) when strictly larger than `16 MiB`.
+#[inline]
+pub const fn persistent_scratch_retained_bytes(requested_bytes: u64) -> u64 {
+    if requested_bytes > PERSISTENT_SCRATCH_POOL_CAP_BYTES {
+        0
+    } else {
+        align_16k(requested_bytes)
+    }
+}
 
 // ---- Pack-of-Pups 35B MoE constants ----
 /// Resident Q8 dense + ternary MoE weights (~11.9 GB).
@@ -528,5 +588,57 @@ mod tests {
             8 * GIB,
         );
         assert!(pups_low_8.fits_system_ram);
+    }
+
+    #[test]
+    fn persistent_scratch_pool_cap_marks_oversized_prefill_buffers_ephemeral() {
+        assert_eq!(PERSISTENT_SCRATCH_POOL_CAP_BYTES, 16 * 1024 * 1024);
+        assert_eq!(PERSISTENT_SCRATCH_POOL_CAP_BYTES % APPLE_PAGE_BYTES, 0);
+
+        // Buffers at or below 16 MiB remain in the persistent pool.
+        assert_eq!(
+            classify_scratch_buffer_residency(0),
+            ScratchBufferResidency::PersistentPool
+        );
+        assert_eq!(
+            classify_scratch_buffer_residency(4 * MIB),
+            ScratchBufferResidency::PersistentPool
+        );
+        assert_eq!(
+            classify_scratch_buffer_residency(PERSISTENT_SCRATCH_POOL_CAP_BYTES),
+            ScratchBufferResidency::PersistentPool
+        );
+        assert!(!is_ephemeral_prefill_scratch(PERSISTENT_SCRATCH_POOL_CAP_BYTES));
+        assert_eq!(
+            persistent_scratch_retained_bytes(PERSISTENT_SCRATCH_POOL_CAP_BYTES),
+            PERSISTENT_SCRATCH_POOL_CAP_BYTES
+        );
+        assert_eq!(persistent_scratch_retained_bytes(1), APPLE_PAGE_BYTES);
+
+        // Buffers strictly larger than 16 MiB are marked ephemeral and release to 0 post-prefill.
+        let over_by_one = PERSISTENT_SCRATCH_POOL_CAP_BYTES + 1;
+        let big_prefill = 128 * MIB;
+        assert_eq!(
+            classify_scratch_buffer_residency(over_by_one),
+            ScratchBufferResidency::EphemeralRelease
+        );
+        assert_eq!(
+            classify_scratch_buffer_residency(big_prefill),
+            ScratchBufferResidency::EphemeralRelease
+        );
+        assert!(is_ephemeral_prefill_scratch(over_by_one));
+        assert!(is_ephemeral_prefill_scratch(big_prefill));
+        assert_eq!(persistent_scratch_retained_bytes(over_by_one), 0);
+        assert_eq!(persistent_scratch_retained_bytes(big_prefill), 0);
+
+        // Custom cap helper respects caller override.
+        assert_eq!(
+            classify_scratch_buffer_residency_with_cap(8 * MIB, 4 * MIB),
+            ScratchBufferResidency::EphemeralRelease
+        );
+        assert_eq!(
+            classify_scratch_buffer_residency_with_cap(4 * MIB, 4 * MIB),
+            ScratchBufferResidency::PersistentPool
+        );
     }
 }

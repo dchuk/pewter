@@ -16,6 +16,7 @@
 //!      windows `[0..256)` / `[256..512)` behind Layer `L`'s GPU MoE + Layer `L+1`'s Attention/GDN,
 //!      while preserving persistent slots `>= 512` untouched for hybrid skip-cached prefill.
 
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -272,6 +273,466 @@ fn expert_coact_enabled() -> bool {
     std::env::var("PUPS_EXPERT_COACT")
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
         .unwrap_or(true)
+}
+
+/// Minimum prefill token count to trigger end-of-prefill SLRU expert seeding
+/// (`oy-ai/konyok` `e9b00b72`).
+pub const DEFAULT_PREFILL_SEED_MIN_TOKENS: usize = 512;
+
+pub(crate) fn parse_prefill_seed_slots(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Whether end-of-prefill SLRU expert seeding (`PUPS_PREFILL_SEED_SLOTS`) is enabled
+/// (opt-in default `false` — sync seeding added prefill overhead on short `pp512-tg64` runs;
+/// set `PUPS_PREFILL_SEED_SLOTS=1` for long domain-specific prefills + long decode).
+pub fn prefill_seed_slots_enabled() -> bool {
+    std::env::var("PUPS_PREFILL_SEED_SLOTS")
+        .ok()
+        .map(|v| parse_prefill_seed_slots(&v))
+        .unwrap_or(false)
+}
+
+/// Maximum critical flip-gap samples retained per layer by [`RouterGapBiasAuto`].
+pub const ROUTER_GAP_SAMPLE_CAP: usize = 512;
+
+/// Staggered step/layer sampling stride (`(step + layer) % 8 == 0`) for [`RouterGapBiasAuto`].
+pub const ROUTER_GAP_STAGGER_STRIDE: usize = 8;
+
+/// Lower clamp bound for per-layer normalized flip-gap ratio `r_l`.
+pub const ROUTER_GAP_RATIO_MIN: f32 = 0.25;
+
+/// Upper clamp bound for per-layer normalized flip-gap ratio `r_l`.
+pub const ROUTER_GAP_RATIO_MAX: f32 = 3.0;
+
+pub(crate) fn parse_expert_cache_bias(raw: &str) -> Option<f32> {
+    let v = raw.trim().parse::<f32>().ok()?;
+    if v.is_finite() && v >= 0.0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Opt-in resident expert logit bias base (`PUPS_EXPERT_CACHE_BIAS`, default `0.0` = disabled /
+/// bit-exact; per `beamivalice/sushi` `bias_auto.zig`).
+pub fn expert_cache_bias_from_env() -> f32 {
+    std::env::var("PUPS_EXPERT_CACHE_BIAS")
+        .ok()
+        .and_then(|v| parse_expert_cache_bias(&v))
+        .unwrap_or(0.0)
+}
+
+/// Compute the MoE top-`K` critical flip gap `l_{k-1} - l_k >= 0` (margin between the weakest
+/// selected expert and the strongest unselected runner-up expert) in `O(N)` without full sorting.
+pub fn compute_critical_flip_gap(logits: &[f32], top_k: usize) -> Option<f32> {
+    if top_k == 0 || logits.len() <= top_k {
+        return None;
+    }
+    if logits.len() <= 256 {
+        let mut buf = [f32::NEG_INFINITY; 256];
+        let n = logits.len();
+        for (dst, &v) in buf[..n].iter_mut().zip(logits.iter()) {
+            *dst = if v.is_finite() { v } else { f32::NEG_INFINITY };
+        }
+        buf[..n].select_nth_unstable_by(top_k, |a, b| b.total_cmp(a));
+        let runner_up = buf[top_k];
+        let weakest_selected = buf[..top_k]
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        if !runner_up.is_finite() || !weakest_selected.is_finite() {
+            return None;
+        }
+        Some((weakest_selected - runner_up).max(0.0))
+    } else {
+        let mut buf: Vec<f32> = logits
+            .iter()
+            .map(|&v| if v.is_finite() { v } else { f32::NEG_INFINITY })
+            .collect();
+        buf.select_nth_unstable_by(top_k, |a, b| b.total_cmp(a));
+        let runner_up = buf[top_k];
+        let weakest_selected = buf[..top_k]
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        if !runner_up.is_finite() || !weakest_selected.is_finite() {
+            return None;
+        }
+        Some((weakest_selected - runner_up).max(0.0))
+    }
+}
+
+/// Opt-in per-layer adaptive resident-expert router logit bias (`PUPS_EXPERT_CACHE_BIAS`,
+/// default `0.0` = disabled/bit-exact; per `beamivalice/sushi` `bias_auto.zig`).
+///
+/// Samples up to `512` critical flip gaps (`l_{k-1} - l_k`) per layer staggered by
+/// `(step + layer) % 8 == 0`, computes per-layer normalized ratio
+/// `r_l = clamp(median_gap[l] / mean(median_gap), 0.25, 3.0)`, and returns resident logit bias
+/// `base_bias * r_l`.
+#[derive(Debug, Clone)]
+pub struct RouterGapBiasAuto {
+    num_layers: usize,
+    base_bias: f32,
+    samples: Vec<Vec<f32>>,
+    write_cursor: Vec<usize>,
+    median_gap: Vec<f32>,
+    ratios: Vec<f32>,
+    dirty: bool,
+}
+
+impl RouterGapBiasAuto {
+    /// Construct a new `RouterGapBiasAuto` for `num_layers` with explicit `base_bias` (`0.0` disables).
+    pub fn new(num_layers: usize, base_bias: f32) -> Self {
+        let n = num_layers.max(1);
+        let clean_bias = if base_bias.is_finite() && base_bias > 0.0 {
+            base_bias
+        } else {
+            0.0
+        };
+        Self {
+            num_layers: n,
+            base_bias: clean_bias,
+            samples: (0..n).map(|_| Vec::new()).collect(),
+            write_cursor: vec![0usize; n],
+            median_gap: vec![0.0f32; n],
+            ratios: vec![1.0f32; n],
+            dirty: false,
+        }
+    }
+
+    /// Construct from `PUPS_EXPERT_CACHE_BIAS` (default `0.0` = disabled/bit-exact).
+    pub fn from_env(num_layers: usize) -> Self {
+        Self::new(num_layers, expert_cache_bias_from_env())
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.base_bias > 0.0 && self.base_bias.is_finite()
+    }
+
+    #[inline]
+    pub fn base_bias(&self) -> f32 {
+        self.base_bias
+    }
+
+    pub fn set_base_bias(&mut self, base_bias: f32) {
+        self.base_bias = if base_bias.is_finite() && base_bias > 0.0 {
+            base_bias
+        } else {
+            0.0
+        };
+    }
+
+    /// Staggered sampling cadence predicate: `true` iff `(step + layer) % 8 == 0`.
+    #[inline]
+    pub fn is_staggered_sample_step(step: usize, layer: usize) -> bool {
+        step.wrapping_add(layer)
+            .is_multiple_of(ROUTER_GAP_STAGGER_STRIDE)
+    }
+
+    /// Returns `true` if `RouterGapBiasAuto` is enabled and `(step + layer) % 8 == 0`.
+    #[inline]
+    pub fn should_sample(&self, step: usize, layer: usize) -> bool {
+        self.is_enabled() && layer < self.num_layers && Self::is_staggered_sample_step(step, layer)
+    }
+
+    /// Record one critical flip gap for `(step, layer)` if enabled and `(step + layer) % 8 == 0`.
+    /// Retains up to `ROUTER_GAP_SAMPLE_CAP` (`512`) samples per layer using a bounded ring buffer.
+    pub fn record_flip_gap(&mut self, step: usize, layer: usize, gap: f32) -> bool {
+        if !self.should_sample(step, layer) || !gap.is_finite() || gap < 0.0 {
+            return false;
+        }
+        let buf = &mut self.samples[layer];
+        if buf.len() < ROUTER_GAP_SAMPLE_CAP {
+            if buf.is_empty() {
+                buf.reserve(ROUTER_GAP_SAMPLE_CAP.min(64));
+            }
+            buf.push(gap);
+        } else {
+            let cur = self.write_cursor[layer] % ROUTER_GAP_SAMPLE_CAP;
+            buf[cur] = gap;
+            self.write_cursor[layer] = cur + 1;
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Compute and record the critical flip gap directly from raw router `logits` and `top_k`
+    /// when `(step + layer) % 8 == 0`.
+    pub fn record_from_logits(
+        &mut self,
+        step: usize,
+        layer: usize,
+        logits: &[f32],
+        top_k: usize,
+    ) -> Option<f32> {
+        if !self.should_sample(step, layer) {
+            return None;
+        }
+        let gap = compute_critical_flip_gap(logits, top_k)?;
+        if self.record_flip_gap(step, layer, gap) {
+            Some(gap)
+        } else {
+            None
+        }
+    }
+
+    /// Recompute per-layer median flip gaps and normalized ratios
+    /// `r_l = clamp(median_gap[l] / mean(median_gap), 0.25, 3.0)`.
+    pub fn recompute_ratios(&mut self) {
+        let mut scratch = [0.0f32; ROUTER_GAP_SAMPLE_CAP];
+        let mut sum_med = 0.0f64;
+        let mut active_layers = 0usize;
+
+        for l in 0..self.num_layers {
+            let s = &self.samples[l];
+            if s.is_empty() {
+                self.median_gap[l] = 0.0;
+                continue;
+            }
+            let n = s.len().min(ROUTER_GAP_SAMPLE_CAP);
+            scratch[..n].copy_from_slice(&s[..n]);
+            scratch[..n].sort_unstable_by(|a, b| a.total_cmp(b));
+            let med = if n % 2 == 1 {
+                scratch[n / 2]
+            } else {
+                0.5 * (scratch[n / 2 - 1] + scratch[n / 2])
+            };
+            self.median_gap[l] = med;
+            if med > 0.0 {
+                sum_med += med as f64;
+                active_layers += 1;
+            }
+        }
+
+        if active_layers > 0 {
+            let mean_med = (sum_med / (active_layers as f64)) as f32;
+            if mean_med > 1e-12 {
+                for l in 0..self.num_layers {
+                    let med = self.median_gap[l];
+                    if med > 0.0 {
+                        self.ratios[l] = (med / mean_med)
+                            .clamp(ROUTER_GAP_RATIO_MIN, ROUTER_GAP_RATIO_MAX);
+                    } else {
+                        self.ratios[l] = 1.0;
+                    }
+                }
+            } else {
+                self.ratios.fill(1.0);
+            }
+        } else {
+            self.ratios.fill(1.0);
+        }
+        self.dirty = false;
+    }
+
+    /// Return the normalized critical flip-gap ratio `r_l` in `[0.25, 3.0]` for `layer`.
+    pub fn layer_ratio(&mut self, layer: usize) -> f32 {
+        if layer >= self.num_layers {
+            return 1.0;
+        }
+        if self.dirty {
+            self.recompute_ratios();
+        }
+        self.ratios[layer]
+    }
+
+    /// Return the resident-expert logit bias `base_bias * r_l` for `layer` (`0.0` when disabled).
+    pub fn layer_bias(&mut self, layer: usize) -> f32 {
+        if !self.is_enabled() || layer >= self.num_layers {
+            return 0.0;
+        }
+        self.base_bias * self.layer_ratio(layer)
+    }
+
+    #[inline]
+    pub fn sample_count(&self, layer: usize) -> usize {
+        self.samples.get(layer).map_or(0, Vec::len)
+    }
+
+    pub fn median_gap(&mut self, layer: usize) -> f32 {
+        if layer >= self.num_layers {
+            return 0.0;
+        }
+        if self.dirty {
+            self.recompute_ratios();
+        }
+        self.median_gap[layer]
+    }
+
+    pub fn reset(&mut self) {
+        for s in &mut self.samples {
+            s.clear();
+        }
+        self.write_cursor.fill(0);
+        self.median_gap.fill(0.0);
+        self.ratios.fill(1.0);
+        self.dirty = false;
+    }
+}
+
+/// Per-(layer, expert) routing count histogram accumulated during large prefills (`>= 512` tokens)
+/// for end-of-prefill SLRU seeding (`oy-ai/konyok` `e9b00b72`).
+#[derive(Debug, Clone)]
+pub struct PrefillRoutingHistogram {
+    counts: Vec<[u32; 256]>,
+    prefill_tokens: usize,
+}
+
+impl PrefillRoutingHistogram {
+    pub fn new(num_layers: usize) -> Self {
+        Self {
+            counts: vec![[0u32; 256]; num_layers.max(1)],
+            prefill_tokens: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for row in &mut self.counts {
+            row.fill(0);
+        }
+        self.prefill_tokens = 0;
+    }
+
+    #[inline]
+    pub fn num_layers(&self) -> usize {
+        self.counts.len()
+    }
+
+    #[inline]
+    pub fn prefill_tokens(&self) -> usize {
+        self.prefill_tokens
+    }
+
+    #[inline]
+    pub fn set_prefill_tokens(&mut self, tokens: usize) {
+        self.prefill_tokens = tokens;
+    }
+
+    #[inline]
+    pub fn add_prefill_tokens(&mut self, tokens: usize) {
+        self.prefill_tokens = self.prefill_tokens.saturating_add(tokens);
+    }
+
+    #[inline]
+    pub fn record_expert(&mut self, layer: usize, expert: u16, count: u32) {
+        if layer < self.counts.len() && (expert as usize) < 256 {
+            let slot = &mut self.counts[layer][expert as usize];
+            *slot = slot.saturating_add(count);
+        }
+    }
+
+    /// Record per-expert token counts from counting-sort tile descriptors `(tile_e, tile_cnt)`.
+    pub fn record_tiles(&mut self, layer: usize, tile_e: &[u16], tile_cnt: &[u16]) {
+        if layer >= self.counts.len() {
+            return;
+        }
+        let row = &mut self.counts[layer];
+        for (&e, &cnt) in tile_e.iter().zip(tile_cnt.iter()) {
+            let eu = e as usize;
+            if eu < 256 && cnt > 0 {
+                row[eu] = row[eu].saturating_add(cnt as u32);
+            }
+        }
+    }
+
+    /// Record top-K routed expert IDs for one or more tokens at `layer` (+1 per occurrence).
+    pub fn record_topk(&mut self, layer: usize, expert_ids: &[u16]) {
+        if layer >= self.counts.len() {
+            return;
+        }
+        let row = &mut self.counts[layer];
+        for &e in expert_ids {
+            let eu = e as usize;
+            if eu < 256 {
+                row[eu] = row[eu].saturating_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn count(&self, layer: usize, expert: u16) -> u32 {
+        if layer < self.counts.len() && (expert as usize) < 256 {
+            self.counts[layer][expert as usize]
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn layer_counts(&self, layer: usize) -> Option<&[u32; 256]> {
+        self.counts.get(layer)
+    }
+}
+
+/// FIFO async DMA/prefetch transfer completion queue (`AmaLS367/AmaFloat` `8e2954b4`):
+/// drains completed entries from the head of a `VecDeque` and stops at the first incomplete
+/// transfer, avoiding O(N) rescans of still-running transfers on each poll/wakeup.
+pub(crate) struct FifoTransferQueue<T> {
+    queue: VecDeque<T>,
+}
+
+impl<T> FifoTransferQueue<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_back(&mut self, item: T) {
+        self.queue.push_back(item);
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Drain completed transfers from the front of the FIFO queue, stopping immediately at the
+    /// first incomplete transfer (`is_complete(ctx, front) == false`).
+    pub(crate) fn poll_completed_with<C>(
+        &mut self,
+        ctx: &mut C,
+        mut is_complete: impl FnMut(&C, &T) -> bool,
+        mut on_complete: impl FnMut(&mut C, T),
+    ) -> usize {
+        let mut drained = 0usize;
+        while let Some(front) = self.queue.front() {
+            if !is_complete(ctx, front) {
+                break;
+            }
+            if let Some(done) = self.queue.pop_front() {
+                on_complete(ctx, done);
+                drained += 1;
+            }
+        }
+        drained
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_completed(
+        &mut self,
+        mut is_complete: impl FnMut(&T) -> bool,
+        mut on_complete: impl FnMut(T),
+    ) -> usize {
+        let mut unit = ();
+        self.poll_completed_with(
+            &mut unit,
+            |_, item| is_complete(item),
+            |_, item| on_complete(item),
+        )
+    }
 }
 
 /// Maximum token rows evaluated in parallel during all-`T` router lookahead (`1..=8`).
@@ -1861,6 +2322,136 @@ impl PartitionPolicy {
         committed
     }
 
+    /// Plan end-of-prefill SLRU seeding from a [`PrefillRoutingHistogram`] (`oy-ai/konyok`
+    /// `e9b00b72`):
+    /// - Ranks each layer's prompt-routed experts by `prompt_count` descending, tie-breaking by
+    ///   persisted `slow_ema` descending (then ascending expert ID).
+    /// - Seeds up to `slots[layer]` hottest prompt experts into persistent SLRU slots, filling
+    ///   surviving `>= PREFILL_STREAM_SLOTS` (`>= 512`) slots first, promoting & locking them
+    ///   into `SlotZone::Hot` + `PACER/H-OPT` shielding, and preserving already-resident top
+    ///   prompt experts with zero redundant NVMe reads.
+    ///
+    /// Returns `(to_load_from_disk, already_resident_locked)`.
+    fn plan_prefill_seed(
+        &mut self,
+        hist: &PrefillRoutingHistogram,
+    ) -> (Vec<(u16, u16, u32)>, usize) {
+        let mut to_load = Vec::new();
+        let mut already_resident_locked = 0usize;
+        let layers = self.num_layers.min(hist.num_layers());
+
+        for l in 0..layers {
+            let Some(counts) = hist.layer_counts(l) else {
+                continue;
+            };
+            let cap_l = self.layer_slots[l].len();
+            if cap_l == 0 {
+                continue;
+            }
+
+            let base = l * 256;
+            let mut ranked: Vec<(u16, u32, f32)> = Vec::with_capacity(64);
+            for (e, &cnt) in counts.iter().enumerate() {
+                if cnt > 0 {
+                    let slow = self.slow_ema.get(base + e).copied().unwrap_or(0.0);
+                    ranked.push((e as u16, cnt, slow));
+                }
+            }
+            if ranked.is_empty() {
+                continue;
+            }
+            ranked.sort_unstable_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+
+            let take = ranked.len().min(cap_l);
+            let top = &ranked[..take];
+            let max_cnt = top[0].1.max(1) as f32;
+
+            let mut target_mask = [0u64; 4];
+            let mut target_ids: Vec<u16> = Vec::with_capacity(take);
+            for &(e, _, _) in top {
+                let eu = e as usize;
+                target_mask[eu >> 6] |= 1u64 << (eu & 63);
+                target_ids.push(e);
+            }
+
+            // Collect all slots in this layer not currently occupied by a `target` expert,
+            // ordered so surviving `>= PREFILL_STREAM_SLOTS` (`>= 512`) slots are assigned first.
+            let mut avail_local: Vec<usize> = (0..cap_l)
+                .filter(|&li| {
+                    let occ = self.layer_slots[l][li].expert;
+                    if occ == u16::MAX {
+                        return true;
+                    }
+                    let ou = occ as usize;
+                    ou >= 256 || (target_mask[ou >> 6] & (1u64 << (ou & 63))) == 0
+                })
+                .collect();
+            avail_local.sort_unstable_by(|&a, &b| {
+                let sa = self.layer_slots[l][a].slot;
+                let sb = self.layer_slots[l][b].slot;
+                (sb >= PREFILL_STREAM_SLOTS)
+                    .cmp(&(sa >= PREFILL_STREAM_SLOTS))
+                    .then_with(|| sb.cmp(&sa))
+            });
+            let mut avail_cursor = 0usize;
+
+            for &(e, cnt, _) in top {
+                let eu = e as usize;
+                let boosted_fast = ((cnt as f32) / max_cnt) * PROFILE_LOAD_LAYER_CAP;
+                if base + eu < self.fast_ema.len() {
+                    self.fast_ema[base + eu] = self.fast_ema[base + eu].max(boosted_fast);
+                    self.raw_hits[base + eu] = self.raw_hits[base + eu].max(2);
+                }
+
+                let existing = self.layer_exp_to_slot[l][eu];
+                if existing != UNMAPPED_SLOT {
+                    let (owner_l, local_idx) = self.slot_owner[existing as usize];
+                    if owner_l as usize == l && (local_idx as usize) < cap_l {
+                        self.epoch += 1;
+                        let ent = &mut self.layer_slots[l][local_idx as usize];
+                        ent.last_epoch = self.epoch;
+                        ent.zone = SlotZone::Hot;
+                        ent.resident_hits = ent.resident_hits.max(HOT_PROMOTE_RESIDENT_HITS);
+                        already_resident_locked += 1;
+                        continue;
+                    }
+                }
+
+                if avail_cursor >= avail_local.len() {
+                    break;
+                }
+                let local_idx = avail_local[avail_cursor];
+                avail_cursor += 1;
+
+                let old_e = self.layer_slots[l][local_idx].expert;
+                if old_e != u16::MAX && (old_e as usize) < 256 {
+                    let oe = old_e as usize;
+                    self.layer_exp_to_slot[l][oe] = UNMAPPED_SLOT;
+                    self.layer_cached_mask[l][oe >> 6] &= !(1u64 << (oe & 63));
+                }
+
+                let p_slot = self.layer_slots[l][local_idx].slot;
+                self.epoch += 1;
+                let ent = &mut self.layer_slots[l][local_idx];
+                ent.expert = e;
+                ent.last_epoch = self.epoch;
+                ent.zone = SlotZone::Hot;
+                ent.resident_hits = HOT_PROMOTE_RESIDENT_HITS;
+                self.layer_exp_to_slot[l][eu] = p_slot;
+                self.layer_cached_mask[l][eu >> 6] |= 1u64 << (eu & 63);
+                to_load.push((l as u16, e, p_slot));
+            }
+
+            self.hint_future_experts(l as u16, &target_ids, PACER_DEFAULT_HORIZON_STEPS);
+        }
+
+        (to_load, already_resident_locked)
+    }
+
     #[inline]
     fn is_cached(&self, layer: u16, expert: u16) -> bool {
         let l = layer as usize;
@@ -3079,6 +3670,27 @@ impl BackgroundWarmStart {
 // Bounded Per-Layer W-TinyLFU + Ping-Pong Bypass + Prefetch + Async Prefill Cache
 // =============================================================================
 
+enum InflightTransfer {
+    Bypassed {
+        expert: u16,
+        bank_slot: usize,
+    },
+    Admitted {
+        expert: u16,
+        bank_slot: usize,
+        persist_slot: u32,
+    },
+}
+
+impl InflightTransfer {
+    #[inline]
+    fn bank_slot(&self) -> usize {
+        match *self {
+            Self::Bypassed { bank_slot, .. } | Self::Admitted { bank_slot, .. } => bank_slot,
+        }
+    }
+}
+
 /// Result of Phase 1 ([`BoundedExpertCache::plan_split_experts`]) for Split-Pass MoE overlap.
 ///
 /// GPU Pass 1 executes using `slot_map_hit` (already-resident persistent hits and `Ready`
@@ -3088,8 +3700,7 @@ impl BackgroundWarmStart {
 pub struct ColdMissPlan {
     pub layer: u16,
     to_load: Vec<(u16, u32)>,
-    inflight_admitted: Vec<(u16, usize, u32)>,
-    inflight_bypassed: Vec<(u16, usize)>,
+    inflight_queue: FifoTransferQueue<InflightTransfer>,
     pub slot_map_miss: [u32; 256],
     pub has_hits: bool,
     pub has_misses: bool,
@@ -3116,6 +3727,8 @@ pub struct BoundedExpertCache {
     predictor: TransitionPredictor,
     coact: CoActivationTable,
     coact_enabled: bool,
+    prefill_seed_enabled: bool,
+    router_gap_bias: RouterGapBiasAuto,
     /// Per-layer expert activation frequency table (`[num_layers][256]` = `40 KB`) for
     /// medium-prompt (`9 <= t_len < 64`) frequency-ordered next-layer prefetch (`incoai/splash`).
     prompt_loads: Vec<[u32; 256]>,
@@ -3320,6 +3933,8 @@ impl BoundedExpertCache {
             predictor: TransitionPredictor::new(eff_layers),
             coact: CoActivationTable::new(eff_layers),
             coact_enabled: expert_coact_enabled(),
+            prefill_seed_enabled: prefill_seed_slots_enabled(),
+            router_gap_bias: RouterGapBiasAuto::from_env(eff_layers),
             prompt_loads: vec![[0u32; 256]; eff_layers],
             last_layer: None,
             last_top1: None,
@@ -3713,6 +4328,114 @@ impl BoundedExpertCache {
         self.policy.hint_future_experts(layer, eids, horizon_steps)
     }
 
+    /// Whether end-of-prefill SLRU expert seeding (`PUPS_PREFILL_SEED_SLOTS`) is enabled.
+    #[inline]
+    pub fn prefill_seed_enabled(&self) -> bool {
+        self.prefill_seed_enabled
+    }
+
+    /// Enable or disable end-of-prefill SLRU expert seeding at runtime (for A/B testing).
+    #[inline]
+    pub fn set_prefill_seed_enabled(&mut self, enabled: bool) {
+        self.prefill_seed_enabled = enabled;
+    }
+
+    /// Seed each layer's top-`slots[layer]` hottest prompt experts from `hist` into persistent
+    /// SLRU slots (`>= 512` surviving slots first, tie-breaking by persisted `slow_ema` rank)
+    /// when `hist.prefill_tokens() >= min_prefill_tokens` (`oy-ai/konyok` `e9b00b72`, gated by
+    /// `PUPS_PREFILL_SEED_SLOTS`, default `true` ON).
+    ///
+    /// Returns the total number of prompt experts seeded/locked into persistent SLRU slots
+    /// (`0` if disabled or below `min_prefill_tokens`).
+    pub fn seed_from_prefill_histogram(
+        &mut self,
+        hist: &PrefillRoutingHistogram,
+        min_prefill_tokens: usize,
+    ) -> usize {
+        if !self.prefill_seed_enabled || hist.prefill_tokens() < min_prefill_tokens {
+            return 0;
+        }
+        if self.prefill_stream_active {
+            self.end_prefill_stream();
+        }
+        self.finish_bg_warm_start();
+
+        let (mut to_load, already_resident_locked) = self.policy.plan_prefill_seed(hist);
+        if to_load.is_empty() {
+            return already_resident_locked;
+        }
+        to_load.sort_unstable_by_key(|&(l, e, _)| (l, e));
+
+        let _demand_guard = DemandIoGuard::enter(&self.demand_io_active);
+        let fd = self.fd;
+        let experts_base = self.experts_base_offset;
+        let base_addr = self.slab_backing.base_ptr() as usize;
+        let failed: Mutex<Vec<(u16, u16, u32)>> = Mutex::new(Vec::new());
+
+        self.io_pool.install(|| {
+            to_load.par_iter().for_each(|&(layer, expert, p_slot)| {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (base_addr + (p_slot as usize) * EXPERT_STRIDE_BYTES) as *mut u8,
+                        EXPERT_STRIDE_BYTES,
+                    )
+                };
+                if pread_expert_run(fd, experts_base, layer, expert, 1, dst).is_err()
+                    && let Ok(mut guard) = failed.lock()
+                {
+                    guard.push((layer, expert, p_slot));
+                }
+            });
+        });
+
+        let failed_list = failed.into_inner().unwrap_or_default();
+        if !failed_list.is_empty() {
+            for &(layer, expert, p_slot) in &failed_list {
+                let l = layer as usize;
+                let eu = expert as usize;
+                if l < self.policy.num_layers && eu < 256 && self.policy.layer_exp_to_slot[l][eu] == p_slot {
+                    self.policy.layer_exp_to_slot[l][eu] = UNMAPPED_SLOT;
+                    self.policy.layer_cached_mask[l][eu >> 6] &= !(1u64 << (eu & 63));
+                    let (owner_l, local_idx) = self.policy.slot_owner[p_slot as usize];
+                    if owner_l as usize == l && (local_idx as usize) < self.policy.layer_slots[l].len() {
+                        let ent = &mut self.policy.layer_slots[l][local_idx as usize];
+                        ent.expert = u16::MAX;
+                        ent.last_epoch = 0;
+                        ent.zone = SlotZone::Stage;
+                        ent.resident_hits = 0;
+                    }
+                }
+            }
+        }
+
+        let loaded_ok = to_load.len().saturating_sub(failed_list.len());
+        already_resident_locked.saturating_add(loaded_ok)
+    }
+
+    /// Borrow the opt-in per-layer [`RouterGapBiasAuto`] controller (`PUPS_EXPERT_CACHE_BIAS`).
+    #[inline]
+    pub fn router_gap_bias(&self) -> &RouterGapBiasAuto {
+        &self.router_gap_bias
+    }
+
+    /// Mutably borrow the opt-in per-layer [`RouterGapBiasAuto`] controller (`PUPS_EXPERT_CACHE_BIAS`).
+    #[inline]
+    pub fn router_gap_bias_mut(&mut self) -> &mut RouterGapBiasAuto {
+        &mut self.router_gap_bias
+    }
+
+    /// Return the resident-expert logit bias for `layer` (`0.0` when `PUPS_EXPERT_CACHE_BIAS=0`).
+    #[inline]
+    pub fn resident_logit_bias_for_layer(&mut self, layer: usize) -> f32 {
+        self.router_gap_bias.layer_bias(layer)
+    }
+
+    /// Return the 256-bit persistent residency mask for `layer`.
+    #[inline]
+    pub fn cached_mask_for_layer(&self, layer: u16) -> [u64; 4] {
+        self.policy.cached_mask(layer)
+    }
+
     /// Accumulate per-layer expert activation frequencies for medium prompts (`9 <= t_len < 64`)
     /// from `(tile_e, tile_cnt)` tile descriptors produced by `pup_moe_prefill_counting_sort_tiles`.
     pub fn record_prompt_loads(&mut self, layer: u16, tile_e: &[u16], tile_cnt: &[u16]) {
@@ -4007,8 +4730,7 @@ impl BoundedExpertCache {
         let bank_base = self.bank_bases[bank_idx];
 
         let mut to_load: Vec<(u16, u32)> = Vec::new();
-        let mut inflight_admitted: Vec<(u16, usize, u32)> = Vec::new();
-        let mut inflight_bypassed: Vec<(u16, usize)> = Vec::new();
+        let mut inflight_queue: FifoTransferQueue<InflightTransfer> = FifoTransferQueue::new();
 
         if !plan.admitted_misses.is_empty() || !plan.bypassed_misses.is_empty() {
             let mut ready_promote_copies: Vec<(usize, u32)> = Vec::new();
@@ -4054,7 +4776,11 @@ impl BoundedExpertCache {
                         inflight_slot_mask[s] = true;
                         slot_map_hit[e as usize] = UNMAPPED_SLOT;
                         slot_map_miss[e as usize] = p_slot;
-                        inflight_admitted.push((e, s, p_slot));
+                        inflight_queue.push_back(InflightTransfer::Admitted {
+                            expert: e,
+                            bank_slot: s,
+                            persist_slot: p_slot,
+                        });
                     } else {
                         slot_map_hit[e as usize] = UNMAPPED_SLOT;
                         slot_map_miss[e as usize] = p_slot;
@@ -4078,7 +4804,10 @@ impl BoundedExpertCache {
                     {
                         inflight_slot_mask[s] = true;
                         slot_map_miss[e as usize] = (bank_base + s) as u32;
-                        inflight_bypassed.push((e, s));
+                        inflight_queue.push_back(InflightTransfer::Bypassed {
+                            expert: e,
+                            bank_slot: s,
+                        });
                     } else {
                         cold_bypassed.push(e);
                     }
@@ -4207,9 +4936,7 @@ impl BoundedExpertCache {
         let has_hits = unique_experts
             .iter()
             .any(|&e| (e as usize) < 256 && slot_map_hit[e as usize] != UNMAPPED_SLOT);
-        let has_misses = !to_load.is_empty()
-            || !inflight_admitted.is_empty()
-            || !inflight_bypassed.is_empty();
+        let has_misses = !to_load.is_empty() || !inflight_queue.is_empty();
         let last_top1 = unique_experts.first().copied();
         let mut last_active_experts = [0u16; 64];
         let last_active_len = unique_experts.len().min(last_active_experts.len());
@@ -4217,7 +4944,7 @@ impl BoundedExpertCache {
             .copy_from_slice(&unique_experts[..last_active_len]);
 
         // CRITICAL SAFETY INVARIANT: Pass 1 GPU reads (`slot_map_hit`) and Phase 2 CPU `pread`s
-        // (`to_load`, `inflight_admitted`, `inflight_bypassed`) MUST touch strictly disjoint
+        // (`to_load`, `inflight_queue`) MUST touch strictly disjoint
         // physical slots in `slab_buf`, and every active expert must belong to exactly one pass.
         #[cfg(debug_assertions)]
         {
@@ -4243,19 +4970,27 @@ impl BoundedExpertCache {
                     "Split MoE data-race hazard: to_load expert={e} dst_slot={dst_slot} overlaps Pass 1 hit_slots"
                 );
             }
-            for &(e, s, p_slot) in &inflight_admitted {
-                let t_slot = (bank_base + s) as u32;
-                assert!(
-                    !hit_slots.contains(&p_slot) && !hit_slots.contains(&t_slot),
-                    "Split MoE data-race hazard: inflight_admitted expert={e} p_slot={p_slot} t_slot={t_slot} overlaps Pass 1 hit_slots"
-                );
-            }
-            for &(e, s) in &inflight_bypassed {
-                let t_slot = (bank_base + s) as u32;
-                assert!(
-                    !hit_slots.contains(&t_slot),
-                    "Split MoE data-race hazard: inflight_bypassed expert={e} t_slot={t_slot} overlaps Pass 1 hit_slots"
-                );
+            for tx in &inflight_queue.queue {
+                match *tx {
+                    InflightTransfer::Admitted {
+                        expert,
+                        bank_slot,
+                        persist_slot,
+                    } => {
+                        let t_slot = (bank_base + bank_slot) as u32;
+                        assert!(
+                            !hit_slots.contains(&persist_slot) && !hit_slots.contains(&t_slot),
+                            "Split MoE data-race hazard: inflight_admitted expert={expert} p_slot={persist_slot} t_slot={t_slot} overlaps Pass 1 hit_slots"
+                        );
+                    }
+                    InflightTransfer::Bypassed { expert, bank_slot } => {
+                        let t_slot = (bank_base + bank_slot) as u32;
+                        assert!(
+                            !hit_slots.contains(&t_slot),
+                            "Split MoE data-race hazard: inflight_bypassed expert={expert} t_slot={t_slot} overlaps Pass 1 hit_slots"
+                        );
+                    }
+                }
             }
         }
 
@@ -4269,8 +5004,7 @@ impl BoundedExpertCache {
         Ok(ColdMissPlan {
             layer,
             to_load,
-            inflight_admitted,
-            inflight_bypassed,
+            inflight_queue,
             slot_map_miss,
             has_hits,
             has_misses,
@@ -4284,14 +5018,14 @@ impl BoundedExpertCache {
 
     /// Phase 2 of Split-Pass Resident/Miss MoE overlap:
     /// Runs Steps 5 & 6 (`demand_io_pool` coalesced `pread`s under `DemandIoGuard` + awaiting
-    /// in-flight `Loading` prefetch hits + `post_copies` + `fallback_loads`) into the disjoint
-    /// destination slots planned by [`Self::plan_split_experts`], concurrently with GPU Pass 1!
+    /// in-flight `Loading` prefetch hits via FIFO `VecDeque` polling + `post_copies` +
+    /// `fallback_loads`) into the disjoint destination slots planned by [`Self::plan_split_experts`],
+    /// concurrently with GPU Pass 1!
     pub fn load_split_misses(&mut self, plan: ColdMissPlan) -> Result<()> {
         let ColdMissPlan {
             layer,
             mut to_load,
-            inflight_admitted,
-            inflight_bypassed,
+            mut inflight_queue,
             bank_idx,
             bank_base,
             last_top1,
@@ -4347,8 +5081,9 @@ impl BoundedExpertCache {
             }
         }
 
-        // 6. Wait for any in-flight `LOADING` prefetch hits (overlapped with Step 5 cold reads!).
-        if (!inflight_admitted.is_empty() || !inflight_bypassed.is_empty())
+        // 6. Drain in-flight `LOADING` prefetch hits via FIFO `VecDeque` polling (stopping at
+        //    the first incomplete transfer on each wakeup, overlapped with Step 5 cold reads).
+        if !inflight_queue.is_empty()
             && let Some(ref pf) = self.prefetch
         {
             let mut post_copies: Vec<(usize, u32)> = Vec::new();
@@ -4356,42 +5091,55 @@ impl BoundedExpertCache {
             {
                 let bank = &pf.shared.banks[bank_idx];
                 let mut slots = bank.slots.lock().unwrap();
-                while inflight_bypassed
-                    .iter()
-                    .any(|&(_, s)| matches!(slots[s], BankSlotState::Loading(_)))
-                    || inflight_admitted
-                        .iter()
-                        .any(|&(_, s, _)| matches!(slots[s], BankSlotState::Loading(_)))
-                {
+                loop {
+                    inflight_queue.poll_completed_with(
+                        &mut *slots,
+                        |cur_slots, tx| !matches!(cur_slots[tx.bank_slot()], BankSlotState::Loading(_)),
+                        |cur_slots, tx| match tx {
+                            InflightTransfer::Bypassed { expert, bank_slot } => {
+                                let key = pack_key(layer, expert);
+                                if cur_slots[bank_slot] == BankSlotState::Ready(key) {
+                                    cur_slots[bank_slot] = BankSlotState::Pinned(key);
+                                    self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+                                    if (bank.coact_mask.load(Ordering::Relaxed)
+                                        & (1u64 << bank_slot))
+                                        != 0
+                                    {
+                                        self.coact_hits.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    cur_slots[bank_slot] = BankSlotState::Pinned(key);
+                                    bank.coact_mask
+                                        .fetch_and(!(1u64 << bank_slot), Ordering::Relaxed);
+                                    fallback_loads.push((expert, (bank_base + bank_slot) as u32));
+                                }
+                            }
+                            InflightTransfer::Admitted {
+                                expert,
+                                bank_slot,
+                                persist_slot,
+                            } => {
+                                let key = pack_key(layer, expert);
+                                if cur_slots[bank_slot] == BankSlotState::Ready(key) {
+                                    cur_slots[bank_slot] = BankSlotState::Pinned(key);
+                                    post_copies.push((bank_slot, persist_slot));
+                                    self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+                                    if (bank.coact_mask.load(Ordering::Relaxed)
+                                        & (1u64 << bank_slot))
+                                        != 0
+                                    {
+                                        self.coact_hits.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    fallback_loads.push((expert, persist_slot));
+                                }
+                            }
+                        },
+                    );
+                    if inflight_queue.is_empty() {
+                        break;
+                    }
                     slots = bank.cv.wait(slots).unwrap();
-                }
-
-                for &(e, s) in &inflight_bypassed {
-                    let key = pack_key(layer, e);
-                    if slots[s] == BankSlotState::Ready(key) {
-                        slots[s] = BankSlotState::Pinned(key);
-                        self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
-                        if (bank.coact_mask.load(Ordering::Relaxed) & (1u64 << s)) != 0 {
-                            self.coact_hits.fetch_add(1, Ordering::Relaxed);
-                        }
-                    } else {
-                        slots[s] = BankSlotState::Pinned(key);
-                        bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
-                        fallback_loads.push((e, (bank_base + s) as u32));
-                    }
-                }
-                for &(e, s, p_slot) in &inflight_admitted {
-                    let key = pack_key(layer, e);
-                    if slots[s] == BankSlotState::Ready(key) {
-                        slots[s] = BankSlotState::Pinned(key);
-                        post_copies.push((s, p_slot));
-                        self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
-                        if (bank.coact_mask.load(Ordering::Relaxed) & (1u64 << s)) != 0 {
-                            self.coact_hits.fetch_add(1, Ordering::Relaxed);
-                        }
-                    } else {
-                        fallback_loads.push((e, p_slot));
-                    }
                 }
             }
 
@@ -6328,5 +7076,256 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn fifo_transfer_queue_stops_at_first_incomplete_and_drains_in_order() {
+        let mut q: FifoTransferQueue<u32> = FifoTransferQueue::new();
+        let mut done = [false; 5];
+        assert_eq!(q.poll_completed(|&id| done[id as usize], |_| {}), 0);
+
+        for id in 0..4u32 {
+            q.push_back(id);
+        }
+        // Transfers 0 and 2 and 3 are complete, but transfer 1 is still in-flight!
+        done[0] = true;
+        done[2] = true;
+        done[3] = true;
+
+        let mut polled = Vec::new();
+        let mut checked = 0usize;
+        let drained = q.poll_completed(
+            |&id| {
+                checked += 1;
+                done[id as usize]
+            },
+            |id| polled.push(id),
+        );
+        // Must drain 0, inspect 1 (incomplete -> STOP immediately without inspecting 2 or 3!).
+        assert_eq!(drained, 1);
+        assert_eq!(polled, vec![0]);
+        assert_eq!(checked, 2, "FIFO poll must stop at first incomplete transfer");
+        assert_eq!(q.len(), 3);
+
+        // Next poll while 1 is still incomplete inspects only 1 and drains 0.
+        checked = 0;
+        let drained2 = q.poll_completed(
+            |&id| {
+                checked += 1;
+                done[id as usize]
+            },
+            |id| polled.push(id),
+        );
+        assert_eq!(drained2, 0);
+        assert_eq!(checked, 1);
+
+        // Once transfer 1 completes, next poll drains 1, 2, 3 in strict FIFO order.
+        done[1] = true;
+        let drained3 = q.poll_completed(|&id| done[id as usize], |id| polled.push(id));
+        assert_eq!(drained3, 3);
+        assert_eq!(polled, vec![0, 1, 2, 3]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn prefill_routing_histogram_seeds_top_experts_with_slow_ema_tiebreak_and_slru_lock() {
+        assert!(parse_prefill_seed_slots("1"));
+        assert!(parse_prefill_seed_slots("true"));
+        assert!(!parse_prefill_seed_slots("0"));
+        assert!(!parse_prefill_seed_slots("false"));
+
+        // 40 layers, 1024 MiB proportion (1,180 slots -> 1,084 persistent, ~27/layer, slots >= 512 survive).
+        let num_layers = 40usize;
+        let max_slots = (1024 * 1024 * 1024) / EXPERT_STRIDE_BYTES;
+        let mut policy = PartitionPolicy::new(num_layers, max_slots);
+        let cap_l0 = policy.layer_slots[0].len(); // 28 slots in layer 0
+        assert!(cap_l0 >= 20);
+
+        // Set persisted slow_ema ranks for tie-breaking on layer 0:
+        // Experts 50 and 51 will tie on prompt routing count (both 40), with expert 51 having higher slow_ema!
+        policy.slow_ema[50] = 2.0;
+        policy.slow_ema[51] = 7.5;
+
+        let mut hist = PrefillRoutingHistogram::new(num_layers);
+        hist.set_prefill_tokens(DEFAULT_PREFILL_SEED_MIN_TOKENS);
+        // Layer 0: 35 distinct prompt experts routed; top `cap_l0` should win!
+        // Make experts 100..(100 + cap_l0 - 1) strictly hottest (count 100..), then tie experts 50 & 51 at count 40
+        // for the final boundary slot, plus cold noise experts 1..10 at count 5.
+        for i in 0..(cap_l0 - 1) {
+            hist.record_expert(0, (100 + i) as u16, 200 - (i as u32));
+        }
+        hist.record_expert(0, 50, 40);
+        hist.record_expert(0, 51, 40); // higher slow_ema -> MUST win the boundary tie-break!
+        for cold in 1..=10u16 {
+            hist.record_expert(0, cold, 5);
+        }
+
+        // Simulate end-of-prefill state where `[0..512)` was cleared by streaming.
+        policy.invalidate_slots_below(PREFILL_STREAM_SLOTS);
+        let (to_load, already_res) = policy.plan_prefill_seed(&hist);
+        assert_eq!(already_res, 0);
+        assert_eq!(to_load.len(), cap_l0);
+
+        // 1. Tie-break verification: expert 51 won over tied expert 50!
+        assert!(
+            policy.is_cached(0, 51),
+            "tied expert 51 with higher slow_ema must win boundary SLRU slot"
+        );
+        assert!(
+            !policy.is_cached(0, 50),
+            "tied expert 50 with lower slow_ema must lose boundary SLRU slot"
+        );
+        for cold in 1..=10u16 {
+            assert!(!policy.is_cached(0, cold));
+        }
+
+        // 2. Hottest prompt experts land in surviving `>= 512` slots and are locked in `SlotZone::Hot`!
+        let surviving_l0 = policy.layer_slots[0]
+            .iter()
+            .filter(|ent| ent.slot >= PREFILL_STREAM_SLOTS)
+            .count();
+        assert!(surviving_l0 > 0);
+        for i in 0..surviving_l0 {
+            let e = (100 + i) as u16;
+            let p_slot = policy.persistent_slot_of(0, e);
+            assert!(
+                p_slot >= PREFILL_STREAM_SLOTS,
+                "hottest prompt expert {e} should land in surviving >= 512 slot (got {p_slot})"
+            );
+            assert_eq!(
+                policy.slot_zone_of(0, e),
+                Some(SlotZone::Hot),
+                "seeded prompt expert {e} must be locked in SLRU Hot zone"
+            );
+            assert!(policy.is_hint_protected(0, e));
+        }
+
+        // 3. End-to-end BoundedExpertCache gating check (min_prefill_tokens & disable toggle).
+        let Ok(ctx) = crate::metal::MetalContext::new() else {
+            return;
+        };
+        let scratch_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let tmp = scratch_dir.join(format!("prefill_seed_test_{}.bin", std::process::id()));
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .unwrap();
+            let pat = vec![0x5Au8; EXPERT_STRIDE_BYTES];
+            for e in [7u16, 12, 19] {
+                f.seek(SeekFrom::Start((e as u64) * (EXPERT_STRIDE_BYTES as u64)))
+                    .unwrap();
+                f.write_all(&pat).unwrap();
+            }
+            f.flush().unwrap();
+        }
+        {
+            let mut cache =
+                BoundedExpertCache::open_with_layers(&tmp, 0, 4, 1, &ctx.device).unwrap();
+            let mut small_hist = PrefillRoutingHistogram::new(4);
+            small_hist.set_prefill_tokens(256); // < 512 threshold -> must skip!
+            small_hist.record_tiles(0, &[7, 12, 19], &[30, 20, 10]);
+            assert_eq!(
+                cache.seed_from_prefill_histogram(&small_hist, DEFAULT_PREFILL_SEED_MIN_TOKENS),
+                0
+            );
+
+            // Disabled via toggle (PUPS_PREFILL_SEED_SLOTS=0) -> returns 0 even at 512 tokens.
+            small_hist.set_prefill_tokens(DEFAULT_PREFILL_SEED_MIN_TOKENS);
+            cache.set_prefill_seed_enabled(false);
+            assert_eq!(
+                cache.seed_from_prefill_histogram(&small_hist, DEFAULT_PREFILL_SEED_MIN_TOKENS),
+                0
+            );
+
+            // Enabled at >= 512 tokens -> seeds and loads all 3 experts cleanly!
+            cache.set_prefill_seed_enabled(true);
+            let seeded =
+                cache.seed_from_prefill_histogram(&small_hist, DEFAULT_PREFILL_SEED_MIN_TOKENS);
+            assert_eq!(seeded, 3);
+            for e in [7u16, 12, 19] {
+                assert!(cache.policy.is_cached(0, e));
+                assert_eq!(cache.policy.slot_zone_of(0, e), Some(SlotZone::Hot));
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn router_gap_bias_auto_default_zero_staggered_sampling_and_ratio_clamping() {
+        assert_eq!(parse_expert_cache_bias("0.0"), Some(0.0));
+        assert_eq!(parse_expert_cache_bias("0.25"), Some(0.25));
+        assert_eq!(parse_expert_cache_bias("-0.5"), None);
+        assert_eq!(parse_expert_cache_bias("nan"), None);
+
+        // 1. Default 0.0 is disabled -> always returns 0.0 bias (100% bit-exact) and records nothing.
+        let mut disabled = RouterGapBiasAuto::new(8, 0.0);
+        assert!(!disabled.is_enabled());
+        for step in 0..16 {
+            for l in 0..8 {
+                assert!(!disabled.record_flip_gap(step, l, 1.5));
+                assert_eq!(disabled.layer_bias(l), 0.0);
+            }
+        }
+
+        // 2. Staggered sampling triggers strictly every 8 steps where `(step + layer) % 8 == 0`.
+        let mut bias = RouterGapBiasAuto::new(4, 0.2);
+        assert!(bias.is_enabled());
+        let mut recorded_steps_l0 = Vec::new();
+        let mut recorded_steps_l3 = Vec::new();
+        for step in 0..24 {
+            if bias.record_flip_gap(step, 0, 1.0) {
+                recorded_steps_l0.push(step);
+            }
+            if bias.record_flip_gap(step, 3, 1.0) {
+                recorded_steps_l3.push(step);
+            }
+        }
+        assert_eq!(recorded_steps_l0, vec![0, 8, 16]);
+        assert_eq!(recorded_steps_l3, vec![5, 13, 21]);
+
+        // 3. Per-layer ratio clamping to `[0.25, 3.0]` & exact `base_bias * r_l`:
+        //    L0=0.1, L1=4.0, L2=4.0, L3=30.0 -> mean = 9.525:
+        //    L0: 0.1 / 9.525 = 0.0105 -> clamps to 0.25
+        //    L1, L2: 4.0 / 9.525 = 0.4199 -> unclamped interior
+        //    L3: 30.0 / 9.525 = 3.1496 -> clamps to 3.0
+        bias.reset();
+        assert!(bias.record_flip_gap(0, 0, 0.1));
+        assert!(bias.record_flip_gap(7, 1, 4.0));
+        assert!(bias.record_flip_gap(6, 2, 4.0));
+        assert!(bias.record_flip_gap(5, 3, 30.0));
+
+        let r0 = bias.layer_ratio(0);
+        let r1 = bias.layer_ratio(1);
+        let r2 = bias.layer_ratio(2);
+        let r3 = bias.layer_ratio(3);
+        let expected_mean = (0.1f32 + 4.0 + 4.0 + 30.0) / 4.0;
+        let expected_r1 = (4.0 / expected_mean).clamp(ROUTER_GAP_RATIO_MIN, ROUTER_GAP_RATIO_MAX);
+
+        assert!((r0 - ROUTER_GAP_RATIO_MIN).abs() < 1e-6, "r0={r0}");
+        assert!((r1 - expected_r1).abs() < 1e-5, "r1={r1} vs {expected_r1}");
+        assert!((r2 - expected_r1).abs() < 1e-5, "r2={r2} vs {expected_r1}");
+        assert!((r3 - ROUTER_GAP_RATIO_MAX).abs() < 1e-6, "r3={r3}");
+
+        assert!((bias.layer_bias(0) - 0.2 * ROUTER_GAP_RATIO_MIN).abs() < 1e-6);
+        assert!((bias.layer_bias(1) - 0.2 * expected_r1).abs() < 1e-6);
+        assert!((bias.layer_bias(3) - 0.2 * ROUTER_GAP_RATIO_MAX).abs() < 1e-6);
+
+        // 4. Critical flip gap computation (`l_{k-1} - l_k`) and 512-sample cap.
+        let logits = [1.0f32, 9.0, 4.5, 8.0, 3.0, 7.25, 2.0, 6.0];
+        // Sorted desc: 9.0, 8.0, 7.25, 6.0, 4.5, 3.0, 2.0, 1.0 -> top_k=3 => 7.25 - 6.0 = 1.25.
+        let gap = compute_critical_flip_gap(&logits, 3).unwrap();
+        assert!((gap - 1.25).abs() < 1e-6);
+
+        bias.reset();
+        for k in 0..600usize {
+            let step = k * ROUTER_GAP_STAGGER_STRIDE; // (step + 0) % 8 == 0
+            assert!(bias.record_from_logits(step, 0, &logits, 3).is_some());
+        }
+        assert_eq!(bias.sample_count(0), ROUTER_GAP_SAMPLE_CAP);
+        assert!((bias.median_gap(0) - 1.25).abs() < 1e-6);
     }
 }

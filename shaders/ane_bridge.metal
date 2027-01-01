@@ -114,6 +114,25 @@ static inline bfloat4 ane_f4_to_bf4(float4 v) {
     return bfloat4(bfloat(v.x), bfloat(v.y), bfloat(v.z), bfloat(v.w));
 }
 
+// 16-byte (8 x 16-bit) coalesced vector pack/unpack helpers (0-ULP bit-exact on little-endian ARM64)
+static inline void ane_u4_to_bf8_f4x2(uint4 raw, thread float4& lo, thread float4& hi) {
+    lo = ane_bf4_u16x4_to_f4(as_type<ushort4>(raw.xy));
+    hi = ane_bf4_u16x4_to_f4(as_type<ushort4>(raw.zw));
+}
+
+static inline void ane_u4_to_h4x2(uint4 raw, thread half4& lo, thread half4& hi) {
+    lo = as_type<half4>(raw.xy);
+    hi = as_type<half4>(raw.zw);
+}
+
+static inline uint4 ane_h4x2_to_u4(half4 lo, half4 hi) {
+    return uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+}
+
+static inline uint4 ane_bf4x2_to_u4(bfloat4 lo, bfloat4 hi) {
+    return uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+}
+
 static inline ushort ane_ld_u16(const device uchar* p) {
     return *(reinterpret_cast<const device ushort*>(p));
 }
@@ -161,7 +180,8 @@ static inline void ane_iq1_dequant8_h4x2(ushort g16, float dl, float dm, device 
 
 // =============================================================================
 // 1. Activation Slicing: BF16 [B, K_full] -> Contiguous FP16 [B, K_t]
-//    Grid: (((K_t + 3) / 4 + 31) / 32, (B + 3) / 4, 1), TG: (32, 4, 1)
+//    16-byte coalesced `uint4` (8 x 16-bit) loads/stores with exact 0-ULP scalar tail.
+//    Grid: (((K_t + 7) / 8 + 31) / 32, (B + 3) / 4, 1), TG: (32, 4, 1)
 // =============================================================================
 
 kernel void ane_bf16_to_fp16_tile(
@@ -171,35 +191,42 @@ kernel void ane_bf16_to_fp16_tile(
     uint2 gid [[thread_position_in_grid]])
 {
     const uint row = gid.y;
-    const uint col = gid.x * 4u;
+    const uint col = gid.x * 8u;
     if (row >= p.B || col >= p.K_t) {
         return;
     }
     const ulong dst_off = ulong(row) * ulong(p.K_t) + ulong(col);
     const uint src_col  = p.k0 + col;
 
-    if (col + 4u <= p.K_t && (p.K_t & 3u) == 0u) {
-        device half4* dst4 = reinterpret_cast<device half4*>(dst + dst_off);
-        if (src_col + 4u <= p.K_full && ((p.K_full & 3u) == 0u) && ((p.k0 & 3u) == 0u)) {
+    if (col + 8u <= p.K_t && ((p.K_t & 7u) == 0u)) {
+        device uint4* dst16 = reinterpret_cast<device uint4*>(dst + dst_off);
+        if (src_col + 8u <= p.K_full && ((p.K_full & 7u) == 0u) && ((p.k0 & 7u) == 0u)) {
             const ulong src_off = ulong(row) * ulong(p.K_full) + ulong(src_col);
-            const ushort4 raw = *(reinterpret_cast<const device ushort4*>(x + src_off));
-            *dst4 = ane_f4_to_clamped_h4(ane_bf4_u16x4_to_f4(raw));
+            const uint4 raw = *(reinterpret_cast<const device uint4*>(x + src_off));
+            float4 v0, v1;
+            ane_u4_to_bf8_f4x2(raw, v0, v1);
+            *dst16 = ane_h4x2_to_u4(ane_f4_to_clamped_h4(v0), ane_f4_to_clamped_h4(v1));
         } else if (src_col >= p.K_full) {
-            *dst4 = half4(0.0h);
+            *dst16 = uint4(0u);
         } else {
             const device bfloat* x_row = x + ulong(row) * ulong(p.K_full);
-            float4 v = float4(0.0f);
-            if (src_col + 0u < p.K_full) v.x = float(x_row[src_col + 0u]);
-            if (src_col + 1u < p.K_full) v.y = float(x_row[src_col + 1u]);
-            if (src_col + 2u < p.K_full) v.z = float(x_row[src_col + 2u]);
-            if (src_col + 3u < p.K_full) v.w = float(x_row[src_col + 3u]);
-            *dst4 = ane_f4_to_clamped_h4(v);
+            float4 v0 = float4(0.0f);
+            float4 v1 = float4(0.0f);
+            if (src_col + 0u < p.K_full) v0.x = float(x_row[src_col + 0u]);
+            if (src_col + 1u < p.K_full) v0.y = float(x_row[src_col + 1u]);
+            if (src_col + 2u < p.K_full) v0.z = float(x_row[src_col + 2u]);
+            if (src_col + 3u < p.K_full) v0.w = float(x_row[src_col + 3u]);
+            if (src_col + 4u < p.K_full) v1.x = float(x_row[src_col + 4u]);
+            if (src_col + 5u < p.K_full) v1.y = float(x_row[src_col + 5u]);
+            if (src_col + 6u < p.K_full) v1.z = float(x_row[src_col + 6u]);
+            if (src_col + 7u < p.K_full) v1.w = float(x_row[src_col + 7u]);
+            *dst16 = ane_h4x2_to_u4(ane_f4_to_clamped_h4(v0), ane_f4_to_clamped_h4(v1));
         }
         return;
     }
 
     const device bfloat* x_row = x + ulong(row) * ulong(p.K_full);
-    for (uint i = 0u; i < 4u && (col + i) < p.K_t; ++i) {
+    for (uint i = 0u; i < 8u && (col + i) < p.K_t; ++i) {
         const uint sc = src_col + i;
         const float val = (sc < p.K_full) ? float(x_row[sc]) : 0.0f;
         dst[dst_off + i] = half(metal::clamp(val, -65504.0f, 65504.0f));
@@ -208,7 +235,8 @@ kernel void ane_bf16_to_fp16_tile(
 
 // =============================================================================
 // 2. Output Accumulation: FP16 [B, N_t] -> BF16 [B, N_full] / FP32
-//    Grid: (((valid_n + 3) / 4 + 31) / 32, (B + 3) / 4, 1), TG: (32, 4, 1)
+//    16-byte coalesced `uint4` (8 x 16-bit) loads/stores with exact 0-ULP scalar tail.
+//    Grid: (((valid_n + 7) / 8 + 31) / 32, (B + 3) / 4, 1), TG: (32, 4, 1)
 // =============================================================================
 
 kernel void ane_accum_fp16_to_bf16(
@@ -218,25 +246,30 @@ kernel void ane_accum_fp16_to_bf16(
     uint2 gid [[thread_position_in_grid]])
 {
     const uint row = gid.y;
-    const uint col = gid.x * 4u;
+    const uint col = gid.x * 8u;
     if (row >= p.B || col >= p.valid_n) {
         return;
     }
     const ulong src_off = ulong(row) * ulong(p.N_t) + ulong(col);
     const ulong dst_off = ulong(row) * ulong(p.N_full) + ulong(p.n0 + col);
 
-    if (col + 4u <= p.valid_n && ((p.N_t & 3u) == 0u) && ((p.N_full & 3u) == 0u) && ((p.n0 & 3u) == 0u)) {
-        float4 acc = float4(*(reinterpret_cast<const device half4*>(src + src_off)));
-        device bfloat4* d4 = reinterpret_cast<device bfloat4*>(dst + dst_off);
+    if (col + 8u <= p.valid_n && ((p.N_t & 7u) == 0u) && ((p.N_full & 7u) == 0u) && ((p.n0 & 7u) == 0u)) {
+        half4 h0, h1;
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src + src_off)), h0, h1);
+        float4 acc0 = float4(h0);
+        float4 acc1 = float4(h1);
+        device uint4* d16 = reinterpret_cast<device uint4*>(dst + dst_off);
         if (p.add_mode != 0u) {
-            const ushort4 prev = *(reinterpret_cast<const device ushort4*>(d4));
-            acc += ane_bf4_u16x4_to_f4(prev);
+            float4 prev0, prev1;
+            ane_u4_to_bf8_f4x2(*d16, prev0, prev1);
+            acc0 += prev0;
+            acc1 += prev1;
         }
-        *d4 = ane_f4_to_bf4(acc);
+        *d16 = ane_bf4x2_to_u4(ane_f4_to_bf4(acc0), ane_f4_to_bf4(acc1));
         return;
     }
 
-    for (uint i = 0u; i < 4u && (col + i) < p.valid_n; ++i) {
+    for (uint i = 0u; i < 8u && (col + i) < p.valid_n; ++i) {
         float acc = float(src[src_off + i]);
         if (p.add_mode != 0u) {
             acc += float(dst[dst_off + i]);
@@ -253,26 +286,31 @@ kernel void ane_accum_fp16_2tile_to_bf16(
     uint2 gid [[thread_position_in_grid]])
 {
     const uint row = gid.y;
-    const uint col = gid.x * 4u;
+    const uint col = gid.x * 8u;
     if (row >= p.B || col >= p.valid_n) {
         return;
     }
     const ulong src_off = ulong(row) * ulong(p.N_t) + ulong(col);
     const ulong dst_off = ulong(row) * ulong(p.N_full) + ulong(p.n0 + col);
 
-    if (col + 4u <= p.valid_n && ((p.N_t & 3u) == 0u) && ((p.N_full & 3u) == 0u) && ((p.n0 & 3u) == 0u)) {
-        float4 acc = float4(*(reinterpret_cast<const device half4*>(src0 + src_off)))
-                   + float4(*(reinterpret_cast<const device half4*>(src1 + src_off)));
-        device bfloat4* d4 = reinterpret_cast<device bfloat4*>(dst + dst_off);
+    if (col + 8u <= p.valid_n && ((p.N_t & 7u) == 0u) && ((p.N_full & 7u) == 0u) && ((p.n0 & 7u) == 0u)) {
+        half4 a0, a1, b0, b1;
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src0 + src_off)), a0, a1);
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src1 + src_off)), b0, b1);
+        float4 acc0 = float4(a0) + float4(b0);
+        float4 acc1 = float4(a1) + float4(b1);
+        device uint4* d16 = reinterpret_cast<device uint4*>(dst + dst_off);
         if (p.add_mode != 0u) {
-            const ushort4 prev = *(reinterpret_cast<const device ushort4*>(d4));
-            acc += ane_bf4_u16x4_to_f4(prev);
+            float4 prev0, prev1;
+            ane_u4_to_bf8_f4x2(*d16, prev0, prev1);
+            acc0 += prev0;
+            acc1 += prev1;
         }
-        *d4 = ane_f4_to_bf4(acc);
+        *d16 = ane_bf4x2_to_u4(ane_f4_to_bf4(acc0), ane_f4_to_bf4(acc1));
         return;
     }
 
-    for (uint i = 0u; i < 4u && (col + i) < p.valid_n; ++i) {
+    for (uint i = 0u; i < 8u && (col + i) < p.valid_n; ++i) {
         float acc = float(src0[src_off + i]) + float(src1[src_off + i]);
         if (p.add_mode != 0u) {
             acc += float(dst[dst_off + i]);
@@ -291,28 +329,33 @@ kernel void ane_accum_fp16_4tile_to_bf16(
     uint2 gid [[thread_position_in_grid]])
 {
     const uint row = gid.y;
-    const uint col = gid.x * 4u;
+    const uint col = gid.x * 8u;
     if (row >= p.B || col >= p.valid_n) {
         return;
     }
     const ulong src_off = ulong(row) * ulong(p.N_t) + ulong(col);
     const ulong dst_off = ulong(row) * ulong(p.N_full) + ulong(p.n0 + col);
 
-    if (col + 4u <= p.valid_n && ((p.N_t & 3u) == 0u) && ((p.N_full & 3u) == 0u) && ((p.n0 & 3u) == 0u)) {
-        float4 acc = (float4(*(reinterpret_cast<const device half4*>(src0 + src_off)))
-                    + float4(*(reinterpret_cast<const device half4*>(src1 + src_off))))
-                   + (float4(*(reinterpret_cast<const device half4*>(src2 + src_off)))
-                    + float4(*(reinterpret_cast<const device half4*>(src3 + src_off))));
-        device bfloat4* d4 = reinterpret_cast<device bfloat4*>(dst + dst_off);
+    if (col + 8u <= p.valid_n && ((p.N_t & 7u) == 0u) && ((p.N_full & 7u) == 0u) && ((p.n0 & 7u) == 0u)) {
+        half4 h0l, h0h, h1l, h1h, h2l, h2h, h3l, h3h;
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src0 + src_off)), h0l, h0h);
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src1 + src_off)), h1l, h1h);
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src2 + src_off)), h2l, h2h);
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src3 + src_off)), h3l, h3h);
+        float4 acc0 = (float4(h0l) + float4(h1l)) + (float4(h2l) + float4(h3l));
+        float4 acc1 = (float4(h0h) + float4(h1h)) + (float4(h2h) + float4(h3h));
+        device uint4* d16 = reinterpret_cast<device uint4*>(dst + dst_off);
         if (p.add_mode != 0u) {
-            const ushort4 prev = *(reinterpret_cast<const device ushort4*>(d4));
-            acc += ane_bf4_u16x4_to_f4(prev);
+            float4 prev0, prev1;
+            ane_u4_to_bf8_f4x2(*d16, prev0, prev1);
+            acc0 += prev0;
+            acc1 += prev1;
         }
-        *d4 = ane_f4_to_bf4(acc);
+        *d16 = ane_bf4x2_to_u4(ane_f4_to_bf4(acc0), ane_f4_to_bf4(acc1));
         return;
     }
 
-    for (uint i = 0u; i < 4u && (col + i) < p.valid_n; ++i) {
+    for (uint i = 0u; i < 8u && (col + i) < p.valid_n; ++i) {
         float acc = (float(src0[src_off + i]) + float(src1[src_off + i]))
                   + (float(src2[src_off + i]) + float(src3[src_off + i]));
         if (p.add_mode != 0u) {
@@ -334,30 +377,39 @@ kernel void ane_accum_fp16_6tile_to_bf16(
     uint2 gid [[thread_position_in_grid]])
 {
     const uint row = gid.y;
-    const uint col = gid.x * 4u;
+    const uint col = gid.x * 8u;
     if (row >= p.B || col >= p.valid_n) {
         return;
     }
     const ulong src_off = ulong(row) * ulong(p.N_t) + ulong(col);
     const ulong dst_off = ulong(row) * ulong(p.N_full) + ulong(p.n0 + col);
 
-    if (col + 4u <= p.valid_n && ((p.N_t & 3u) == 0u) && ((p.N_full & 3u) == 0u) && ((p.n0 & 3u) == 0u)) {
-        float4 acc = (float4(*(reinterpret_cast<const device half4*>(src0 + src_off)))
-                    + float4(*(reinterpret_cast<const device half4*>(src1 + src_off))))
-                   + (float4(*(reinterpret_cast<const device half4*>(src2 + src_off)))
-                    + float4(*(reinterpret_cast<const device half4*>(src3 + src_off))))
-                   + (float4(*(reinterpret_cast<const device half4*>(src4 + src_off)))
-                    + float4(*(reinterpret_cast<const device half4*>(src5 + src_off))));
-        device bfloat4* d4 = reinterpret_cast<device bfloat4*>(dst + dst_off);
+    if (col + 8u <= p.valid_n && ((p.N_t & 7u) == 0u) && ((p.N_full & 7u) == 0u) && ((p.n0 & 7u) == 0u)) {
+        half4 h0l, h0h, h1l, h1h, h2l, h2h, h3l, h3h, h4l, h4h, h5l, h5h;
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src0 + src_off)), h0l, h0h);
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src1 + src_off)), h1l, h1h);
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src2 + src_off)), h2l, h2h);
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src3 + src_off)), h3l, h3h);
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src4 + src_off)), h4l, h4h);
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src5 + src_off)), h5l, h5h);
+        float4 acc0 = (float4(h0l) + float4(h1l))
+                    + (float4(h2l) + float4(h3l))
+                    + (float4(h4l) + float4(h5l));
+        float4 acc1 = (float4(h0h) + float4(h1h))
+                    + (float4(h2h) + float4(h3h))
+                    + (float4(h4h) + float4(h5h));
+        device uint4* d16 = reinterpret_cast<device uint4*>(dst + dst_off);
         if (p.add_mode != 0u) {
-            const ushort4 prev = *(reinterpret_cast<const device ushort4*>(d4));
-            acc += ane_bf4_u16x4_to_f4(prev);
+            float4 prev0, prev1;
+            ane_u4_to_bf8_f4x2(*d16, prev0, prev1);
+            acc0 += prev0;
+            acc1 += prev1;
         }
-        *d4 = ane_f4_to_bf4(acc);
+        *d16 = ane_bf4x2_to_u4(ane_f4_to_bf4(acc0), ane_f4_to_bf4(acc1));
         return;
     }
 
-    for (uint i = 0u; i < 4u && (col + i) < p.valid_n; ++i) {
+    for (uint i = 0u; i < 8u && (col + i) < p.valid_n; ++i) {
         float acc = (float(src0[src_off + i]) + float(src1[src_off + i]))
                   + (float(src2[src_off + i]) + float(src3[src_off + i]))
                   + (float(src4[src_off + i]) + float(src5[src_off + i]));
@@ -375,24 +427,29 @@ kernel void ane_accum_fp16_to_f32(
     uint2 gid [[thread_position_in_grid]])
 {
     const uint row = gid.y;
-    const uint col = gid.x * 4u;
+    const uint col = gid.x * 8u;
     if (row >= p.B || col >= p.valid_n) {
         return;
     }
     const ulong src_off = ulong(row) * ulong(p.N_t) + ulong(col);
     const ulong dst_off = ulong(row) * ulong(p.N_full) + ulong(p.n0 + col);
 
-    if (col + 4u <= p.valid_n && ((p.N_t & 3u) == 0u) && ((p.N_full & 3u) == 0u) && ((p.n0 & 3u) == 0u)) {
-        float4 acc = float4(*(reinterpret_cast<const device half4*>(src + src_off)));
+    if (col + 8u <= p.valid_n && ((p.N_t & 7u) == 0u) && ((p.N_full & 3u) == 0u) && ((p.n0 & 3u) == 0u)) {
+        half4 h0, h1;
+        ane_u4_to_h4x2(*(reinterpret_cast<const device uint4*>(src + src_off)), h0, h1);
+        float4 acc0 = float4(h0);
+        float4 acc1 = float4(h1);
         device float4* d4 = reinterpret_cast<device float4*>(dst + dst_off);
         if (p.add_mode != 0u) {
-            acc += *d4;
+            acc0 += d4[0];
+            acc1 += d4[1];
         }
-        *d4 = acc;
+        d4[0] = acc0;
+        d4[1] = acc1;
         return;
     }
 
-    for (uint i = 0u; i < 4u && (col + i) < p.valid_n; ++i) {
+    for (uint i = 0u; i < 8u && (col + i) < p.valid_n; ++i) {
         float acc = float(src[src_off + i]);
         if (p.add_mode != 0u) {
             acc += dst[dst_off + i];
@@ -408,25 +465,29 @@ kernel void ane_f32_to_bf16_tile(
     uint2 gid [[thread_position_in_grid]])
 {
     const uint row = gid.y;
-    const uint col = gid.x * 4u;
+    const uint col = gid.x * 8u;
     if (row >= p.B || col >= p.valid_n) {
         return;
     }
     const ulong src_off = ulong(row) * ulong(p.N_t) + ulong(col);
     const ulong dst_off = ulong(row) * ulong(p.N_full) + ulong(p.n0 + col);
 
-    if (col + 4u <= p.valid_n && ((p.N_t & 3u) == 0u) && ((p.N_full & 3u) == 0u) && ((p.n0 & 3u) == 0u)) {
-        float4 acc = *(reinterpret_cast<const device float4*>(src + src_off));
-        device bfloat4* d4 = reinterpret_cast<device bfloat4*>(dst + dst_off);
+    if (col + 8u <= p.valid_n && ((p.N_t & 3u) == 0u) && ((p.N_full & 7u) == 0u) && ((p.n0 & 7u) == 0u)) {
+        const device float4* s4 = reinterpret_cast<const device float4*>(src + src_off);
+        float4 acc0 = s4[0];
+        float4 acc1 = s4[1];
+        device uint4* d16 = reinterpret_cast<device uint4*>(dst + dst_off);
         if (p.add_mode != 0u) {
-            const ushort4 prev = *(reinterpret_cast<const device ushort4*>(d4));
-            acc += ane_bf4_u16x4_to_f4(prev);
+            float4 prev0, prev1;
+            ane_u4_to_bf8_f4x2(*d16, prev0, prev1);
+            acc0 += prev0;
+            acc1 += prev1;
         }
-        *d4 = ane_f4_to_bf4(acc);
+        *d16 = ane_bf4x2_to_u4(ane_f4_to_bf4(acc0), ane_f4_to_bf4(acc1));
         return;
     }
 
-    for (uint i = 0u; i < 4u && (col + i) < p.valid_n; ++i) {
+    for (uint i = 0u; i < 8u && (col + i) < p.valid_n; ++i) {
         float acc = src[src_off + i];
         if (p.add_mode != 0u) {
             acc += float(dst[dst_off + i]);
@@ -976,8 +1037,8 @@ kernel void ane_dequant_q2_0_tile_to_fp16(
     }
 }
 
-// BF16 weights -> contiguous FP16 tile [N_t, K_t] (4 weights per thread)
-// Grid: (((K_t >> 2) + 31) / 32, (N_t + 3) / 4, 1), TG: (32, 4, 1)
+// BF16 weights -> contiguous FP16 tile [N_t, K_t] (16-byte `uint4` = 8 weights per thread + exact scalar tail)
+// Grid: (((K_t + 7) / 8 + 31) / 32, (N_t + 3) / 4, 1), TG: (32, 4, 1)
 kernel void ane_dequant_bf16_tile_to_fp16(
     const device ushort*           w_bf16   [[buffer(0)]],
     device half*                   dst_fp16 [[buffer(1)]],
@@ -985,22 +1046,55 @@ kernel void ane_dequant_bf16_tile_to_fp16(
     uint2 gid [[thread_position_in_grid]])
 {
     const uint r        = gid.y;
-    const uint col_base = gid.x * 4u;
+    const uint col_base = gid.x * 8u;
     if (r >= p.N_t || col_base >= p.K_t) {
         return;
     }
     const ulong dst_off = ulong(r) * ulong(p.K_t) + ulong(col_base);
-    device half4* dst4  = reinterpret_cast<device half4*>(dst_fp16 + dst_off);
+    const uint src_row  = p.row0 + r;
+    const uint src_col  = p.k0 + col_base;
 
-    const uint src_row = p.row0 + r;
-    const uint src_col = p.k0 + col_base;
-    if (src_row >= p.M_full || src_col >= p.K_full) {
-        *dst4 = half4(0.0h);
+    if (col_base + 8u <= p.K_t && ((p.K_t & 7u) == 0u)) {
+        device uint4* dst16 = reinterpret_cast<device uint4*>(dst_fp16 + dst_off);
+        if (src_row >= p.M_full || src_col >= p.K_full) {
+            *dst16 = uint4(0u);
+            return;
+        }
+        if (src_col + 8u <= p.K_full && ((p.K_full & 7u) == 0u) && ((p.k0 & 7u) == 0u)) {
+            const uint4 raw = *(reinterpret_cast<const device uint4*>(
+                w_bf16 + ulong(src_row) * ulong(p.K_full) + ulong(src_col)));
+            float4 v0, v1;
+            ane_u4_to_bf8_f4x2(raw, v0, v1);
+            *dst16 = ane_h4x2_to_u4(ane_f4_to_clamped_h4(v0), ane_f4_to_clamped_h4(v1));
+            return;
+        }
+        const device ushort* w_row = w_bf16 + ulong(src_row) * ulong(p.K_full);
+        float4 v0 = float4(0.0f);
+        float4 v1 = float4(0.0f);
+        if (src_col + 0u < p.K_full) v0.x = as_type<float>(uint(w_row[src_col + 0u]) << 16u);
+        if (src_col + 1u < p.K_full) v0.y = as_type<float>(uint(w_row[src_col + 1u]) << 16u);
+        if (src_col + 2u < p.K_full) v0.z = as_type<float>(uint(w_row[src_col + 2u]) << 16u);
+        if (src_col + 3u < p.K_full) v0.w = as_type<float>(uint(w_row[src_col + 3u]) << 16u);
+        if (src_col + 4u < p.K_full) v1.x = as_type<float>(uint(w_row[src_col + 4u]) << 16u);
+        if (src_col + 5u < p.K_full) v1.y = as_type<float>(uint(w_row[src_col + 5u]) << 16u);
+        if (src_col + 6u < p.K_full) v1.z = as_type<float>(uint(w_row[src_col + 6u]) << 16u);
+        if (src_col + 7u < p.K_full) v1.w = as_type<float>(uint(w_row[src_col + 7u]) << 16u);
+        *dst16 = ane_h4x2_to_u4(ane_f4_to_clamped_h4(v0), ane_f4_to_clamped_h4(v1));
         return;
     }
-    const ushort4 raw = *(reinterpret_cast<const device ushort4*>(
-        w_bf16 + ulong(src_row) * ulong(p.K_full) + ulong(src_col)));
-    *dst4 = ane_f4_to_clamped_h4(ane_bf4_u16x4_to_f4(raw));
+
+    if (src_row >= p.M_full) {
+        for (uint i = 0u; i < 8u && (col_base + i) < p.K_t; ++i) {
+            dst_fp16[dst_off + i] = half(0.0h);
+        }
+        return;
+    }
+    const device ushort* w_row = w_bf16 + ulong(src_row) * ulong(p.K_full);
+    for (uint i = 0u; i < 8u && (col_base + i) < p.K_t; ++i) {
+        const uint sc = src_col + i;
+        const float val = (sc < p.K_full) ? as_type<float>(uint(w_row[sc]) << 16u) : 0.0f;
+        dst_fp16[dst_off + i] = half(metal::clamp(val, -65504.0f, 65504.0f));
+    }
 }
 
 // =============================================================================

@@ -32,9 +32,13 @@ use crate::ane::{
 };
 use crate::embed_stream::{EmbedMode, EmbedTable};
 use crate::engram::{AsyncEngramPrefetch, ENGRAM_EOS_ID, EngramMode, EngramTable};
-use crate::expert_cache::ExpertStore;
+use crate::expert_cache::{
+    DEFAULT_PREFILL_SEED_MIN_TOKENS, ExpertStore, PrefillRoutingHistogram,
+};
 use crate::format::{DFlashSplitBufs, PupBinFile, PupBinManifest};
-use crate::metal::{MetalContext, MtlBuffer};
+use crate::metal::{
+    MetalContext, MtlBuffer, UmaSentinel, uma_sentinel_enabled, wavefit_split_k_for_cores,
+};
 use crate::prompt_lookup::{
     BULK_COPY_LARGE_LEN, BULK_COPY_SMALL_LEN, BulkCopyTracker, GlobalSamCache, PromptLookupConfig,
     bulk_copy_env_enabled, propose_prompt_lookup_long,
@@ -366,6 +370,24 @@ struct PupRouteParams {
     norm_topk: u32,
     pad0: u32,
     pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PupResidentBiasParams {
+    t: u32,
+    bias: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PupSentinelParams {
+    stamp: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 // =============================================================================
@@ -792,6 +814,18 @@ pub struct BulkCopyStateSnapshot {
 }
 
 impl BulkCopyStateSnapshot {
+    /// Checked variant of [`Self::capture`] that refuses to capture a checkpoint if the Metal
+    /// context has recorded any GPU command-buffer error or timeout (`ctx.had_gpu_error()`).
+    pub fn capture_checked(ctx: &MetalContext, state: &ModelState) -> Result<Self> {
+        if ctx.had_gpu_error() {
+            let detail = ctx
+                .last_gpu_error()
+                .unwrap_or_else(|| "unknown GPU error".to_string());
+            bail!("Refusing to capture state checkpoint after GPU fault: {detail}");
+        }
+        Ok(Self::capture(state))
+    }
+
     /// Capture an exact, bit-for-bit snapshot of `state` before running a bulk-copy chunk.
     ///
     /// Caller must flush any deferred `state.pending_gdn_accept` before capturing.
@@ -1028,11 +1062,28 @@ pub struct PupEngine {
     use_moe_32row: bool,
     use_split_moe: bool,
     use_cauchy_lm_head: bool,
+    use_adaptive_moe_tiles: bool,
+    use_simd_ballot_dedup: bool,
+    use_qsa_split_radix: bool,
+    use_q8_prefill_opt: bool,
+    use_wavefit_splitk: bool,
     ane_prefill: Option<PupAnePrefill>,
     ane_gdn: Option<PupAneGdn>,
     /// Precomputed `[valid_vocab, 16]` FP16 rounded-up Q8 `lm_head` segment L2 norms (~7.58 MB),
     /// built on GPU in ~3 ms at startup for exact 0-ULP T=1 Cauchy-Schwarz pruning.
     lm_head_norms_s16: Option<MtlBuffer>,
+    /// Lazily allocated `[16, 16, 2048]` u32 per-TG coarse histogram buffer (2 MiB) used only
+    /// when `qsa_indexer_score_topk_split_p1` / `_merge` activates (`n_blks >= 2048, T <= 16`).
+    qsa_split_hist_buf: Option<MtlBuffer>,
+    /// 32-byte shared buffer carrying the active layer's 256-bit SLRU residency mask when
+    /// opt-in `PUPS_EXPERT_CACHE_BIAS > 0.0` is enabled.
+    resident_mask_u64: MtlBuffer,
+    /// Monotonic decode/verify step counter for staggered `RouterGapBiasAuto` sampling.
+    router_bias_step: usize,
+    /// Opt-in cache-line-isolated UMA completion sentinel (`PEWTER_UMA_SENTINEL=1`, default OFF)
+    /// for Low-RAM per-layer router synchronization without Mach IPC wakeup latency.
+    uma_sentinel: Option<UmaSentinel>,
+    uma_sentinel_seq: u32,
     lazy_logits_tpl: Option<Arc<LazyFullLogitsTemplate>>,
     slot_map_pass2_u32: MtlBuffer,
     /// Separate Pass-2 `gate_up` FP32 output buffer (`<= MAX_VERIFY_LEN * 8 * 1024 * 4 = 256 KiB`)
@@ -1183,6 +1234,17 @@ impl PupEngine {
         let use_cauchy_lm_head = std::env::var("PEWTER_CAUCHY_LM_HEAD")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(true);
+        let use_adaptive_moe_tiles = std::env::var("PUPS_ADAPTIVE_MOE_TILES")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        let use_simd_ballot_dedup = std::env::var("PUPS_SIMD_BALLOT_DEDUP")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        let use_qsa_split_radix = env_flag_default_on("PUPS_QSA_SPLIT_RADIX");
+        let use_q8_prefill_opt = env_flag_default_on("PUPS_Q8_PREFILL_OPT");
+        let use_wavefit_splitk = env_flag_default_on("PUPS_WAVEFIT_SPLITK");
         let lazy_logits_tpl = if use_cauchy_lm_head
             && manifest.lm_head_bits == 8
             && manifest.hidden_size == 2048
@@ -1210,6 +1272,13 @@ impl PupEngine {
         };
         let ane_gdn = PupAneGdn::init(&mut ctx);
         let lm_head_norms_s16 = None;
+        let qsa_split_hist_buf = None;
+        let resident_mask_u64 = MtlBuffer::alloc(&ctx.device, 4 * 8)?;
+        let uma_sentinel = if uma_sentinel_enabled() && !expert_store.is_resident() {
+            Some(UmaSentinel::new(&ctx.device)?)
+        } else {
+            None
+        };
         let slot_map_pass2_u32 = MtlBuffer::alloc(&ctx.device, 256 * 4)?;
         let moe_gu_pass2_bytes = if expert_store.is_resident() {
             16
@@ -1237,9 +1306,19 @@ impl PupEngine {
             use_moe_32row,
             use_split_moe,
             use_cauchy_lm_head,
+            use_adaptive_moe_tiles,
+            use_simd_ballot_dedup,
+            use_qsa_split_radix,
+            use_q8_prefill_opt,
+            use_wavefit_splitk,
             ane_prefill,
             ane_gdn,
             lm_head_norms_s16,
+            qsa_split_hist_buf,
+            resident_mask_u64,
+            router_bias_step: 0,
+            uma_sentinel,
+            uma_sentinel_seq: 0,
             lazy_logits_tpl,
             slot_map_pass2_u32,
             moe_gu_pass2_f32,
@@ -1284,6 +1363,16 @@ impl PupEngine {
             .as_ref()
             .map(|b| b.len())
             .unwrap_or(0);
+        let qsa_split_bytes = self
+            .qsa_split_hist_buf
+            .as_ref()
+            .map(|b| b.len())
+            .unwrap_or(0);
+        let sentinel_bytes = self
+            .uma_sentinel
+            .as_ref()
+            .map(|s| s.buffer().len())
+            .unwrap_or(0);
         let ane_scratch_bytes = self
             .ane_prefill
             .as_ref()
@@ -1296,10 +1385,25 @@ impl PupEngine {
             + engram_bytes
             + dflash_bytes
             + cauchy_norm_bytes
+            + qsa_split_bytes
+            + sentinel_bytes
+            + self.resident_mask_u64.len()
             + ane_scratch_bytes
             + self.slot_map_pass2_u32.len()
             + self.moe_gu_pass2_f32.len()
             + state.resident_bytes()
+    }
+
+    /// Guard checkpoint / snapshot writes against persisting state after a GPU command-buffer fault.
+    pub fn check_gpu_health_for_checkpoint(&self) -> Result<()> {
+        if self.ctx.had_gpu_error() {
+            let detail = self
+                .ctx
+                .last_gpu_error()
+                .unwrap_or_else(|| "unknown GPU error".to_string());
+            bail!("Refusing checkpoint save after GPU fault: {detail}");
+        }
+        Ok(())
     }
 
     /// Return `(lm_head_bits, q_or_ql_off, qh_off, s_off)` in `shared_buf` for DFlash2 shortlist.
@@ -1639,7 +1743,9 @@ impl PupEngine {
         );
         enc.endEncoding();
         cb.commit();
-        crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
+        self.ctx
+            .wait_completed_if_checked(&cb, self.expert_store.is_resident())
+            .map_err(|e| anyhow!(e))?;
         self.ctx.register_resident(&[&norms_buf]);
         self.lm_head_norms_s16 = Some(norms_buf);
         Ok(())
@@ -1854,6 +1960,17 @@ impl PupEngine {
             logits_rows: 0,
             lazy_logits: None,
         };
+        let mut prefill_hist = if !self.expert_store.is_resident()
+            && total_len >= DEFAULT_PREFILL_SEED_MIN_TOKENS
+            && matches!(
+                &self.expert_store,
+                ExpertStore::BoundedSlru(cache) if cache.prefill_seed_enabled()
+            )
+        {
+            Some(PrefillRoutingHistogram::new(self.manifest.num_layers))
+        } else {
+            None
+        };
 
         let mut offset = 0usize;
         while offset < total_len {
@@ -1867,14 +1984,26 @@ impl PupEngine {
             let chunk_tap = tap_out.map(|(buf, base_byte_off)| {
                 (buf, base_byte_off + offset * 10240 * 2)
             });
+            if let Some(ref mut hist) = prefill_hist {
+                hist.add_prefill_tokens(chunk_len);
+            }
             last_out = self.forward_chunk(
                 state,
                 &tokens[offset..offset + chunk_len],
                 chunk_logits,
                 chunk_tap,
                 capture_snapshots,
+                prefill_hist.as_mut(),
             )?;
             offset += chunk_len;
+        }
+
+        // End-of-prefill SLRU expert seeding (`oy-ai/konyok` `e9b00b72`, `PUPS_PREFILL_SEED_SLOTS`):
+        // seed top prompt-active experts into persistent SLRU slots after >= 512-tok prefills.
+        if let Some(ref hist) = prefill_hist
+            && let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store
+        {
+            let _ = cache.seed_from_prefill_histogram(hist, DEFAULT_PREFILL_SEED_MIN_TOKENS);
         }
 
         // Ephemeral `two_scratch_` reclamation: immediately shrink prefill buffers back to
@@ -1938,7 +2067,9 @@ impl PupEngine {
         }
         enc.endEncoding();
         cb.commit();
-        crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
+        self.ctx
+            .wait_completed_if_checked(&cb, self.expert_store.is_resident())
+            .map_err(|e| anyhow!(e))?;
         Ok(())
     }
 
@@ -1951,7 +2082,9 @@ impl PupEngine {
         keep: usize,
     ) -> Result<()> {
         let cb = self.rollback_async(state, verify_len, keep)?;
-        crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
+        self.ctx
+            .wait_completed_if_checked(&cb, self.expert_store.is_resident())
+            .map_err(|e| anyhow!(e))?;
         Ok(())
     }
 
@@ -2239,7 +2372,9 @@ impl PupEngine {
         self.encode_argmax_2stage(&enc, state, batch)?;
         enc.endEncoding();
         cb.commit();
-        crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
+        self.ctx
+            .wait_completed_if_checked(&cb, self.expert_store.is_resident())
+            .map_err(|e| anyhow!(e))?;
         Ok(state.scratch.out_ids_u32.as_slice::<u32>(batch).to_vec())
     }
 
@@ -2294,9 +2429,10 @@ impl PupEngine {
             );
         }
 
-        // 1. Flush any deferred GDN commit and capture exact pre-chunk GDN/QSA/PLE snapshot.
+        // 1. Flush any deferred GDN commit, verify GPU health, and capture exact pre-chunk snapshot.
         self.flush_pending_gdn(state)?;
-        let snapshot = BulkCopyStateSnapshot::capture(state);
+        self.check_gpu_health_for_checkpoint()?;
+        let snapshot = BulkCopyStateSnapshot::capture_checked(&self.ctx, state)?;
 
         let mut bulk_tokens = Vec::with_capacity(bulk_total);
         bulk_tokens.push(anchor_tok);
@@ -2313,6 +2449,7 @@ impl PupEngine {
             tap_out,
             false,
             true,
+            None,
         )?;
 
         // 3. Evaluate `hc_mixer + lm_head + argmax` in 8-row batches, stopping at first mismatch/stop.
@@ -2346,6 +2483,7 @@ impl PupEngine {
                 None,
                 false,
                 false,
+                None,
             )?;
             true
         } else {
@@ -2438,10 +2576,20 @@ impl PupEngine {
         compute_logits: LogitsMode,
         tap_out: Option<(&MtlBuffer, usize)>,
         capture_snapshots: bool,
+        prefill_hist: Option<&mut PrefillRoutingHistogram>,
     ) -> Result<ForwardOut> {
-        self.forward_chunk_impl(state, tokens, compute_logits, tap_out, capture_snapshots, false)
+        self.forward_chunk_impl(
+            state,
+            tokens,
+            compute_logits,
+            tap_out,
+            capture_snapshots,
+            false,
+            prefill_hist,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_chunk_impl(
         &mut self,
         state: &mut ModelState,
@@ -2450,6 +2598,7 @@ impl PupEngine {
         tap_out: Option<(&MtlBuffer, usize)>,
         capture_snapshots: bool,
         keep_final_layer_hidden: bool,
+        mut prefill_hist: Option<&mut PrefillRoutingHistogram>,
     ) -> Result<ForwardOut> {
         let t_len = tokens.len();
         let use_t1_fast = t_len == 1 && !capture_snapshots;
@@ -2628,6 +2777,19 @@ impl PupEngine {
             }
         }
 
+        let bias_step = if !is_prefill
+            && matches!(
+                &self.expert_store,
+                ExpertStore::BoundedSlru(cache) if cache.router_gap_bias().is_enabled()
+            )
+        {
+            let s = self.router_bias_step;
+            self.router_bias_step = self.router_bias_step.wrapping_add(1);
+            Some(s)
+        } else {
+            None
+        };
+
         let num_layers = self.layers.len();
         for layer_idx in 0..num_layers {
             let lw = self.layers[layer_idx];
@@ -2749,6 +2911,8 @@ impl PupEngine {
                 use_t1_fast,
                 is_prefill,
                 prefetch_next_moe,
+                bias_step,
+                prefill_hist.as_deref_mut(),
             )?;
         }
 
@@ -2817,7 +2981,9 @@ impl PupEngine {
 
         enc.endEncoding();
         cb.commit();
-        crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
+        self.ctx
+            .wait_completed_if_checked(&cb, self.expert_store.is_resident())
+            .map_err(|e| anyhow!(e))?;
 
         // Soundness guard: if Cauchy-Schwarz encountered non-finite `x` or survivor overflow
         // (`meta[1] > CAUCHY_MAX_SURV`), transparently fall back to full `lm_head` + 2-stage argmax.
@@ -2838,7 +3004,9 @@ impl PupEngine {
             self.encode_argmax_2stage(&fb_enc, state, 1)?;
             fb_enc.endEncoding();
             fb_cb.commit();
-            crate::metal::wait_command_buffer_if(&fb_cb, self.expert_store.is_resident());
+            self.ctx
+                .wait_completed_if_checked(&fb_cb, self.expert_store.is_resident())
+                .map_err(|e| anyhow!(e))?;
             used_cauchy_t1 = false;
         }
 
@@ -3011,6 +3179,8 @@ impl PupEngine {
                         use_t1,
                         is_prefill,
                         l + 1 < eng.layers.len(),
+                        None,
+                        None,
                     )?;
                 }
                 enc.endEncoding();
@@ -3470,7 +3640,7 @@ impl PupEngine {
                         (128, 1, 1),
                     );
                 } else {
-                    let pso = self.ctx.pipeline("q8_gemm_prefill")?;
+                    let pso = self.ctx.pipeline(self.q8_prefill_kernel_name())?;
                     MetalContext::dispatch_2d(
                         enc,
                         pso,
@@ -3490,8 +3660,17 @@ impl PupEngine {
         Ok(())
     }
 
-    /// Dispatch `q8_gemm_prefill` for `m_gpu` rows (`0..m_gpu`) writing directly into a
-    /// `y_stride`-wide output matrix `Y[t_len, y_stride]` (zero scatter copy).
+    #[inline]
+    fn q8_prefill_kernel_name(&self) -> &'static str {
+        if self.use_q8_prefill_opt {
+            "q8_gemm_prefill_opt"
+        } else {
+            "q8_gemm_prefill"
+        }
+    }
+
+    /// Dispatch `q8_gemm_prefill` / `q8_gemm_prefill_opt` for `m_gpu` rows (`0..m_gpu`) writing
+    /// directly into a `y_stride`-wide output matrix `Y[t_len, y_stride]` (zero scatter copy).
     #[allow(clippy::too_many_arguments)]
     fn encode_q8_prefill_strided(
         &self,
@@ -3512,7 +3691,7 @@ impl PupEngine {
             b: t_len as u32,
             out_f32: y_stride as u32,
         };
-        let pso = self.ctx.pipeline("q8_gemm_prefill")?;
+        let pso = self.ctx.pipeline(self.q8_prefill_kernel_name())?;
         MetalContext::dispatch_2d(
             enc,
             pso,
@@ -5239,23 +5418,72 @@ impl PupEngine {
             }
             MetalContext::barrier_buffers(&enc, &[state.scratch.idx_scores.raw()]);
 
-            let tk_name = if qsa_indexer_use_sampled_floor(qsa.n_pooled, QSA_K_SEL) {
-                "qsa_indexer_score_topk_sampled_floor"
+            if qsa_indexer_use_sampled_floor(qsa.n_pooled, QSA_K_SEL) {
+                let pso_tk = self.ctx.pipeline("qsa_indexer_score_topk_sampled_floor")?;
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_tk,
+                    &[
+                        (state.scratch.idx_scores.raw(), 0),
+                        (state.scratch.sel_blocks.raw(), 0),
+                    ],
+                    &[(2, bytemuck::bytes_of(&idx_p))],
+                    (1, t_len, 1),
+                    (256, 1, 1),
+                );
+            } else if qsa_indexer_use_split_radix(
+                qsa.n_pooled,
+                t_len,
+                QSA_K_SEL,
+                self.use_qsa_split_radix,
+            ) {
+                // 16-TG Split Exact MSD Radix-Select (`PUPS_QSA_SPLIT_RADIX`, default ON):
+                // saturates all 14 M1 Pro cores in parallel on long contexts (`n_blks >= 2048`).
+                if self.qsa_split_hist_buf.is_none() {
+                    self.qsa_split_hist_buf =
+                        Some(MtlBuffer::alloc(&self.ctx.device, 16 * 16 * 2048 * 4)?);
+                }
+                let hist_buf = self
+                    .qsa_split_hist_buf
+                    .as_ref()
+                    .expect("qsa_split_hist_buf initialized");
+                let pso_p1 = self.ctx.pipeline("qsa_indexer_score_topk_split_p1")?;
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_p1,
+                    &[(state.scratch.idx_scores.raw(), 0), (hist_buf.raw(), 0)],
+                    &[(2, bytemuck::bytes_of(&idx_p))],
+                    (16, t_len, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_buffers(&enc, &[hist_buf.raw()]);
+                let pso_p2 = self.ctx.pipeline("qsa_indexer_score_topk_split_merge")?;
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_p2,
+                    &[
+                        (state.scratch.idx_scores.raw(), 0),
+                        (hist_buf.raw(), 0),
+                        (state.scratch.sel_blocks.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&idx_p))],
+                    (1, t_len, 1),
+                    (256, 1, 1),
+                );
             } else {
-                "qsa_indexer_score_topk"
-            };
-            let pso_tk = self.ctx.pipeline(tk_name)?;
-            MetalContext::dispatch_2d(
-                &enc,
-                pso_tk,
-                &[
-                    (state.scratch.idx_scores.raw(), 0),
-                    (state.scratch.sel_blocks.raw(), 0),
-                ],
-                &[(2, bytemuck::bytes_of(&idx_p))],
-                (1, t_len, 1),
-                (256, 1, 1),
-            );
+                let pso_tk = self.ctx.pipeline("qsa_indexer_score_topk")?;
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_tk,
+                    &[
+                        (state.scratch.idx_scores.raw(), 0),
+                        (state.scratch.sel_blocks.raw(), 0),
+                    ],
+                    &[(2, bytemuck::bytes_of(&idx_p))],
+                    (1, t_len, 1),
+                    (256, 1, 1),
+                );
+            }
         }
 
         // Sync before attention reads Q, gate, TQ4 KV, and (if sparse) `sel_blocks`.
@@ -5283,7 +5511,17 @@ impl PupEngine {
             let max_splits_cap = (state.scratch.qsa_part_m.len() / (16 * 4 * t_len))
                 .min(state.scratch.qsa_part_l.len() / (16 * 4 * t_len))
                 .min(state.scratch.qsa_part_o.len() / (16 * 256 * 4 * t_len));
-            let splits = qsa_decode_splits(t_len, active_blks, max_splits_cap, use_gqa8);
+            let splits = if self.use_wavefit_splitk {
+                qsa_decode_splits_wavefit(
+                    self.ctx.gpu_core_count,
+                    t_len,
+                    active_blks,
+                    max_splits_cap,
+                    use_gqa8,
+                )
+            } else {
+                qsa_decode_splits(t_len, active_blks, max_splits_cap, use_gqa8)
+            };
             let attn_p = QsaTq4AttnParams {
                 l_q: t_len as u32,
                 k_cap: qsa.gpu_cap as u32,
@@ -5430,6 +5668,147 @@ impl PupEngine {
     // Helper: MoE Layer (T=1, Small-B 2..8, Prefill >8; Resident & BoundedSlru)
     // =========================================================================
 
+    /// Commit and synchronize a Low-RAM SLRU mid-layer router command buffer.
+    ///
+    /// When `PEWTER_UMA_SENTINEL=1` (opt-in, default OFF), appends a buffer barrier + 1-thread
+    /// `pup_write_sentinel_u32` stamp and spin-waits lock-free on `UmaSentinel` (avoiding Mach
+    /// IPC wakeup latency on short router CBs), falling back to `wait_completed_if_checked` if
+    /// the timeout elapses. When disabled (default), delegates directly to
+    /// `wait_completed_if_checked` with zero overhead.
+    fn wait_router_cb(
+        &mut self,
+        cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        enc: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    ) -> Result<()> {
+        if let Some(ref sentinel) = self.uma_sentinel {
+            let mut next_stamp = self.uma_sentinel_seq.wrapping_add(1);
+            if next_stamp == 0 {
+                next_stamp = 1;
+            }
+            self.uma_sentinel_seq = next_stamp;
+            let pso = self.ctx.pipeline("pup_write_sentinel_u32")?;
+            let params = PupSentinelParams {
+                stamp: next_stamp,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            MetalContext::barrier_all(&enc);
+            MetalContext::dispatch_1d(
+                &enc,
+                pso,
+                &[(sentinel.raw_buffer(), 0)],
+                &[(1, bytemuck::bytes_of(&params))],
+                (1, 1, 1),
+                (1, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            let timeout_ms = crate::metal::gpu_timeout_duration()
+                .map(|d| (d.as_millis() as u64).max(1))
+                .unwrap_or(5_000);
+            if !sentinel.spin_wait_at_least(next_stamp, timeout_ms) {
+                self.ctx
+                    .wait_completed_if_checked(&cb, false)
+                    .map_err(|e| anyhow!(e))?;
+            }
+            Ok(())
+        } else {
+            enc.endEncoding();
+            cb.commit();
+            self.ctx
+                .wait_completed_if_checked(&cb, self.expert_store.is_resident())
+                .map_err(|e| anyhow!(e))
+        }
+    }
+
+    /// Opt-in `RouterGapBiasAuto` (`PUPS_EXPERT_CACHE_BIAS > 0.0`, default `0.0` = disabled/bit-exact):
+    /// adds the per-layer adaptive resident bias to `state.scratch.moe_router` in-place before
+    /// top-K selection ONLY in `BoundedSlru` mode when `cache.router_gap_bias().is_enabled()`.
+    /// Returns `Some((applied_bias, resident_mask, should_sample))` when active, else `None`.
+    fn encode_optional_resident_router_bias(
+        &mut self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &ModelState,
+        layer_idx: usize,
+        t_len: usize,
+        bias_step: Option<usize>,
+    ) -> Result<Option<(f32, [u64; 4], bool)>> {
+        let Some(step) = bias_step else {
+            return Ok(None);
+        };
+        let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store else {
+            return Ok(None);
+        };
+        if !cache.router_gap_bias().is_enabled() {
+            return Ok(None);
+        }
+        let bias = cache.resident_logit_bias_for_layer(layer_idx);
+        let should_sample = cache.router_gap_bias().should_sample(step, layer_idx);
+        if bias > 0.0 {
+            let mask = cache.cached_mask_for_layer(layer_idx as u16);
+            if mask.iter().any(|&w| w != 0) {
+                self.resident_mask_u64
+                    .as_mut_slice::<u64>(4)
+                    .copy_from_slice(&mask);
+                let pso_bias = self.ctx.pipeline("pup_apply_resident_logit_bias")?;
+                let bias_p = PupResidentBiasParams {
+                    t: t_len as u32,
+                    bias,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_bias,
+                    &[
+                        (state.scratch.moe_router.raw(), 0),
+                        (self.resident_mask_u64.raw(), 0),
+                    ],
+                    &[(2, bytemuck::bytes_of(&bias_p))],
+                    (1, t_len, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_buffers(enc, &[state.scratch.moe_router.raw()]);
+                return Ok(Some((bias, mask, should_sample)));
+            }
+        }
+        if should_sample {
+            Ok(Some((0.0, [0u64; 4], true)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Record an unbiased critical flip-gap sample (`l_7 - l_8`) into `RouterGapBiasAuto` on
+    /// staggered `(step + layer) % 8 == 0` steps after the router CB completes.
+    fn record_optional_router_gap_sample(
+        &mut self,
+        state: &ModelState,
+        layer_idx: usize,
+        bias_step: Option<usize>,
+        applied: Option<(f32, [u64; 4], bool)>,
+    ) {
+        let (Some(step), Some((applied_bias, mask, true))) = (bias_step, applied) else {
+            return;
+        };
+        let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store else {
+            return;
+        };
+        let logits = state.scratch.moe_router.as_slice::<f32>(256);
+        let mut raw_logits = [0.0f32; 256];
+        for (e, dst) in raw_logits.iter_mut().enumerate() {
+            let mut v = logits[e];
+            if applied_bias > 0.0 && (mask[e >> 6] & (1u64 << (e & 63))) != 0 {
+                v -= applied_bias;
+            }
+            *dst = v;
+        }
+        cache
+            .router_gap_bias_mut()
+            .record_from_logits(step, layer_idx, &raw_logits, 8);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_moe_layer(
         &mut self,
@@ -5442,6 +5821,8 @@ impl PupEngine {
         use_t1_fast: bool,
         is_prefill: bool,
         prefetch_next_moe: bool,
+        bias_step: Option<usize>,
+        prefill_hist: Option<&mut PrefillRoutingHistogram>,
     ) -> Result<(
         Retained<ProtocolObject<dyn objc2_metal::MTLCommandBuffer>>,
         Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
@@ -5528,6 +5909,9 @@ impl PupEngine {
 
             if use_slot_map {
                 MetalContext::barrier_buffers(&enc, &[state.scratch.moe_router.raw()]);
+                let applied_bias = self.encode_optional_resident_router_bias(
+                    &enc, state, layer_idx, 1, bias_step,
+                )?;
 
                 let pso_rt_fin = self.ctx.pipeline("pup_router_topk8_finish")?;
                 let rt_p = PupRouterT1Params {
@@ -5549,9 +5933,8 @@ impl PupEngine {
                     (256, 1, 1),
                 );
 
-                enc.endEncoding();
-                cb.commit();
-                crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
+                self.wait_router_cb(cb, enc)?;
+                self.record_optional_router_gap_sample(state, layer_idx, bias_step, applied_bias);
 
                 let raw_ids = state.scratch.moe_exp_ids.as_slice::<u32>(8);
                 let mut uniq = [0u16; 8];
@@ -6325,8 +6708,25 @@ impl PupEngine {
             // Resource-scoped barriers: route_bucket waits ONLY on `moe_router`,
             // `shared_expert` SwiGLU waits ONLY on `moe_sh_gu` (zero router barrier!).
             MetalContext::barrier_buffers(&enc, &[state.scratch.moe_router.raw()]);
+            let applied_bias = if use_slot_map {
+                self.encode_optional_resident_router_bias(
+                    &enc, state, layer_idx, t_len, bias_step,
+                )?
+            } else {
+                None
+            };
 
-            let pso_rb = self.ctx.pipeline("pup_moe_smallb_route_bucket")?;
+            let rb_name = if moe_should_use_simd_ballot_dedup(
+                t_len,
+                8,
+                256,
+                self.use_simd_ballot_dedup,
+            ) {
+                "pup_moe_smallb_route_bucket_ballot"
+            } else {
+                "pup_moe_smallb_route_bucket"
+            };
+            let pso_rb = self.ctx.pipeline(rb_name)?;
             let route_p = PupRouteParams {
                 t: t_len as u32,
                 norm_topk: 1,
@@ -6381,9 +6781,8 @@ impl PupEngine {
             };
 
             let (use_pass2_bufs, encode_shared_dn_in_cb) = if use_slot_map {
-                enc.endEncoding();
-                cb.commit();
-                crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
+                self.wait_router_cb(cb, enc)?;
+                self.record_optional_router_gap_sample(state, layer_idx, bias_step, applied_bias);
 
                 let n_active = state.scratch.moe_smallb_n_active.as_slice::<u32>(1)[0] as usize;
                 let uniq = state.scratch.moe_smallb_slot_e.as_slice::<u16>(n_active);
@@ -6947,7 +7346,12 @@ impl PupEngine {
             );
             MetalContext::barrier_buffers(&enc, &[state.scratch.moe_exp_ids.raw()]);
 
-            let pso_cs = self.ctx.pipeline("pup_moe_prefill_counting_sort_tiles")?;
+            let cs_name = if self.use_adaptive_moe_tiles {
+                "pup_moe_prefill_counting_sort_tiles_adaptive"
+            } else {
+                "pup_moe_prefill_counting_sort_tiles"
+            };
+            let pso_cs = self.ctx.pipeline(cs_name)?;
             MetalContext::dispatch_1d(
                 &enc,
                 pso_cs,
@@ -6966,9 +7370,7 @@ impl PupEngine {
             );
 
             let dispatch_tiles = if use_slot_map {
-                enc.endEncoding();
-                cb.commit();
-                crate::metal::wait_command_buffer_if(&cb, self.expert_store.is_resident());
+                self.wait_router_cb(cb, enc)?;
 
                 // Overlap GPU `shared_dn` GEMM behind CPU/NVMe `wait_prefill_layer` / `ensure_experts`!
                 {
@@ -7002,6 +7404,11 @@ impl PupEngine {
                 }
 
                 let n_tiles = state.scratch.moe_prefill_n_tiles.as_slice::<u32>(3)[2] as usize;
+                if let Some(hist) = prefill_hist {
+                    let tile_es = state.scratch.moe_prefill_tile_e.as_slice::<u16>(n_tiles);
+                    let tile_cnts = state.scratch.moe_prefill_tile_cnt.as_slice::<u16>(n_tiles);
+                    hist.record_tiles(layer_idx, tile_es, tile_cnts);
+                }
                 let mut slot_map = [0u32; 256];
                 if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
                     if t_len >= 64 {
@@ -7089,8 +7496,13 @@ impl PupEngine {
                         state.scratch.moe_x_rot.raw(),
                     ],
                 );
+                let max_tiles_bound = if self.use_adaptive_moe_tiles {
+                    256 + (t_len * 8) / 64
+                } else {
+                    256 + (t_len * 8) / 32
+                };
                 (t_len * 8)
-                    .min(256 + (t_len * 8) / 32)
+                    .min(max_tiles_bound)
                     .min(state.scratch.max_prefill_tiles)
             };
 
@@ -7103,7 +7515,15 @@ impl PupEngine {
                 apply_sgate_sigmoid: 0,
             };
 
-            let pso_gu = self.ctx.pipeline("pup_moe_prefill_mma_gu")?;
+            let (gu_name, dn_name) = if self.use_adaptive_moe_tiles {
+                (
+                    "pup_moe_prefill_mma_gu_adaptive",
+                    "pup_moe_prefill_mma_dn_adaptive",
+                )
+            } else {
+                ("pup_moe_prefill_mma_gu", "pup_moe_prefill_mma_dn")
+            };
+            let pso_gu = self.ctx.pipeline(gu_name)?;
             MetalContext::dispatch_2d(
                 &enc,
                 pso_gu,
@@ -7144,7 +7564,7 @@ impl PupEngine {
             );
             MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
 
-            let pso_dn = self.ctx.pipeline("pup_moe_prefill_mma_dn")?;
+            let pso_dn = self.ctx.pipeline(dn_name)?;
             MetalContext::dispatch_2d(
                 &enc,
                 pso_dn,
@@ -7362,6 +7782,68 @@ pub(crate) fn qsa_decode_splits(
         1
     };
     desired.min(cap).max(1)
+}
+
+/// Wave-Fit Split-K QSA decode split planner (`ashhart/HKV` PR #59; `PUPS_WAVEFIT_SPLITK`):
+/// uses `wavefit_split_k_for_cores` on `n_groups = 2 * t_len` KV-head*query threadgroups
+/// so total launched threadgroups target `2 * gpu_core_count` without sparse straggler
+/// tail waves (e.g. `14` splits = `28` TGs = 2 exact waves on 14-core M1 Pro at `T=1`,
+/// vs legacy `16` splits = `32` TGs with a 4-TG tail wave).
+#[inline]
+pub(crate) fn qsa_decode_splits_wavefit(
+    gpu_core_count: u32,
+    t_len: usize,
+    active_blks: usize,
+    max_splits_cap: usize,
+    use_gqa8: bool,
+) -> u32 {
+    let cap = max_splits_cap.max(1);
+    let kv_len = active_blks.saturating_mul(4);
+    let min_kv_per_split = if use_gqa8 { 64 } else { 256 };
+    let n_groups = t_len.max(1).saturating_mul(2);
+    let splits = wavefit_split_k_for_cores(gpu_core_count, n_groups, kv_len, min_kv_per_split);
+    splits.min(cap).max(1) as u32
+}
+
+/// Gate 16-TG split exact MSD radix-select (`qsa_indexer_score_topk_split_p1` + `_merge`;
+/// `PUPS_QSA_SPLIT_RADIX`, default ON) to long contexts (`n_blks >= 2048` / `kv_len >= 8192`)
+/// with `1 <= t_len <= 16` and `1 <= k_sel <= 2048` so all 14 M1 Pro cores saturate in parallel.
+#[inline]
+pub(crate) fn qsa_indexer_use_split_radix(
+    n_blks: usize,
+    t_len: usize,
+    k_sel: usize,
+    enabled: bool,
+) -> bool {
+    enabled
+        && n_blks >= 2048
+        && n_blks > k_sel
+        && (1..=16).contains(&t_len)
+        && (1..=2048).contains(&k_sel)
+}
+
+/// Collision-density gate for spill-free scalar `uint64_t` 128-slot `simd_ballot` expert dedup
+/// (`KyaniteLabs/SandRunes` PR #502 `3d365adc`; `PUPS_SIMD_BALLOT_DEDUP`, default ON).
+///
+/// Triggers on `2 <= t_len <= 16` (`top_k * t_len <= 128`) whenever expected slot collision
+/// density is non-trivial (`2 * top_k * t_len >= 64` or `2 * top_k * t_len >= n_experts`,
+/// i.e. `T >= 4` for Pack-of-Pups `top_k = 8, n_experts = 256`).
+#[inline]
+pub(crate) fn moe_should_use_simd_ballot_dedup(
+    t_len: usize,
+    top_k: usize,
+    n_experts: usize,
+    enabled: bool,
+) -> bool {
+    if !enabled || !(2..=16).contains(&t_len) || top_k == 0 || n_experts == 0 {
+        return false;
+    }
+    let total_slots = top_k.saturating_mul(t_len);
+    if total_slots > 128 {
+        return false;
+    }
+    let double_slots = total_slots.saturating_mul(2);
+    double_slots >= 64 || double_slots >= n_experts
 }
 
 /// Choose whether to dispatch the shared 4-query MMA QSA index-scorer
@@ -12235,6 +12717,819 @@ mod tests {
                 q.idx_raw_tail.as_slice::<u16>(3 * 128)[i * 7 + 11],
                 (0x4100 + i) as u16
             );
+        }
+    }
+
+    #[test]
+    fn adaptive_moe_tiles_zero_ulp_gpu_parity() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_cs_adapt = ctx
+            .pipeline("pup_moe_prefill_counting_sort_tiles_adaptive")
+            .unwrap();
+        let pso_gu_ref = ctx.pipeline("pup_moe_prefill_mma_gu").unwrap();
+        let pso_gu_adapt = ctx.pipeline("pup_moe_prefill_mma_gu_adaptive").unwrap();
+        let pso_dn_ref = ctx.pipeline("pup_moe_prefill_mma_dn").unwrap();
+        let pso_dn_adapt = ctx.pipeline("pup_moe_prefill_mma_dn_adaptive").unwrap();
+
+        // 1. Validate `pup_moe_prefill_counting_sort_tiles_adaptive` tile packing, contiguous
+        //    expert-span ordering, and permutation roundtrip across all 4 BM tiers {8, 16, 32, 64}.
+        //    Each token row has 8 strictly distinct experts (matching top-8 router output).
+        let cs_counts: &[(u16, usize)] = &[
+            (2, 1),    // BM=8
+            (7, 3),    // BM=8
+            (19, 8),   // BM=8
+            (42, 16),  // BM=16
+            (91, 24),  // BM=32
+            (120, 40), // BM=64
+            (200, 72), // BM=64 (64) + BM=8 (8) contiguous!
+        ];
+        let cs_t = 72usize;
+        let mut exp_ids = vec![0u32; cs_t * 8];
+        for t in 0..cs_t {
+            exp_ids[t * 8 + 0] = 200; // cnt = 72
+            exp_ids[t * 8 + 1] = if t < 40 { 120 } else { 241 };
+            exp_ids[t * 8 + 2] = if t < 24 { 91 } else { 242 };
+            exp_ids[t * 8 + 3] = if t < 16 { 42 } else { 243 };
+            exp_ids[t * 8 + 4] = if t < 8 { 19 } else { 244 };
+            exp_ids[t * 8 + 5] = if t < 3 { 7 } else { 245 };
+            exp_ids[t * 8 + 6] = if t < 1 { 2 } else { 246 };
+            exp_ids[t * 8 + 7] = 247;
+        }
+        let exp_ids_buf = MtlBuffer::from_slice(&ctx.device, &exp_ids).unwrap();
+        let sorted_tok_buf = MtlBuffer::alloc(&ctx.device, cs_t * 8 * 4).unwrap();
+        let inv_perm_buf = MtlBuffer::alloc(&ctx.device, cs_t * 8 * 4).unwrap();
+        let n_tiles_buf = MtlBuffer::alloc(&ctx.device, 3 * 4).unwrap();
+        let tile_e_buf = MtlBuffer::alloc(&ctx.device, 512 * 2).unwrap();
+        let tile_off_buf = MtlBuffer::alloc(&ctx.device, 512 * 4).unwrap();
+        let tile_cnt_buf = MtlBuffer::alloc(&ctx.device, 512 * 2).unwrap();
+        let route_p = PupRouteParams {
+            t: cs_t as u32,
+            norm_topk: 1,
+            pad0: 0,
+            pad1: 0,
+        };
+        {
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_cs_adapt,
+                &[
+                    (exp_ids_buf.raw(), 0),
+                    (sorted_tok_buf.raw(), 0),
+                    (inv_perm_buf.raw(), 0),
+                    (n_tiles_buf.raw(), 0),
+                    (tile_e_buf.raw(), 0),
+                    (tile_off_buf.raw(), 0),
+                    (tile_cnt_buf.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&route_p))],
+                (1, 1, 1),
+                (512, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        let nt = n_tiles_buf.as_slice::<u32>(3);
+        let tot_tiles = nt[2] as usize;
+        assert_eq!(nt[0] + nt[1], nt[2]);
+        let te = tile_e_buf.as_slice::<u16>(tot_tiles);
+        let to = tile_off_buf.as_slice::<u32>(tot_tiles);
+        let tc = tile_cnt_buf.as_slice::<u16>(tot_tiles);
+        // Contiguous expert-span invariant: experts in `tile_e` are non-decreasing.
+        for i in 1..tot_tiles {
+            assert!(
+                te[i] >= te[i - 1],
+                "adaptive tile ordering broke contiguous expert spans at {i}: {} < {}",
+                te[i],
+                te[i - 1]
+            );
+        }
+        let mut rebuilt = [0usize; 256];
+        for i in 0..tot_tiles {
+            assert!(tc[i] >= 1 && tc[i] <= 64, "invalid tile_cnt {}", tc[i]);
+            rebuilt[te[i] as usize] += tc[i] as usize;
+            if i > 0 {
+                assert_eq!(to[i], to[i - 1] + tc[i - 1] as u32);
+            }
+        }
+        for &(e, cnt) in cs_counts {
+            assert_eq!(rebuilt[e as usize], cnt, "count mismatch for expert {e}");
+        }
+        let inv_perm = inv_perm_buf.as_slice::<u32>(cs_t * 8);
+        let sorted_tok = sorted_tok_buf.as_slice::<u32>(cs_t * 8);
+        for (slot, &pos) in inv_perm.iter().enumerate() {
+            assert_eq!(sorted_tok[pos as usize], (slot / 8) as u32);
+        }
+
+        // 2. 0-ULP GPU parity on BOTH `gu` and `dn` across mixed counts [1, 3, 8, 16, 24, 40]
+        //    vs fixed BM=32 (`pup_moe_prefill_mma_gu` / `pup_moe_prefill_mma_dn` with tok_cnt=32).
+        const EXPERT_STRIDE: usize = 909_312;
+        let expert_counts: [usize; 6] = [1, 3, 8, 16, 24, 40];
+        let n_experts = expert_counts.len();
+        let total_live_rows: usize = expert_counts.iter().sum();
+
+        let mut seed = 0xA1B2_C3D4_E5F6_0718u64;
+        // 512 half4 entries = 2048 halfs so every random 9-bit LUT index [0..512) is in-bounds.
+        let mut lut_f16 = vec![0u16; 512 * 4];
+        for v in &mut lut_f16 {
+            *v = f16::from_f32(lcg_next(&mut seed) * 1.5).to_bits();
+        }
+        let mut experts_bytes = vec![0u8; n_experts * EXPERT_STRIDE];
+        for e in 0..n_experts {
+            let base = e * EXPERT_STRIDE;
+            // Fill lo/hi bitstreams pseudo-randomly.
+            for b in &mut experts_bytes[base..base + 589_824] {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 56) as u8;
+            }
+            for b in &mut experts_bytes[base + 606_208..base + 901_120] {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 56) as u8;
+            }
+            // Write finite small FP16 scales for gu_sc [589824..606208) and dn_sc [901120..909312).
+            for sc_range in [(589_824usize, 606_208usize), (901_120usize, 909_312usize)] {
+                let mut pos = base + sc_range.0;
+                while pos < base + sc_range.1 {
+                    let s = f16::from_f32(0.05 + 0.15 * (lcg_next(&mut seed).abs())).to_bits();
+                    experts_bytes[pos..pos + 2].copy_from_slice(&s.to_le_bytes());
+                    pos += 2;
+                }
+            }
+        }
+
+        // Token activations `x_f16[48, 2048]` (last row 47 is zero sentinel for fixed-BM=32 pad).
+        let max_tok_rows = 48usize;
+        let mut x_f16 = vec![0u16; max_tok_rows * 2048];
+        for v in &mut x_f16[..40 * 2048] {
+            *v = f16::from_f32(lcg_next(&mut seed) * 0.5).to_bits();
+        }
+        // Mid activations for `dn`: `total_live_rows` live rows + padded copy for fixed BM=32.
+        let mut mid_adapt = vec![0u16; total_live_rows * 512];
+        for v in &mut mid_adapt {
+            *v = f16::from_f32(lcg_next(&mut seed) * 0.5).to_bits();
+        }
+
+        // Build adaptive tile descriptors (1 tile per expert: counts 1, 3, 8, 16, 24, 40)
+        // AND fixed BM=32 reference tile descriptors (every tile has tok_cnt == 32!).
+        let mut ad_tile_e = Vec::new();
+        let mut ad_tile_off = Vec::new();
+        let mut ad_tile_cnt = Vec::new();
+        let mut ad_sorted_tok = Vec::new();
+
+        let mut ref_tile_e = Vec::new();
+        let mut ref_tile_off = Vec::new();
+        let mut ref_tile_cnt = Vec::new();
+        let mut ref_sorted_tok = Vec::new();
+        let mut mid_ref = Vec::new();
+        let mut ref_row_for_live: Vec<usize> = Vec::with_capacity(total_live_rows);
+
+        let mut live_off = 0usize;
+        let mut ref_off = 0usize;
+        for (e, &cnt) in expert_counts.iter().enumerate() {
+            ad_tile_e.push(e as u16);
+            ad_tile_off.push(live_off as u32);
+            ad_tile_cnt.push(cnt as u16);
+            for r in 0..cnt {
+                ad_sorted_tok.push(((r * 7 + e * 3) % 40) as u32);
+            }
+
+            let mut rem = cnt;
+            let mut local_r = 0usize;
+            while rem > 0 {
+                let take = rem.min(32);
+                ref_tile_e.push(e as u16);
+                ref_tile_off.push(ref_off as u32);
+                ref_tile_cnt.push(32u16); // force fixed BM=32 (tok_cnt > 16) path!
+                for j in 0..32 {
+                    if j < take {
+                        let live_idx = live_off + local_r + j;
+                        ref_sorted_tok.push(ad_sorted_tok[live_idx]);
+                        ref_row_for_live.push(ref_off + j);
+                        mid_ref.extend_from_slice(&mid_adapt[live_idx * 512..(live_idx + 1) * 512]);
+                    } else {
+                        ref_sorted_tok.push(47u32); // zero token row
+                        mid_ref.extend(std::iter::repeat_n(0u16, 512));
+                    }
+                }
+                ref_off += 32;
+                local_r += take;
+                rem -= take;
+            }
+            live_off += cnt;
+        }
+        assert_eq!(ref_row_for_live.len(), total_live_rows);
+
+        let x_buf = MtlBuffer::from_slice(&ctx.device, &x_f16).unwrap();
+        let lut_buf = MtlBuffer::from_slice(&ctx.device, &lut_f16).unwrap();
+        let exp_buf = MtlBuffer::from_slice(&ctx.device, &experts_bytes).unwrap();
+        let slot_map_buf = MtlBuffer::alloc(&ctx.device, 256 * 4).unwrap();
+
+        let ad_nt_buf =
+            MtlBuffer::from_slice(&ctx.device, &[1u32, 5u32, ad_tile_e.len() as u32]).unwrap();
+        let ad_te_buf = MtlBuffer::from_slice(&ctx.device, &ad_tile_e).unwrap();
+        let ad_to_buf = MtlBuffer::from_slice(&ctx.device, &ad_tile_off).unwrap();
+        let ad_tc_buf = MtlBuffer::from_slice(&ctx.device, &ad_tile_cnt).unwrap();
+        let ad_st_buf = MtlBuffer::from_slice(&ctx.device, &ad_sorted_tok).unwrap();
+        let ad_mid_buf = MtlBuffer::from_slice(&ctx.device, &mid_adapt).unwrap();
+        let ad_gu_out = MtlBuffer::alloc(&ctx.device, total_live_rows * 1024 * 4).unwrap();
+        let ad_dn_out = MtlBuffer::alloc(&ctx.device, total_live_rows * 2048 * 4).unwrap();
+
+        let ref_nt_buf = MtlBuffer::from_slice(
+            &ctx.device,
+            &[ref_tile_e.len() as u32, 0u32, ref_tile_e.len() as u32],
+        )
+        .unwrap();
+        let ref_te_buf = MtlBuffer::from_slice(&ctx.device, &ref_tile_e).unwrap();
+        let ref_to_buf = MtlBuffer::from_slice(&ctx.device, &ref_tile_off).unwrap();
+        let ref_tc_buf = MtlBuffer::from_slice(&ctx.device, &ref_tile_cnt).unwrap();
+        let ref_st_buf = MtlBuffer::from_slice(&ctx.device, &ref_sorted_tok).unwrap();
+        let ref_mid_buf = MtlBuffer::from_slice(&ctx.device, &mid_ref).unwrap();
+        let ref_gu_out = MtlBuffer::alloc(&ctx.device, ref_off * 1024 * 4).unwrap();
+        let ref_dn_out = MtlBuffer::alloc(&ctx.device, ref_off * 2048 * 4).unwrap();
+
+        let exec_p = PupMoeExecParams {
+            top_k: 8,
+            use_slot_map: 0,
+            do_inject: 0,
+            t: 40,
+            apply_sgate_sigmoid: 0,
+        };
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_gu_adapt,
+            &[
+                (x_buf.raw(), 0),
+                (ad_nt_buf.raw(), 0),
+                (ad_te_buf.raw(), 0),
+                (ad_to_buf.raw(), 0),
+                (ad_tc_buf.raw(), 0),
+                (ad_st_buf.raw(), 0),
+                (exp_buf.raw(), 0),
+                (lut_buf.raw(), 0),
+                (slot_map_buf.raw(), 0),
+                (ad_gu_out.raw(), 0),
+            ],
+            &[(10, bytemuck::bytes_of(&exec_p))],
+            (16, ad_tile_e.len(), 1),
+            (128, 1, 1),
+        );
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_gu_ref,
+            &[
+                (x_buf.raw(), 0),
+                (ref_nt_buf.raw(), 0),
+                (ref_te_buf.raw(), 0),
+                (ref_to_buf.raw(), 0),
+                (ref_tc_buf.raw(), 0),
+                (ref_st_buf.raw(), 0),
+                (exp_buf.raw(), 0),
+                (lut_buf.raw(), 0),
+                (slot_map_buf.raw(), 0),
+                (ref_gu_out.raw(), 0),
+            ],
+            &[(10, bytemuck::bytes_of(&exec_p))],
+            (16, ref_tile_e.len(), 1),
+            (128, 1, 1),
+        );
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_dn_adapt,
+            &[
+                (ad_mid_buf.raw(), 0),
+                (ad_nt_buf.raw(), 0),
+                (ad_te_buf.raw(), 0),
+                (ad_to_buf.raw(), 0),
+                (ad_tc_buf.raw(), 0),
+                (exp_buf.raw(), 0),
+                (lut_buf.raw(), 0),
+                (slot_map_buf.raw(), 0),
+                (ad_dn_out.raw(), 0),
+            ],
+            &[(9, bytemuck::bytes_of(&exec_p))],
+            (32, ad_tile_e.len(), 1),
+            (128, 1, 1),
+        );
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_dn_ref,
+            &[
+                (ref_mid_buf.raw(), 0),
+                (ref_nt_buf.raw(), 0),
+                (ref_te_buf.raw(), 0),
+                (ref_to_buf.raw(), 0),
+                (ref_tc_buf.raw(), 0),
+                (exp_buf.raw(), 0),
+                (lut_buf.raw(), 0),
+                (slot_map_buf.raw(), 0),
+                (ref_dn_out.raw(), 0),
+            ],
+            &[(9, bytemuck::bytes_of(&exec_p))],
+            (32, ref_tile_e.len(), 1),
+            (128, 1, 1),
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        let gu_ad = ad_gu_out.as_slice::<f32>(total_live_rows * 1024);
+        let gu_rf = ref_gu_out.as_slice::<f32>(ref_off * 1024);
+        let dn_ad = ad_dn_out.as_slice::<f32>(total_live_rows * 2048);
+        let dn_rf = ref_dn_out.as_slice::<f32>(ref_off * 2048);
+        for (live_r, &ref_r) in ref_row_for_live.iter().enumerate() {
+            for c in 0..1024 {
+                let a = gu_ad[live_r * 1024 + c];
+                let b = gu_rf[ref_r * 1024 + c];
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "adaptive_moe_gu 0-ULP mismatch at live_r={live_r} (ref_r={ref_r}) c={c}: {a} vs {b}"
+                );
+            }
+            for c in 0..2048 {
+                let a = dn_ad[live_r * 2048 + c];
+                let b = dn_rf[ref_r * 2048 + c];
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "adaptive_moe_dn 0-ULP mismatch at live_r={live_r} (ref_r={ref_r}) c={c}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simd_ballot_dedup_exact_parity_and_gate() {
+        // 1. Collision-density gate checks (Qwen4 / Pack-of-Pups: top_k=8, n_experts=256).
+        assert!(!moe_should_use_simd_ballot_dedup(1, 8, 256, true));
+        assert!(!moe_should_use_simd_ballot_dedup(2, 8, 256, true));
+        assert!(!moe_should_use_simd_ballot_dedup(3, 8, 256, true));
+        assert!(moe_should_use_simd_ballot_dedup(4, 8, 256, true));
+        assert!(moe_should_use_simd_ballot_dedup(8, 8, 256, true));
+        assert!(moe_should_use_simd_ballot_dedup(16, 8, 256, true));
+        assert!(!moe_should_use_simd_ballot_dedup(17, 8, 256, true));
+        assert!(!moe_should_use_simd_ballot_dedup(8, 8, 256, false));
+
+        // 2. GPU bit-exact parity of `pup_moe_smallb_route_bucket_ballot` vs legacy
+        //    `pup_moe_smallb_route_bucket` across T in {2, 4, 8, 16} and 3 collision regimes.
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_ref = ctx.pipeline("pup_moe_smallb_route_bucket").unwrap();
+        let pso_bal = ctx.pipeline("pup_moe_smallb_route_bucket_ballot").unwrap();
+
+        let mut seed = 0x51BD_BA11_07DE_D001u64;
+        for &t_len in &[2usize, 4, 8, 16] {
+            for regime in 0..3 {
+                let mut logits = vec![-10.0f32; t_len * 256];
+                match regime {
+                    0 => {
+                        // Zero collisions: every token gets disjoint top-8 experts.
+                        for t in 0..t_len {
+                            for k in 0..8 {
+                                let e = (t * 8 + k) % 256;
+                                logits[t * 256 + e] = 5.0 - 0.1 * (k as f32);
+                            }
+                        }
+                    }
+                    1 => {
+                        // Moderate random collisions with deterministic noise.
+                        for t in 0..t_len {
+                            for e in 0..256 {
+                                let base = if e < 24 { 2.0 } else { 0.0 };
+                                logits[t * 256 + e] = base + lcg_next(&mut seed);
+                            }
+                        }
+                    }
+                    _ => {
+                        // Heavy collisions: all tokens share the exact same top-8 experts.
+                        for t in 0..t_len {
+                            for e in 0..256 {
+                                logits[t * 256 + e] = -2.0 + 0.01 * lcg_next(&mut seed);
+                            }
+                            for (k, &e) in [3usize, 17, 45, 99, 128, 190, 211, 254]
+                                .iter()
+                                .enumerate()
+                            {
+                                logits[t * 256 + e] = 8.0 - 0.25 * (k as f32) + 0.01 * (t as f32);
+                            }
+                        }
+                    }
+                }
+
+                let logits_buf = MtlBuffer::from_slice(&ctx.device, &logits).unwrap();
+                let mk_out = || {
+                    (
+                        MtlBuffer::alloc(&ctx.device, t_len * 8 * 4).unwrap(), // top_val f32
+                        MtlBuffer::alloc(&ctx.device, 4).unwrap(),             // n_active u32
+                        MtlBuffer::alloc(&ctx.device, 128 * 2).unwrap(),       // slot_e u16
+                        MtlBuffer::alloc(&ctx.device, 128 * 2).unwrap(),       // slot_off u16
+                        MtlBuffer::alloc(&ctx.device, 128 * 2).unwrap(),       // slot_cnt u16
+                        MtlBuffer::alloc(&ctx.device, 128).unwrap(),           // sorted_tok u8
+                        MtlBuffer::alloc(&ctx.device, 128).unwrap(),           // tok_row_map u8
+                    )
+                };
+                let (rw, rna, rse, rso, rsc, rst, rtm) = mk_out();
+                let (bw, bna, bse, bso, bsc, bst, btm) = mk_out();
+                let route_p = PupRouteParams {
+                    t: t_len as u32,
+                    norm_topk: 1,
+                    pad0: 0,
+                    pad1: 0,
+                };
+
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_ref,
+                    &[
+                        (logits_buf.raw(), 0),
+                        (rw.raw(), 0),
+                        (rna.raw(), 0),
+                        (rse.raw(), 0),
+                        (rso.raw(), 0),
+                        (rsc.raw(), 0),
+                        (rst.raw(), 0),
+                        (rtm.raw(), 0),
+                    ],
+                    &[(8, bytemuck::bytes_of(&route_p))],
+                    (1, 1, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_bal,
+                    &[
+                        (logits_buf.raw(), 0),
+                        (bw.raw(), 0),
+                        (bna.raw(), 0),
+                        (bse.raw(), 0),
+                        (bso.raw(), 0),
+                        (bsc.raw(), 0),
+                        (bst.raw(), 0),
+                        (btm.raw(), 0),
+                    ],
+                    &[(8, bytemuck::bytes_of(&route_p))],
+                    (1, 1, 1),
+                    (256, 1, 1),
+                );
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+
+                let n_ref = rna.as_slice::<u32>(1)[0] as usize;
+                let n_bal = bna.as_slice::<u32>(1)[0] as usize;
+                assert_eq!(n_ref, n_bal, "T={t_len} regime={regime} n_active mismatch");
+                assert_eq!(
+                    rse.as_slice::<u16>(n_ref),
+                    bse.as_slice::<u16>(n_bal),
+                    "T={t_len} regime={regime} slot_e mismatch"
+                );
+                assert_eq!(
+                    rso.as_slice::<u16>(n_ref),
+                    bso.as_slice::<u16>(n_bal),
+                    "T={t_len} regime={regime} slot_off mismatch"
+                );
+                assert_eq!(
+                    rsc.as_slice::<u16>(n_ref),
+                    bsc.as_slice::<u16>(n_bal),
+                    "T={t_len} regime={regime} slot_cnt mismatch"
+                );
+                assert_eq!(
+                    rst.as_slice::<u8>(t_len * 8),
+                    bst.as_slice::<u8>(t_len * 8),
+                    "T={t_len} regime={regime} sorted_tok mismatch"
+                );
+                assert_eq!(
+                    rtm.as_slice::<u8>(t_len * 8),
+                    btm.as_slice::<u8>(t_len * 8),
+                    "T={t_len} regime={regime} tok_row_map mismatch"
+                );
+                let rw_s = rw.as_slice::<f32>(t_len * 8);
+                let bw_s = bw.as_slice::<f32>(t_len * 8);
+                for i in 0..(t_len * 8) {
+                    assert_eq!(
+                        rw_s[i].to_bits(),
+                        bw_s[i].to_bits(),
+                        "T={t_len} regime={regime} exp_w[{i}] mismatch"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qsa_split_radix_exact_parity_with_ties() {
+        // 1. Unit checks for split-radix gate & M1 Pro 14-core Wave-Fit Split-K planner.
+        assert!(!qsa_indexer_use_split_radix(2047, 1, 512, true));
+        assert!(qsa_indexer_use_split_radix(2048, 1, 512, true));
+        assert!(qsa_indexer_use_split_radix(8192, 16, 512, true));
+        assert!(!qsa_indexer_use_split_radix(8192, 17, 512, true));
+        assert!(!qsa_indexer_use_split_radix(8192, 4, 512, false));
+        // On 14-core M1 Pro at T=1 & active_blks=512 (kv=2048), Wave-Fit picks 14 splits
+        // (28 TGs = 2 exact full waves) instead of legacy 16 splits (32 TGs with 4-TG tail).
+        assert_eq!(qsa_decode_splits_wavefit(14, 1, 512, 16, true), 14);
+        assert_eq!(qsa_decode_splits_wavefit(14, 8, 512, 4, true), 1);
+
+        // 2. GPU exact index parity of 16-TG split radix vs 1-TG `qsa_indexer_score_topk`
+        //    on n_blks >= 2048 with intentional boundary ties, massive ties (>3072), NaNs,
+        //    causal cutoffs, and all-masked rows.
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_ref = ctx.pipeline("qsa_indexer_score_topk").unwrap();
+        let pso_p1 = ctx.pipeline("qsa_indexer_score_topk_split_p1").unwrap();
+        let pso_p2 = ctx.pipeline("qsa_indexer_score_topk_split_merge").unwrap();
+
+        let t_len = 4usize;
+        let k_sel = 512usize;
+        let hist_buf = MtlBuffer::alloc(&ctx.device, t_len * 16 * 2048 * 4).unwrap();
+        let mut seed = 0x95A5_1717_C0DE_4242u64;
+
+        for &n_blks in &[2048usize, 4099, 8192] {
+            let mut scores = vec![0.0f32; t_len * n_blks];
+            // Row 0: random positive scores + 40 intentional exact ties at threshold 0.75.
+            for j in 0..n_blks {
+                let v = (lcg_next(&mut seed) * 0.5 + 0.5) * 0.7;
+                scores[j] = if j % 97 == 3 {
+                    0.95 + (j as f32) * 1e-6
+                } else if j % 53 == 7 {
+                    0.75 // intentional tie cluster
+                } else {
+                    v
+                };
+            }
+            // Row 1: massive tie (> 3072 elements equal to 0.5, exercising Stage 3 fallback!).
+            let r1 = n_blks;
+            for j in 0..n_blks {
+                scores[r1 + j] = if j % 29 == 0 && j < 4000 {
+                    1.25
+                } else {
+                    0.5
+                };
+            }
+            // Row 2: negative scores, -INF, NaN, +0.0, and positive winners with causal cutoff.
+            let r2 = 2 * n_blks;
+            for j in 0..n_blks {
+                scores[r2 + j] = match j % 11 {
+                    0 => f32::NEG_INFINITY,
+                    1 => f32::NAN,
+                    2 => -3.5,
+                    3 => 0.0,
+                    _ => (lcg_next(&mut seed) * 0.5 + 0.5) * 2.0,
+                };
+            }
+            // Row 3: all masked (-INF).
+            let r3 = 3 * n_blks;
+            for j in 0..n_blks {
+                scores[r3 + j] = f32::NEG_INFINITY;
+            }
+
+            let scores_buf = MtlBuffer::from_slice(&ctx.device, &scores).unwrap();
+            let sel_ref = MtlBuffer::alloc(&ctx.device, t_len * k_sel * 4).unwrap();
+            let sel_split = MtlBuffer::alloc(&ctx.device, t_len * k_sel * 4).unwrap();
+
+            let idx_p = QsaIdxScoreTopkParams {
+                t: t_len as u32,
+                n_blks: n_blks as u32,
+                k_sel: k_sel as u32,
+                // Causal cutoff leaves last ~100 blocks incomplete to test `-1` masking too.
+                pos0: ((n_blks - 100) * 4) as i32,
+                q_raw_stride: 640,
+                eps: NORM_EPS,
+                neg_log2_step: QSA_NEG_LOG2_STEP,
+                pad: 0,
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_ref,
+                &[(scores_buf.raw(), 0), (sel_ref.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&idx_p))],
+                (1, t_len, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_p1,
+                &[(scores_buf.raw(), 0), (hist_buf.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&idx_p))],
+                (16, t_len, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[hist_buf.raw()]);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_p2,
+                &[
+                    (scores_buf.raw(), 0),
+                    (hist_buf.raw(), 0),
+                    (sel_split.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&idx_p))],
+                (1, t_len, 1),
+                (256, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+
+            let a = sel_ref.as_slice::<i32>(t_len * k_sel);
+            let b = sel_split.as_slice::<i32>(t_len * k_sel);
+            for qi in 0..t_len {
+                assert_eq!(
+                    &a[qi * k_sel..(qi + 1) * k_sel],
+                    &b[qi * k_sel..(qi + 1) * k_sel],
+                    "qsa_split_radix mismatch at n_blks={n_blks} qi={qi}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn q8_gemm_prefill_opt_hoisted_clamp_parity() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_ref = ctx.pipeline("q8_gemm_prefill").unwrap();
+        let pso_opt = ctx.pipeline("q8_gemm_prefill_opt").unwrap();
+
+        let mut seed = 0x980F_7E11_D537_B0CCu64;
+        let n = 2048usize;
+        let n_groups = n / 128;
+
+        for &m in &[256usize, 519] {
+            let mut q_host = vec![0u8; m * n];
+            for v in &mut q_host {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *v = (seed >> 56) as u8;
+            }
+            let mut s_host = vec![0u16; m * n_groups];
+            for v in &mut s_host {
+                *v = f16::from_f32(0.01 + 0.04 * lcg_next(&mut seed).abs()).to_bits();
+            }
+            let q_buf = MtlBuffer::from_slice(&ctx.device, &q_host).unwrap();
+            let s_buf = MtlBuffer::from_slice(&ctx.device, &s_host).unwrap();
+
+            for &t_len in &[19usize, 37, 64] {
+                let mut x_host = vec![0u16; t_len * n];
+                for v in &mut x_host {
+                    *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.5);
+                }
+                let x_buf = MtlBuffer::from_slice(&ctx.device, &x_host).unwrap();
+
+                for &y_stride_cfg in &[0usize, m + 64] {
+                    let y_stride = if y_stride_cfg == 0 { m } else { y_stride_cfg };
+                    let y_ref = MtlBuffer::from_slice(&ctx.device, &vec![0xBEEFu16; t_len * y_stride])
+                        .unwrap();
+                    let y_opt = MtlBuffer::from_slice(&ctx.device, &vec![0xBEEFu16; t_len * y_stride])
+                        .unwrap();
+
+                    let params = Q8GemvParams {
+                        m: m as u32,
+                        n: n as u32,
+                        b: t_len as u32,
+                        out_f32: y_stride_cfg as u32,
+                    };
+                    let cb = ctx.new_command_buffer();
+                    let enc = MetalContext::new_serial_encoder(&cb);
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_ref,
+                        &[
+                            (x_buf.raw(), 0),
+                            (q_buf.raw(), 0),
+                            (s_buf.raw(), 0),
+                            (y_ref.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&params))],
+                        (m.div_ceil(64), t_len.div_ceil(32), 1),
+                        (128, 1, 1),
+                    );
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_opt,
+                        &[
+                            (x_buf.raw(), 0),
+                            (q_buf.raw(), 0),
+                            (s_buf.raw(), 0),
+                            (y_opt.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&params))],
+                        (m.div_ceil(64), t_len.div_ceil(32), 1),
+                        (128, 1, 1),
+                    );
+                    enc.endEncoding();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+
+                    assert_eq!(
+                        y_ref.as_slice::<u16>(t_len * y_stride),
+                        y_opt.as_slice::<u16>(t_len * y_stride),
+                        "q8_gemm_prefill_opt 0-ULP mismatch for M={m} T={t_len} y_stride_cfg={y_stride_cfg}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pup_write_sentinel_u32_live_uma_spin_wait() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_sent = ctx.pipeline("pup_write_sentinel_u32").unwrap();
+        let pso_bias = ctx.pipeline("pup_apply_resident_logit_bias").unwrap();
+
+        // 1. Live GPU->CPU UMA sentinel spin-wait coherence across multiple monotonic stamps.
+        let sentinel = UmaSentinel::new(&ctx.device).expect("UmaSentinel::new");
+        assert_eq!(sentinel.load(), 0);
+
+        for &stamp in &[1u32, 2, 7, 42] {
+            let p = PupSentinelParams {
+                stamp,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::barrier_all(&enc);
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_sent,
+                &[(sentinel.raw_buffer(), 0)],
+                &[(1, bytemuck::bytes_of(&p))],
+                (1, 1, 1),
+                (1, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+
+            assert!(
+                sentinel.spin_wait_at_least(stamp, 2_000),
+                "UmaSentinel spin_wait_at_least({stamp}) timed out"
+            );
+            assert_eq!(sentinel.load(), stamp);
+            cb.waitUntilCompleted();
+        }
+
+        // 2. Verify `pup_apply_resident_logit_bias` adds exact `+bias` only on resident bits.
+        let t_len = 4usize;
+        let bias = 0.375f32;
+        let mask: [u64; 4] = [
+            (1u64 << 0) | (1u64 << 63),
+            1u64 << 5,
+            1u64 << 42,
+            (1u64 << 1) | (1u64 << 63),
+        ];
+        let mut logits = vec![0.0f32; t_len * 256];
+        for (i, v) in logits.iter_mut().enumerate() {
+            *v = (i as f32) * 0.01 - 2.0;
+        }
+        let logits_buf = MtlBuffer::from_slice(&ctx.device, &logits).unwrap();
+        let mask_buf = MtlBuffer::from_slice(&ctx.device, &mask).unwrap();
+        let bias_p = PupResidentBiasParams {
+            t: t_len as u32,
+            bias,
+            pad0: 0,
+            pad1: 0,
+        };
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_bias,
+            &[(logits_buf.raw(), 0), (mask_buf.raw(), 0)],
+            &[(2, bytemuck::bytes_of(&bias_p))],
+            (1, t_len, 1),
+            (256, 1, 1),
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        let out = logits_buf.as_slice::<f32>(t_len * 256);
+        for tok in 0..t_len {
+            for e in 0..256 {
+                let idx = tok * 256 + e;
+                let is_res = (mask[e >> 6] & (1u64 << (e & 63))) != 0;
+                let expected = if is_res { logits[idx] + bias } else { logits[idx] };
+                assert_eq!(
+                    out[idx].to_bits(),
+                    expected.to_bits(),
+                    "pup_apply_resident_logit_bias mismatch at tok={tok} e={e}"
+                );
+            }
         }
     }
 }

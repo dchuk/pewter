@@ -182,6 +182,7 @@ static inline void q4k_dequant_hi4_col(uint w, half2 sc2, half2 neg_dm2, threadg
 // =============================================================================
 // Grid:  threadgroups = ((M + 15) / 16, 1, 1), threadsPerThreadgroup = (64, 1, 1)
 
+[[max_total_threads_per_threadgroup(64)]]
 kernel void q4k_gemv_t1(
     const device bfloat*    x [[buffer(0)]],
     const device uchar*     w [[buffer(1)]],
@@ -282,6 +283,7 @@ kernel void q4k_gemv_t1(
 // =============================================================================
 // Grid:  threadgroups = ((M + 7) / 8, 1, 1), threadsPerThreadgroup = (64, 1, 1)
 
+[[max_total_threads_per_threadgroup(64)]]
 kernel void q4k_swiglu_pair_t1(
     const device bfloat*    x      [[buffer(0)]],
     const device uchar*     w_gate [[buffer(1)]],
@@ -679,6 +681,13 @@ kernel void q4k_gemm_prefill(
         return;
     }
 
+    // Partial prefill tile trimming (`oxinfer` fbaf1517, `GLIMMER_PARTIAL_TILE_TRIM`):
+    // trim final partial BM=32 tile to its useful 8-row MMA extent (`n_m8 in 1..4`, TG-uniform, 0-ULP exact).
+    const bool trim     = (p.pad1 & 1u) != 0u;
+    const uint rem_rows = metal::min(32u, p.B - t0);
+    const uint n_m8     = trim ? ((rem_rows + 7u) >> 3) : 4u;
+    const uint x_lim    = n_m8 * 8u;
+
     alignas(16) threadgroup union {
         struct {
             alignas(16) half sX[32 * 36]; // 2,304 B
@@ -717,7 +726,7 @@ kernel void q4k_gemm_prefill(
     threadgroup half* sw_col = sW + (w_hlf * 16u) * 72u + w_loc;
 
     for (uint sub = 0u; sub < n_sub32; ++sub) {
-        {
+        if (!trim || x_tok < x_lim) {
             const uint4 xv = x4_row[sub * 4u];
             sx_dst4[0] = q4k_bf4_u2_to_half4_fast(xv.xy);
             sx_dst4[1] = q4k_bf4_u2_to_half4_fast(xv.zw);
@@ -756,17 +765,23 @@ kernel void q4k_gemm_prefill(
             simdgroup_load(B0, sW + ks * 72u + sg * 16u + 0u, 72ul);
             simdgroup_load(B1, sW + ks * 72u + sg * 16u + 8u, 72ul);
             simdgroup_load(A0, sX +  0u * 36u + ks, 36ul);
-            simdgroup_load(A1, sX +  8u * 36u + ks, 36ul);
             simdgroup_multiply_accumulate(C[0][0], A0, B0, C[0][0]);
             simdgroup_multiply_accumulate(C[0][1], A0, B1, C[0][1]);
-            simdgroup_multiply_accumulate(C[1][0], A1, B0, C[1][0]);
-            simdgroup_multiply_accumulate(C[1][1], A1, B1, C[1][1]);
-            simdgroup_load(A0, sX + 16u * 36u + ks, 36ul);
-            simdgroup_load(A1, sX + 24u * 36u + ks, 36ul);
-            simdgroup_multiply_accumulate(C[2][0], A0, B0, C[2][0]);
-            simdgroup_multiply_accumulate(C[2][1], A0, B1, C[2][1]);
-            simdgroup_multiply_accumulate(C[3][0], A1, B0, C[3][0]);
-            simdgroup_multiply_accumulate(C[3][1], A1, B1, C[3][1]);
+            if (n_m8 > 1u) {
+                simdgroup_load(A1, sX +  8u * 36u + ks, 36ul);
+                simdgroup_multiply_accumulate(C[1][0], A1, B0, C[1][0]);
+                simdgroup_multiply_accumulate(C[1][1], A1, B1, C[1][1]);
+            }
+            if (n_m8 > 2u) {
+                simdgroup_load(A0, sX + 16u * 36u + ks, 36ul);
+                simdgroup_multiply_accumulate(C[2][0], A0, B0, C[2][0]);
+                simdgroup_multiply_accumulate(C[2][1], A0, B1, C[2][1]);
+            }
+            if (n_m8 > 3u) {
+                simdgroup_load(A1, sX + 24u * 36u + ks, 36ul);
+                simdgroup_multiply_accumulate(C[3][0], A1, B0, C[3][0]);
+                simdgroup_multiply_accumulate(C[3][1], A1, B1, C[3][1]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -774,7 +789,7 @@ kernel void q4k_gemm_prefill(
     const uint y_stride = (p.pad0 != 0u) ? p.pad0 : p.M;
     threadgroup float* myC = smem.c_out + sg * 128u;
     const uint cb = r0 + sg * 16u;
-    for (uint bi = 0u; bi < 4u; ++bi) {
+    for (uint bi = 0u; bi < n_m8; ++bi) {
         const uint t_base = t0 + bi * 8u;
         simdgroup_store(C[bi][0], myC + 0u, 16ul);
         simdgroup_store(C[bi][1], myC + 8u, 16ul);
@@ -876,6 +891,16 @@ kernel void q4k_gemm_prefill_bm64(
     const uint x_sg_base = sg_m * 32u * 36u;
     const uint w_sg_col  = sg_n * 16u;
 
+    // Partial prefill tile trimming (`oxinfer` fbaf1517, `GLIMMER_PARTIAL_TILE_TRIM`):
+    // trim each SG's 32-row slice to its useful 8-row MMA extent (`n_m8 in 0..4`, SG-uniform, 0-ULP exact).
+    const bool trim     = (p.pad1 & 1u) != 0u;
+    const uint tg_rem   = metal::min(64u, p.B - t0);
+    const uint sg_t0    = t0 + sg_m * 32u;
+    const uint sg_rem   = (sg_t0 < p.B) ? metal::min(32u, p.B - sg_t0) : 0u;
+    const uint n_m8     = trim ? ((sg_rem + 7u) >> 3) : 4u;
+    const uint x_lim_lo = trim ? (((metal::min(32u, tg_rem) + 7u) >> 3) * 8u) : 32u;
+    const uint x_lim_hi = trim ? ((tg_rem > 32u) ? (((tg_rem - 32u + 7u) >> 3) * 8u) : 0u) : 32u;
+
     for (uint sub = 0u; sub < n_sub32; ++sub) {
         if (sg < 2u) {
             const uint blk   = sub >> 3;
@@ -904,39 +929,50 @@ kernel void q4k_gemm_prefill_bm64(
             q4k_dequant_lo4_col(qs.w, sc2, dm2, sw_col + 12u * 36u, 36u);
         } else {
             const uint s_off = sub * 4u;
-            const uint4 xv00 = x4_row0[s_off + 0u];
-            const uint4 xv01 = x4_row0[s_off + 1u];
-            sx_dst4_0[0] = q4k_bf4_u2_to_half4_fast(xv00.xy);
-            sx_dst4_0[1] = q4k_bf4_u2_to_half4_fast(xv00.zw);
-            sx_dst4_0[2] = q4k_bf4_u2_to_half4_fast(xv01.xy);
-            sx_dst4_0[3] = q4k_bf4_u2_to_half4_fast(xv01.zw);
-
-            const uint4 xv10 = x4_row1[s_off + 0u];
-            const uint4 xv11 = x4_row1[s_off + 1u];
-            sx_dst4_1[0] = q4k_bf4_u2_to_half4_fast(xv10.xy);
-            sx_dst4_1[1] = q4k_bf4_u2_to_half4_fast(xv10.zw);
-            sx_dst4_1[2] = q4k_bf4_u2_to_half4_fast(xv11.xy);
-            sx_dst4_1[3] = q4k_bf4_u2_to_half4_fast(xv11.zw);
+            if (!trim || x_loc < x_lim_lo) {
+                const uint4 xv00 = x4_row0[s_off + 0u];
+                const uint4 xv01 = x4_row0[s_off + 1u];
+                sx_dst4_0[0] = q4k_bf4_u2_to_half4_fast(xv00.xy);
+                sx_dst4_0[1] = q4k_bf4_u2_to_half4_fast(xv00.zw);
+                sx_dst4_0[2] = q4k_bf4_u2_to_half4_fast(xv01.xy);
+                sx_dst4_0[3] = q4k_bf4_u2_to_half4_fast(xv01.zw);
+            }
+            if (x_lim_hi > 0u && (!trim || x_loc < x_lim_hi)) {
+                const uint4 xv10 = x4_row1[s_off + 0u];
+                const uint4 xv11 = x4_row1[s_off + 1u];
+                sx_dst4_1[0] = q4k_bf4_u2_to_half4_fast(xv10.xy);
+                sx_dst4_1[1] = q4k_bf4_u2_to_half4_fast(xv10.zw);
+                sx_dst4_1[2] = q4k_bf4_u2_to_half4_fast(xv11.xy);
+                sx_dst4_1[3] = q4k_bf4_u2_to_half4_fast(xv11.zw);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        #pragma unroll
-        for (uint ks = 0u; ks < 32u; ks += 8u) {
-            simdgroup_half8x8 B0, B1, A0, A1;
-            simdgroup_load(B0, sW + ks * 36u + w_sg_col + 0u, 36ul);
-            simdgroup_load(B1, sW + ks * 36u + w_sg_col + 8u, 36ul);
-            simdgroup_load(A0, sX + x_sg_base +  0u * 36u + ks, 36ul);
-            simdgroup_load(A1, sX + x_sg_base +  8u * 36u + ks, 36ul);
-            simdgroup_multiply_accumulate(C[0][0], A0, B0, C[0][0]);
-            simdgroup_multiply_accumulate(C[0][1], A0, B1, C[0][1]);
-            simdgroup_multiply_accumulate(C[1][0], A1, B0, C[1][0]);
-            simdgroup_multiply_accumulate(C[1][1], A1, B1, C[1][1]);
-            simdgroup_load(A0, sX + x_sg_base + 16u * 36u + ks, 36ul);
-            simdgroup_load(A1, sX + x_sg_base + 24u * 36u + ks, 36ul);
-            simdgroup_multiply_accumulate(C[2][0], A0, B0, C[2][0]);
-            simdgroup_multiply_accumulate(C[2][1], A0, B1, C[2][1]);
-            simdgroup_multiply_accumulate(C[3][0], A1, B0, C[3][0]);
-            simdgroup_multiply_accumulate(C[3][1], A1, B1, C[3][1]);
+        if (n_m8 > 0u) {
+            #pragma unroll
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                simdgroup_half8x8 B0, B1, A0, A1;
+                simdgroup_load(B0, sW + ks * 36u + w_sg_col + 0u, 36ul);
+                simdgroup_load(B1, sW + ks * 36u + w_sg_col + 8u, 36ul);
+                simdgroup_load(A0, sX + x_sg_base +  0u * 36u + ks, 36ul);
+                simdgroup_multiply_accumulate(C[0][0], A0, B0, C[0][0]);
+                simdgroup_multiply_accumulate(C[0][1], A0, B1, C[0][1]);
+                if (n_m8 > 1u) {
+                    simdgroup_load(A1, sX + x_sg_base +  8u * 36u + ks, 36ul);
+                    simdgroup_multiply_accumulate(C[1][0], A1, B0, C[1][0]);
+                    simdgroup_multiply_accumulate(C[1][1], A1, B1, C[1][1]);
+                }
+                if (n_m8 > 2u) {
+                    simdgroup_load(A0, sX + x_sg_base + 16u * 36u + ks, 36ul);
+                    simdgroup_multiply_accumulate(C[2][0], A0, B0, C[2][0]);
+                    simdgroup_multiply_accumulate(C[2][1], A0, B1, C[2][1]);
+                }
+                if (n_m8 > 3u) {
+                    simdgroup_load(A1, sX + x_sg_base + 24u * 36u + ks, 36ul);
+                    simdgroup_multiply_accumulate(C[3][0], A1, B0, C[3][0]);
+                    simdgroup_multiply_accumulate(C[3][1], A1, B1, C[3][1]);
+                }
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -944,7 +980,7 @@ kernel void q4k_gemm_prefill_bm64(
     const uint y_stride = (p.pad0 != 0u) ? p.pad0 : p.M;
     threadgroup float* myC = smem.c_out + sg * 128u;
     const uint cb = r0 + sg_n * 16u;
-    for (uint bi = 0u; bi < 4u; ++bi) {
+    for (uint bi = 0u; bi < n_m8; ++bi) {
         const uint t_base = t0 + sg_m * 32u + bi * 8u;
         simdgroup_store(C[bi][0], myC + 0u, 16ul);
         simdgroup_store(C[bi][1], myC + 8u, 16ul);
@@ -968,6 +1004,7 @@ kernel void q4k_gemm_prefill_bm64(
 //                             Grid = ((m_active * 16 + 31) / 32, 1, 1),      TG = (32, 1, 1)
 // =============================================================================
 
+[[max_total_threads_per_threadgroup(64)]]
 kernel void q4k_lm_head_t1(
     const device bfloat*    x      [[buffer(0)]],
     const device uchar*     w      [[buffer(1)]],
@@ -1806,6 +1843,46 @@ static inline void q4k_gemv_t24_impl(
     }
 }
 
+[[max_total_threads_per_threadgroup(64)]]
+kernel void q4k_gemv_t2(
+    const device bfloat*    x [[buffer(0)]],
+    const device uchar*     w [[buffer(1)]],
+    device bfloat*          y [[buffer(2)]],
+    constant Q4kGemvParams& p [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    q4k_gemv_t24_impl<2u>(x, w, y, p, tg_id, sg, lane);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void q4k_gemv_t3(
+    const device bfloat*    x [[buffer(0)]],
+    const device uchar*     w [[buffer(1)]],
+    device bfloat*          y [[buffer(2)]],
+    constant Q4kGemvParams& p [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    q4k_gemv_t24_impl<3u>(x, w, y, p, tg_id, sg, lane);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void q4k_gemv_t4(
+    const device bfloat*    x [[buffer(0)]],
+    const device uchar*     w [[buffer(1)]],
+    device bfloat*          y [[buffer(2)]],
+    constant Q4kGemvParams& p [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    q4k_gemv_t24_impl<4u>(x, w, y, p, tg_id, sg, lane);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
 kernel void q4k_gemv_t24(
     const device bfloat*    x [[buffer(0)]],
     const device uchar*     w [[buffer(1)]],
@@ -1984,6 +2061,49 @@ static inline void q4k_swiglu_pair_t24_impl(
     }
 }
 
+[[max_total_threads_per_threadgroup(64)]]
+kernel void q4k_swiglu_pair_t2(
+    const device bfloat*    x      [[buffer(0)]],
+    const device uchar*     w_gate [[buffer(1)]],
+    const device uchar*     w_up   [[buffer(2)]],
+    device bfloat*          y      [[buffer(3)]],
+    constant Q4kGemvParams& p      [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    q4k_swiglu_pair_t24_impl<2u>(x, w_gate, w_up, y, p, tg_id, sg, lane);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void q4k_swiglu_pair_t3(
+    const device bfloat*    x      [[buffer(0)]],
+    const device uchar*     w_gate [[buffer(1)]],
+    const device uchar*     w_up   [[buffer(2)]],
+    device bfloat*          y      [[buffer(3)]],
+    constant Q4kGemvParams& p      [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    q4k_swiglu_pair_t24_impl<3u>(x, w_gate, w_up, y, p, tg_id, sg, lane);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void q4k_swiglu_pair_t4(
+    const device bfloat*    x      [[buffer(0)]],
+    const device uchar*     w_gate [[buffer(1)]],
+    const device uchar*     w_up   [[buffer(2)]],
+    device bfloat*          y      [[buffer(3)]],
+    constant Q4kGemvParams& p      [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    q4k_swiglu_pair_t24_impl<4u>(x, w_gate, w_up, y, p, tg_id, sg, lane);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
 kernel void q4k_swiglu_pair_t24(
     const device bfloat*    x      [[buffer(0)]],
     const device uchar*     w_gate [[buffer(1)]],
@@ -2170,6 +2290,46 @@ static inline void q4k_lm_head_t24_impl(
     }
 }
 
+[[max_total_threads_per_threadgroup(64)]]
+kernel void q4k_lm_head_t2(
+    const device bfloat*    x      [[buffer(0)]],
+    const device uchar*     w      [[buffer(1)]],
+    device float*           logits [[buffer(2)]],
+    constant Q4kGemvParams& p      [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    q4k_lm_head_t24_impl<2u>(x, w, logits, p, tg_id, sg, lane);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void q4k_lm_head_t3(
+    const device bfloat*    x      [[buffer(0)]],
+    const device uchar*     w      [[buffer(1)]],
+    device float*           logits [[buffer(2)]],
+    constant Q4kGemvParams& p      [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    q4k_lm_head_t24_impl<3u>(x, w, logits, p, tg_id, sg, lane);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void q4k_lm_head_t4(
+    const device bfloat*    x      [[buffer(0)]],
+    const device uchar*     w      [[buffer(1)]],
+    device float*           logits [[buffer(2)]],
+    constant Q4kGemvParams& p      [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    q4k_lm_head_t24_impl<4u>(x, w, logits, p, tg_id, sg, lane);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
 kernel void q4k_lm_head_t24(
     const device bfloat*    x      [[buffer(0)]],
     const device uchar*     w      [[buffer(1)]],

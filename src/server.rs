@@ -708,10 +708,38 @@ pub fn parse_assistant_output_with_finish(
     }
 }
 
+/// Find the first `</think>` occurrence in `s` that does NOT lie inside a
+/// `<tool_call>...</tool_call>` block (including an unclosed trailing `<tool_call>`).
+///
+/// Prevents literal `<think>` / `</think>` strings embedded inside tool-call JSON or XML
+/// arguments from splitting tool payloads into `reasoning_content`.
+fn find_think_close_outside_tool_call(s: &str) -> Option<usize> {
+    let mut cursor = 0usize;
+    while cursor < s.len() {
+        let next_close = s[cursor..].find(THINK_CLOSE).map(|rel| cursor + rel);
+        let next_tool = s[cursor..].find(TOOL_CALL_OPEN).map(|rel| cursor + rel);
+        match (next_close, next_tool) {
+            (None, _) => return None,
+            (Some(c), None) => return Some(c),
+            (Some(c), Some(t)) if c < t => return Some(c),
+            (Some(_), Some(t)) => {
+                let after_open = t + TOOL_CALL_OPEN.len();
+                if let Some(rel_end) = s[after_open..].find(TOOL_CALL_CLOSE) {
+                    cursor = after_open + rel_end + TOOL_CALL_CLOSE.len();
+                } else {
+                    // Unclosed `<tool_call>` extends to EOF: any `</think>` inside it is tool payload.
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
 fn extract_thinking(text: &str, enable_thinking: bool) -> (Option<String>, &str) {
     let trimmed_start = text.trim_start();
     if let Some(after_open) = trimmed_start.strip_prefix(THINK_OPEN) {
-        if let Some(close_idx) = after_open.find(THINK_CLOSE) {
+        if let Some(close_idx) = find_think_close_outside_tool_call(after_open) {
             let think = after_open[..close_idx].trim();
             let rest = &after_open[close_idx + THINK_CLOSE.len()..];
             let rest = rest.trim_start_matches(['\r', '\n']);
@@ -726,8 +754,9 @@ fn extract_thinking(text: &str, enable_thinking: bool) -> (Option<String>, &str)
     }
 
     // When `enable_thinking` is true, Qwen4's prompt ends with `<think>`, so the model
-    // emits reasoning directly followed by `</think>`.
-    if enable_thinking && let Some(close_idx) = text.find(THINK_CLOSE) {
+    // emits reasoning directly followed by `</think>`. Skip any `</think>` embedded inside
+    // `<tool_call>...</tool_call>` payloads so tool arguments are never split into reasoning.
+    if enable_thinking && let Some(close_idx) = find_think_close_outside_tool_call(text) {
         let think = text[..close_idx].trim();
         let rest = &text[close_idx + THINK_CLOSE.len()..];
         let rest = rest.trim_start_matches(['\r', '\n']);
@@ -1938,6 +1967,19 @@ impl SseState {
         loop {
             match self.mode {
                 StreamMode::Thinking => {
+                    // If the assistant opens directly with `<tool_call>` while `enable_thinking`
+                    // initialized the stream in `Thinking` mode, switch to `Normal`/`InToolCall`
+                    // so literal `<think>`/`</think>` inside tool arguments are never split into reasoning.
+                    if self.tools_active && !self.has_emitted_any {
+                        let trimmed = self.pending_text.trim_start();
+                        if trimmed.starts_with(TOOL_CALL_OPEN) {
+                            self.mode = StreamMode::Normal;
+                            continue;
+                        }
+                        if !trimmed.is_empty() && TOOL_CALL_OPEN.starts_with(trimmed) {
+                            break;
+                        }
+                    }
                     if let Some(close_pos) = self.pending_text.find(THINK_CLOSE) {
                         let think_part = self.pending_text[..close_pos].to_string();
                         let after = self.pending_text[close_pos + THINK_CLOSE.len()..]
@@ -3180,6 +3222,83 @@ pub fn should_reject_for_memory_pressure(pressure_level: u32, guard_disabled: bo
     !guard_disabled && pressure_level >= 2
 }
 
+/// Server memory-pressure severity tier for session/checkpoint eviction policy (`Strata` #12554).
+///
+/// - `Normal`: no proactive session eviction.
+/// - `Soft`: evict idle sessions down to at least **1** hot session protected so the active
+///   interactive chat retains warm prefix state instead of cold-prefilling on the next turn.
+/// - `Warn` / `Critical`: evict down to **0** sessions to maximize free Unified RAM before OOM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMemoryPressure {
+    Normal,
+    Soft,
+    Warn,
+    Critical,
+}
+
+impl SessionMemoryPressure {
+    /// Minimum number of hot sessions protected from eviction at this pressure tier.
+    /// Keeps at least 1 hot session protected under `Soft`; evicts to 0 under `Warn`/`Critical`.
+    #[inline]
+    pub const fn min_protected_hot_sessions(self) -> usize {
+        match self {
+            Self::Normal => usize::MAX,
+            Self::Soft => 1,
+            Self::Warn | Self::Critical => 0,
+        }
+    }
+
+    /// Number of sessions to evict from `active_sessions` at this pressure tier.
+    #[inline]
+    pub const fn sessions_to_evict(self, active_sessions: usize) -> usize {
+        match self {
+            Self::Normal => 0,
+            Self::Soft => active_sessions.saturating_sub(1),
+            Self::Warn | Self::Critical => active_sessions,
+        }
+    }
+
+    /// Classify macOS GCD memory-pressure level (`0=Normal`, `1=Warn`, `2=Critical`) and optional
+    /// available-RAM soft floor into a [`SessionMemoryPressure`] tier.
+    #[inline]
+    pub fn from_os_level_and_avail(
+        os_pressure_level: u32,
+        avail_ram_gb: Option<f64>,
+        soft_avail_floor_gb: f64,
+    ) -> Self {
+        if os_pressure_level >= 2 {
+            Self::Critical
+        } else if os_pressure_level == 1 {
+            Self::Warn
+        } else if let Some(avail) = avail_ram_gb
+            && avail.is_finite()
+            && soft_avail_floor_gb.is_finite()
+            && avail < soft_avail_floor_gb
+        {
+            Self::Soft
+        } else {
+            Self::Normal
+        }
+    }
+}
+
+/// Trim idle session checkpoints on `backend` according to [`SessionMemoryPressure`]:
+/// - `Normal`: no-op `(0, 0)`.
+/// - `Soft`: evict down to 1 protected hot session (`trim_idle_checkpoints(false)`).
+/// - `Warn` / `Critical`: evict down to 0 (`trim_idle_checkpoints(true)`).
+pub fn trim_sessions_for_pressure_tier(
+    backend: &dyn InferenceBackend,
+    tier: SessionMemoryPressure,
+) -> (usize, usize) {
+    match tier {
+        SessionMemoryPressure::Normal => (0, 0),
+        SessionMemoryPressure::Soft => backend.trim_idle_checkpoints(false),
+        SessionMemoryPressure::Warn | SessionMemoryPressure::Critical => {
+            backend.trim_idle_checkpoints(true)
+        }
+    }
+}
+
 /// Returns `true` when `req` represents a real multi-turn conversation (non-auxiliary chat
 /// request, not a raw completion/probe) whose completed post-generation state should be
 /// tagged as a protected recent turn in [`crate::checkpoint::PrefixCheckpointBank`].
@@ -3275,7 +3394,8 @@ fn check_memory_pressure_admission_with_level(
     if !should_reject_for_memory_pressure(pressure_level, guard_disabled) {
         return None;
     }
-    let (evicted, freed) = state.backend.trim_idle_checkpoints(true);
+    let (evicted, freed) =
+        trim_sessions_for_pressure_tier(state.backend.as_ref(), SessionMemoryPressure::Critical);
     let _ = crate::sysmon::release_free_host_memory();
     if let Some(ref store) = state.telemetry {
         store.log_event(
@@ -5402,6 +5522,43 @@ async fn handle_responses(
 // Anthropic Messages API Compatibility (`POST /v1/messages` for Claude Code)
 // =============================================================================
 
+/// Threshold (`max_tokens <= 256`) below which Anthropic `/v1/messages` requests with thinking
+/// enabled automatically receive answer-room headroom so short classifier / JSON calls never
+/// exhaust `max_tokens` inside `<think>...</think>` with empty visible text.
+pub const ANTHROPIC_SHORT_MAX_TOKENS_THRESHOLD: usize = 256;
+
+/// Resolve effective `thinking_answer_room` for an Anthropic `/v1/messages` request.
+///
+/// - Preserves any explicit `requested_answer_room` override verbatim.
+/// - Leaves non-thinking requests (including `thinking: {"type": "disabled"}`) and long
+///   `max_tokens > 256` requests untouched.
+/// - When `enable_thinking` is `true` and `max_tokens <= 256`, preserves existing
+///   `--thinking-answer-room` / `PEWTER_THINKING_ANSWER_ROOM` configuration when already set
+///   (clamping only if `env_answer_room >= max_tokens`), and otherwise reserves
+///   `(max_tokens / 2).clamp(1, 128)` tokens so the model closes `</think>` with ample room
+///   for its visible answer.
+pub fn resolve_anthropic_thinking_headroom(
+    max_tokens: usize,
+    enable_thinking: bool,
+    requested_answer_room: Option<usize>,
+    env_answer_room: usize,
+) -> Option<usize> {
+    if requested_answer_room.is_some() {
+        return requested_answer_room;
+    }
+    if !enable_thinking || max_tokens <= 1 || max_tokens > ANTHROPIC_SHORT_MAX_TOKENS_THRESHOLD {
+        return None;
+    }
+    if env_answer_room > 0 {
+        return if env_answer_room >= max_tokens {
+            Some((max_tokens / 2).max(1))
+        } else {
+            None
+        };
+    }
+    Some((max_tokens / 2).clamp(1, 128))
+}
+
 #[derive(Debug, Deserialize)]
 struct AnthropicMessagesRequest {
     #[serde(default)]
@@ -5429,6 +5586,8 @@ struct AnthropicMessagesRequest {
     reasoning_effort: Option<String>,
     #[serde(default)]
     output_config: Option<AnthropicOutputConfig>,
+    #[serde(default)]
+    thinking_answer_room: Option<usize>,
     #[serde(default)]
     pub cache_salt: Option<String>,
 }
@@ -5911,6 +6070,12 @@ async fn handle_anthropic_messages(
     let is_stream = req.stream.unwrap_or(false);
     let cache_salt = req.cache_salt;
     let is_aux_request = is_auxiliary_side_request(is_stream, tools_active, messages.len());
+    let thinking_answer_room = resolve_anthropic_thinking_headroom(
+        max_tokens,
+        enable_thinking,
+        req.thinking_answer_room,
+        crate::think_leash::thinking_answer_room_from_env(),
+    );
 
     let gen_req = GenRequest {
         messages,
@@ -5926,7 +6091,7 @@ async fn handle_anthropic_messages(
         enable_thinking,
         reasoning_effort,
         think_leash: state.think_leash_default,
-        thinking_answer_room: None,
+        thinking_answer_room,
         logprobs: false,
         top_logprobs: 0,
         is_aux_request,
@@ -6259,6 +6424,16 @@ async fn handle_anthropic_messages(
             loop {
                 match self.mode {
                     StreamMode::Thinking => {
+                        if self.tools_active && !self.started {
+                            let trimmed = self.pending_text.trim_start();
+                            if trimmed.starts_with(TOOL_CALL_OPEN) {
+                                self.mode = StreamMode::Normal;
+                                continue;
+                            }
+                            if !trimmed.is_empty() && TOOL_CALL_OPEN.starts_with(trimmed) {
+                                break;
+                            }
+                        }
                         if let Some(pos) = self.pending_text.find(THINK_CLOSE) {
                             let thought = self.pending_text[..pos].to_string();
                             self.pending_text.drain(..pos + THINK_CLOSE.len());
@@ -6971,6 +7146,16 @@ async fn handle_ollama_chat(
             loop {
                 match self.mode {
                     StreamMode::Thinking => {
+                        if self.tools_active && self.queue.is_empty() && self.completion_tokens <= 1 {
+                            let trimmed = self.pending_text.trim_start();
+                            if trimmed.starts_with(TOOL_CALL_OPEN) {
+                                self.mode = StreamMode::Normal;
+                                continue;
+                            }
+                            if !trimmed.is_empty() && TOOL_CALL_OPEN.starts_with(trimmed) {
+                                break;
+                            }
+                        }
                         if let Some(pos) = self.pending_text.find(THINK_CLOSE) {
                             let thought = self.pending_text[..pos].to_string();
                             self.pending_text.drain(..pos + THINK_CLOSE.len());
@@ -10755,5 +10940,161 @@ mod tests {
         assert_eq!(plan_two_point_prefix_checkpoint(3000, 0, 2048), None);
         assert_eq!(plan_two_point_prefix_checkpoint(6000, 2048, 2048), None);
         assert_eq!(plan_two_point_prefix_checkpoint(6000, 0, 0), None);
+    }
+
+    #[test]
+    fn think_tags_inside_tool_call_arguments_are_not_split_into_reasoning() {
+        // 1. JSON tool call whose payload contains literal `<think>...</think>` with enable_thinking=true
+        //    (e.g. prompt ended with `<think>` and model immediately emitted a tool call).
+        let raw_immediate_tc = r#"<tool_call>{"name":"write_file","arguments":{"path":"notes.md","content":"Example <think>internal</think> text"}}</tool_call>"#;
+        let parsed = parse_assistant_output(raw_immediate_tc, None, true);
+        assert_eq!(
+            parsed.reasoning_content, None,
+            "literal </think> inside <tool_call> must not split tool call into reasoning"
+        );
+        assert_eq!(parsed.content, "");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "write_file");
+        let args: Value = serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["content"], "Example <think>internal</think> text");
+
+        // 2. Genuine reasoning followed by `</think>` AND a subsequent tool call containing `<think>...</think>`.
+        let raw_with_real_think = "Plan first.</think>\n<tool_call>{\"name\":\"write_file\",\"arguments\":{\"content\":\"<think>quoted</think>\"}}</tool_call>";
+        let parsed2 = parse_assistant_output(raw_with_real_think, None, true);
+        assert_eq!(parsed2.reasoning_content.as_deref(), Some("Plan first."));
+        assert_eq!(parsed2.tool_calls.len(), 1);
+        let args2: Value = serde_json::from_str(&parsed2.tool_calls[0].arguments).unwrap();
+        assert_eq!(args2["content"], "<think>quoted</think>");
+
+        // 3. Explicit `<think>...</think>` followed by a tool call containing `</think>`.
+        let raw_explicit_think = "<think>Check args</think>\n<tool_call>{\"name\":\"edit\",\"arguments\":{\"body\":\"foo </think> bar\"}}</tool_call>";
+        let parsed3 = parse_assistant_output(raw_explicit_think, None, false);
+        assert_eq!(parsed3.reasoning_content.as_deref(), Some("Check args"));
+        assert_eq!(parsed3.tool_calls.len(), 1);
+        let args3: Value = serde_json::from_str(&parsed3.tool_calls[0].arguments).unwrap();
+        assert_eq!(args3["body"], "foo </think> bar");
+    }
+
+    #[tokio::test]
+    async fn anthropic_short_max_tokens_auto_headroom_and_soft_pressure_session_protection() {
+        // 1. Pure headroom helper checks.
+        assert_eq!(resolve_anthropic_thinking_headroom(128, true, None, 0), Some(64));
+        assert_eq!(resolve_anthropic_thinking_headroom(256, true, None, 0), Some(128));
+        assert_eq!(resolve_anthropic_thinking_headroom(32, true, None, 0), Some(16));
+        assert_eq!(resolve_anthropic_thinking_headroom(512, true, None, 0), None);
+        assert_eq!(resolve_anthropic_thinking_headroom(128, false, None, 0), None);
+        // Explicit per-request override wins.
+        assert_eq!(resolve_anthropic_thinking_headroom(128, true, Some(48), 0), Some(48));
+        // Existing `--thinking-answer-room` / env reserve is preserved when < max_tokens, clamped if >= max_tokens.
+        assert_eq!(resolve_anthropic_thinking_headroom(128, true, None, 32), None);
+        assert_eq!(resolve_anthropic_thinking_headroom(128, true, None, 256), Some(64));
+
+        // 2. End-to-end `/v1/messages` wiring verifies short thinking call receives auto-headroom
+        //    while explicit thinking-disabled call leaves `thinking_answer_room: None`.
+        struct HeadroomCaptureBackend {
+            captured: Arc<std::sync::Mutex<Option<GenRequest>>>,
+            trim_flags: Arc<std::sync::Mutex<Vec<bool>>>,
+        }
+        impl InferenceBackend for HeadroomCaptureBackend {
+            fn model_id(&self) -> &str {
+                "test-anthropic-headroom"
+            }
+            fn generate_stream(
+                &self,
+                req: GenRequest,
+                tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                *self.captured.lock().unwrap() = Some(req);
+                let _ = tx.send(Ok(GenChunk {
+                    text: "{\"label\":\"ok\"}".to_string(),
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: 12,
+                    completion_tokens: 4,
+                    tok_per_sec: 100.0,
+                    token_logprobs: None,
+                }));
+                Ok(())
+            }
+            fn trim_idle_checkpoints(&self, critical: bool) -> (usize, usize) {
+                self.trim_flags.lock().unwrap().push(critical);
+                if critical { (3, 96 * 1024 * 1024) } else { (2, 64 * 1024 * 1024) }
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let trim_flags = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Arc::new(HeadroomCaptureBackend {
+            captured: Arc::clone(&captured),
+            trim_flags: Arc::clone(&trim_flags),
+        });
+        let state = ServerState {
+            backend: backend.clone(),
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
+            think_leash_default: false,
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        let short_think_req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "max_tokens": 128,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{"role": "user", "content": "Classify JSON"}]
+        }))
+        .unwrap();
+        let resp = handle_anthropic_messages(State(state.clone()), Json(short_think_req)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let seen = captured.lock().unwrap().take().unwrap();
+        assert!(seen.enable_thinking);
+        assert_eq!(seen.thinking_answer_room, Some(64));
+
+        let disabled_req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "max_tokens": 128,
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": "Classify JSON"}]
+        }))
+        .unwrap();
+        let resp2 = handle_anthropic_messages(State(state), Json(disabled_req)).await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let seen2 = captured.lock().unwrap().take().unwrap();
+        assert!(!seen2.enable_thinking);
+        assert_eq!(seen2.thinking_answer_room, None);
+
+        // 3. Soft vs Warn/Critical memory-pressure hot-session protection (`Strata` #12554).
+        assert_eq!(SessionMemoryPressure::Normal.sessions_to_evict(3), 0);
+        assert_eq!(SessionMemoryPressure::Soft.min_protected_hot_sessions(), 1);
+        assert_eq!(SessionMemoryPressure::Soft.sessions_to_evict(3), 2);
+        assert_eq!(SessionMemoryPressure::Soft.sessions_to_evict(1), 0);
+        assert_eq!(SessionMemoryPressure::Warn.min_protected_hot_sessions(), 0);
+        assert_eq!(SessionMemoryPressure::Warn.sessions_to_evict(3), 3);
+        assert_eq!(SessionMemoryPressure::Critical.min_protected_hot_sessions(), 0);
+        assert_eq!(SessionMemoryPressure::Critical.sessions_to_evict(3), 3);
+
+        assert_eq!(
+            SessionMemoryPressure::from_os_level_and_avail(0, Some(6.0), 4.0),
+            SessionMemoryPressure::Normal
+        );
+        assert_eq!(
+            SessionMemoryPressure::from_os_level_and_avail(0, Some(2.5), 4.0),
+            SessionMemoryPressure::Soft
+        );
+        assert_eq!(
+            SessionMemoryPressure::from_os_level_and_avail(1, Some(8.0), 4.0),
+            SessionMemoryPressure::Warn
+        );
+        assert_eq!(
+            SessionMemoryPressure::from_os_level_and_avail(2, Some(8.0), 4.0),
+            SessionMemoryPressure::Critical
+        );
+
+        assert_eq!(trim_sessions_for_pressure_tier(backend.as_ref(), SessionMemoryPressure::Normal), (0, 0));
+        assert_eq!(trim_sessions_for_pressure_tier(backend.as_ref(), SessionMemoryPressure::Soft).0, 2);
+        assert_eq!(trim_sessions_for_pressure_tier(backend.as_ref(), SessionMemoryPressure::Warn).0, 3);
+        assert_eq!(trim_sessions_for_pressure_tier(backend.as_ref(), SessionMemoryPressure::Critical).0, 3);
+        assert_eq!(*trim_flags.lock().unwrap(), vec![false, true, true]);
     }
 }

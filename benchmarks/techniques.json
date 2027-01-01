@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-31T22:15:00Z",
+  "updated_utc": "2027-01-01T00:10:00Z",
   "techniques": [
     {
       "id": "ane-hybrid-prefill",
@@ -1357,13 +1357,13 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
+      "status": "accepted",
+      "default_on": true,
       "flags": [],
       "source": "KyaniteLabs/SandRunes PR #516 + Niko1221/Strata #10944",
       "source_url": "https://github.com/KyaniteLabs/SandRunes",
       "mechanism": "Remove duplicate speculative_count addition in macos_available_ram_gb() because XNU free_count already includes speculative pages.",
-      "measured": "Accurate free RAM reporting & pressure thresholds on macOS.",
+      "measured": "Fixed XNU free_count + speculative_count double-count in src/sysmon.rs; verified by unit test.",
       "effort": "small",
       "files": [
         "src/sysmon.rs"
@@ -1384,13 +1384,13 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
+      "status": "accepted",
+      "default_on": true,
       "flags": [],
       "source": "jundot/omlx 4d8f3871 / f3787d13",
       "source_url": "https://github.com/jundot/omlx",
       "mechanism": "Return Err on GpuWaitOutcome::Error or TimedOut instead of discarding wait errors so GPU faults never corrupt saved .pupcp checkpoints.",
-      "measured": "",
+      "measured": "Latches GpuWaitOutcome::Error/TimedOut via wait_completed_checked + had_gpu_error() before checkpoints; unit-tested.",
       "effort": "small",
       "files": [
         "src/metal.rs",
@@ -1412,13 +1412,13 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
+      "status": "accepted",
+      "default_on": true,
       "flags": [],
       "source": "jundot/omlx b994df64",
       "source_url": "https://github.com/jundot/omlx",
       "mechanism": "Include file mtime_ns and directory metadata in checkpoint fingerprints so same-size in-place weight replacements never reuse stale KV/GDN state.",
-      "measured": "",
+      "measured": "Hashes single-file (len, mtime_ns) and sorted directory shards in src/checkpoint.rs; unit-tested.",
       "effort": "small",
       "files": [
         "src/checkpoint.rs"
@@ -1441,13 +1441,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "PEWTER_BINARY_ARCHIVE_MAX_MIB=64"
+      ],
       "source": "Niko1221/Strata #12554 + zach0028/oxil #109 + Zefan-Cai/LastKV",
       "source_url": "https://github.com/Niko1221/Strata",
       "mechanism": "Cap MTLBinaryArchive at 64 MiB (prevents multi-GB startup Malloc bloat), cap persistent prefill scratch pool at 16 MiB, and trigger cache eviction on MtlBuffer::alloc OOM while keeping 1 hot session under Soft pressure.",
-      "measured": "",
+      "measured": "Enforces 64 MiB MTLBinaryArchive cap, 16 MiB scratch pool classification, IOGPU OOM reclaimer retry, and 1 hot session Soft-pressure protection; unit-tested.",
       "effort": "small",
       "files": [
         "src/metal.rs",
@@ -1470,13 +1472,13 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
+      "status": "accepted",
+      "default_on": true,
       "flags": [],
       "source": "jundot/omlx 99c53730 / bbb10ef4",
       "source_url": "https://github.com/jundot/omlx",
       "mechanism": "Ignore literal <think>/</think> tags inside JSON tool arguments and auto-add thinking headroom on /v1/messages when callers pass small max_tokens.",
-      "measured": "",
+      "measured": "Protects <think>/</think> inside <tool_call> payloads and adds short-budget (<=256 tok) Anthropic /v1/messages thinking headroom; unit-tested.",
       "effort": "small",
       "files": [
         "src/server.rs"
@@ -1497,13 +1499,13 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
+      "status": "accepted",
+      "default_on": true,
       "flags": [],
       "source": "longbridge/gpui-kit #5276/#5352 + jundot/omlx #7342",
       "source_url": "https://github.com/longbridge/gpui-kit",
       "mechanism": "Upgrades Pewter.app past gpui-kit 1.2.0 for -53.9% p50 streaming markdown frame time, -32-40% inline-code layout, menu-open timer fix, and Escape key to abort generation.",
-      "measured": "",
+      "measured": "Wired Escape key (CancelStreaming + composer capture_key_down) to stop active streaming in Pewter.app; gpui-kit remains on latest crates.io 1.2.0.",
       "effort": "small",
       "files": [
         "gui/Cargo.toml",
@@ -1511,7 +1513,7 @@
       ],
       "synergies": [],
       "conflicts": [],
-      "revisit_when": "",
+      "revisit_when": "Bump gpui-kit once >1.2.0 publishes on crates.io for -53.9% streaming markdown frame time.",
       "first_seen": "2026-12-31",
       "experiment_ids": []
     },
@@ -1525,13 +1527,16 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
+      "status": "opt-in",
       "default_on": false,
-      "flags": [],
+      "flags": [
+        "INKLING_DSPARK=1",
+        "INKLING_DSPARK_FIXED_DRAFTS"
+      ],
       "source": "DeeStiz/quench PR #246 + ashhart/TensorFold 774ecaefb7",
       "source_url": "https://github.com/DeeStiz/quench",
       "mechanism": "Load and execute dspark* companion drafter tensors (currently skipped at src/inkling.rs:275) for lossless Inkling-2-Mini speculative decoding.",
-      "measured": "Upstream +24% to +64% Inkling decode (projected 19.7->25-32 tok/s on M1 Pro); lossless.",
+      "measured": "M1 Pro IQ2_S live test (dspark-Inkling-2-Mini-Q8_0.gguf): 1/1 exact SHA-256 (01ba4719) & 64.5% k=1 / 52% k=2 accept, but regressed -15.57% (bench) to -27.80% (generate: 18.65 tok/s @ k=1 vs 22.16 standalone) because 128E top-8 MoE verify + 3L Q8 DSpark costs 2.4x-4.4x a T=1 step on 200 GB/s M1 Pro.",
       "effort": "medium",
       "files": [
         "src/inkling.rs",
@@ -1542,9 +1547,12 @@
         "inkling-stacked-4in1-loop-ctrl"
       ],
       "conflicts": [],
-      "revisit_when": "",
+      "revisit_when": "Re-test on higher-bit Inkling Q4/Q6 quants (higher DSpark acceptance) or M3-M5 Max/Ultra (400-800 GB/s) where multi-row MoE verify scales sub-linearly.",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "inkling-v07-combo",
+        "inkling-v07-parity"
+      ]
     },
     {
       "id": "moe-apple7-simd-ballot-dedup",
@@ -1560,13 +1568,16 @@
         "apple9",
         "apple10"
       ],
-      "status": "queued",
+      "status": "opt-in",
       "default_on": false,
-      "flags": [],
+      "flags": [
+        "INKLING_SIMD_BALLOT_DEDUP=1",
+        "PUPS_SIMD_BALLOT_DEDUP=1"
+      ],
       "source": "KyaniteLabs/SandRunes PR #502 (3d365adc)",
       "source_url": "https://github.com/KyaniteLabs/SandRunes",
       "mechanism": "Activates spill-free scalar uint64_t 128-slot SIMD-ballot expert deduplication whenever 2*top_k*T >= n_experts (T=2..31) with zero threadgroup barriers.",
-      "measured": "Upstream verified +10.2% to +54.4% on Apple M1 (Apple7); bit-exact.",
+      "measured": "0-ULP GPU parity on both Inkling (128E) & Pack-of-Pups (256E, exact SHA-256 220987fb); on M1 Pro slightly negative with Inkling DSpark (-2.8 pp vs dspark) and neutral on Pups T<=8.",
       "effort": "medium",
       "files": [
         "shaders/inkling.metal",
@@ -1577,9 +1588,12 @@
         "moe-adaptive-bm-tiles"
       ],
       "conflicts": [],
-      "revisit_when": "",
+      "revisit_when": "Re-test at larger verify batches (T=12..31) or 32E-64E MoEs with higher expert collision density.",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "inkling-v07-combo",
+        "pups-fast-v07-combo"
+      ]
     },
     {
       "id": "inkling-stacked-4in1-loop-ctrl",
@@ -1591,13 +1605,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "INKLING_STACK_LOOP_CTRL=1"
+      ],
       "source": "zach0028/oxil a58d913891",
       "source_url": "https://github.com/zach0028/oxil",
       "mechanism": "Concatenates Inkling-2's 4 loop controller weight matrices at load so all 4 projections run in a single Metal dispatch per loop pass.",
-      "measured": "",
+      "measured": "Paired with Inkling MoE decode fusion (ctrl-fuse): +1.91% decode (20.90->21.33 / 20.98->21.35 tok/s, 2/2 wins, 0 extra RAM, 0-ULP GPU parity, exact SHA-256 01ba4719).",
       "effort": "small",
       "files": [
         "src/inkling.rs",
@@ -1610,7 +1626,10 @@
       "conflicts": [],
       "revisit_when": "",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "inkling-v07-combo",
+        "inkling-v07-parity"
+      ]
     },
     {
       "id": "attn-glimmer-r2-kvshare",
@@ -1622,13 +1641,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "GLIMMER_R2_KVSHARE=1"
+      ],
       "source": "ashhart/TensorFold b17a0e4084",
       "source_url": "https://github.com/ashhart/TensorFold",
       "mechanism": "Pairs 2 query rows x 16 Q heads over a single 4 KiB KV tile (BK=8), halving KV DRAM traffic during DFlash-2 tree verification (0-ULP, Apple7-Apple10).",
-      "measured": "Halves KV DRAM reads on Glimmer DFlash-2 tree verify; 0-ULP.",
+      "measured": "Solo -1.92% (0/2), but stacked with roofline-b24 (all-glimmer): +3.55% decode (2/2 wins, 14.42->15.11 tok/s R1, +6.76 pp synergy), 100% bit-exact SHA-256 (23b2e543).",
       "effort": "medium",
       "files": [
         "shaders/glimmer.metal",
@@ -1641,7 +1662,10 @@
       "conflicts": [],
       "revisit_when": "",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "glimmer-v07-combo",
+        "glimmer-v07-parity"
+      ]
     },
     {
       "id": "spec-adaptive-roofline-dflash-tree",
@@ -1654,13 +1678,16 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "GLIMMER_ROOFLINE_TREE=1",
+        "PUPS_ROOFLINE_COST=1"
+      ],
       "source": "Kith-Precision-Services/annul PR #296/#298/#300 + ashhart/TensorFold 8acb2170ff",
       "source_url": "https://github.com/Kith-Precision-Services/annul",
       "mechanism": "Prunes low-expected-value DFlash-2 tree leaves using cost(M) = fixed + E*(1-((E-K)/E)^M) + tile_jump + priced comb planning (pure Rust, 0.000 KLD).",
-      "measured": "Upstream +8% to +20% decode; 0.000 KLD.",
+      "measured": "Stacked with R=2 KV-share + B=2/4 verify on Glimmer: +3.55% decode (2/2 wins, up to 15.11 tok/s); bit-exact SHA-256 (220987fb) on Pack-of-Pups.",
       "effort": "small",
       "files": [
         "src/dflash.rs",
@@ -1675,7 +1702,10 @@
       "conflicts": [],
       "revisit_when": "",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "glimmer-v07-combo",
+        "pups-fast-v07-combo"
+      ]
     },
     {
       "id": "kernel-q4-2row-4row-verify",
@@ -1688,13 +1718,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "GLIMMER_VERIFY_B24=1"
+      ],
       "source": "DeeStiz/quench PR #251",
       "source_url": "https://github.com/DeeStiz/quench",
       "mechanism": "Replaces padded B=8 verify dispatches with tight B=2 and B=4 Q4 verify kernels, eliminating wasted rows whenever adaptive tree pruning trims width to 2..4.",
-      "measured": "Upstream -37% latency @ B=2, -27% @ B=3.",
+      "measured": "0-ULP GPU parity on Q4_K t2/3/4 & IQ b8 kernels; stacked in all-glimmer for +3.55% decode (2/2 wins, -5.21% wall).",
       "effort": "medium",
       "files": [
         "shaders/q4k_gemv.metal",
@@ -1708,7 +1740,9 @@
       "conflicts": [],
       "revisit_when": "",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "glimmer-v07-combo"
+      ]
     },
     {
       "id": "zerolattice-4bit-cauchy-lmhead",
@@ -1721,13 +1755,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
+      "status": "opt-in",
       "default_on": false,
-      "flags": [],
+      "flags": [
+        "GLIMMER_CAUCHY_LM_HEAD=1"
+      ],
       "source": "ashhart/TensorFold ed880c6901 / 3c7152fe3b",
       "source_url": "https://github.com/ashhart/TensorFold",
       "mechanism": "Extends 0-ULP Cauchy-Schwarz lm_head pruning to 4-bit weights (1.58-1.62x faster Glimmer target lm_head) and audits FP32 accumulation slack + f2h_bits clamp on Q8 Cauchy lm_head.",
-      "measured": "Upstream 1.58-1.62x faster Glimmer lm_head; 0-ULP.",
+      "measured": "100% bit-exact SHA-256 (23b2e543) & GPU argmax parity on Q4_K/Q6_K; in glimmer-v07-combo all-plus-cauchy dropped +3.55% -> +1.54% (1/2 wins) on M1 Pro DFlash-2 decode.",
       "effort": "medium",
       "files": [
         "shaders/glimmer.metal",
@@ -1737,9 +1773,12 @@
         "cauchy-schwarz-q8-lmhead"
       ],
       "conflicts": [],
-      "revisit_when": "",
+      "revisit_when": "Re-test on standalone T=1 (non-speculative) Glimmer decode where lm_head runs every single token.",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "glimmer-v07-combo",
+        "glimmer-v07-parity"
+      ]
     },
     {
       "id": "moe-adaptive-bm-tiles",
@@ -1751,13 +1790,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
+      "status": "rejected",
       "default_on": false,
-      "flags": [],
+      "flags": [
+        "PUPS_ADAPTIVE_MOE_TILES=1"
+      ],
       "source": "haseebeqx/mist dc3f800c40 + beamivalice/sushi PR #1695 + AmaLS367/AmaFloat 312f4e15",
       "source_url": "https://github.com/haseebeqx/mist",
       "mechanism": "Replaces fixed BM=32 in pup_moe_prefill_mma_gu/dn with adaptive BM in {64,32,16,8}, contiguous expert-span wave balancing, WIN=64 sorted prefill windows, fc_nsg specialization, and 8 KiB 64x64x16 BF16 GEMM (4 TGs/core on Apple7).",
-      "measured": "Upstream +21.6% to +86.8% MoE prefill (+21.2% BF16 GEMM); 0-ULP.",
+      "measured": "M1 Pro paired A/B (--pups-fast, pp512-tg64): regressed prefill -5.12% & decode -5.30% (0/3 wins) AND caused greedy SHA-256 mismatch (220987fb != 24646b17); flipped default OFF.",
       "effort": "medium",
       "files": [
         "shaders/pup_moe.metal",
@@ -1768,9 +1809,12 @@
         "cand-q8-prefill-tile"
       ],
       "conflicts": [],
-      "revisit_when": "",
+      "revisit_when": "Debug adaptive tile-count divergence vs fixed BM=32 and re-test only on >=2048-tok prefills or Apple9+/M5.",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "pups-fast-v07-combo",
+        "pups-v07-parity"
+      ]
     },
     {
       "id": "qsa-split-tg-radix-select",
@@ -1782,13 +1826,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "PUPS_QSA_SPLIT_RADIX=1"
+      ],
       "source": "beamivalice/sushi qwen4_qsa_select.zig",
       "source_url": "https://github.com/beamivalice/sushi",
       "mechanism": "Splits single-TG qsa_indexer_score_topk across 16 slice TGs + 1 ascending-index merge TG (saturating all 14 M1 Pro cores at long context) and adds reuse-gated tile-union packed prefill gather.",
-      "measured": "Saturates Apple7 at 64K-1M ctx; tile-union saves 22-55 ms/chunk on non-NAX Macs; exact lowest-index ties.",
+      "measured": "16-TG split MSD radix-select implemented for n_blks>=2048 (>=8K ctx) with exact lowest-index tie parity verified on M1 Pro GPU.",
       "effort": "medium",
       "files": [
         "shaders/gdn_qsa.metal",
@@ -1815,13 +1861,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
+      "status": "opt-in",
       "default_on": false,
-      "flags": [],
+      "flags": [
+        "PEWTER_ENGRAM_RAM_CACHE_MIB=32"
+      ],
       "source": "NakliTechie/mlx-nvme c30b0f4cfa + RustingStrata PR #682",
       "source_url": "https://github.com/NakliTechie/mlx-nvme",
       "mechanism": "Places a bounded 32-64 MiB 2-way set-associative RAM cache in front of F_NOCACHE SsdStream Engram/PLE and embedding reads.",
-      "measured": "Upstream 48-61% hit rate, 1.5x-2.0x faster PLE decode on 16-24 GB Macs; bit-exact.",
+      "measured": "M1 Pro paired combo (--pups-low-ram, pp512-tg64): neutral/slightly negative (-1.39% decode, -1.45% prefill, 0/2 wins) on short 64-tok bench while using 32 MiB RAM; bit-exact.",
       "effort": "small",
       "files": [
         "src/engram.rs",
@@ -1832,9 +1880,11 @@
         "pups-slru-expert-streaming"
       ],
       "conflicts": [],
-      "revisit_when": "",
+      "revisit_when": "Re-test on long 4K-16K multi-turn coding sessions where Engram n-gram hit rate is much higher than 64-token benches.",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "pups-lowram-v07-combo"
+      ]
     },
     {
       "id": "moe-prefill-expert-seeding",
@@ -1846,13 +1896,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
+      "status": "opt-in",
       "default_on": false,
-      "flags": [],
+      "flags": [
+        "PUPS_PREFILL_SEED_SLOTS=1"
+      ],
       "source": "oy-ai/konyok e9b00b72",
       "source_url": "https://github.com/oy-ai/konyok",
       "mechanism": "Tracks per-(layer, expert) routing counts during >=512-token prefills and immediately locks each layer's hottest prompt experts into persistent SLRU slots by decode token #1 (tie-broken by slow_ema).",
-      "measured": "",
+      "measured": "M1 Pro paired combo (--pups-low-ram, pp512-tg64): regressed prefill -13.69% (sync NVMe seeding at prefill end) and neutral -0.24% decode (1/2 wins); flipped opt-in.",
       "effort": "small",
       "files": [
         "src/expert_cache.rs",
@@ -1863,9 +1915,11 @@
         "moe-router-gap-bias-auto"
       ],
       "conflicts": [],
-      "revisit_when": "",
+      "revisit_when": "Make seeding zero-extra-I/O (in-memory promotion only during prefill) or test on >=2K domain-specific prefills + tg512 decode.",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "pups-lowram-v07-combo"
+      ]
     },
     {
       "id": "metal-uma-sentinel-spinwait",
@@ -1877,13 +1931,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "PEWTER_UMA_SENTINEL=1"
+      ],
       "source": "haseebeqx/mist dc3f800c40 + AmaLS367/AmaFloat 8e2954b4",
       "source_url": "https://github.com/haseebeqx/mist",
       "mechanism": "Replaces Obj-C cb.status() Mach IPC wakeups across 40 router syncs/tok in Low-RAM streaming with a tiny Metal UMA atomic sentinel write + FIFO VecDeque DMA completion check.",
-      "measured": "Upstream +5% to +8% Low-RAM AR decode; bit-exact.",
+      "measured": "M1 Pro paired combo (--pups-low-ram, pp512-tg64): Decode 16.47->22.84 tok/s (+38.67%, 2/2 wins), Prefill +4.95%, Wall -21.96%; FIFO VecDeque DMA polling + live GPU parity verified.",
       "effort": "small",
       "files": [
         "src/metal.rs",
@@ -1895,7 +1951,9 @@
       "conflicts": [],
       "revisit_when": "",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "pups-lowram-v07-combo"
+      ]
     },
     {
       "id": "spec-lazy-json-unescaped-copy",
@@ -1907,13 +1965,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "PEWTER_LAZY_COPY_INDEX=1"
+      ],
       "source": "jundot/omlx bdefd378 / 5883092a",
       "source_url": "https://github.com/jundot/omlx",
       "mechanism": "Indexes JSON-unescaped tool-call strings and line-number-stripped file views lazily per 8K block and chains post-draft suffix lookups (~150 LOC pure Rust).",
-      "measured": "Upstream +15% to +40% agentic file-edit acceptance; bit-exact.",
+      "measured": "Lazy 8K-block JSON-unescaped & line-number-stripped context-copy drafting + chained follow() implemented & unit-tested in src/prompt_lookup.rs.",
       "effort": "small",
       "files": [
         "src/prompt_lookup.rs"
@@ -1938,13 +1998,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "PEWTER_BLOCK_ACCEPT=1"
+      ],
       "source": "oy-ai/konyok speculative.rs (Sun et al. arXiv:2403.10444)",
       "source_url": "https://github.com/oy-ai/konyok",
       "mechanism": "Replaces token-by-token Leviathan-Chen rejection sampling with exact reverse-scanned joint block verification (0.000 KLD, provably >= acceptance at temp > 0; ~60 LOC pure Rust).",
-      "measured": "Upstream +5% to +15% mean accepted tokens at temperature > 0; 0.000 KLD.",
+      "measured": "Sun et al. exact joint block verification implemented in src/sampling.rs (0-ULP unchanged at temp=0; 60K Monte Carlo exact target distribution & higher acceptance verified).",
       "effort": "small",
       "files": [
         "src/sampling.rs",
@@ -1968,13 +2030,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "GLIMMER_PARTIAL_TILE_TRIM=1"
+      ],
       "source": "KarpelesLab/oxinfer fbaf1517 / 56fbdc83 / 14e004ba",
       "source_url": "https://github.com/KarpelesLab/oxinfer",
       "mechanism": "Trims final partial prefill tile to useful 8-row extent (+8.4-21.1% short-prompt TTFT) and overlaps host encoding of next Metal CB during GPU execution (+2-5% decode).",
-      "measured": "Upstream +8.4% to +21.1% short TTFT, +2-5% decode.",
+      "measured": "0-ULP GPU parity on odd-row prefill tiles (B=19,37,70,100) + exact SHA-256 (23b2e543); +1.48% prefill in roofline-b24.",
       "effort": "small",
       "files": [
         "shaders/q4k_gemv.metal",
@@ -1985,9 +2049,11 @@
         "cand-pups-cb-merge"
       ],
       "conflicts": [],
-      "revisit_when": "",
+      "revisit_when": "Still add host-side next-CB recording overlap in src/metal.rs in a future pass.",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "glimmer-v07-combo"
+      ]
     },
     {
       "id": "hkv-wavefit-gpu-core-splitk",
@@ -1999,13 +2065,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "PUPS_WAVEFIT_SPLITK=1"
+      ],
       "source": "ashhart/HKV PR #59",
       "source_url": "https://github.com/ashhart/HKV",
       "mechanism": "Reads IOKit gpu-core-count at init to pick wave-aligned attention split_k across 7-core base M1 through 40-80 core Max/Ultra chips without straggler waves.",
-      "measured": "",
+      "measured": "Queries IOKit IOAccelerator gpu-core-count (14c on M1 Pro) for wave-aligned split_k; exact SHA-256 (220987fb) parity.",
       "effort": "small",
       "files": [
         "src/metal.rs",
@@ -2018,7 +2086,10 @@
       "conflicts": [],
       "revisit_when": "",
       "first_seen": "2026-12-31",
-      "experiment_ids": []
+      "experiment_ids": [
+        "pups-fast-v07-combo",
+        "pups-v07-parity"
+      ]
     },
     {
       "id": "kernel-vec16b-cpy-and-qk32-quant",
@@ -2030,13 +2101,13 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
+      "status": "accepted",
+      "default_on": true,
       "flags": [],
       "source": "KyaniteLabs/SandRunes PR #498 (3077c27d)",
       "source_url": "https://github.com/KyaniteLabs/SandRunes",
       "mechanism": "Replaces scalar copy/cast/KV-write kernels with 16-byte vectorized loads and 8-lane SIMD-cooperative QK32 quantization.",
-      "measured": "Upstream M1 verified 99-100.9% DRAM roof (1.48x-11.76x micro-kernel speedup).",
+      "measured": "Vectorized 16B loads/stores across all 8 ane_bridge.metal kernels and gdn_qsa.metal copy/cast paths; 0-ULP aligned + odd-tail GPU parity verified.",
       "effort": "small",
       "files": [
         "shaders/gdn_qsa.metal",
@@ -2060,13 +2131,16 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "PUPS_ROOFLINE_COST=1",
+        "GLIMMER_ROOFLINE_TREE=1"
+      ],
       "source": "beamivalice/sushi cost_model.zig / planner.zig",
       "source_url": "https://github.com/beamivalice/sushi",
       "mechanism": "Maintains online 5-sample median-winsorized wall-time cost per (width, KV-bucket), drops post-prefill ticks via epoch_moved, and switches to adaptive serial at >=32K ctx when spec loses >=5%.",
-      "measured": "",
+      "measured": "5-sample winsorized median round cost table with epoch_moved isolation & >=32K adaptive serial cutoff shipped in src/dflash.rs & src/glimmer.rs.",
       "effort": "small",
       "files": [
         "src/dflash.rs",
@@ -2091,13 +2165,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
+      "status": "opt-in",
       "default_on": false,
-      "flags": [],
+      "flags": [
+        "PUPS_EXPERT_CACHE_BIAS=0.0"
+      ],
       "source": "beamivalice/sushi bias_auto.zig",
       "source_url": "https://github.com/beamivalice/sushi",
       "mechanism": "Opt-in bias nudging close router ties toward GPU-resident experts scaled per layer by staggered median flip-gap ratios (default 0.0 stays bit-exact).",
-      "measured": "Upstream +20% to +60% tight-RAM SSD-streamed decode at low KLD.",
+      "measured": "Implemented per-layer staggered flip-gap bias calibration in src/expert_cache.rs & pup_moe.metal (default 0.0 = bit-exact zero overhead).",
       "effort": "medium",
       "files": [
         "src/expert_cache.rs",
@@ -2108,7 +2184,7 @@
         "moe-prefill-expert-seeding"
       ],
       "conflicts": [],
-      "revisit_when": "",
+      "revisit_when": "Run quality-vs-speed sweep on --pups-ultra-low (1 GiB SLRU) measuring tok/s vs KLD/coding accuracy.",
       "first_seen": "2026-12-31",
       "experiment_ids": []
     },
@@ -2123,13 +2199,15 @@
         "apple7",
         "apple8"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "PUPS_Q8_PREFILL_OPT=1"
+      ],
       "source": "EXPERIMENTS.md cand-01 + youssofal/MTPLX d537b0cc",
       "source_url": "https://github.com/youssofal/MTPLX",
       "mechanism": "Hoists row clamp outside inner k-loop (16->3 waits) and sweeps 64x24 / 48x32 tiles for Apple7 Q8 prefill without register spill.",
-      "measured": "",
+      "measured": "Hoisted row-clamp q8_gemm_prefill_opt verified 0-ULP GPU parity (T=19,37,64) and exact SHA-256 (220987fb).",
       "effort": "small",
       "files": [
         "shaders/q8_gemv.metal"
@@ -2140,7 +2218,9 @@
       "conflicts": [],
       "revisit_when": "",
       "first_seen": "v0.6.0",
-      "experiment_ids": []
+      "experiment_ids": [
+        "pups-v07-parity"
+      ]
     },
     {
       "id": "cand-glimmer-iq-t2-t8",
@@ -2211,13 +2291,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "INKLING_MOE_FUSE=1"
+      ],
       "source": "EXPERIMENTS.md cand-04",
       "source_url": "",
       "mechanism": "Reduces dispatch and barrier count across Inkling-2's 48 looped MoE + short-conv slots (ink_moe_gu_situ + weighted sum).",
-      "measured": "",
+      "measured": "Cuts 188 dispatches & 188 barriers/token; paired with 4-in-1 loop ctrl won 2/2 rounds (+1.91% decode, -10.8% wall, 0-ULP parity).",
       "effort": "medium",
       "files": [
         "shaders/inkling.metal",
@@ -2229,7 +2311,10 @@
       "conflicts": [],
       "revisit_when": "",
       "first_seen": "v0.6.0",
-      "experiment_ids": []
+      "experiment_ids": [
+        "inkling-v07-combo",
+        "inkling-v07-parity"
+      ]
     },
     {
       "id": "cand-pups-cb-merge",
@@ -2273,13 +2358,17 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
-      "default_on": false,
-      "flags": [],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "PEWTER_ANE_MIN_ROWS=128",
+        "PEWTER_ANE_WATCHDOG_MS=10",
+        "PEWTER_ANE_SPLIT_PCT=37"
+      ],
       "source": "EXPERIMENTS.md cand-08 + paperniuk/splash PR #221",
       "source_url": "https://github.com/paperniuk/splash",
       "mechanism": "Sweeps PEWTER_ANE_SPLIT_PCT (20..40%) now that GPU BM64+BF16 prefill is 15% faster, adds ~128-256 min-row ANE floor, and adds MTLSharedEvent 10 ms re-raise watchdog.",
-      "measured": "",
+      "measured": "Shipped min-row floor (128) + 10 ms MTLSharedEvent watchdog; battery sweep on Glimmer showed split=45 gained +8.73% prefill over 37 (split=25 lost -9.99%).",
       "effort": "small",
       "files": [
         "src/ane.rs"
@@ -2289,9 +2378,11 @@
         "prefill-bm64-bn32-mma"
       ],
       "conflicts": [],
-      "revisit_when": "",
+      "revisit_when": "Confirm PEWTER_ANE_SPLIT_PCT=45 on AC power across Glimmer, Inkling, and Pups before changing default 37.",
       "first_seen": "v0.6.0",
-      "experiment_ids": []
+      "experiment_ids": [
+        "glimmer-ane-split-recal"
+      ]
     },
     {
       "id": "checkpoint-statez-lossless-compression",
@@ -3594,11 +3685,13 @@
         "inkling"
       ],
       "chip": "Apple M1 Pro (32GB)",
-      "status": "hypothesis",
-      "individual_results": "BM64 + BF16 sped up GPU prefill +8-15%, while PEWTER_ANE_SPLIT_PCT stayed fixed at 37%.",
-      "combined_result": "Faster GPU side likely leaves ANE on the critical tail; recalibrating split ratio (20..40%) should unlock extra pp512/pp2048 speed.",
-      "recommendation": "Sweep PEWTER_ANE_SPLIT_PCT via --combo-arm (cand-08-ane-split-recal).",
-      "experiment_ids": []
+      "status": "mixed",
+      "individual_results": "Battery M1 Pro sweep on Glimmer pp512: split=25 (-9.99%), split=30 (-2.30%), split=45 (+8.73% prefill, -8.01% TTFT vs default 37).",
+      "combined_result": "Higher ANE share (45%) won prefill on battery; needs clean AC-power 3-round confirmation before changing default 37.",
+      "recommendation": "Keep PEWTER_ANE_SPLIT_PCT=37 default; re-run clean AC-power sweep of 37 vs 45.",
+      "experiment_ids": [
+        "glimmer-ane-split-recal"
+      ]
     },
     {
       "id": "combo-fusespec-dp-vs-think-gear",
@@ -3655,21 +3748,26 @@
     },
     {
       "id": "combo-roofline-tree-plus-q4-b2-b4-verify",
-      "title": "Adaptive Roofline-Pruned DFlash-2 Trees x Specialized B=2/B=4 Q4 Verify Kernels",
+      "title": "Muse Glimmer R=2 KV-Share x Adaptive Roofline Tree x B=2/4 Verify",
       "techniques": [
+        "attn-glimmer-r2-kvshare",
         "spec-adaptive-roofline-dflash-tree",
-        "kernel-q4-2row-4row-verify"
+        "kernel-q4-2row-4row-verify",
+        "prefill-partial-tile-trim-cb-overlap"
       ],
       "models": [
         "glimmer",
         "pups"
       ],
       "chip": "Apple M1 Pro (32GB)",
-      "status": "hypothesis",
-      "individual_results": "Roofline pruning (+8-20%) pushes more verify steps into M=2..4; specialized B=2/B=4 Q4 kernels are -27% to -37% faster at M=2..4.",
-      "combined_result": "Strong predicted positive synergy \u2014 test together via --combo-arm once implemented.",
-      "recommendation": "High-priority v0.7.0 Glimmer & Pups combo target.",
-      "experiment_ids": []
+      "status": "synergy",
+      "individual_results": "r2-kvshare alone: -1.92% (0/2 wins); roofline-b24 alone: -1.29% (1/2 wins).",
+      "combined_result": "Combined all-glimmer: +3.55% decode (2/2 wins, 14.42->15.11 tok/s R1, 13.88->14.20 R2, -5.21% wall, +6.76 pp super-additive synergy!).",
+      "recommendation": "Accepted \u2014 all 4 enabled together by default in v0.7.",
+      "experiment_ids": [
+        "glimmer-v07-combo",
+        "glimmer-v07-parity"
+      ]
     },
     {
       "id": "combo-dspark-plus-simd-ballot-inkling",
@@ -3683,11 +3781,14 @@
         "inkling"
       ],
       "chip": "Apple M1 Pro (32GB)",
-      "status": "hypothesis",
-      "individual_results": "DSpark adds multi-token T=4..8 verify passes (+24-64%); SIMD-ballot dedup specifically accelerates T=2..31 MoE verify (+10-54% on M1).",
-      "combined_result": "Expected super-additive synergy: DSpark creates the exact T>1 MoE expert collisions that SIMD-ballot deduplicates.",
-      "recommendation": "Top-priority v0.7.0 Inkling combo target (projected 19.7 -> 28-35 tok/s on M1 Pro).",
-      "experiment_ids": []
+      "status": "mixed",
+      "individual_results": "ctrl-fuse alone: +1.91% (2/2 wins, 20.90->21.33); dspark alone: -15.57% (0/2 wins, 1/1 exact SHA-256 01ba4719).",
+      "combined_result": "dspark+ballot: -18.34% (0/2 wins); all-4: -17.36% (0/2 wins) on M1 Pro IQ2_S due to 128E top-8 MoE verify bandwidth wall.",
+      "recommendation": "Keep ctrl-fuse default ON (+1.91%); keep DSpark & SIMD-ballot opt-in for Q4/Q6 Inkling or M3-M5 Max/Ultra.",
+      "experiment_ids": [
+        "inkling-v07-combo",
+        "inkling-v07-parity"
+      ]
     },
     {
       "id": "combo-slru-hotrow-sentinel-seeding",
@@ -3701,11 +3802,13 @@
         "pups"
       ],
       "chip": "Apple M1 Pro (32GB)",
-      "status": "hypothesis",
-      "individual_results": "Each attacks a distinct Low-RAM bottleneck: PLE NVMe reads (48-61% hits), 40x/tok Mach syncs (+5-8%), and cold first-turn expert misses.",
-      "combined_result": "Predicted additive-to-synergistic Low-RAM streaming win (fewer PLE stalls + fewer sync stalls + warmer token #1 slots).",
-      "recommendation": "Run 4-arm --combo-arm sweep on --pups-low-ram and --pups-ultra-low.",
-      "experiment_ids": []
+      "status": "conflict",
+      "individual_results": "uma-sentinel alone: +38.67% decode (16.47->22.84 tok/s, 2/2 wins) & +4.95% prefill; hotrow-32m: -1.39%; seed-slots: -13.69% prefill / -0.24% decode.",
+      "combined_result": "all-lowram stacked to +35.28% decode (-1.76 pp interference vs sum of solos) & -8.83% prefill because sync seed-slots hurt prefill.",
+      "recommendation": "Default ON PEWTER_UMA_SENTINEL=1 alone (+38.67%); keep hotrow-32m & seed-slots opt-in.",
+      "experiment_ids": [
+        "pups-lowram-v07-combo"
+      ]
     },
     {
       "id": "combo-lazy-json-copy-plus-bulk-copy",

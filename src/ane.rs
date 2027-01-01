@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytemuck::{Pod, Zeroable};
@@ -33,7 +33,7 @@ use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2_foundation::{NSData, NSError, NSString};
-use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice};
+use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLSharedEvent};
 
 use crate::gguf::GgmlType;
 use crate::metal::{MetalContext, MtlBuffer};
@@ -55,6 +55,18 @@ pub const MIN_ANE_SPLIT_PCT: usize = 10;
 
 /// Maximum allowed ANE row-split percentage (`PEWTER_ANE_SPLIT_PCT`).
 pub const MAX_ANE_SPLIT_PCT: usize = 75;
+
+/// Default minimum prompt token/row floor (`PEWTER_ANE_MIN_ROWS`) below which prefill stays 100%
+/// on GPU without paying Apple7/8 ANE compile/IPC floor overhead (`paperniuk/splash` PR #221).
+pub const DEFAULT_ANE_MIN_ROWS: usize = 128;
+
+/// Hard lower clamp for `PEWTER_ANE_MIN_ROWS` (`>= 16` rows).
+pub const MIN_ANE_MIN_ROWS_CLAMP: usize = 16;
+
+/// Default periodic re-raise watchdog interval in milliseconds (`PEWTER_ANE_WATCHDOG_MS`, `0`
+/// disables) guarding against the rare M1 Pro `MTLSharedEvent` / ANE signal race without
+/// busy-spinning (`paperniuk/splash` PR #221).
+pub const DEFAULT_ANE_WATCHDOG_MS: u64 = 10;
 
 const ANE_FRAMEWORK_PATH: &str =
     "/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine";
@@ -120,6 +132,24 @@ fn parse_ane_split_pct(raw: &str, default_pct: usize) -> usize {
         .clamp(MIN_ANE_SPLIT_PCT, MAX_ANE_SPLIT_PCT)
 }
 
+fn parse_ane_min_rows(raw: &str, default_min_rows: usize) -> usize {
+    raw.trim()
+        .parse::<usize>()
+        .unwrap_or(default_min_rows)
+        .max(MIN_ANE_MIN_ROWS_CLAMP)
+}
+
+fn parse_ane_watchdog_ms(raw: &str, default_ms: u64) -> u64 {
+    let trimmed = raw.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    ) {
+        return 0;
+    }
+    trimmed.parse::<u64>().unwrap_or(default_ms)
+}
+
 /// Returns whether hybrid GPU || ANE prefill is enabled via `PEWTER_ANE_PREFILL`
 /// (defaults to `true` on Apple Silicon; set `PEWTER_ANE_PREFILL=0|false|off|no` to disable).
 pub fn ane_prefill_enabled_from_env() -> bool {
@@ -150,6 +180,75 @@ pub fn ane_split_pct_from_env(default_pct: usize) -> usize {
     match std::env::var("PEWTER_ANE_SPLIT_PCT") {
         Ok(raw) => parse_ane_split_pct(&raw, default_pct),
         Err(_) => default_pct.clamp(MIN_ANE_SPLIT_PCT, MAX_ANE_SPLIT_PCT),
+    }
+}
+
+/// Returns the Apple7/8 ANE minimum prompt-row floor from `PEWTER_ANE_MIN_ROWS` (default `128`,
+/// clamped `>= 16`). Prompts with `T < min_rows` stay 100% on GPU without paying ANE compile/IPC
+/// floor overhead (`paperniuk/splash` PR #221).
+pub fn ane_min_rows_from_env() -> usize {
+    ane_min_rows_with_default(DEFAULT_ANE_MIN_ROWS)
+}
+
+/// Returns the ANE minimum prompt-row floor from `PEWTER_ANE_MIN_ROWS` (clamped `>= 16`),
+/// falling back to `default_min_rows.max(16)`.
+pub fn ane_min_rows_with_default(default_min_rows: usize) -> usize {
+    let fallback = default_min_rows.max(MIN_ANE_MIN_ROWS_CLAMP);
+    match std::env::var("PEWTER_ANE_MIN_ROWS") {
+        Ok(raw) => parse_ane_min_rows(&raw, fallback),
+        Err(_) => fallback,
+    }
+}
+
+/// Returns `true` when `rows` meets or exceeds the Apple7/8 ANE minimum-row floor
+/// (`min_rows.max(16)`). Short prompts (`rows < min_rows`) return `false` so they stay 100% on GPU.
+#[inline]
+pub fn should_use_ane_for_rows(rows: usize, min_rows: usize) -> bool {
+    rows >= min_rows.max(MIN_ANE_MIN_ROWS_CLAMP)
+}
+
+/// Convenience check applying [`ane_min_rows_from_env`] to `rows`.
+#[inline]
+pub fn should_use_ane_for_rows_from_env(rows: usize) -> bool {
+    should_use_ane_for_rows(rows, ane_min_rows_from_env())
+}
+
+/// Compute the number of output/batch rows assigned to ANE given `total_rows`, a sweepable
+/// `split_pct` (`10..=75`), the Apple7/8 min-row floor `min_rows` (`>= 16`), and a tile alignment
+/// `tile_align`. Returns `0` (100% GPU) whenever `total_rows < min_rows.max(16)`.
+#[inline]
+pub fn compute_ane_row_split(
+    total_rows: usize,
+    split_pct: usize,
+    min_rows: usize,
+    tile_align: usize,
+) -> usize {
+    if !should_use_ane_for_rows(total_rows, min_rows) {
+        return 0;
+    }
+    let pct = split_pct.clamp(MIN_ANE_SPLIT_PCT, MAX_ANE_SPLIT_PCT);
+    let align = tile_align.max(1);
+    let raw = (total_rows.saturating_mul(pct)) / 100;
+    ((raw / align) * align).min(total_rows)
+}
+
+/// Returns the `MTLSharedEvent` / ANE evaluation periodic re-raise watchdog interval in
+/// milliseconds from `PEWTER_ANE_WATCHDOG_MS` (default `10`; `0` disables).
+pub fn ane_watchdog_ms_from_env() -> u64 {
+    match std::env::var("PEWTER_ANE_WATCHDOG_MS") {
+        Ok(raw) => parse_ane_watchdog_ms(&raw, DEFAULT_ANE_WATCHDOG_MS),
+        Err(_) => DEFAULT_ANE_WATCHDOG_MS,
+    }
+}
+
+/// Returns `Some(Duration)` when the ANE shared-event watchdog is enabled (`PEWTER_ANE_WATCHDOG_MS > 0`),
+/// or `None` when disabled (`PEWTER_ANE_WATCHDOG_MS=0`).
+pub fn ane_watchdog_interval_from_env() -> Option<Duration> {
+    let ms = ane_watchdog_ms_from_env();
+    if ms == 0 {
+        None
+    } else {
+        Some(Duration::from_millis(ms))
     }
 }
 
@@ -1252,38 +1351,266 @@ enum SeqlockWorkerCmd {
     Shutdown,
 }
 
+/// Telemetry snapshot for [`AneSharedEventWatchdog`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AneWatchdogStats {
+    pub watchdog_ms: u64,
+    pub ticks: u64,
+    pub reraises: u64,
+    pub missed_signal_recoveries: u64,
+}
+
+/// `MTLSharedEvent` periodic re-raise watchdog (`PEWTER_ANE_WATCHDOG_MS`, default `10` ms, `0`
+/// disables; per `paperniuk/splash` PR #221).
+///
+/// Protects GPU <-> ANE handoffs against the rare Apple7 / M1 Pro missed edge-notification race
+/// without busy-spinning:
+/// - [`Self::wait_until`] sleeps inside `MTLSharedEvent::waitUntilSignaledValue_timeoutMS` in
+///   bounded `watchdog_ms` slices, re-checking `signaledValue()` and re-raising on slice expiry.
+/// - [`Self::run_with_periodic_reraise`] runs a synchronous ANE evaluation while a sleeping
+///   `Condvar::wait_timeout` helper re-raises the shared event every `watchdog_ms` ms until the
+///   evaluation completes (waking immediately on completion with zero trailing delay).
+pub struct AneSharedEventWatchdog {
+    event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    watchdog_ms: u64,
+    host_signaled_value: AtomicU64,
+    ticks: AtomicU64,
+    reraises: AtomicU64,
+    missed_signal_recoveries: AtomicU64,
+}
+
+impl AneSharedEventWatchdog {
+    /// Allocate a new `MTLSharedEvent` watchdog using `PEWTER_ANE_WATCHDOG_MS` (default `10` ms).
+    pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
+        Self::with_interval_ms(device, ane_watchdog_ms_from_env())
+    }
+
+    /// Allocate a new `MTLSharedEvent` watchdog with an explicit interval in milliseconds (`0` disables).
+    pub fn with_interval_ms(
+        device: &ProtocolObject<dyn MTLDevice>,
+        watchdog_ms: u64,
+    ) -> Result<Self> {
+        let event = device
+            .newSharedEvent()
+            .ok_or_else(|| anyhow!("MTLDevice::newSharedEvent() returned nil"))?;
+        Ok(Self {
+            event,
+            watchdog_ms,
+            host_signaled_value: AtomicU64::new(0),
+            ticks: AtomicU64::new(0),
+            reraises: AtomicU64::new(0),
+            missed_signal_recoveries: AtomicU64::new(0),
+        })
+    }
+
+    /// Underlying `MTLSharedEvent` for encoding GPU/ANE signal or wait commands.
+    #[inline]
+    pub fn event(&self) -> &ProtocolObject<dyn MTLSharedEvent> {
+        &self.event
+    }
+
+    /// Configured periodic re-raise interval in milliseconds (`0` means disabled).
+    #[inline]
+    pub fn watchdog_ms(&self) -> u64 {
+        self.watchdog_ms
+    }
+
+    /// Returns `true` when periodic re-raise protection is enabled (`watchdog_ms > 0`).
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.watchdog_ms > 0
+    }
+
+    /// Current value reported by `MTLSharedEvent::signaledValue()`.
+    #[inline]
+    pub fn signaled_value(&self) -> u64 {
+        self.event.signaledValue()
+    }
+
+    /// Snapshot of watchdog tick / re-raise / missed-signal recovery counters.
+    #[inline]
+    pub fn stats(&self) -> AneWatchdogStats {
+        AneWatchdogStats {
+            watchdog_ms: self.watchdog_ms,
+            ticks: self.ticks.load(Ordering::Relaxed),
+            reraises: self.reraises.load(Ordering::Relaxed),
+            missed_signal_recoveries: self.missed_signal_recoveries.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Advance the shared event from the host side (monotonic max) and record `host_signaled_value`.
+    #[inline]
+    pub fn signal(&self, value: u64) {
+        self.host_signaled_value.fetch_max(value, Ordering::Release);
+        self.event.setSignaledValue(value);
+    }
+
+    /// Re-raise the shared event to `max(event.signaledValue(), host_signaled_value)` when `> 0`
+    /// so any waiter caught in the M1 Pro missed-notification race wakes immediately.
+    #[inline]
+    pub fn re_raise(&self) -> u64 {
+        let cur = self
+            .event
+            .signaledValue()
+            .max(self.host_signaled_value.load(Ordering::Acquire));
+        if cur > 0 {
+            self.event.setSignaledValue(cur);
+            self.reraises.fetch_add(1, Ordering::Relaxed);
+        }
+        cur
+    }
+
+    /// Wait without busy-spinning until `signaledValue() >= target` or `timeout` expires.
+    ///
+    /// When `watchdog_ms > 0` (default `10` ms), sleeps in bounded `watchdog_ms` slices inside
+    /// `waitUntilSignaledValue_timeoutMS`, checking `signaledValue()` after every slice (catching
+    /// missed edge notifications) and re-raising if the host has already published a value.
+    /// When `watchdog_ms == 0`, issues a single blocking wait for the full `timeout`.
+    pub fn wait_until(&self, target: u64, timeout: Duration) -> bool {
+        if self.event.signaledValue() >= target {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                if self.event.signaledValue() >= target {
+                    self.missed_signal_recoveries
+                        .fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                return false;
+            }
+            let remaining_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            let slice_ms = if self.watchdog_ms > 0 {
+                self.watchdog_ms.min(remaining_ms.max(1))
+            } else {
+                remaining_ms.max(1)
+            };
+
+            if self.event.waitUntilSignaledValue_timeoutMS(target, slice_ms) {
+                return true;
+            }
+
+            if self.event.signaledValue() >= target {
+                self.missed_signal_recoveries
+                    .fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+
+            if self.watchdog_ms > 0 {
+                self.ticks.fetch_add(1, Ordering::Relaxed);
+                let host_v = self.host_signaled_value.load(Ordering::Acquire);
+                if host_v > 0 {
+                    let _ = self.re_raise();
+                    if self.event.signaledValue() >= target {
+                        self.missed_signal_recoveries
+                            .fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+
+    /// Run a synchronous ANE evaluation closure `f` while a non-busy-spinning `Condvar` watchdog
+    /// wakes every `watchdog_ms` ms (default `10` ms) to re-raise the shared event until `f`
+    /// completes. When `watchdog_ms == 0`, executes `f` directly with zero overhead.
+    pub fn run_with_periodic_reraise<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        if self.watchdog_ms == 0 {
+            return f();
+        }
+        struct FinishGuard<'a>(&'a (Mutex<bool>, Condvar));
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                let (lock, cvar) = self.0;
+                let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *finished = true;
+                cvar.notify_all();
+            }
+        }
+
+        let interval = Duration::from_millis(self.watchdog_ms);
+        let done = (Mutex::new(false), Condvar::new());
+        std::thread::scope(|s| {
+            let done_ref = &done;
+            let wd_handle = s.spawn(move || {
+                let (lock, cvar) = done_ref;
+                let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*finished {
+                    let (guard, wait_res) = cvar
+                        .wait_timeout(finished, interval)
+                        .unwrap_or_else(|e| e.into_inner());
+                    finished = guard;
+                    if !*finished && wait_res.timed_out() {
+                        self.ticks.fetch_add(1, Ordering::Relaxed);
+                        let _ = self.re_raise();
+                    }
+                }
+            });
+            let result = {
+                let _guard = FinishGuard(&done);
+                f()
+            };
+            let _ = wd_handle.join();
+            result
+        })
+    }
+}
+
 /// Double-buffered `IOSurface` ping-pong ANE tile pool backed by a persistent
-/// `pewter-ane-seqlock` worker thread and a 4 KiB lock-free [`AneSeqlockPage`].
+/// `pewter-ane-seqlock` worker thread, a 4 KiB lock-free [`AneSeqlockPage`], and a non-spinning
+/// `PEWTER_ANE_WATCHDOG_MS` (default `10` ms) completion watchdog.
 pub struct AneDoubleBufPool {
     rt: AneRuntime,
     programs: HashMap<(usize, usize, usize), Arc<AneMatmulProgram>>,
     slots: Arc<[SlotCell; 2]>,
     seqlock: Arc<AneSeqlockPage>,
     cmd_queue: Arc<(Mutex<VecDeque<SeqlockWorkerCmd>>, Condvar)>,
+    done_notify: Arc<(Mutex<u64>, Condvar)>,
     last_error: Arc<Mutex<Option<String>>>,
     worker: Option<JoinHandle<()>>,
     next_slot: usize,
     submitted_frames: u64,
     slot_in_flight: [Option<u64>; 2],
+    watchdog_ms: u64,
+    watchdog_ticks: AtomicU64,
+    shared_watchdog: Option<Arc<AneSharedEventWatchdog>>,
 }
 
 unsafe impl Send for AneDoubleBufPool {}
 
 impl AneDoubleBufPool {
-    /// Create a double-buffered ping-pong pool and spawn its persistent `pewter-ane-seqlock`
-    /// worker thread.
+    /// Create a double-buffered ping-pong pool using `PEWTER_ANE_WATCHDOG_MS` (default `10` ms)
+    /// and spawn its persistent `pewter-ane-seqlock` worker thread.
     pub fn new(rt: AneRuntime) -> Self {
+        Self::with_watchdog_ms(rt, ane_watchdog_ms_from_env())
+    }
+
+    /// Create a double-buffered ping-pong pool with an explicit watchdog interval in milliseconds
+    /// (`0` disables periodic re-raise ticks).
+    pub fn with_watchdog_ms(rt: AneRuntime, watchdog_ms: u64) -> Self {
         let slots = Arc::new([
             SlotCell(UnsafeCell::new(AneTilePool::new(rt))),
             SlotCell(UnsafeCell::new(AneTilePool::new(rt))),
         ]);
         let seqlock = Arc::new(AneSeqlockPage::new());
         let cmd_queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        let done_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let w_slots = Arc::clone(&slots);
         let w_seqlock = Arc::clone(&seqlock);
         let w_queue = Arc::clone(&cmd_queue);
+        let w_done = Arc::clone(&done_notify);
         let w_err = Arc::clone(&last_error);
 
         let worker = std::thread::Builder::new()
@@ -1305,22 +1632,26 @@ impl AneDoubleBufPool {
                             // SAFETY: Caller guarantees `slot` is not mutated while in flight.
                             let res = unsafe { (&*w_slots[slot].0.get()).eval_tiles(n_tiles) };
                             let elapsed_us = (t0.elapsed().as_nanos() / 1000).max(1) as u64;
-                            match res {
-                                Ok(()) => {
-                                    w_seqlock.publish_frame(
-                                        slot as u32,
-                                        n_tiles as u32,
-                                        elapsed_us,
-                                        0,
-                                    );
-                                }
+                            let published = match res {
+                                Ok(()) => w_seqlock.publish_frame(
+                                    slot as u32,
+                                    n_tiles as u32,
+                                    elapsed_us,
+                                    0,
+                                ),
                                 Err(e) => {
                                     if let Ok(mut guard) = w_err.lock() {
                                         *guard = Some(e.to_string());
                                     }
-                                    w_seqlock.publish_frame(slot as u32, 0, elapsed_us, 1);
+                                    w_seqlock.publish_frame(slot as u32, 0, elapsed_us, 1)
                                 }
+                            };
+                            let (lock, cvar) = &*w_done;
+                            let mut cur = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if published > *cur {
+                                *cur = published;
                             }
+                            cvar.notify_all();
                         }
                     }
                 }
@@ -1333,12 +1664,40 @@ impl AneDoubleBufPool {
             slots,
             seqlock,
             cmd_queue,
+            done_notify,
             last_error,
             worker: Some(worker),
             next_slot: 0,
             submitted_frames: 0,
             slot_in_flight: [None, None],
+            watchdog_ms,
+            watchdog_ticks: AtomicU64::new(0),
+            shared_watchdog: None,
         }
+    }
+
+    /// Attach an [`AneSharedEventWatchdog`] to be re-raised on periodic watchdog wakeups.
+    pub fn attach_shared_watchdog(&mut self, watchdog: Arc<AneSharedEventWatchdog>) {
+        self.watchdog_ms = watchdog.watchdog_ms();
+        self.shared_watchdog = Some(watchdog);
+    }
+
+    /// Configured periodic watchdog interval in milliseconds (`0` means disabled).
+    #[inline]
+    pub fn watchdog_ms(&self) -> u64 {
+        self.watchdog_ms
+    }
+
+    /// Update the periodic watchdog interval in milliseconds (`0` disables).
+    #[inline]
+    pub fn set_watchdog_ms(&mut self, watchdog_ms: u64) {
+        self.watchdog_ms = watchdog_ms;
+    }
+
+    /// Number of periodic watchdog ticks observed while waiting for ANE evaluations.
+    #[inline]
+    pub fn watchdog_ticks(&self) -> u64 {
+        self.watchdog_ticks.load(Ordering::Relaxed)
     }
 
     /// Most recently published ANE surface slot (`0` or `1`) from the lock-free seqlock page.
@@ -1427,9 +1786,54 @@ impl AneDoubleBufPool {
         target_frame
     }
 
-    /// Wait lock-free on the [`AneSeqlockPage`] until `target_frame` is published by the worker.
+    /// Wait until `target_frame` is published by the worker without busy-spinning, guarded by the
+    /// periodic `PEWTER_ANE_WATCHDOG_MS` (default `10` ms) re-check / shared-event re-raise watchdog.
     pub fn wait_eval(&self, target_frame: u64) -> Result<AneSeqlockSnapshot> {
-        let snap = self.seqlock.wait_for_frame(target_frame);
+        // Fast-path lock-free check for already-completed frames.
+        for _ in 0..64 {
+            let snap = self.seqlock.read_snapshot();
+            if snap.frames_published >= target_frame {
+                return self.check_eval_snapshot(target_frame, snap);
+            }
+            std::hint::spin_loop();
+        }
+
+        // Sleep on Condvar with periodic watchdog timeout (no busy-spinning).
+        let (lock, cvar) = &*self.done_notify;
+        let mut published = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let snap = self.seqlock.read_snapshot();
+            if snap.frames_published >= target_frame {
+                drop(published);
+                return self.check_eval_snapshot(target_frame, snap);
+            }
+            if *published >= target_frame {
+                drop(published);
+                let final_snap = self.seqlock.wait_for_frame(target_frame);
+                return self.check_eval_snapshot(target_frame, final_snap);
+            }
+            if self.watchdog_ms > 0 {
+                let (guard, wait_res) = cvar
+                    .wait_timeout(published, Duration::from_millis(self.watchdog_ms))
+                    .unwrap_or_else(|e| e.into_inner());
+                published = guard;
+                if wait_res.timed_out() {
+                    self.watchdog_ticks.fetch_add(1, Ordering::Relaxed);
+                    if let Some(ref wd) = self.shared_watchdog {
+                        let _ = wd.re_raise();
+                    }
+                }
+            } else {
+                published = cvar.wait(published).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    fn check_eval_snapshot(
+        &self,
+        target_frame: u64,
+        snap: AneSeqlockSnapshot,
+    ) -> Result<AneSeqlockSnapshot> {
         if snap.error_code != 0 {
             let detail = self
                 .last_error
@@ -2168,7 +2572,7 @@ impl AneBridgePipelines {
             k0: k0 as u32,
             k_t: k_t as u32,
         };
-        let gx = k_t.div_ceil(4).div_ceil(32);
+        let gx = k_t.div_ceil(8).div_ceil(32);
         let gy = b.div_ceil(4);
         MetalContext::dispatch_2d(
             enc,
@@ -2209,7 +2613,7 @@ impl AneBridgePipelines {
             pad0: 0,
             pad1: 0,
         };
-        let gx = valid_n.div_ceil(4).div_ceil(32);
+        let gx = valid_n.div_ceil(8).div_ceil(32);
         let gy = b.div_ceil(4);
         MetalContext::dispatch_2d(
             enc,
@@ -2250,7 +2654,7 @@ impl AneBridgePipelines {
             pad0: 0,
             pad1: 0,
         };
-        let gx = valid_n.div_ceil(4).div_ceil(32);
+        let gx = valid_n.div_ceil(8).div_ceil(32);
         let gy = b.div_ceil(4);
         MetalContext::dispatch_2d(
             enc,
@@ -2294,7 +2698,7 @@ impl AneBridgePipelines {
             pad0: 0,
             pad1: 0,
         };
-        let gx = valid_n.div_ceil(4).div_ceil(32);
+        let gx = valid_n.div_ceil(8).div_ceil(32);
         let gy = b.div_ceil(4);
         MetalContext::dispatch_2d(
             enc,
@@ -2340,7 +2744,7 @@ impl AneBridgePipelines {
             pad0: 0,
             pad1: 0,
         };
-        let gx = valid_n.div_ceil(4).div_ceil(32);
+        let gx = valid_n.div_ceil(8).div_ceil(32);
         let gy = b.div_ceil(4);
         MetalContext::dispatch_2d(
             enc,
@@ -2388,7 +2792,7 @@ impl AneBridgePipelines {
             pad0: 0,
             pad1: 0,
         };
-        let gx = valid_n.div_ceil(4).div_ceil(32);
+        let gx = valid_n.div_ceil(8).div_ceil(32);
         let gy = b.div_ceil(4);
         MetalContext::dispatch_2d(
             enc,
@@ -2428,7 +2832,7 @@ impl AneBridgePipelines {
             pad0: 0,
             pad1: 0,
         };
-        let gx = valid_n.div_ceil(4).div_ceil(32);
+        let gx = valid_n.div_ceil(8).div_ceil(32);
         let gy = b.div_ceil(4);
         MetalContext::dispatch_2d(
             enc,
@@ -2669,7 +3073,7 @@ impl AneBridgePipelines {
             let align = match dtype {
                 GgmlType::Q8_0 | GgmlType::IQ4_NL => 32usize,
                 GgmlType::Q2_0 => 64usize,
-                GgmlType::BF16 => 4usize,
+                GgmlType::BF16 => 1usize,
                 _ => unreachable!(),
             };
             if !k_full.is_multiple_of(align)
@@ -2684,7 +3088,7 @@ impl AneBridgePipelines {
                 GgmlType::Q8_0 => (&self.dequant_q8_0_tile_to_fp16, (k_t >> 5).div_ceil(32)),
                 GgmlType::IQ4_NL => (&self.dequant_iq4nl_tile_to_fp16, (k_t >> 5).div_ceil(32)),
                 GgmlType::Q2_0 => (&self.dequant_q2_0_tile_to_fp16, (k_t >> 6).div_ceil(32)),
-                GgmlType::BF16 => (&self.dequant_bf16_tile_to_fp16, (k_t >> 2).div_ceil(32)),
+                GgmlType::BF16 => (&self.dequant_bf16_tile_to_fp16, k_t.div_ceil(8).div_ceil(32)),
                 _ => unreachable!(),
             };
             let params = AneDequantTileParams {
@@ -4037,5 +4441,374 @@ mod tests {
 
         gdn_prog.release_scratch();
         assert_eq!(gdn_prog.scratch_bytes(), 0);
+    }
+
+    #[test]
+    fn ane_min_rows_floor_and_split_gating() {
+        // Default floor is 128, clamped >= 16
+        assert_eq!(DEFAULT_ANE_MIN_ROWS, 128);
+        assert_eq!(MIN_ANE_MIN_ROWS_CLAMP, 16);
+        assert_eq!(parse_ane_min_rows("128", DEFAULT_ANE_MIN_ROWS), 128);
+        assert_eq!(parse_ane_min_rows("256", DEFAULT_ANE_MIN_ROWS), 256);
+        assert_eq!(parse_ane_min_rows("0", DEFAULT_ANE_MIN_ROWS), 16);
+        assert_eq!(parse_ane_min_rows("8", DEFAULT_ANE_MIN_ROWS), 16);
+        assert_eq!(parse_ane_min_rows("15", DEFAULT_ANE_MIN_ROWS), 16);
+        assert_eq!(parse_ane_min_rows("16", DEFAULT_ANE_MIN_ROWS), 16);
+        assert_eq!(parse_ane_min_rows("not_a_num", 128), 128);
+        assert_eq!(parse_ane_min_rows("not_a_num", 4), 16);
+
+        // Short prompts (T < 128) stay 100% on GPU; T >= 128 enables ANE
+        assert!(!should_use_ane_for_rows(0, DEFAULT_ANE_MIN_ROWS));
+        assert!(!should_use_ane_for_rows(32, DEFAULT_ANE_MIN_ROWS));
+        assert!(!should_use_ane_for_rows(127, DEFAULT_ANE_MIN_ROWS));
+        assert!(should_use_ane_for_rows(128, DEFAULT_ANE_MIN_ROWS));
+        assert!(should_use_ane_for_rows(512, DEFAULT_ANE_MIN_ROWS));
+        // Even if caller passes min_rows < 16, hard clamp enforces >= 16
+        assert!(!should_use_ane_for_rows(15, 1));
+        assert!(should_use_ane_for_rows(16, 1));
+
+        // compute_ane_row_split respects min-row floor and sweepable PEWTER_ANE_SPLIT_PCT (10..=75)
+        assert_eq!(compute_ane_row_split(64, 37, 128, 32), 0);
+        assert_eq!(compute_ane_row_split(127, 50, 128, 32), 0);
+        assert_eq!(compute_ane_row_split(512, 37, 128, 32), 160); // floor(512*37/100 / 32)*32 = 160
+        assert_eq!(compute_ane_row_split(512, 50, 128, 32), 256);
+        assert_eq!(compute_ane_row_split(512, 5, 128, 16), 48); // clamped to MIN_ANE_SPLIT_PCT=10 -> 51 -> 48
+        assert_eq!(compute_ane_row_split(512, 95, 128, 32), 384); // clamped to MAX_ANE_SPLIT_PCT=75 -> 384
+    }
+
+    #[test]
+    fn ane_watchdog_config_and_shared_event_reraise() {
+        // Env parser: default 10 ms, 0/off/false/no disables
+        assert_eq!(DEFAULT_ANE_WATCHDOG_MS, 10);
+        assert_eq!(parse_ane_watchdog_ms("10", DEFAULT_ANE_WATCHDOG_MS), 10);
+        assert_eq!(parse_ane_watchdog_ms("25", DEFAULT_ANE_WATCHDOG_MS), 25);
+        assert_eq!(parse_ane_watchdog_ms("0", DEFAULT_ANE_WATCHDOG_MS), 0);
+        assert_eq!(parse_ane_watchdog_ms("off", DEFAULT_ANE_WATCHDOG_MS), 0);
+        assert_eq!(parse_ane_watchdog_ms("false", DEFAULT_ANE_WATCHDOG_MS), 0);
+        assert_eq!(parse_ane_watchdog_ms("no", DEFAULT_ANE_WATCHDOG_MS), 0);
+        assert_eq!(parse_ane_watchdog_ms("invalid", DEFAULT_ANE_WATCHDOG_MS), 10);
+
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+
+        // 1. Enabled watchdog (5 ms slice for fast deterministic unit test)
+        let wd = Arc::new(AneSharedEventWatchdog::with_interval_ms(&ctx.device, 5).unwrap());
+        assert!(wd.is_enabled());
+        assert_eq!(wd.watchdog_ms(), 5);
+        assert_eq!(wd.signaled_value(), 0);
+
+        // Pre-signaled value returns immediately with 0 ticks
+        wd.signal(1);
+        assert_eq!(wd.signaled_value(), 1);
+        assert!(wd.wait_until(1, Duration::from_millis(50)));
+        assert_eq!(wd.stats().ticks, 0);
+
+        // Asynchronous signal arrives after ~25 ms -> watchdog wakes cleanly without busy-spinning
+        let wd_sig = Arc::clone(&wd);
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            wd_sig.signal(2);
+        });
+        assert!(wd.wait_until(2, Duration::from_millis(500)));
+        h.join().unwrap();
+        let st = wd.stats();
+        assert!(
+            st.ticks >= 1 && st.reraises >= 1,
+            "expected >=1 watchdog tick & re-raise while waiting, got {st:?}"
+        );
+
+        // Scoped periodic re-raise wrapper runs closure and performs periodic re-raises while active
+        let prev_reraises = wd.stats().reraises;
+        let out = wd.run_with_periodic_reraise(|| {
+            std::thread::sleep(Duration::from_millis(25));
+            42usize
+        });
+        assert_eq!(out, 42);
+        assert!(
+            wd.stats().reraises > prev_reraises,
+            "expected periodic re-raise during run_with_periodic_reraise"
+        );
+
+        // 2. Disabled watchdog (0 ms) performs zero ticks/re-raises
+        let wd_off = AneSharedEventWatchdog::with_interval_ms(&ctx.device, 0).unwrap();
+        assert!(!wd_off.is_enabled());
+        assert_eq!(wd_off.watchdog_ms(), 0);
+        let out_off = wd_off.run_with_periodic_reraise(|| 7usize);
+        assert_eq!(out_off, 7);
+        assert!(!wd_off.wait_until(99, Duration::from_millis(5)));
+        assert_eq!(wd_off.stats().ticks, 0);
+        assert_eq!(wd_off.stats().reraises, 0);
+    }
+
+    #[test]
+    fn ane_bridge_vec16b_aligned_and_odd_tail_parity() {
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        let bridge = AneBridgePipelines::compile(&mut ctx).expect("compile ane_bridge.metal");
+        let mut rng = Lcg::new(0x16B0_C0DE);
+
+        // Test BOTH 16-byte aligned dimensions (hitting uint4 fast path) AND odd/unaligned
+        // dimensions (hitting scalar tail + partial boundary paths) for 0-ULP bit-exactness!
+        let cases: &[(usize, usize, usize, usize, usize, usize, usize, usize)] = &[
+            // (B, K_full, k0, K_t, N_full, n0, N_t, valid_n)
+            (16, 256, 0, 320, 256, 0, 256, 256),  // 16B aligned + K zero-pad
+            (16, 256, 64, 128, 384, 64, 128, 128), // 16B aligned with non-zero k0/n0
+            (13, 131, 5, 139, 141, 3, 135, 131),  // completely odd dims & offsets!
+            (7, 133, 3, 160, 144, 0, 128, 123),   // aligned K_t/N_t with odd K_full/valid_n tail!
+        ];
+
+        for &(b, k_full, k0, k_t, n_full, n0, n_t, valid_n) in cases {
+            // --- 1. ane_bf16_to_fp16_tile (including clamp to +/-65504 and K zero-padding) ---
+            let mut x_bf16: Vec<u16> = (0..b * k_full)
+                .map(|_| f32_to_bf16_rne(rng.next_f32() * 120.0))
+                .collect();
+            // Inject extreme BF16 values (> 65504 and < -65504) to verify exact clamping!
+            x_bf16[0] = f32_to_bf16_rne(100_000.0);
+            if x_bf16.len() > 1 {
+                x_bf16[1] = f32_to_bf16_rne(-100_000.0);
+            }
+            let x_mtl = MtlBuffer::from_slice(&ctx.device, &x_bf16).unwrap();
+            let dst_fp16 = MtlBuffer::alloc(&ctx.device, b * k_t * 2).unwrap();
+            dst_fp16.as_mut_slice::<u16>(b * k_t).fill(0x3C00); // sentinel 1.0h
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            bridge.encode_bf16_to_fp16_tile(&enc, &x_mtl, 0, &dst_fp16, b, k_full, k0, k_t);
+            enc.endEncoding();
+            cb.commit();
+            ctx.wait_cb(&cb);
+
+            let got_fp16 = dst_fp16.as_slice::<u16>(b * k_t);
+            for row in 0..b {
+                for col in 0..k_t {
+                    let sc = k0 + col;
+                    let expected = if sc < k_full {
+                        let v = bf16_to_f32(x_bf16[row * k_full + sc]).clamp(-65504.0, 65504.0);
+                        f16::from_f32(v).to_bits()
+                    } else {
+                        0u16
+                    };
+                    assert_eq!(
+                        got_fp16[row * k_t + col], expected,
+                        "ane_bf16_to_fp16_tile 0-ULP mismatch at case ({b},{k_full},{k0},{k_t}) row={row} col={col}"
+                    );
+                }
+            }
+
+            // --- 2. ane_dequant_bf16_tile_to_fp16 (rows/cols with M and K zero-padding) ---
+            let m_full = b.saturating_sub(2).max(1);
+            let w_dst_fp16 = MtlBuffer::alloc(&ctx.device, b * k_t * 2).unwrap();
+            w_dst_fp16.as_mut_slice::<u16>(b * k_t).fill(0x3C00);
+            let cb_w = ctx.new_command_buffer();
+            let enc_w = MetalContext::new_serial_encoder(&cb_w);
+            bridge
+                .encode_dequant_ggml_tile(
+                    &enc_w,
+                    GgmlType::BF16,
+                    &x_mtl,
+                    0,
+                    None,
+                    &w_dst_fp16,
+                    m_full,
+                    k_full,
+                    0,
+                    k0,
+                    b,
+                    k_t,
+                )
+                .unwrap();
+            enc_w.endEncoding();
+            cb_w.commit();
+            ctx.wait_cb(&cb_w);
+
+            let got_w = w_dst_fp16.as_slice::<u16>(b * k_t);
+            for row in 0..b {
+                for col in 0..k_t {
+                    let sc = k0 + col;
+                    let expected = if row < m_full && sc < k_full {
+                        let v = bf16_to_f32(x_bf16[row * k_full + sc]).clamp(-65504.0, 65504.0);
+                        f16::from_f32(v).to_bits()
+                    } else {
+                        0u16
+                    };
+                    assert_eq!(
+                        got_w[row * k_t + col], expected,
+                        "ane_dequant_bf16_tile_to_fp16 0-ULP mismatch at row={row} col={col}"
+                    );
+                }
+            }
+
+            // --- 3. ane_accum_fp16_{1,2,4,6}tile_to_bf16, ane_accum_fp16_to_f32, ane_f32_to_bf16_tile ---
+            // Use exact dyadic FP16 multiples of 1/16 in [-4.0, +4.0] so multi-tile FP32 sums are
+            // strictly associative even under `-ffast-math` and verify 0-ULP bit-exactness!
+            let mut tile_hosts: Vec<Vec<u16>> = Vec::with_capacity(6);
+            let mut tile_bufs: Vec<MtlBuffer> = Vec::with_capacity(6);
+            for _ in 0..6 {
+                let data: Vec<u16> = (0..b * n_t)
+                    .map(|_| {
+                        let v = ((rng.next_u32() % 129) as f32 - 64.0) * 0.0625;
+                        f16::from_f32(v).to_bits()
+                    })
+                    .collect();
+                tile_bufs.push(MtlBuffer::from_slice(&ctx.device, &data).unwrap());
+                tile_hosts.push(data);
+            }
+            let init_bf16: Vec<u16> = (0..b * n_full)
+                .map(|_| {
+                    let v = ((rng.next_u32() % 97) as f32 - 48.0) * 0.0625;
+                    f32_to_bf16_rne(v)
+                })
+                .collect();
+            let init_f32: Vec<f32> = (0..b * n_full)
+                .map(|_| ((rng.next_u32() % 97) as f32 - 48.0) * 0.0625)
+                .collect();
+            let src_f32_host: Vec<f32> = (0..b * n_t)
+                .map(|_| ((rng.next_u32() % 161) as f32 - 80.0) * 0.0625)
+                .collect();
+            let src_f32_buf = MtlBuffer::from_slice(&ctx.device, &src_f32_host).unwrap();
+
+            for &add_mode in &[false, true] {
+                for &k_tiles in &[1usize, 2, 4, 6] {
+                    let dst_bf16 = MtlBuffer::from_slice(&ctx.device, &init_bf16).unwrap();
+                    let cb_a = ctx.new_command_buffer();
+                    let enc_a = MetalContext::new_serial_encoder(&cb_a);
+                    let refs: Vec<&MtlBuffer> = tile_bufs[..k_tiles].iter().collect();
+                    bridge
+                        .encode_accum_fp16_k_tiles_to_bf16(
+                            &enc_a, &refs, None, &dst_bf16, 0, b, n_full, n0, n_t, valid_n,
+                            add_mode,
+                        )
+                        .unwrap();
+                    enc_a.endEncoding();
+                    cb_a.commit();
+                    ctx.wait_cb(&cb_a);
+
+                    let got = dst_bf16.as_slice::<u16>(b * n_full);
+                    for row in 0..b {
+                        for col in 0..n_full {
+                            let idx = row * n_full + col;
+                            let expected = if col >= n0 && col < n0 + valid_n {
+                                let sc = row * n_t + (col - n0);
+                                let mut acc = match k_tiles {
+                                    1 => f16::from_bits(tile_hosts[0][sc]).to_f32(),
+                                    2 => {
+                                        f16::from_bits(tile_hosts[0][sc]).to_f32()
+                                            + f16::from_bits(tile_hosts[1][sc]).to_f32()
+                                    }
+                                    4 => {
+                                        (f16::from_bits(tile_hosts[0][sc]).to_f32()
+                                            + f16::from_bits(tile_hosts[1][sc]).to_f32())
+                                            + (f16::from_bits(tile_hosts[2][sc]).to_f32()
+                                                + f16::from_bits(tile_hosts[3][sc]).to_f32())
+                                    }
+                                    6 => {
+                                        (f16::from_bits(tile_hosts[0][sc]).to_f32()
+                                            + f16::from_bits(tile_hosts[1][sc]).to_f32())
+                                            + (f16::from_bits(tile_hosts[2][sc]).to_f32()
+                                                + f16::from_bits(tile_hosts[3][sc]).to_f32())
+                                            + (f16::from_bits(tile_hosts[4][sc]).to_f32()
+                                                + f16::from_bits(tile_hosts[5][sc]).to_f32())
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                if add_mode {
+                                    acc += bf16_to_f32(init_bf16[idx]);
+                                }
+                                f32_to_bf16_rne(acc)
+                            } else {
+                                init_bf16[idx]
+                            };
+                            assert_eq!(
+                                got[idx], expected,
+                                "ane_accum_{k_tiles}tile (add={add_mode}) 0-ULP mismatch at ({b},{n_full},{n0},{n_t},{valid_n}) row={row} col={col}"
+                            );
+                        }
+                    }
+                }
+
+                // ane_accum_fp16_to_f32
+                let dst_f32 = MtlBuffer::from_slice(&ctx.device, &init_f32).unwrap();
+                let cb_f32 = ctx.new_command_buffer();
+                let enc_f32 = MetalContext::new_serial_encoder(&cb_f32);
+                bridge.encode_accum_fp16_to_f32(
+                    &enc_f32,
+                    &tile_bufs[0],
+                    &dst_f32,
+                    0,
+                    b,
+                    n_full,
+                    n0,
+                    n_t,
+                    valid_n,
+                    add_mode,
+                );
+                enc_f32.endEncoding();
+                cb_f32.commit();
+                ctx.wait_cb(&cb_f32);
+
+                let got_f32 = dst_f32.as_slice::<f32>(b * n_full);
+                for row in 0..b {
+                    for col in 0..n_full {
+                        let idx = row * n_full + col;
+                        let expected = if col >= n0 && col < n0 + valid_n {
+                            let mut acc = f16::from_bits(tile_hosts[0][row * n_t + (col - n0)]).to_f32();
+                            if add_mode {
+                                acc += init_f32[idx];
+                            }
+                            acc
+                        } else {
+                            init_f32[idx]
+                        };
+                        assert_eq!(
+                            got_f32[idx].to_bits(),
+                            expected.to_bits(),
+                            "ane_accum_fp16_to_f32 (add={add_mode}) 0-ULP mismatch at row={row} col={col}"
+                        );
+                    }
+                }
+
+                // ane_f32_to_bf16_tile
+                let dst_bf16_from_f32 = MtlBuffer::from_slice(&ctx.device, &init_bf16).unwrap();
+                let cb_fb = ctx.new_command_buffer();
+                let enc_fb = MetalContext::new_serial_encoder(&cb_fb);
+                bridge.encode_f32_to_bf16_tile(
+                    &enc_fb,
+                    &src_f32_buf,
+                    &dst_bf16_from_f32,
+                    0,
+                    b,
+                    n_full,
+                    n0,
+                    n_t,
+                    valid_n,
+                    add_mode,
+                );
+                enc_fb.endEncoding();
+                cb_fb.commit();
+                ctx.wait_cb(&cb_fb);
+
+                let got_fb = dst_bf16_from_f32.as_slice::<u16>(b * n_full);
+                for row in 0..b {
+                    for col in 0..n_full {
+                        let idx = row * n_full + col;
+                        let expected = if col >= n0 && col < n0 + valid_n {
+                            let mut acc = src_f32_host[row * n_t + (col - n0)];
+                            if add_mode {
+                                acc += bf16_to_f32(init_bf16[idx]);
+                            }
+                            f32_to_bf16_rne(acc)
+                        } else {
+                            init_bf16[idx]
+                        };
+                        assert_eq!(
+                            got_fb[idx], expected,
+                            "ane_f32_to_bf16_tile (add={add_mode}) 0-ULP mismatch at row={row} col={col}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

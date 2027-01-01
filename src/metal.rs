@@ -1,8 +1,9 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -256,6 +257,80 @@ static METAL4_DEMOTED: AtomicBool = AtomicBool::new(false);
 /// Total number of Metal command buffer waits that tripped `PEWTER_GPU_TIMEOUT_SECS`.
 static GPU_TIMEOUT_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Process-wide flag set whenever any Metal command buffer finishes with `GpuWaitOutcome::Error`
+/// or `GpuWaitOutcome::TimedOut`, so checkpointing / inference paths never persist poisoned state.
+static HAD_GPU_ERROR: AtomicBool = AtomicBool::new(false);
+
+/// Total number of GPU command-buffer error or timeout events observed in this process.
+static GPU_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Most recent GPU command-buffer error or timeout diagnostic message.
+static LAST_GPU_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn record_gpu_error(msg: String) {
+    HAD_GPU_ERROR.store(true, Ordering::Release);
+    GPU_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+    let slot = LAST_GPU_ERROR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(msg);
+    }
+}
+
+/// Returns `true` if any Metal command buffer has failed (`GpuWaitOutcome::Error`) or timed out
+/// (`GpuWaitOutcome::TimedOut`) since process start or the last [`clear_gpu_error()`].
+#[inline]
+pub fn had_gpu_error() -> bool {
+    HAD_GPU_ERROR.load(Ordering::Acquire)
+}
+
+/// Returns the most recent Metal command-buffer error or timeout message, if any.
+pub fn last_gpu_error() -> Option<String> {
+    LAST_GPU_ERROR
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+}
+
+/// Total number of Metal command-buffer errors and timeouts recorded in this process.
+#[inline]
+pub fn gpu_error_count() -> u64 {
+    GPU_ERROR_COUNT.load(Ordering::Relaxed)
+}
+
+/// Clear the recorded GPU error latch (`had_gpu_error()` -> `false`, `last_gpu_error()` -> `None`).
+pub fn clear_gpu_error() {
+    HAD_GPU_ERROR.store(false, Ordering::Release);
+    if let Some(slot) = LAST_GPU_ERROR.get()
+        && let Ok(mut guard) = slot.lock()
+    {
+        *guard = None;
+    }
+}
+
+fn format_cb_error(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> String {
+    if let Some(err) = cb.error() {
+        format!(
+            "Metal command buffer error (status={:?}): {}",
+            cb.status(),
+            err.localizedDescription()
+        )
+    } else {
+        format!("Metal command buffer failed (status={:?})", cb.status())
+    }
+}
+
+pub(crate) fn outcome_to_checked_result(
+    outcome: GpuWaitOutcome,
+    detail: Option<String>,
+) -> Result<(), String> {
+    match outcome {
+        GpuWaitOutcome::Completed => Ok(()),
+        GpuWaitOutcome::Error => Err(detail
+            .unwrap_or_else(|| "Metal command buffer completed with GPU error status".to_string())),
+        GpuWaitOutcome::TimedOut => Err(detail
+            .unwrap_or_else(|| "Metal command buffer timed out and was quarantined".to_string())),
+    }
+}
+
 /// Process-lifetime quarantine holding timed-out `MTLCommandBuffer` handles so Metal / GPU
 /// hardware never hits a use-after-free if an unresponsive command buffer finishes late.
 struct QuarantinedCommandBuffer {
@@ -313,8 +388,8 @@ fn quarantine_and_demote_cb(cb: &ProtocolObject<dyn MTLCommandBuffer>, waited: D
     }
     let count = GPU_TIMEOUT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     let was_demoted = METAL4_DEMOTED.swap(true, Ordering::AcqRel);
-    eprintln!(
-        "[pewter] WARNING: Metal command buffer timed out after {:.1}s (status={:?}, count={count}); \
+    let msg = format!(
+        "Metal command buffer timed out after {:.1}s (status={:?}, count={count}); \
          quarantined handle for process lifetime{}",
         waited.as_secs_f64(),
         cb.status(),
@@ -324,6 +399,8 @@ fn quarantine_and_demote_cb(cb: &ProtocolObject<dyn MTLCommandBuffer>, waited: D
             " and demoted to independent Metal 3 command queue"
         }
     );
+    eprintln!("[pewter] WARNING: {msg}");
+    record_gpu_error(msg);
 }
 
 /// Deterministic, lock-free-compatible state machine modeling GPU timeout detection,
@@ -384,9 +461,24 @@ impl<H> GpuTimeoutDemotionMachine<H> {
     }
 }
 
+#[inline]
+fn finalize_cb_wait(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> GpuWaitOutcome {
+    cb.waitUntilCompleted();
+    if cb.status() == MTLCommandBufferStatus::Error || cb.error().is_some() {
+        let msg = format_cb_error(cb);
+        eprintln!("[pewter] ERROR: {msg}");
+        record_gpu_error(msg);
+        GpuWaitOutcome::Error
+    } else {
+        GpuWaitOutcome::Completed
+    }
+}
+
 /// Wait for `cb` using awake-CPU polling when `wait_awake_for_resident(is_resident)` is true,
 /// else sleep-polling under the bounded `PEWTER_GPU_TIMEOUT_SECS` watchdog (or blocking
 /// `waitUntilCompleted()` when `PEWTER_GPU_TIMEOUT_SECS=0`).
+///
+/// Any GPU error or timeout is logged and latched into [`had_gpu_error()`] / [`last_gpu_error()`].
 #[inline]
 pub fn wait_command_buffer_if(cb: &ProtocolObject<dyn MTLCommandBuffer>, is_resident: bool) {
     let _ = wait_command_buffer_with_mode_and_timeout(
@@ -394,6 +486,21 @@ pub fn wait_command_buffer_if(cb: &ProtocolObject<dyn MTLCommandBuffer>, is_resi
         wait_awake_for_resident(is_resident),
         gpu_timeout_duration(),
     );
+}
+
+/// Checked variant of [`wait_command_buffer_if`] that propagates GPU command-buffer errors and
+/// timeouts as `Err(String)` (while also latching [`had_gpu_error()`] / [`last_gpu_error()`]).
+#[inline]
+pub fn wait_command_buffer_if_checked(
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    is_resident: bool,
+) -> Result<(), String> {
+    let outcome = wait_command_buffer_with_mode_and_timeout(
+        cb,
+        wait_awake_for_resident(is_resident),
+        gpu_timeout_duration(),
+    );
+    outcome_to_checked_result(outcome, last_gpu_error())
 }
 
 #[inline]
@@ -413,12 +520,7 @@ fn wait_command_buffer_with_mode_and_timeout(
             | MTLCommandBufferStatus::Completed
             | MTLCommandBufferStatus::Error
     ) {
-        cb.waitUntilCompleted();
-        return if initial == MTLCommandBufferStatus::Error {
-            GpuWaitOutcome::Error
-        } else {
-            GpuWaitOutcome::Completed
-        };
+        return finalize_cb_wait(cb);
     }
 
     let start = Instant::now();
@@ -434,12 +536,7 @@ fn wait_command_buffer_with_mode_and_timeout(
                 status,
                 MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
             ) {
-                cb.waitUntilCompleted();
-                return if status == MTLCommandBufferStatus::Error {
-                    GpuWaitOutcome::Error
-                } else {
-                    GpuWaitOutcome::Completed
-                };
+                return finalize_cb_wait(cb);
             }
             spins = spins.wrapping_add(1);
             if (spins & 0x3FF) == 0 && start.elapsed() >= spin_cap {
@@ -450,12 +547,7 @@ fn wait_command_buffer_with_mode_and_timeout(
     }
 
     let Some(max_wait) = timeout else {
-        cb.waitUntilCompleted();
-        return if cb.status() == MTLCommandBufferStatus::Error {
-            GpuWaitOutcome::Error
-        } else {
-            GpuWaitOutcome::Completed
-        };
+        return finalize_cb_wait(cb);
     };
 
     // Bounded sleep-polling watchdog after the awake spin threshold: guarantees we never hang
@@ -468,12 +560,7 @@ fn wait_command_buffer_with_mode_and_timeout(
             status,
             MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
         ) {
-            cb.waitUntilCompleted();
-            return if status == MTLCommandBufferStatus::Error {
-                GpuWaitOutcome::Error
-            } else {
-                GpuWaitOutcome::Completed
-            };
+            return finalize_cb_wait(cb);
         }
         let elapsed = start.elapsed();
         if elapsed >= max_wait {
@@ -495,9 +582,590 @@ fn wait_command_buffer_with_mode_and_timeout(
 /// multi-second prefills fall back to sleeping), then calls `cb.waitUntilCompleted()`
 /// to synchronize Metal's completion barriers and error state.
 /// When `false`, delegates directly to `cb.waitUntilCompleted()` with zero overhead.
+///
+/// Any GPU error or timeout is logged and latched into [`had_gpu_error()`] / [`last_gpu_error()`].
 #[inline]
 pub fn wait_command_buffer(cb: &ProtocolObject<dyn MTLCommandBuffer>) {
     wait_command_buffer_with_mode(cb, wait_awake_enabled());
+}
+
+/// Checked variant of [`wait_command_buffer`] returning `Err(String)` on `GpuWaitOutcome::Error`
+/// or `GpuWaitOutcome::TimedOut` (while latching [`had_gpu_error()`] / [`last_gpu_error()`]).
+#[inline]
+pub fn wait_command_buffer_checked(
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Result<(), String> {
+    let outcome = wait_command_buffer_with_mode_and_timeout(
+        cb,
+        wait_awake_enabled(),
+        gpu_timeout_duration(),
+    );
+    outcome_to_checked_result(outcome, last_gpu_error())
+}
+
+// =============================================================================
+// MTLBinaryArchive Size Cap (64 MiB default, `Strata` #12554)
+// =============================================================================
+
+/// Default maximum `MTLBinaryArchive` file size in MiB (`PEWTER_BINARY_ARCHIVE_MAX_MIB`,
+/// default `64` MiB; `0` disables archive persistence) to prevent multi-GB startup Malloc bloat.
+pub const DEFAULT_BINARY_ARCHIVE_MAX_MIB: usize = 64;
+
+pub(crate) fn parse_binary_archive_max_bytes(raw: &str) -> Option<u64> {
+    let mib = raw.trim().parse::<u64>().ok()?;
+    Some(mib.saturating_mul(1024 * 1024))
+}
+
+/// Configured `MTLBinaryArchive` cap in bytes (`PEWTER_BINARY_ARCHIVE_MAX_MIB`, default `64` MiB).
+pub fn binary_archive_max_bytes() -> u64 {
+    std::env::var("PEWTER_BINARY_ARCHIVE_MAX_MIB")
+        .ok()
+        .and_then(|v| parse_binary_archive_max_bytes(&v))
+        .unwrap_or((DEFAULT_BINARY_ARCHIVE_MAX_MIB as u64) * 1024 * 1024)
+}
+
+/// Validate an existing `MTLBinaryArchive` file against `max_bytes` before loading.
+/// Returns `true` if the file exists and is within `max_bytes`; removes oversized files and
+/// returns `false` so the caller rebuilds cleanly.
+pub(crate) fn check_existing_archive_within_cap(path: &Path, max_bytes: u64) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if max_bytes == 0 {
+        let _ = std::fs::remove_file(path);
+        return false;
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() <= max_bytes => true,
+        Ok(meta) => {
+            eprintln!(
+                "[pewter] Binary archive '{}' is {:.1} MiB (> {:.1} MiB cap); deleting and rebuilding cleanly",
+                path.display(),
+                meta.len() as f64 / (1024.0 * 1024.0),
+                max_bytes as f64 / (1024.0 * 1024.0),
+            );
+            let _ = std::fs::remove_file(path);
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Commit a serialized temporary binary archive `tmp_path` to `final_path` only if its size is
+/// `<= max_bytes`; otherwise delete both `tmp_path` and any stale `final_path` to prevent bloat.
+pub(crate) fn commit_archive_within_cap(tmp_path: &Path, final_path: &Path, max_bytes: u64) -> bool {
+    if max_bytes == 0 {
+        let _ = std::fs::remove_file(tmp_path);
+        let _ = std::fs::remove_file(final_path);
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(tmp_path) else {
+        let _ = std::fs::remove_file(tmp_path);
+        return false;
+    };
+    if meta.len() > max_bytes {
+        eprintln!(
+            "[pewter] Serialized binary archive '{}' is {:.1} MiB (> {:.1} MiB cap); skipping persistence",
+            final_path.display(),
+            meta.len() as f64 / (1024.0 * 1024.0),
+            max_bytes as f64 / (1024.0 * 1024.0),
+        );
+        let _ = std::fs::remove_file(tmp_path);
+        let _ = std::fs::remove_file(final_path);
+        return false;
+    }
+    if std::fs::rename(tmp_path, final_path).is_err() {
+        let _ = std::fs::remove_file(tmp_path);
+        return false;
+    }
+    true
+}
+
+// =============================================================================
+// OOM Reclaimer Callback Hook (`oxil` #109)
+// =============================================================================
+
+type OomReclaimerCallback = Arc<dyn Fn(usize) -> usize + Send + Sync>;
+
+static OOM_RECLAIMERS: OnceLock<Mutex<Vec<(usize, OomReclaimerCallback)>>> = OnceLock::new();
+static NEXT_OOM_RECLAIMER_ID: AtomicUsize = AtomicUsize::new(1);
+
+thread_local! {
+    static IN_OOM_RECLAIM: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Register a process-wide OOM reclaimer callback invoked when `MtlBuffer::alloc` (or
+/// `MtlBuffer::from_slice`) encounters a nil Metal allocation before returning an OOM error.
+///
+/// The callback receives `requested_bytes` and returns an estimate of bytes freed.
+/// Returns a unique registration ID that may later be passed to [`unregister_oom_reclaimer`].
+pub fn register_oom_reclaimer<F>(reclaimer: F) -> usize
+where
+    F: Fn(usize) -> usize + Send + Sync + 'static,
+{
+    let id = NEXT_OOM_RECLAIMER_ID.fetch_add(1, Ordering::Relaxed);
+    let registry = OOM_RECLAIMERS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut list) = registry.lock() {
+        list.push((id, Arc::new(reclaimer)));
+    }
+    id
+}
+
+/// Unregister a previously registered OOM reclaimer callback by ID.
+pub fn unregister_oom_reclaimer(id: usize) -> bool {
+    let Some(registry) = OOM_RECLAIMERS.get() else {
+        return false;
+    };
+    if let Ok(mut list) = registry.lock()
+        && let Some(pos) = list.iter().position(|(rid, _)| *rid == id)
+    {
+        list.swap_remove(pos);
+        return true;
+    }
+    false
+}
+
+/// Invoke all registered OOM reclaimer callbacks (plus macOS allocator pressure relief) without
+/// holding the registry lock. Re-entrancy guarded on the calling thread to prevent recursion if a
+/// reclaimer performs a small allocation. Returns total estimated bytes reclaimed.
+pub fn try_reclaim_on_oom(requested_bytes: usize) -> usize {
+    let entered = IN_OOM_RECLAIM.with(|flag| {
+        if flag.get() {
+            false
+        } else {
+            flag.set(true);
+            true
+        }
+    });
+    if !entered {
+        return 0;
+    }
+
+    struct ReclaimReset;
+    impl Drop for ReclaimReset {
+        fn drop(&mut self) {
+            IN_OOM_RECLAIM.with(|flag| flag.set(false));
+        }
+    }
+    let _reset = ReclaimReset;
+
+    let callbacks: Vec<OomReclaimerCallback> = OOM_RECLAIMERS
+        .get()
+        .and_then(|m| m.lock().ok().map(|v| v.iter().map(|(_, cb)| Arc::clone(cb)).collect()))
+        .unwrap_or_default();
+
+    let mut reclaimed = 0usize;
+    for cb in callbacks {
+        reclaimed = reclaimed.saturating_add(cb(requested_bytes));
+    }
+    reclaimed = reclaimed.saturating_add(crate::sysmon::release_free_host_memory());
+    reclaimed
+}
+
+// =============================================================================
+// IOKit `gpu-core-count` Detection + Wave-Fit Split-K (`ashhart/HKV` PR #59)
+// =============================================================================
+
+/// Chip-name fallback for Apple Silicon GPU core count when IOKit is unavailable.
+pub fn estimate_gpu_core_count_from_name(device_name: &str) -> u32 {
+    let lower = device_name.to_ascii_lowercase();
+    let is_ultra = lower.contains("ultra");
+    let is_max = lower.contains("max");
+    let is_pro = lower.contains("pro");
+    match parse_apple_silicon_arch_gen(device_name) {
+        Some(13) => {
+            // M1 family
+            if is_ultra {
+                64
+            } else if is_max {
+                32
+            } else if is_pro {
+                14
+            } else {
+                8
+            }
+        }
+        Some(14) => {
+            // M2 family
+            if is_ultra {
+                76
+            } else if is_max {
+                38
+            } else if is_pro {
+                19
+            } else {
+                10
+            }
+        }
+        Some(15) => {
+            // M3 family
+            if is_ultra {
+                80
+            } else if is_max {
+                40
+            } else if is_pro {
+                18
+            } else {
+                10
+            }
+        }
+        Some(16) => {
+            // M4 family
+            if is_ultra {
+                80
+            } else if is_max {
+                40
+            } else if is_pro {
+                20
+            } else {
+                10
+            }
+        }
+        Some(arch_gen) if arch_gen >= 17 => {
+            // M5+ family
+            if is_ultra {
+                80
+            } else if is_max {
+                40
+            } else if is_pro {
+                20
+            } else {
+                10
+            }
+        }
+        _ => 16,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_iokit_gpu_core_count() -> Option<u32> {
+    use std::ffi::{CString, c_char, c_int};
+    use std::ptr;
+
+    type CfTypeRef = *const c_void;
+    type CfAllocatorRef = *const c_void;
+    type CfMutableDictionaryRef = *mut c_void;
+    type CfStringRef = *const c_void;
+    type CfNumberRef = *const c_void;
+    type MachPort = u32;
+    type IoObject = MachPort;
+    type IoIterator = IoObject;
+    type KernReturn = i32;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT64_TYPE: c_int = 4;
+    const K_IORETURN_SUCCESS: KernReturn = 0;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: CfTypeRef);
+        fn CFStringCreateWithCString(
+            alloc: CfAllocatorRef,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CfStringRef;
+        fn CFNumberGetValue(
+            number: CfNumberRef,
+            the_type: c_int,
+            value_ptr: *mut c_void,
+        ) -> bool;
+        fn CFGetTypeID(cf: CfTypeRef) -> usize;
+        fn CFNumberGetTypeID() -> usize;
+    }
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> CfMutableDictionaryRef;
+        fn IOServiceGetMatchingServices(
+            main_port: MachPort,
+            matching: CfMutableDictionaryRef,
+            existing: *mut IoIterator,
+        ) -> KernReturn;
+        fn IOIteratorNext(iterator: IoIterator) -> IoObject;
+        fn IORegistryEntryCreateCFProperty(
+            entry: IoObject,
+            key: CfStringRef,
+            allocator: CfAllocatorRef,
+            options: u32,
+        ) -> CfTypeRef;
+        fn IOObjectRelease(object: IoObject) -> KernReturn;
+    }
+
+    struct CfGuard(CfTypeRef);
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    static CACHED_CORES: OnceLock<Option<u32>> = OnceLock::new();
+    *CACHED_CORES.get_or_init(|| unsafe {
+        let svc_name = CString::new("IOAccelerator").ok()?;
+        let matching = IOServiceMatching(svc_name.as_ptr());
+        if matching.is_null() {
+            return None;
+        }
+        let mut iter: IoIterator = 0;
+        if IOServiceGetMatchingServices(0, matching, &mut iter) != K_IORETURN_SUCCESS {
+            return None;
+        }
+        let key_c = CString::new("gpu-core-count").ok()?;
+        let key_cf = CFStringCreateWithCString(
+            ptr::null(),
+            key_c.as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if key_cf.is_null() {
+            let _ = IOObjectRelease(iter);
+            return None;
+        }
+        let key_guard = CfGuard(key_cf);
+
+        let mut found: Option<u32> = None;
+        let mut serv = IOIteratorNext(iter);
+        while serv != 0 {
+            if found.is_none() {
+                let raw = IORegistryEntryCreateCFProperty(serv, key_guard.0, ptr::null(), 0);
+                if !raw.is_null() {
+                    let raw_guard = CfGuard(raw);
+                    if CFGetTypeID(raw_guard.0) == CFNumberGetTypeID() {
+                        let mut val: i64 = 0;
+                        if CFNumberGetValue(
+                            raw_guard.0,
+                            K_CF_NUMBER_SINT64_TYPE,
+                            (&mut val as *mut i64) as *mut c_void,
+                        ) && val > 0
+                            && val <= 1024
+                        {
+                            found = Some(val as u32);
+                        }
+                    }
+                }
+            }
+            let _ = IOObjectRelease(serv);
+            serv = IOIteratorNext(iter);
+        }
+        let _ = IOObjectRelease(iter);
+        found
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_iokit_gpu_core_count() -> Option<u32> {
+    None
+}
+
+/// Detect the active Apple Silicon GPU core count via IOKit `IOAccelerator` `gpu-core-count`
+/// (cached once per process, zero-panic) with chip-name fallback (`7..=80` across M1–M5 Ultra).
+pub fn detect_gpu_core_count(device_name: &str) -> u32 {
+    query_iokit_gpu_core_count()
+        .filter(|&c| c > 0)
+        .unwrap_or_else(|| estimate_gpu_core_count_from_name(device_name))
+        .max(1)
+}
+
+/// Wave-Fit Split-K planner (`ashhart/HKV` PR #59):
+/// picks a split count in `1..=max(1, kv_len / min_kv_per_split.max(1))` targeting
+/// `gpu_core_count * 2` total threadgroups (`n_heads * split_k <= gpu_core_count * 2`) while
+/// snapping down sparse straggler tail waves (`0 < (tgs % gpu_cores) < gpu_cores / 2`) so every
+/// launched wave maintains `>= 50%` GPU core utilization.
+pub fn wavefit_split_k_for_cores(
+    gpu_core_count: u32,
+    n_heads: usize,
+    kv_len: usize,
+    min_kv_per_split: usize,
+) -> usize {
+    if n_heads == 0 || kv_len == 0 {
+        return 1;
+    }
+    let cores = (gpu_core_count as usize).max(1);
+    let min_kv = min_kv_per_split.max(1);
+    let max_splits = (kv_len / min_kv).max(1);
+    if max_splits <= 1 {
+        return 1;
+    }
+
+    let target_tgs = cores.saturating_mul(2);
+    if n_heads >= target_tgs {
+        return 1;
+    }
+
+    let mut split_k = (target_tgs / n_heads).min(max_splits).max(1);
+
+    let tgs = n_heads.saturating_mul(split_k);
+    if tgs > cores {
+        let tail = tgs % cores;
+        if tail > 0 && tail.saturating_mul(2) < cores {
+            let snapped = (cores / n_heads).max(1);
+            if snapped < split_k {
+                split_k = snapped;
+            }
+        }
+    }
+
+    split_k.max(1)
+}
+
+// =============================================================================
+// UMA Sentinel Spin-Wait (`haseebeqx/mist` `dc3f800c40`)
+// =============================================================================
+
+pub(crate) fn parse_uma_sentinel_value(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    )
+}
+
+/// Whether `PEWTER_UMA_SENTINEL` lock-free UMA spin-waiting is enabled for Low-RAM router syncs
+/// (default `true` ON — verified `+38.67%` decode / `-21.96%` wall on M1 Pro `--pups-low-ram`;
+/// set `PEWTER_UMA_SENTINEL=0` to disable).
+pub fn uma_sentinel_enabled() -> bool {
+    std::env::var("PEWTER_UMA_SENTINEL")
+        .ok()
+        .map(|v| parse_uma_sentinel_value(&v))
+        .unwrap_or(true)
+}
+
+/// Adaptive lock-free spin-wait on a shared `AtomicU32` until `predicate(val)` becomes true or
+/// `timeout_ms` elapses:
+/// 1. Hot tight `std::hint::spin_loop()` for the first `200 µs` (zero Mach IPC wakeups).
+/// 2. Cooperative `std::thread::yield_now()` from `200 µs .. 2 ms`.
+/// 3. Short sleep backoff (`50 µs ..= 500 µs`) beyond `2 ms` until `timeout_ms`.
+pub(crate) fn spin_wait_atomic_u32(
+    atom: &AtomicU32,
+    timeout_ms: u64,
+    predicate: impl Fn(u32) -> bool,
+) -> bool {
+    if predicate(atom.load(Ordering::Acquire)) {
+        return true;
+    }
+    if timeout_ms == 0 {
+        return false;
+    }
+
+    let deadline = Duration::from_millis(timeout_ms);
+    let hot_spin_limit = Duration::from_micros(200).min(deadline);
+    let yield_limit = Duration::from_millis(2).min(deadline);
+    let start = Instant::now();
+
+    // Phase 1: hot tight spin
+    let mut spins: u32 = 0;
+    loop {
+        if predicate(atom.load(Ordering::Acquire)) {
+            return true;
+        }
+        spins = spins.wrapping_add(1);
+        if (spins & 0xFF) == 0 && start.elapsed() >= hot_spin_limit {
+            break;
+        }
+        std::hint::spin_loop();
+    }
+
+    // Phase 2: cooperative yield
+    loop {
+        if predicate(atom.load(Ordering::Acquire)) {
+            return true;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= deadline {
+            return predicate(atom.load(Ordering::Acquire));
+        }
+        if elapsed >= yield_limit {
+            break;
+        }
+        std::thread::yield_now();
+    }
+
+    // Phase 3: bounded sleep backoff
+    let mut sleep_us = 50u64;
+    loop {
+        if predicate(atom.load(Ordering::Acquire)) {
+            return true;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= deadline {
+            return predicate(atom.load(Ordering::Acquire));
+        }
+        let rem = deadline.saturating_sub(elapsed);
+        std::thread::sleep(Duration::from_micros(sleep_us).min(rem));
+        sleep_us = (sleep_us * 2).min(500);
+    }
+}
+
+/// Cache-line-isolated (`64 B`) `StorageModeShared` Metal buffer wrapping a single `AtomicU32`
+/// completion stamp (`haseebeqx/mist` `dc3f800c40`) for zero-IPC UMA spin-waiting.
+pub struct UmaSentinel {
+    buf: MtlBuffer,
+}
+
+impl UmaSentinel {
+    /// Dedicated Apple Silicon cache-line size (64 bytes) to eliminate false sharing.
+    pub const SENTINEL_BYTES: usize = 64;
+
+    /// Allocate a zero-initialized 64-byte `StorageModeShared` UMA sentinel buffer.
+    pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
+        let buf = MtlBuffer::alloc(device, Self::SENTINEL_BYTES)?;
+        let this = Self { buf };
+        this.store(0);
+        Ok(this)
+    }
+
+    /// Underlying `MtlBuffer` for binding to a Metal compute/blit command encoder.
+    #[inline]
+    pub fn buffer(&self) -> &MtlBuffer {
+        &self.buf
+    }
+
+    /// Raw `MTLBuffer` protocol reference.
+    #[inline]
+    pub fn raw_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        self.buf.raw()
+    }
+
+    /// Reference to the 64-byte-aligned shared `AtomicU32` sentinel word at byte offset `0`.
+    #[inline]
+    pub fn atomic(&self) -> &AtomicU32 {
+        let ptr = self.buf.contents_ptr() as *const AtomicU32;
+        debug_assert!((ptr as usize).is_multiple_of(std::mem::align_of::<AtomicU32>()));
+        unsafe { &*ptr }
+    }
+
+    /// Read the current sentinel value with `Acquire` ordering.
+    #[inline]
+    pub fn load(&self) -> u32 {
+        self.atomic().load(Ordering::Acquire)
+    }
+
+    /// Write a sentinel value with `Release` ordering.
+    #[inline]
+    pub fn store(&self, val: u32) {
+        self.atomic().store(val, Ordering::Release);
+    }
+
+    /// Reset the sentinel value to `0`.
+    #[inline]
+    pub fn reset(&self) {
+        self.store(0);
+    }
+
+    /// Spin-wait with adaptive yield/sleep fallback until the sentinel equals `expected` or
+    /// `timeout_ms` elapses. Returns `true` if `expected` was observed before timeout.
+    #[inline]
+    pub fn spin_wait_value(&self, expected: u32, timeout_ms: u64) -> bool {
+        spin_wait_atomic_u32(self.atomic(), timeout_ms, |v| v == expected)
+    }
+
+    /// Wrap-safe monotonic spin-wait until the sentinel reaches `>= min_expected` or `timeout_ms`
+    /// elapses. Returns `true` if observed before timeout.
+    #[inline]
+    pub fn spin_wait_at_least(&self, min_expected: u32, timeout_ms: u64) -> bool {
+        spin_wait_atomic_u32(self.atomic(), timeout_ms, |v| {
+            v.wrapping_sub(min_expected) < 0x8000_0000
+        })
+    }
 }
 
 fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
@@ -597,11 +1265,30 @@ unsafe impl Sync for MtlBuffer {}
 
 impl MtlBuffer {
     /// Allocate a zeroed shared-memory Metal buffer of `len_bytes` bytes.
+    ///
+    /// If Metal returns nil (memory pressure / OOM), invokes registered OOM reclaimers via
+    /// [`try_reclaim_on_oom`] and retries once before returning an error (`oxil` #109).
     pub fn alloc(device: &ProtocolObject<dyn MTLDevice>, len_bytes: usize) -> Result<Self> {
         let alloc_len = len_bytes.max(16);
+        if let Some(buf) =
+            device.newBufferWithLength_options(alloc_len, MTLResourceOptions::StorageModeShared)
+        {
+            return Ok(Self {
+                inner: buf,
+                byte_len: len_bytes,
+            });
+        }
+        let reclaimed = try_reclaim_on_oom(alloc_len);
+        eprintln!(
+            "[pewter] Metal buffer alloc failed for {len_bytes} bytes; OOM reclaimers freed {reclaimed} bytes, retrying..."
+        );
         let buf = device
             .newBufferWithLength_options(alloc_len, MTLResourceOptions::StorageModeShared)
-            .ok_or_else(|| anyhow!("Failed to allocate Metal buffer of {len_bytes} bytes"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "Failed to allocate Metal buffer of {len_bytes} bytes (after OOM reclaim of {reclaimed} bytes)"
+                )
+            })?;
         Ok(Self {
             inner: buf,
             byte_len: len_bytes,
@@ -616,6 +1303,23 @@ impl MtlBuffer {
         }
         let ptr = NonNull::new(bytes.as_ptr() as *mut c_void)
             .ok_or_else(|| anyhow!("Null slice pointer"))?;
+        if let Some(buf) = unsafe {
+            device.newBufferWithBytes_length_options(
+                ptr,
+                bytes.len(),
+                MTLResourceOptions::StorageModeShared,
+            )
+        } {
+            return Ok(Self {
+                inner: buf,
+                byte_len: bytes.len(),
+            });
+        }
+        let reclaimed = try_reclaim_on_oom(bytes.len());
+        eprintln!(
+            "[pewter] Metal slice alloc failed for {} bytes; OOM reclaimers freed {reclaimed} bytes, retrying...",
+            bytes.len()
+        );
         let buf = unsafe {
             device.newBufferWithBytes_length_options(
                 ptr,
@@ -625,7 +1329,7 @@ impl MtlBuffer {
         }
         .ok_or_else(|| {
             anyhow!(
-                "Failed to allocate Metal buffer from slice ({} bytes)",
+                "Failed to allocate Metal buffer from slice ({} bytes, after OOM reclaim of {reclaimed} bytes)",
                 bytes.len()
             )
         })?;
@@ -1101,6 +1805,7 @@ pub struct MetalContext {
     pub metal4_supported: bool,
     pub apple10_mpp_supported: bool,
     pub arch_gen: u32,
+    pub gpu_core_count: u32,
     pub unretained_cb: bool,
     pub pipelines: HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
 }
@@ -1127,6 +1832,7 @@ impl MetalContext {
         let metal4_supported = device.supportsFamily(MTLGPUFamily::Metal4);
         let apple10_mpp_supported = supports_apple10_mpp_for_device(&device);
         let arch_gen = metal_arch_gen_for_device(&device);
+        let gpu_core_count = detect_gpu_core_count(&device.name().to_string());
         let (lang_version, lang_version_str) = select_metal_language_version(&device);
         let unretained_cb = unretained_cb_enabled();
 
@@ -1149,9 +1855,39 @@ impl MetalContext {
             metal4_supported,
             apple10_mpp_supported,
             arch_gen,
+            gpu_core_count,
             unretained_cb,
             pipelines: HashMap::new(),
         })
+    }
+
+    /// Wave-Fit Split-K planner (`ashhart/HKV` PR #59) targeting `self.gpu_core_count * 2` total
+    /// threadgroups without straggler tail waves.
+    #[inline]
+    pub fn wavefit_split_k(
+        &self,
+        n_heads: usize,
+        kv_len: usize,
+        min_kv_per_split: usize,
+    ) -> usize {
+        wavefit_split_k_for_cores(self.gpu_core_count, n_heads, kv_len, min_kv_per_split)
+    }
+
+    /// Returns `true` if any Metal command buffer error or timeout has been recorded.
+    #[inline]
+    pub fn had_gpu_error(&self) -> bool {
+        had_gpu_error()
+    }
+
+    /// Returns the most recent Metal command-buffer error or timeout message, if any.
+    pub fn last_gpu_error(&self) -> Option<String> {
+        last_gpu_error()
+    }
+
+    /// Clear the recorded GPU error latch.
+    #[inline]
+    pub fn clear_gpu_error(&self) {
+        clear_gpu_error();
     }
 
     /// Apple Silicon GPU architecture generation (`M1=13`, `M2=14`, `M3=15`, `M4=16`, `M5=17`).
@@ -1260,7 +1996,9 @@ impl MetalContext {
         }
         let sources = expanded_sources.as_slice();
 
-        // Optionally open or create a shader-hashed binary archive for pipeline caching.
+        // Optionally open or create a shader-hashed binary archive for pipeline caching,
+        // enforcing the `PEWTER_BINARY_ARCHIVE_MAX_MIB` (default 64 MiB) cap on load & serialize.
+        let archive_max_bytes = binary_archive_max_bytes();
         let archive_name = cache_dir.map(|_| {
             let hash = compute_pipeline_archive_hash(
                 &self.device_name(),
@@ -1276,8 +2014,10 @@ impl MetalContext {
         let mut archive: Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>> = None;
         let mut archive_dirty = false;
 
-        if let Some(ref path) = archive_path {
-            let loaded = if path.is_file() {
+        if archive_max_bytes > 0
+            && let Some(ref path) = archive_path
+        {
+            let loaded = if check_existing_archive_within_cap(path, archive_max_bytes) {
                 let desc = MTLBinaryArchiveDescriptor::new();
                 let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
                 desc.setUrl(Some(&url));
@@ -1297,6 +2037,10 @@ impl MetalContext {
                     archive_dirty = true;
                 }
             }
+        } else if archive_max_bytes == 0
+            && let Some(ref path) = archive_path
+        {
+            let _ = check_existing_archive_within_cap(path, 0);
         }
 
         for &(label, src) in sources {
@@ -1373,6 +2117,7 @@ impl MetalContext {
         }
 
         if archive_dirty
+            && archive_max_bytes > 0
             && let (Some(arch), Some(path), Some(name)) =
                 (archive, archive_path.as_deref(), archive_name.as_deref())
             && let Some(parent) = path.parent()
@@ -1382,9 +2127,7 @@ impl MetalContext {
             let _ = std::fs::remove_file(&tmp_path);
             let url = NSURL::fileURLWithPath(&NSString::from_str(&tmp_path.to_string_lossy()));
             if arch.serializeToURL_error(&url).is_ok() {
-                if std::fs::rename(&tmp_path, path).is_err() {
-                    let _ = std::fs::remove_file(&tmp_path);
-                }
+                let _ = commit_archive_within_cap(&tmp_path, path, archive_max_bytes);
             } else {
                 let _ = std::fs::remove_file(&tmp_path);
             }
@@ -1451,6 +2194,27 @@ impl MetalContext {
     #[inline]
     pub fn wait_cb(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) {
         wait_command_buffer(cb);
+    }
+
+    /// Checked wait for a committed command buffer that returns `Err(String)` on
+    /// `GpuWaitOutcome::Error` or `GpuWaitOutcome::TimedOut` (and latches `had_gpu_error()` /
+    /// `last_gpu_error()` so checkpointing never saves poisoned state).
+    #[inline]
+    pub fn wait_completed_checked(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<(), String> {
+        wait_command_buffer_checked(cb)
+    }
+
+    /// Resident-aware checked wait for a committed command buffer.
+    #[inline]
+    pub fn wait_completed_if_checked(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        is_resident: bool,
+    ) -> Result<(), String> {
+        wait_command_buffer_if_checked(cb, is_resident)
     }
 
     /// Create a concurrent compute command encoder (`MTLDispatchType::Concurrent`).
@@ -2032,5 +2796,191 @@ mod tests {
             ctx.supports_apple10_int8_prefill(),
             ctx.metal_arch_gen() >= 16
         );
+    }
+
+    #[test]
+    fn gpu_error_propagation_latches_and_wait_completed_checked_works() {
+        assert!(outcome_to_checked_result(GpuWaitOutcome::Completed, None).is_ok());
+        assert!(
+            outcome_to_checked_result(GpuWaitOutcome::Error, Some("boom".to_string()))
+                .unwrap_err()
+                .contains("boom")
+        );
+        assert!(
+            outcome_to_checked_result(GpuWaitOutcome::TimedOut, Some("timeout".to_string()))
+                .unwrap_err()
+                .contains("timeout")
+        );
+
+        clear_gpu_error();
+        assert!(!had_gpu_error());
+        assert!(last_gpu_error().is_none());
+
+        let count_before = gpu_error_count();
+        record_gpu_error("simulated Metal GPU fault".to_string());
+        assert!(had_gpu_error());
+        assert_eq!(
+            last_gpu_error().as_deref(),
+            Some("simulated Metal GPU fault")
+        );
+        assert!(gpu_error_count() >= count_before + 1);
+        clear_gpu_error();
+        assert!(!had_gpu_error());
+        assert!(last_gpu_error().is_none());
+
+        if let Ok(ctx) = MetalContext::new() {
+            let cb = ctx.new_command_buffer();
+            cb.commit();
+            assert!(ctx.wait_completed_checked(&cb).is_ok());
+            assert!(!ctx.had_gpu_error());
+        }
+    }
+
+    #[test]
+    fn binary_archive_size_cap_deletes_oversized_and_allows_bounded() {
+        assert_eq!(parse_binary_archive_max_bytes("64"), Some(64 * 1024 * 1024));
+        assert_eq!(parse_binary_archive_max_bytes(" 0 "), Some(0));
+        assert_eq!(parse_binary_archive_max_bytes("bad"), None);
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("scratch")
+            .join(format!("metal_archive_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = ScratchDirGuard(dir.clone());
+
+        let arch_path = dir.join("pipelines_test.binarchive");
+        let tmp_path = dir.join("pipelines_test.binarchive.tmp");
+
+        // 1. Existing file <= cap is accepted on load.
+        std::fs::write(&arch_path, vec![0xAAu8; 512]).unwrap();
+        assert!(check_existing_archive_within_cap(&arch_path, 1024));
+        assert!(arch_path.is_file());
+
+        // 2. Existing file > cap is deleted and rejected so caller rebuilds cleanly.
+        std::fs::write(&arch_path, vec![0xBBu8; 2048]).unwrap();
+        assert!(!check_existing_archive_within_cap(&arch_path, 1024));
+        assert!(!arch_path.exists());
+
+        // 3. Serialize commit succeeds when <= cap, skips & deletes when > cap.
+        std::fs::write(&tmp_path, vec![0xCCu8; 512]).unwrap();
+        assert!(commit_archive_within_cap(&tmp_path, &arch_path, 1024));
+        assert!(arch_path.is_file());
+        assert!(!tmp_path.exists());
+
+        std::fs::write(&tmp_path, vec![0xDDu8; 2048]).unwrap();
+        assert!(!commit_archive_within_cap(&tmp_path, &arch_path, 1024));
+        assert!(!tmp_path.exists());
+        assert!(!arch_path.exists());
+    }
+
+    #[test]
+    fn oom_reclaimer_hook_runs_guards_reentrancy_and_unregisters() {
+        let called_bytes = Arc::new(AtomicUsize::new(0));
+        let reentrant_result = Arc::new(AtomicUsize::new(usize::MAX));
+        let cb_bytes = Arc::clone(&called_bytes);
+        let cb_reent = Arc::clone(&reentrant_result);
+
+        let id = register_oom_reclaimer(move |req| {
+            cb_bytes.store(req, Ordering::SeqCst);
+            // Nested call on the same thread must short-circuit to 0 without deadlocking/recursing.
+            cb_reent.store(try_reclaim_on_oom(128), Ordering::SeqCst);
+            4096
+        });
+
+        let freed = try_reclaim_on_oom(1_048_576);
+        assert_eq!(called_bytes.load(Ordering::SeqCst), 1_048_576);
+        assert_eq!(reentrant_result.load(Ordering::SeqCst), 0);
+        assert!(freed >= 4096);
+
+        assert!(unregister_oom_reclaimer(id));
+        assert!(!unregister_oom_reclaimer(id));
+    }
+
+    #[test]
+    fn wavefit_split_k_aligns_across_7c_14c_30c_40c_chips_without_stragglers() {
+        // Chip-name fallback estimates
+        assert_eq!(estimate_gpu_core_count_from_name("Apple M1"), 8);
+        assert_eq!(estimate_gpu_core_count_from_name("Apple M1 Pro"), 14);
+        assert_eq!(estimate_gpu_core_count_from_name("Apple M2 Max"), 38);
+        assert_eq!(estimate_gpu_core_count_from_name("Apple M3 Ultra"), 80);
+        assert_eq!(estimate_gpu_core_count_from_name("Apple M4 Max"), 40);
+        assert_eq!(estimate_gpu_core_count_from_name("Apple M5 Pro"), 20);
+
+        // Long KV (max_splits = 64) across 7c, 14c, 30c, 40c chips:
+        // 7c (target = 14 TGs):
+        assert_eq!(wavefit_split_k_for_cores(7, 4, 8192, 128), 3); // 12 <= 14 (tail 5/7 >= 50%)
+        assert_eq!(wavefit_split_k_for_cores(7, 8, 8192, 128), 1); // 8 <= 14 (k=2 -> 16 > 14)
+        assert_eq!(wavefit_split_k_for_cores(7, 16, 8192, 128), 1); // already >= 14
+
+        // 14c (target = 28 TGs, e.g. M1 Pro):
+        assert_eq!(wavefit_split_k_for_cores(14, 4, 8192, 128), 7); // 28 == 28 exact fit
+        assert_eq!(wavefit_split_k_for_cores(14, 8, 8192, 128), 3); // 24 <= 28 (tail 10/14 >= 50%)
+        assert_eq!(wavefit_split_k_for_cores(14, 16, 8192, 128), 1); // 16 <= 28 (k=2 -> 32 > 28)
+
+        // 30c (target = 60 TGs, e.g. M2 Max 30-core):
+        assert_eq!(wavefit_split_k_for_cores(30, 4, 8192, 128), 15); // 60 == 60 exact fit
+        assert_eq!(wavefit_split_k_for_cores(30, 8, 8192, 128), 7); // 56 <= 60 (tail 26/30)
+        assert_eq!(wavefit_split_k_for_cores(30, 16, 8192, 128), 3); // 48 <= 60 (tail 18/30)
+
+        // 40c (target = 80 TGs, e.g. M3/M4 Max 40-core):
+        assert_eq!(wavefit_split_k_for_cores(40, 4, 8192, 128), 20); // 80 == 80 exact fit
+        assert_eq!(wavefit_split_k_for_cores(40, 8, 8192, 128), 10); // 80 == 80 exact fit
+        assert_eq!(wavefit_split_k_for_cores(40, 16, 8192, 128), 5); // 80 == 80 exact fit
+
+        // Straggler tail wave snapping when kv_len caps max_splits into a sparse 2nd wave:
+        // 14c, 8 heads, max_splits=2 -> 16 TGs = 14 + 2 (14% straggler tail) -> snaps to 1!
+        assert_eq!(wavefit_split_k_for_cores(14, 8, 256, 128), 1);
+        // 30c, 16 heads, max_splits=2 -> 32 TGs = 30 + 2 (6.7% straggler tail) -> snaps to 1!
+        assert_eq!(wavefit_split_k_for_cores(30, 16, 256, 128), 1);
+        // 14c, 2 heads, max_splits=8 -> 16 TGs = 14 + 2 -> snaps to 7 (14 TGs = 100% 1st wave)!
+        assert_eq!(wavefit_split_k_for_cores(14, 2, 1024, 128), 7);
+
+        // Edge cases: short KV or zero heads -> 1.
+        assert_eq!(wavefit_split_k_for_cores(14, 0, 4096, 128), 1);
+        assert_eq!(wavefit_split_k_for_cores(14, 4, 64, 128), 1);
+
+        if let Ok(ctx) = MetalContext::new() {
+            assert!(ctx.gpu_core_count >= 1);
+            let k = ctx.wavefit_split_k(4, 8192, 128);
+            assert!(k >= 1 && k * 4 <= (ctx.gpu_core_count as usize) * 2);
+        }
+    }
+
+    #[test]
+    fn uma_sentinel_spinwait_and_env_toggle() {
+        assert!(!parse_uma_sentinel_value(""));
+        assert!(!parse_uma_sentinel_value("0"));
+        assert!(!parse_uma_sentinel_value("false"));
+        assert!(parse_uma_sentinel_value("1"));
+        assert!(parse_uma_sentinel_value("true"));
+        assert!(parse_uma_sentinel_value("ON"));
+
+        // Pure AtomicU32 adaptive spin-wait test (immediate, async wakeup, and timeout).
+        let atom = Arc::new(AtomicU32::new(0));
+        assert!(spin_wait_atomic_u32(&atom, 5, |v| v == 0));
+        assert!(!spin_wait_atomic_u32(&atom, 0, |v| v == 42));
+        assert!(!spin_wait_atomic_u32(&atom, 2, |v| v == 42));
+
+        let atom_bg = Arc::clone(&atom);
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1));
+            atom_bg.store(42, Ordering::Release);
+        });
+        assert!(spin_wait_atomic_u32(&atom, 200, |v| v == 42));
+        h.join().unwrap();
+
+        if let Ok(ctx) = MetalContext::new() {
+            let sentinel = UmaSentinel::new(&ctx.device).expect("UmaSentinel::new");
+            assert_eq!(sentinel.buffer().len(), UmaSentinel::SENTINEL_BYTES);
+            assert_eq!(sentinel.load(), 0);
+            sentinel.store(7);
+            assert!(sentinel.spin_wait_value(7, 10));
+            assert!(sentinel.spin_wait_at_least(5, 10));
+            assert!(!sentinel.spin_wait_value(8, 2));
+            sentinel.reset();
+            assert_eq!(sentinel.load(), 0);
+        }
     }
 }

@@ -37,8 +37,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, Hsla, Image,
-    ImageFormat, KeyBinding, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, actions, div, hsla, img, prelude::*, px, rgb, size,
+    ImageFormat, KeyBinding, KeyDownEvent, SharedString, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, actions, div, hsla, img, prelude::*, px, rgb, size,
 };
 
 use crate::api::{
@@ -50,7 +50,7 @@ use crate::types::{
     format_uptime,
 };
 
-actions!(pewter_gui, [CloseWindow, QuitApp]);
+actions!(pewter_gui, [CloseWindow, QuitApp, CancelStreaming]);
 
 // Accent colors aligned with Pewter's brushed-metal dark palette
 const ACCENT_CYAN: u32 = 0x56d4dd;
@@ -321,7 +321,7 @@ impl PewterApp {
             TextareaState::new(window, cx)
                 .auto_grow(2, 6)
                 .submit_on_enter(true)
-                .placeholder("Ask anything… (Enter to send, Shift+Enter for newline)")
+                .placeholder("Ask anything… (Enter to send, Shift+Enter for newline, Esc to stop)")
         });
 
         let sub_composer = cx.subscribe_in(
@@ -1938,6 +1938,13 @@ impl PewterApp {
                             .border_1()
                             .border_color(border_hover())
                             .shadow(elevated_panel_shadow())
+                            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.key == "escape" && this.is_streaming {
+                                    this.stop_generation();
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
                             .child(
                                 Textarea::new(&self.composer_state)
                                     .appearance(false)
@@ -2876,6 +2883,12 @@ impl Render for PewterApp {
             .on_action(|_: &QuitApp, _, cx| {
                 cx.quit();
             })
+            .on_action(cx.listener(|this, _: &CancelStreaming, _, cx| {
+                if this.is_streaming {
+                    this.stop_generation();
+                    cx.notify();
+                }
+            }))
             .size_full()
             .bg(rgb(SURFACE_CANVAS))
             .text_color(theme.foreground)
@@ -3087,6 +3100,7 @@ fn main() {
             cx.bind_keys([
                 KeyBinding::new("cmd-w", CloseWindow, None),
                 KeyBinding::new("cmd-q", QuitApp, None),
+                KeyBinding::new("escape", CancelStreaming, None),
             ]);
 
             let close_shared = Arc::clone(&app_cleanup);

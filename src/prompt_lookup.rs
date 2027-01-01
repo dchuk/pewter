@@ -416,6 +416,13 @@ impl SamState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SamMatchCursor {
+    next_pos: usize,
+    suffix_bound: usize,
+    last_max_draft: usize,
+}
+
 /// `O(1)`-amortized incremental Suffix Automaton (SAM) prompt-lookup speculative drafter.
 ///
 /// Tracks arbitrarily long suffix matches across the entire token context without any fixed
@@ -433,6 +440,7 @@ pub struct SuffixAutomatonDrafter {
     acceptance_ewma: f32,
     consecutive_misses: usize,
     cooldown_remaining: usize,
+    last_match_cursor: Option<SamMatchCursor>,
 }
 
 impl Default for SuffixAutomatonDrafter {
@@ -459,6 +467,7 @@ impl SuffixAutomatonDrafter {
             acceptance_ewma: cfg.initial_ewma.clamp(0.0, 1.0),
             consecutive_misses: 0,
             cooldown_remaining: 0,
+            last_match_cursor: None,
         }
     }
 
@@ -471,6 +480,7 @@ impl SuffixAutomatonDrafter {
         self.acceptance_ewma = self.cfg.initial_ewma.clamp(0.0, 1.0);
         self.consecutive_misses = 0;
         self.cooldown_remaining = 0;
+        self.last_match_cursor = None;
     }
 
     /// Number of tokens currently indexed in the automaton.
@@ -622,7 +632,8 @@ impl SuffixAutomatonDrafter {
     }
 
     /// Search from SAM state `start_state` (with matched suffix length `start_len`) up its
-    /// suffix-link chain for the longest non-overlapping, non-cyclic continuation `(cont_start, take)`.
+    /// suffix-link chain for the longest non-overlapping, non-cyclic continuation
+    /// `(cont_start, take, suffix_start)`.
     fn find_best_continuation(
         &self,
         start_state: usize,
@@ -630,7 +641,7 @@ impl SuffixAutomatonDrafter {
         total_len: usize,
         cur_end_exclusive: usize,
         max_draft: usize,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(usize, usize, usize)> {
         let min_match = self.effective_min_match_len();
         if max_draft == 0 || total_len < 2 * min_match || start_state == 0 {
             return None;
@@ -680,7 +691,7 @@ impl SuffixAutomatonDrafter {
                 let avail = suffix_start - cont_start;
                 let take = avail.min(max_draft);
                 if take > 0 && cont_start + take <= self.tokens.len() {
-                    return Some((cont_start, take));
+                    return Some((cont_start, take, suffix_start));
                 }
             }
 
@@ -704,13 +715,23 @@ impl SuffixAutomatonDrafter {
         }
         let link = self.states[self.last].link;
         if link <= 0 {
+            self.last_match_cursor = None;
             return None;
         }
         let su = link as usize;
         let total_len = self.tokens.len();
         let cur_end = total_len.saturating_sub(1);
-        let (cont_start, take) =
-            self.find_best_continuation(su, self.states[su].len, total_len, cur_end, max_draft)?;
+        let Some((cont_start, take, suffix_start)) =
+            self.find_best_continuation(su, self.states[su].len, total_len, cur_end, max_draft)
+        else {
+            self.last_match_cursor = None;
+            return None;
+        };
+        self.last_match_cursor = Some(SamMatchCursor {
+            next_pos: cont_start,
+            suffix_bound: suffix_start,
+            last_max_draft: max_draft,
+        });
         Some(self.tokens[cont_start..cont_start + take].to_vec())
     }
 
@@ -726,16 +747,23 @@ impl SuffixAutomatonDrafter {
         }
         let link = self.states[self.last].link;
         if link <= 0 {
+            self.last_match_cursor = None;
             return 0;
         }
         let su = link as usize;
         let total_len = self.tokens.len();
         let cur_end = total_len.saturating_sub(1);
-        let Some((cont_start, take)) =
+        let Some((cont_start, take, suffix_start)) =
             self.find_best_continuation(su, self.states[su].len, total_len, cur_end, out.len())
         else {
+            self.last_match_cursor = None;
             return 0;
         };
+        self.last_match_cursor = Some(SamMatchCursor {
+            next_pos: cont_start,
+            suffix_bound: suffix_start,
+            last_max_draft: out.len(),
+        });
         out[..take].copy_from_slice(&self.tokens[cont_start..cont_start + take]);
         take
     }
@@ -755,6 +783,7 @@ impl SuffixAutomatonDrafter {
             p = self.states[p as usize].link;
         }
         if p < 0 {
+            self.last_match_cursor = None;
             return None;
         }
         let pu = p as usize;
@@ -762,9 +791,127 @@ impl SuffixAutomatonDrafter {
         let matched_len = self.states[pu].len + 1;
         let total_len = self.tokens.len() + 1;
         let cur_end_exclusive = self.tokens.len();
-        let (cont_start, take) =
-            self.find_best_continuation(q, matched_len, total_len, cur_end_exclusive, max_draft)?;
+        let Some((cont_start, take, suffix_start)) =
+            self.find_best_continuation(q, matched_len, total_len, cur_end_exclusive, max_draft)
+        else {
+            self.last_match_cursor = None;
+            return None;
+        };
+        self.last_match_cursor = Some(SamMatchCursor {
+            next_pos: cont_start,
+            suffix_bound: suffix_start,
+            last_max_draft: max_draft,
+        });
         Some(self.tokens[cont_start..cont_start + take].to_vec())
+    }
+
+    /// Chaining helper (`jundot/omlx` `5883092a`): extend an active suffix match when post-draft
+    /// context `drafts` continues matching in the indexed history.
+    ///
+    /// - Fast path (`O(|drafts|)`): if the prior `propose*`/`follow` match cursor continues with
+    ///   `drafts` verbatim, immediately advances the cursor and emits the next continuation span.
+    /// - Fallback path: walks the Suffix Automaton from `self.last` through `drafts` to recover
+    ///   the longest non-overlapping suffix match ending in `drafts`.
+    pub fn follow(&mut self, drafts: &[u32]) -> Option<Vec<u32>> {
+        let limit = self
+            .last_match_cursor
+            .map(|c| c.last_max_draft)
+            .unwrap_or(MAX_PROMPT_LOOKUP_DRAFT)
+            .clamp(1, MAX_SAM_DRAFT);
+        self.follow_with_limit(drafts, limit)
+    }
+
+    /// Explicit-length variant of [`Self::follow`] returning up to `max_draft` chained tokens.
+    pub fn follow_with_limit(&mut self, drafts: &[u32], max_draft: usize) -> Option<Vec<u32>> {
+        if drafts.is_empty() || max_draft == 0 {
+            return None;
+        }
+        if self.cooldown_remaining > 0 {
+            self.cooldown_remaining -= 1;
+            return None;
+        }
+
+        // 1. O(|drafts|) cursor continuation fast path.
+        if let Some(cur) = self.last_match_cursor {
+            let after_drafts = cur.next_pos.saturating_add(drafts.len());
+            if after_drafts < cur.suffix_bound
+                && after_drafts <= self.tokens.len()
+                && self.tokens[cur.next_pos..after_drafts] == *drafts
+            {
+                let avail = cur.suffix_bound - after_drafts;
+                let max_take = avail.min(max_draft);
+                let mut take = 0usize;
+                while take < max_take && !is_global_sam_sentinel(self.tokens[after_drafts + take]) {
+                    take += 1;
+                }
+                if take > 0 {
+                    self.last_match_cursor = Some(SamMatchCursor {
+                        next_pos: after_drafts,
+                        suffix_bound: cur.suffix_bound,
+                        last_max_draft: max_draft,
+                    });
+                    return Some(self.tokens[after_drafts..after_drafts + take].to_vec());
+                }
+            }
+        }
+
+        // 2. Fallback: walk the SAM from `self.last` through `drafts` without mutating history.
+        let mut p = self.last as i32;
+        let mut matched_len = self.states[self.last].len;
+        for &tok in drafts {
+            if is_global_sam_sentinel(tok) {
+                self.last_match_cursor = None;
+                return None;
+            }
+            while p >= 0 && self.states[p as usize].next.get(tok).is_none() {
+                p = self.states[p as usize].link;
+                matched_len = if p >= 0 {
+                    self.states[p as usize].len
+                } else {
+                    0
+                };
+            }
+            if p >= 0 {
+                let next_s = self.states[p as usize].next.get(tok).unwrap();
+                p = next_s as i32;
+                matched_len += 1;
+            } else {
+                p = 0;
+                matched_len = 0;
+            }
+        }
+        if p <= 0 {
+            self.last_match_cursor = None;
+            return None;
+        }
+
+        let total_len = self.tokens.len().saturating_add(drafts.len());
+        let cur_end_exclusive = self.tokens.len();
+        let Some((cont_start, take, suffix_start)) = self.find_best_continuation(
+            p as usize,
+            matched_len,
+            total_len,
+            cur_end_exclusive,
+            max_draft,
+        ) else {
+            self.last_match_cursor = None;
+            return None;
+        };
+
+        let mut clean_take = 0usize;
+        while clean_take < take && !is_global_sam_sentinel(self.tokens[cont_start + clean_take]) {
+            clean_take += 1;
+        }
+        if clean_take == 0 {
+            self.last_match_cursor = None;
+            return None;
+        }
+        self.last_match_cursor = Some(SamMatchCursor {
+            next_pos: cont_start,
+            suffix_bound: suffix_start,
+            last_max_draft: max_draft,
+        });
+        Some(self.tokens[cont_start..cont_start + clean_take].to_vec())
     }
 
     /// Query the longest suffix of `tail` (of length `>= min_match_len`) present anywhere in
@@ -1385,6 +1532,470 @@ impl BulkCopyTracker {
     }
 }
 
+// =============================================================================
+// Lazy JSON-Unescaped & Line-Number-Stripped Context-Copy Index
+// (inspired by `jundot/omlx` `bdefd378`, `5883092a`, gated by `PEWTER_LAZY_COPY_INDEX`)
+// =============================================================================
+
+/// Bounded block size (`8 KiB`) processed per lazy indexing step so long prompts never stall TTFT.
+pub const LAZY_COPY_BLOCK_BYTES: usize = 8192;
+
+/// Minimum unescaped JSON string length worth indexing as a copyable fragment.
+const MIN_JSON_FRAGMENT_BYTES: usize = 8;
+
+/// Parse `PEWTER_LAZY_COPY_INDEX` env value (`0` / `false` / `no` / `off` disables; default `true` ON).
+#[inline]
+pub fn parse_lazy_copy_index_env_str(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        None => true,
+    }
+}
+
+/// Returns `true` when lazy JSON-unescaped & line-number-stripped context-copy drafting
+/// (`PEWTER_LAZY_COPY_INDEX`, default `true` ON) is enabled.
+#[inline]
+pub fn lazy_copy_index_enabled() -> bool {
+    let raw = std::env::var("PEWTER_LAZY_COPY_INDEX").ok();
+    parse_lazy_copy_index_env_str(raw.as_deref())
+}
+
+#[inline]
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..4] {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => return None,
+        };
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
+/// Scan `text` for JSON string literals containing escape sequences (`\"`, `\n`, `\t`, `\\`,
+/// `\r`, `\/`, `\uXXXX`) and return their unescaped contents so prompt-lookup speculation can
+/// match unescaped code written by the model against JSON-encoded tool outputs in the prompt.
+pub fn unescape_json_string_fragments(text: &str) -> Vec<String> {
+    if !text.contains('\\') || !text.contains('"') {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < n {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        // Scan candidate JSON string literal starting after opening `"`.
+        let mut j = i + 1;
+        let mut buf = String::new();
+        let mut saw_escape = false;
+        let mut closed = false;
+
+        while j < n {
+            let b = bytes[j];
+            if b == b'"' {
+                closed = true;
+                j += 1;
+                break;
+            }
+            if b == b'\n' || b == b'\r' {
+                // Unescaped newline terminates a valid JSON string literal.
+                break;
+            }
+            if b == b'\\' {
+                if j + 1 >= n {
+                    break;
+                }
+                let esc = bytes[j + 1];
+                match esc {
+                    b'"' => {
+                        buf.push('"');
+                        saw_escape = true;
+                        j += 2;
+                    }
+                    b'\\' => {
+                        buf.push('\\');
+                        saw_escape = true;
+                        j += 2;
+                    }
+                    b'/' => {
+                        buf.push('/');
+                        saw_escape = true;
+                        j += 2;
+                    }
+                    b'n' => {
+                        buf.push('\n');
+                        saw_escape = true;
+                        j += 2;
+                    }
+                    b'r' => {
+                        buf.push('\r');
+                        saw_escape = true;
+                        j += 2;
+                    }
+                    b't' => {
+                        buf.push('\t');
+                        saw_escape = true;
+                        j += 2;
+                    }
+                    b'b' => {
+                        buf.push('\u{0008}');
+                        saw_escape = true;
+                        j += 2;
+                    }
+                    b'f' => {
+                        buf.push('\u{000C}');
+                        saw_escape = true;
+                        j += 2;
+                    }
+                    b'u' if j + 6 <= n => {
+                        if let Some(u1) = parse_hex4(&bytes[j + 2..j + 6]) {
+                            if (0xD800..=0xDBFF).contains(&u1)
+                                && j + 12 <= n
+                                && bytes[j + 6] == b'\\'
+                                && bytes[j + 7] == b'u'
+                                && let Some(u2) = parse_hex4(&bytes[j + 8..j + 12])
+                                && (0xDC00..=0xDFFF).contains(&u2)
+                            {
+                                let cp = 0x10000
+                                    + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                                if let Some(ch) = char::from_u32(cp) {
+                                    buf.push(ch);
+                                    saw_escape = true;
+                                    j += 12;
+                                    continue;
+                                }
+                            }
+                            if let Some(ch) = char::from_u32(u1 as u32) {
+                                buf.push(ch);
+                                saw_escape = true;
+                                j += 6;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            } else if b < 0x80 {
+                buf.push(b as char);
+                j += 1;
+            } else if let Some(ch) = text[j..].chars().next() {
+                buf.push(ch);
+                j += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        if closed && saw_escape && buf.len() >= MIN_JSON_FRAGMENT_BYTES {
+            out.push(buf);
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+
+    out
+}
+
+/// Strip a single leading editor/tool line-number prefix from `line` (preserving code
+/// indentation after the delimiter). Matches:
+/// - `"  42 | code"` / `"42| code"` / `"  42│code"`
+/// - `"  42: code"` / `"42: code"`
+/// - `"   42\tcode"` / `"  42→code"`
+fn strip_single_line_number_prefix(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    let digit_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let num_digits = i - digit_start;
+    if num_digits == 0 || num_digits > 7 || i >= bytes.len() {
+        return None;
+    }
+
+    let rest = &line[i..];
+    // Pattern 1: `<digits>\t` or `<digits>→` (cat -n / Claude Code Read format)
+    if let Some(after) = rest.strip_prefix('\t').or_else(|| rest.strip_prefix('→')) {
+        return Some(after);
+    }
+    // Pattern 2: `<digits>: ` (rg -n / grep -n format)
+    if let Some(after) = rest.strip_prefix(": ") {
+        return Some(after);
+    }
+    // Pattern 3: `<digits> | ` / `<digits>| ` / `<digits>|` / `<digits> │ ` / `<digits>│`
+    let after_opt_sp = rest.strip_prefix(' ').unwrap_or(rest);
+    if let Some(after_bar) = after_opt_sp
+        .strip_prefix('|')
+        .or_else(|| after_opt_sp.strip_prefix('│'))
+    {
+        return Some(after_bar.strip_prefix(' ').unwrap_or(after_bar));
+    }
+    None
+}
+
+/// Strip leading editor line-number prefixes (`"  42 | "`, `"42: "`, `"42\t"`, `"42→"`) from
+/// lines in `text`. Returns `Some(stripped)` iff at least one line was stripped.
+pub fn strip_line_number_prefixes(text: &str) -> Option<String> {
+    let mut stripped_lines = 0usize;
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let (line, nl) = if let Some(l) = chunk.strip_suffix("\r\n") {
+            (l, "\r\n")
+        } else if let Some(l) = chunk.strip_suffix('\n') {
+            (l, "\n")
+        } else {
+            (chunk, "")
+        };
+        if let Some(clean) = strip_single_line_number_prefix(line) {
+            stripped_lines += 1;
+            out.push_str(clean);
+        } else {
+            out.push_str(line);
+        }
+        out.push_str(nl);
+    }
+    if stripped_lines > 0 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Extract all normalized copyable text variants from a bounded prompt block:
+/// 1. Unescaped JSON string values (and line-number-stripped forms of those values), and
+/// 2. Line-number-stripped form of the block itself.
+pub fn extract_normalized_copy_variants(block: &str) -> Vec<String> {
+    let mut variants = Vec::new();
+    for frag in unescape_json_string_fragments(block) {
+        if let Some(stripped) = strip_line_number_prefixes(&frag) {
+            variants.push(stripped);
+        }
+        variants.push(frag);
+    }
+    if let Some(stripped) = strip_line_number_prefixes(block) {
+        variants.push(stripped);
+    }
+    variants
+}
+
+/// Split `text` into UTF-8-safe blocks of at most `max_block_bytes` (preferring newline
+/// boundaries so editor lines and JSON fields are rarely torn across block boundaries).
+fn split_text_into_bounded_blocks(text: &str, max_block_bytes: usize) -> Vec<String> {
+    let cap = max_block_bytes.max(64);
+    let mut blocks = Vec::new();
+    let mut start = 0usize;
+    let total = text.len();
+    while start < total {
+        let remaining = total - start;
+        if remaining <= cap {
+            blocks.push(text[start..].to_string());
+            break;
+        }
+        let mut end = start + cap;
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            if let Some(ch) = text[start..].chars().next() {
+                end = start + ch.len_utf8();
+            } else {
+                break;
+            }
+        } else if let Some(nl_rel) = text[start..end].rfind('\n')
+            && nl_rel >= cap / 4
+        {
+            end = start + nl_rel + 1;
+        }
+        blocks.push(text[start..end].to_string());
+        start = end;
+    }
+    blocks
+}
+
+/// Lazy, bounded-8K-block JSON-unescaped & line-number-stripped context-copy drafter
+/// (`PEWTER_LAZY_COPY_INDEX`, default `true` ON).
+///
+/// Prompt text is queued into bounded `8 KiB` blocks with zero upfront tokenization cost.
+/// On a copy miss, blocks are normalized (JSON unescaping + editor line-number stripping) and
+/// indexed into an isolated [`SuffixAutomatonDrafter`] on demand, stopping at the first hit.
+pub struct LazyContextCopyIndex {
+    enabled: bool,
+    block_bytes: usize,
+    pending_blocks: VecDeque<String>,
+    sam: SuffixAutomatonDrafter,
+    next_sentinel_idx: u32,
+    blocks_indexed: usize,
+    variants_indexed: usize,
+}
+
+impl Default for LazyContextCopyIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LazyContextCopyIndex {
+    /// Construct a new lazy context-copy index honoring `PEWTER_LAZY_COPY_INDEX` (default ON).
+    pub fn new() -> Self {
+        Self::with_block_bytes(lazy_copy_index_enabled(), LAZY_COPY_BLOCK_BYTES)
+    }
+
+    /// Construct with explicit `enabled` flag and default `8 KiB` block size.
+    pub fn with_enabled(enabled: bool) -> Self {
+        Self::with_block_bytes(enabled, LAZY_COPY_BLOCK_BYTES)
+    }
+
+    /// Construct with explicit `enabled` flag and custom per-block byte cap.
+    pub fn with_block_bytes(enabled: bool, block_bytes: usize) -> Self {
+        Self {
+            enabled,
+            block_bytes: block_bytes.max(64),
+            pending_blocks: VecDeque::new(),
+            sam: SuffixAutomatonDrafter::new(),
+            next_sentinel_idx: 0,
+            blocks_indexed: 0,
+            variants_indexed: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[inline]
+    pub fn pending_blocks(&self) -> usize {
+        self.pending_blocks.len()
+    }
+
+    #[inline]
+    pub fn blocks_indexed(&self) -> usize {
+        self.blocks_indexed
+    }
+
+    #[inline]
+    pub fn variants_indexed(&self) -> usize {
+        self.variants_indexed
+    }
+
+    #[inline]
+    fn alloc_sentinel(&mut self) -> u32 {
+        let s = GLOBAL_SAM_SENTINEL_BASE.wrapping_add(self.next_sentinel_idx);
+        self.next_sentinel_idx = (self.next_sentinel_idx + 1) % GLOBAL_SAM_SENTINEL_SPAN;
+        s
+    }
+
+    /// Queue prompt text into bounded `8 KiB` blocks without tokenizing yet.
+    pub fn push_prompt_text(&mut self, text: &str) {
+        if !self.enabled || text.is_empty() {
+            return;
+        }
+        for blk in split_text_into_bounded_blocks(text, self.block_bytes) {
+            self.pending_blocks.push_back(blk);
+        }
+    }
+
+    /// Lazily process and index at most ONE pending `8 KiB` block (most recent first).
+    /// Returns `true` if a block was popped and processed.
+    pub fn index_next_block<F>(&mut self, mut tokenize: F) -> bool
+    where
+        F: FnMut(&str) -> Vec<u32>,
+    {
+        if !self.enabled {
+            return false;
+        }
+        let Some(block) = self.pending_blocks.pop_back() else {
+            return false;
+        };
+        self.blocks_indexed += 1;
+        for variant in extract_normalized_copy_variants(&block) {
+            let toks = tokenize(&variant);
+            if !toks.is_empty() {
+                let sep = self.alloc_sentinel();
+                self.sam.feed_slice(&toks);
+                self.sam.feed_token(sep);
+                self.variants_indexed += 1;
+            }
+        }
+        true
+    }
+
+    /// Query for a suffix match against normalized (JSON-unescaped & line-number-stripped)
+    /// prompt blocks, lazily indexing pending `8 KiB` blocks (up to `max_blocks_per_query`)
+    /// only when needed and stopping immediately upon the first hit.
+    pub fn propose_lazy<F>(
+        &mut self,
+        tail: &[u32],
+        max_draft: usize,
+        min_match_len: usize,
+        max_blocks_per_query: usize,
+        mut tokenize: F,
+    ) -> Option<Vec<u32>>
+    where
+        F: FnMut(&str) -> Vec<u32>,
+    {
+        if !self.enabled || max_draft == 0 || min_match_len == 0 || tail.len() < min_match_len {
+            return None;
+        }
+        if let Some(hit) = self
+            .sam
+            .propose_for_suffix(tail, max_draft, min_match_len, is_global_sam_sentinel)
+        {
+            return Some(hit);
+        }
+
+        let budget = max_blocks_per_query.max(1);
+        for _ in 0..budget {
+            if !self.index_next_block(&mut tokenize) {
+                break;
+            }
+            if let Some(hit) =
+                self.sam
+                    .propose_for_suffix(tail, max_draft, min_match_len, is_global_sam_sentinel)
+            {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// Chain directly after previously proposed `drafts` inside the normalized SAM index.
+    pub fn follow(&mut self, drafts: &[u32], max_draft: usize) -> Option<Vec<u32>> {
+        if !self.enabled {
+            return None;
+        }
+        self.sam.follow_with_limit(drafts, max_draft)
+    }
+
+    /// Reset all pending blocks, indexed SAM state, and counters.
+    pub fn reset(&mut self) {
+        self.pending_blocks.clear();
+        self.sam.reset();
+        self.next_sentinel_idx = 0;
+        self.blocks_indexed = 0;
+        self.variants_indexed = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1981,5 +2592,153 @@ mod tests {
             h.join().unwrap();
         }
         assert!(cache.stats().hits >= 6);
+    }
+
+    #[test]
+    fn lazy_copy_env_and_json_unescaping_and_line_number_stripping() {
+        // 1. Env toggle defaults ON; 0/false/no/off disables.
+        assert!(parse_lazy_copy_index_env_str(None));
+        assert!(parse_lazy_copy_index_env_str(Some("1")));
+        assert!(parse_lazy_copy_index_env_str(Some("true")));
+        assert!(!parse_lazy_copy_index_env_str(Some("0")));
+        assert!(!parse_lazy_copy_index_env_str(Some("false")));
+        assert!(!parse_lazy_copy_index_env_str(Some("NO")));
+        assert!(!parse_lazy_copy_index_env_str(Some("off")));
+
+        // 2. JSON-escaped code snippet extraction (`\"`, `\n`, `\t`, `\\`, `\uXXXX`).
+        let json_tool_result = r#"{"tool":"read","content":"fn greet(name: &str) {\n\tprintln!(\"hi \\\"{}\\\"\\n\", name);\n}"}"#;
+        let frags = unescape_json_string_fragments(json_tool_result);
+        assert_eq!(frags.len(), 1);
+        assert_eq!(
+            frags[0],
+            "fn greet(name: &str) {\n\tprintln!(\"hi \\\"{}\\\"\\n\", name);\n}"
+        );
+
+        // Plain prose without escapes produces zero extra fragments.
+        assert!(unescape_json_string_fragments("hello plain world without escapes").is_empty());
+
+        // 3. Editor line-number stripping preserves code indentation across `|`, `: `, `\t`, `→`.
+        let pipe_dump = "  41 | fn add(a: i32, b: i32) -> i32 {\n  42 |     a + b\n  43 | }\n";
+        assert_eq!(
+            strip_line_number_prefixes(pipe_dump).as_deref(),
+            Some("fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n")
+        );
+
+        let colon_dump = "10: pub struct Foo {\n11:     pub x: usize,\n12: }\n";
+        assert_eq!(
+            strip_line_number_prefixes(colon_dump).as_deref(),
+            Some("pub struct Foo {\n    pub x: usize,\n}\n")
+        );
+
+        let tab_dump = "    1\tlet a = 1;\n    2\t    let b = a + 2;\n";
+        assert_eq!(
+            strip_line_number_prefixes(tab_dump).as_deref(),
+            Some("let a = 1;\n    let b = a + 2;\n")
+        );
+
+        let arrow_dump = "     1→fn main() {\n     2→    println!(\"ok\");\n     3→}\n";
+        assert_eq!(
+            strip_line_number_prefixes(arrow_dump).as_deref(),
+            Some("fn main() {\n    println!(\"ok\");\n}\n")
+        );
+
+        // Plain code without line numbers returns None.
+        assert_eq!(strip_line_number_prefixes("fn main() {\n    let x = 1;\n}"), None);
+
+        // Combined: JSON-escaped line-numbered dump yields BOTH unescaped AND stripped clean code!
+        let nested_json = r#"{"output":"  1 | fn sum(xs: &[i32]) -> i32 {\n  2 |     xs.iter().sum()\n  3 | }"}"#;
+        let variants = extract_normalized_copy_variants(nested_json);
+        assert!(variants.iter().any(|v| v == "fn sum(xs: &[i32]) -> i32 {\n    xs.iter().sum()\n}"));
+    }
+
+    #[test]
+    fn lazy_copy_index_processes_8k_blocks_lazily_and_matches_unescaped_and_stripped_code() {
+        // Simple deterministic byte-level tokenizer for testing end-to-end token matching.
+        let tok_bytes = |s: &str| -> Vec<u32> { s.bytes().map(|b| b as u32).collect() };
+
+        // Disabled index queues nothing and proposes nothing.
+        let mut disabled = LazyContextCopyIndex::with_enabled(false);
+        disabled.push_prompt_text(r#"{"code":"fn alpha() {\n    return 42;\n}"}"#);
+        assert_eq!(disabled.pending_blocks(), 0);
+        assert_eq!(disabled.propose_lazy(&tok_bytes("fn alpha() {"), 8, 4, 4, tok_bytes), None);
+
+        // Enabled index splits a multi-block prompt lazily (> 8K) and only indexes blocks on demand!
+        let mut idx = LazyContextCopyIndex::with_block_bytes(true, 128);
+        let old_block = "  1 | fn old_helper(x: i32) -> i32 {\n  2 |     x * 2\n  3 | }\n";
+        let filler = "plain filler line without numbers or escapes\n".repeat(4);
+        let recent_json = r#"{"file":"main.rs","body":"fn fast_path(v: usize) -> usize {\n    v.saturating_add(1)\n}"}"#;
+        let full_prompt = format!("{old_block}{filler}{recent_json}");
+
+        idx.push_prompt_text(&full_prompt);
+        let total_blocks = idx.pending_blocks();
+        assert!(total_blocks >= 2, "expected multiple bounded blocks, got {total_blocks}");
+        assert_eq!(idx.blocks_indexed(), 0, "push_prompt_text must remain lazy (0 indexed upfront)");
+
+        // Querying code from the MOST RECENT JSON block hits after indexing only the newest block!
+        let query_recent = tok_bytes("fn fast_path(v: usize) -> usize {\n    ");
+        let cont = idx
+            .propose_lazy(&query_recent, 16, 8, 8, tok_bytes)
+            .expect("expected unescaped JSON match");
+        let cont_str: String = cont.iter().map(|&b| b as u8 as char).collect();
+        assert_eq!(cont_str, "v.saturating_add");
+        assert_eq!(
+            idx.blocks_indexed(),
+            1,
+            "lazy index should stop immediately on first matching block"
+        );
+        assert!(idx.pending_blocks() >= 1, "older blocks must remain unindexed until needed");
+
+        // Querying code from the OLDER line-numbered block lazily indexes remaining blocks and hits!
+        let query_old = tok_bytes("fn old_helper(x: i32) -> i32 {\n");
+        let cont_old = idx
+            .propose_lazy(&query_old, 12, 8, 8, tok_bytes)
+            .expect("expected line-number-stripped match from older block");
+        let cont_old_str: String = cont_old.iter().map(|&b| b as u8 as char).collect();
+        assert_eq!(cont_old_str, "    x * 2\n}\n");
+        assert_eq!(idx.blocks_indexed(), total_blocks);
+    }
+
+    #[test]
+    fn sam_follow_chains_consecutive_suffix_continuations_and_handles_divergence() {
+        let mut sam = SuffixAutomatonDrafter::new();
+        // History has anchor [10, 20, 30, 40] followed by 12 continuation tokens [50..=160 step 10],
+        // separated by unrelated tokens [999, 888], ending with [10, 20, 30, 40].
+        let ctx = vec![
+            10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 999, 888, 10,
+            20, 30, 40,
+        ];
+        sam.feed_slice(&ctx);
+
+        // Initial proposal returns first 4 continuation tokens and positions cursor.
+        let d1 = sam.propose(4).expect("expected initial SAM proposal");
+        assert_eq!(d1, vec![50, 60, 70, 80]);
+
+        // Chained follow #1 extends immediately after d1!
+        let d2 = sam.follow(&d1).expect("expected first chained follow");
+        assert_eq!(d2, vec![90, 100, 110, 120]);
+
+        // Chained follow #2 extends immediately after d2!
+        let d3 = sam.follow(&d2).expect("expected second chained follow");
+        assert_eq!(d3, vec![130, 140, 150, 160]);
+
+        // Chained follow #3 clamps strictly before active suffix [10, 20, 30, 40] -> [999, 888].
+        let d4 = sam.follow(&d3).expect("expected clamped tail before active suffix");
+        assert_eq!(d4, vec![999, 888]);
+
+        // Past suffix_bound with only 2-token tail [999, 888] (< min_match=4) -> stops cleanly with None.
+        assert_eq!(sam.follow(&d4), None);
+
+        // Fallback path when calling follow directly without a prior propose cursor:
+        let mut sam_fresh = SuffixAutomatonDrafter::new();
+        sam_fresh.feed_slice(&ctx);
+        let d_direct = sam_fresh
+            .follow_with_limit(&[50, 60, 70, 80], 4)
+            .expect("follow without prior cursor must recover via SAM walk");
+        assert_eq!(d_direct, vec![90, 100, 110, 120]);
+        // Subsequent follow now rides the O(k) cursor fast path!
+        assert_eq!(sam_fresh.follow(&d_direct), Some(vec![130, 140, 150, 160]));
+
+        // Divergent draft tokens that never occurred after anchor return None cleanly.
+        assert_eq!(sam_fresh.follow(&[7777, 8888, 9999]), None);
     }
 }
