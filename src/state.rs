@@ -1114,12 +1114,114 @@ impl ScratchArena {
     }
 }
 
+/// Lazily-allocated Zero-Rollback Tree-GDN scratchpad (`PUPS_TREE_GDN=1` only; `None` = 0 bytes
+/// when `PUPS_TREE_GDN=0`). Holds compact FP32 per-layer GDN delta outputs (`kh`, `vn`, `cum`, `g`),
+/// BF16 saved QKV/PLE rows for exact path commit, QSA indexer raw staging, and `T <= 12` logits/argmax/taps.
+pub struct TreeGdnScratch {
+    /// Per GDN layer (`30`): `[16, 12, 128]` FP32 L2-normalized keys (`~2.95 MB` total).
+    pub gdn_kh: Vec<MtlBuffer>,
+    /// Per GDN layer (`30`): `[32, 12, 128]` FP32 solved delta vectors `vn` (`~5.90 MB` total).
+    pub gdn_vn: Vec<MtlBuffer>,
+    /// Per GDN layer (`30`): `[32, 12]` FP32 cumulative path decay `gamma` (`~46 KB` total).
+    pub gdn_cum: Vec<MtlBuffer>,
+    /// Per GDN layer (`30`): `[12, 32]` FP32 per-node decay gate `g` (`~46 KB` total).
+    pub gdn_g: Vec<MtlBuffer>,
+    /// Per GDN layer (`30`): `[12, 8192]` BF16 raw QKV inputs for zero-rollback conv commit (`~5.90 MB` total).
+    pub gdn_qkv_raw: Vec<MtlBuffer>,
+    /// Layer-1 PLE: `[12, 8192]` BF16 saved `gated_normed` rows for zero-rollback PLE conv commit (`~196 KB`).
+    pub ple_gated_normed: MtlBuffer,
+    /// Per QSA layer (`10`): `[12, 128]` BF16 raw indexer keys for accepted-path pooling (`~30 KB` total).
+    pub qsa_idx_raw: Vec<MtlBuffer>,
+    /// Per QSA layer (`10`): `[16, 128]` BF16 contiguous staging (`old_tail + n_acc <= 15`) for `qsa_indexer_pool_k` (`~40 KB`).
+    pub qsa_idx_pool_stage: Vec<MtlBuffer>,
+    /// `[12, vocab_size]` FP32 logits for tree verification (`~11.9 MB`).
+    pub logits_f32: MtlBuffer,
+    /// `[12, max_argmax_parts]` FP32 partial argmax values.
+    pub argmax_part_val: MtlBuffer,
+    /// `[12, max_argmax_parts]` u32 partial argmax indices.
+    pub argmax_part_idx: MtlBuffer,
+    /// `[12]` u32 greedy argmax token IDs for all tree nodes.
+    pub out_ids_u32: MtlBuffer,
+    /// `[12, 10240]` BF16 DFlash2 taps across all tree nodes (`~245 KB`).
+    pub taps_tree: MtlBuffer,
+}
+
+impl TreeGdnScratch {
+    pub const MAX_TREE_NODES: usize = crate::dflash::PUPS_TREE_MAX_NODES;
+
+    pub fn new(
+        device: &ProtocolObject<dyn MTLDevice>,
+        num_gdn: usize,
+        num_qsa: usize,
+        vocab_size: usize,
+    ) -> Result<Self> {
+        let t_max = Self::MAX_TREE_NODES;
+        let max_argmax_parts = vocab_size.div_ceil(8192).max(32);
+
+        let mut gdn_kh = Vec::with_capacity(num_gdn);
+        let mut gdn_vn = Vec::with_capacity(num_gdn);
+        let mut gdn_cum = Vec::with_capacity(num_gdn);
+        let mut gdn_g = Vec::with_capacity(num_gdn);
+        let mut gdn_qkv_raw = Vec::with_capacity(num_gdn);
+        for _ in 0..num_gdn {
+            gdn_kh.push(MtlBuffer::alloc(device, 16 * t_max * 128 * 4)?);
+            gdn_vn.push(MtlBuffer::alloc(device, 32 * t_max * 128 * 4)?);
+            gdn_cum.push(MtlBuffer::alloc(device, 32 * t_max * 4)?);
+            gdn_g.push(MtlBuffer::alloc(device, t_max * 32 * 4)?);
+            gdn_qkv_raw.push(MtlBuffer::alloc(device, t_max * 8192 * 2)?);
+        }
+
+        let mut qsa_idx_raw = Vec::with_capacity(num_qsa);
+        let mut qsa_idx_pool_stage = Vec::with_capacity(num_qsa);
+        for _ in 0..num_qsa {
+            qsa_idx_raw.push(MtlBuffer::alloc(device, t_max * 128 * 2)?);
+            qsa_idx_pool_stage.push(MtlBuffer::alloc(device, 16 * 128 * 2)?);
+        }
+
+        Ok(Self {
+            gdn_kh,
+            gdn_vn,
+            gdn_cum,
+            gdn_g,
+            gdn_qkv_raw,
+            ple_gated_normed: MtlBuffer::alloc(device, t_max * 8192 * 2)?,
+            qsa_idx_raw,
+            qsa_idx_pool_stage,
+            logits_f32: MtlBuffer::alloc(device, t_max * vocab_size * 4)?,
+            argmax_part_val: MtlBuffer::alloc(device, t_max * max_argmax_parts * 4)?,
+            argmax_part_idx: MtlBuffer::alloc(device, t_max * max_argmax_parts * 4)?,
+            out_ids_u32: MtlBuffer::alloc(device, t_max * 4)?,
+            taps_tree: MtlBuffer::alloc(device, t_max * DFLASH_NUM_TAPS * 2048 * 2)?,
+        })
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        let gdn_b: usize = self.gdn_kh.iter().map(|b| b.len()).sum::<usize>()
+            + self.gdn_vn.iter().map(|b| b.len()).sum::<usize>()
+            + self.gdn_cum.iter().map(|b| b.len()).sum::<usize>()
+            + self.gdn_g.iter().map(|b| b.len()).sum::<usize>()
+            + self.gdn_qkv_raw.iter().map(|b| b.len()).sum::<usize>();
+        let qsa_b: usize = self.qsa_idx_raw.iter().map(|b| b.len()).sum::<usize>()
+            + self.qsa_idx_pool_stage.iter().map(|b| b.len()).sum::<usize>();
+        gdn_b
+            + qsa_b
+            + self.ple_gated_normed.len()
+            + self.logits_f32.len()
+            + self.argmax_part_val.len()
+            + self.argmax_part_idx.len()
+            + self.out_ids_u32.len()
+            + self.taps_tree.len()
+    }
+}
+
 /// Complete mutable inference state for one active generation sequence.
 pub struct ModelState {
     pub gdn: Vec<GdnLayerState>,
     pub qsa: Vec<QsaLayerState>,
     pub ple: PleState,
     pub scratch: ScratchArena,
+    /// Lazily-allocated Zero-Rollback Tree-GDN scratch (`Some` ONLY when `PUPS_TREE_GDN=1`).
+    pub tree_gdn: Option<TreeGdnScratch>,
     pub seq_pos: usize,
     pub snap_seq_pos: usize,
     /// Active double-buffered GDN replay log bank (`0` or `1`) for lazy speculative state commit.
@@ -1203,11 +1305,26 @@ impl ModelState {
             qsa,
             ple,
             scratch,
+            tree_gdn: None,
             seq_pos: 0,
             snap_seq_pos: 0,
             gdn_log_bank: 0,
             pending_gdn_accept: None,
         })
+    }
+
+    /// Lazily allocate Zero-Rollback Tree-GDN scratch buffers (`PUPS_TREE_GDN=1` only).
+    /// No-op once allocated; never called when `PUPS_TREE_GDN=0` (0 B overhead).
+    pub fn ensure_tree_gdn(&mut self, device: &ProtocolObject<dyn MTLDevice>) -> Result<()> {
+        if self.tree_gdn.is_none() {
+            self.tree_gdn = Some(TreeGdnScratch::new(
+                device,
+                self.gdn.len(),
+                self.qsa.len(),
+                self.scratch.vocab_size,
+            )?);
+        }
+        Ok(())
     }
 
     /// Zero all recurrent states, KV cache cursors, and reset PLE n-gram context to `[248044, 248044]`.
@@ -1301,7 +1418,8 @@ impl ModelState {
     pub fn resident_bytes(&self) -> usize {
         let gdn_b: usize = self.gdn.iter().map(|g| g.resident_bytes()).sum();
         let qsa_b = self.qsa_kv_bytes();
-        gdn_b + qsa_b + self.ple.resident_bytes() + self.scratch.resident_bytes()
+        let tree_b = self.tree_gdn.as_ref().map_or(0, |t| t.resident_bytes());
+        gdn_b + qsa_b + self.ple.resident_bytes() + self.scratch.resident_bytes() + tree_b
     }
 }
 

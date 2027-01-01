@@ -4744,3 +4744,850 @@ kernel void pups_grammar_mask_argmax_f32(
         }
     }
 }
+
+// =============================================================================
+// 12. Zero-Rollback Tree-GDN Delta Fold & Tree-Masked QSA Kernels
+//     (PUPS_TREE_GDN=1, inspired by luokelabs/qwen3.5-4b-ane tree_build.py + fold.c)
+// =============================================================================
+
+struct GdnTreeConvParams {
+    uint T;            // 2..=12
+    uint qkv_stride;   // 8192 or 12288 (fused in_proj_qkvz)
+    uint apply_l2norm; // 1 -> L2-norm Q (* 1/sqrt(128)) and K in-register
+    uint pad;
+    int  conv_sel[36]; // [12 * 3]: for each node t, [1-back, 2-back, 3-back] (>=0 tree row, -1/-2/-3 -> conv_state[2/1/0])
+};
+
+// Grid: threadgroups = (1, T, 64), threadsPerThreadgroup = (32, 1, 1)
+// READ-ONLY conv_state_in (zero mutation during tree verify!); saves qkv_raw_saved[T, 8192] for path commit.
+[[max_total_threads_per_threadgroup(32)]]
+kernel void gdn_conv_and_gates_tree(
+    const device bfloat* mixed_qkv     [[buffer(0)]], // [T, qkv_stride] (first 8192 = Q,K,V)
+    const device bfloat* conv_state_in [[buffer(1)]], // [3, 8192] READ-ONLY
+    const device bfloat* conv_w        [[buffer(2)]], // [8192, 4]
+    const device bfloat* ab_in         [[buffer(3)]], // [T, 64] ([0..31]=a, [32..63]=b)
+    const device float*  A_log         [[buffer(4)]], // [32]
+    const device float*  dt_bias       [[buffer(5)]], // [32]
+    device bfloat*       q_out         [[buffer(6)]], // [T, 16, 128]
+    device bfloat*       k_out         [[buffer(7)]], // [T, 16, 128]
+    device bfloat*       v_out         [[buffer(8)]], // [T, 32, 128]
+    device float*        g_out         [[buffer(9)]], // [T, 32]
+    device float*        beta_out      [[buffer(10)]], // [T, 32]
+    device bfloat*       qkv_raw_saved [[buffer(11)]], // [T, 8192]
+    constant GdnTreeConvParams& p      [[buffer(12)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint HK = 16u;
+    constexpr uint HV = 32u;
+    constexpr uint D  = 128u;
+    constexpr uint C  = 8192u;
+    constexpr float INV_SQRT_128 = 0.08838834764831845f;
+
+    const uint t    = tgid.y;
+    const uint head = tgid.z; // 0..63
+    if (t >= p.T || head >= 64u) {
+        return;
+    }
+    const uint c0 = head * D + lane * 4u;
+
+    float4 taps[4];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        taps[i] = gdn_load_bf4_f32(conv_w + ulong(c0 + i) * 4ul);
+    }
+
+    const int s1 = p.conv_sel[t * 3u + 0u]; // 1-back -> r2
+    const int s2 = p.conv_sel[t * 3u + 1u]; // 2-back -> r1
+    const int s3 = p.conv_sel[t * 3u + 2u]; // 3-back -> r0
+
+    const float4 r0 = gdn_load_bf4_f32((s3 < 0)
+        ? (conv_state_in + ulong(3 + s3) * ulong(C) + ulong(c0))
+        : (mixed_qkv + ulong(s3) * ulong(p.qkv_stride) + ulong(c0)));
+    const float4 r1 = gdn_load_bf4_f32((s2 < 0)
+        ? (conv_state_in + ulong(3 + s2) * ulong(C) + ulong(c0))
+        : (mixed_qkv + ulong(s2) * ulong(p.qkv_stride) + ulong(c0)));
+    const float4 r2 = gdn_load_bf4_f32((s1 < 0)
+        ? (conv_state_in + ulong(3 + s1) * ulong(C) + ulong(c0))
+        : (mixed_qkv + ulong(s1) * ulong(p.qkv_stride) + ulong(c0)));
+    const float4 r3 = gdn_load_bf4_f32(mixed_qkv + ulong(t) * ulong(p.qkv_stride) + ulong(c0));
+
+    // Save raw QKV row for exact zero-rollback conv_state commit along accepted path.
+    gdn_store_bf4_f32(qkv_raw_saved + ulong(t) * ulong(C) + ulong(c0), r3);
+
+    float4 xv;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        float acc = r0[i] * taps[i].x;
+        acc = metal::fma(r1[i], taps[i].y, acc);
+        acc = metal::fma(r2[i], taps[i].z, acc);
+        acc = metal::fma(r3[i], taps[i].w, acc);
+        const float conv_f = float(bfloat(acc));
+        xv[i] = float(bfloat(pups_silu_f32(conv_f)));
+    }
+
+    const bool is_v = (head >= 32u);
+    const bool is_q = (head < 16u);
+    const ulong t_abs = ulong(t);
+
+    if (is_v) {
+        const uint hv = head - 32u;
+        gdn_store_bf4_f32(v_out + (t_abs * ulong(HV) + ulong(hv)) * ulong(D) + ulong(lane) * 4ul, xv);
+        if (lane == 0u) {
+            const ulong ab_row = t_abs * 64ul;
+            const float a_val = float(ab_in[ab_row + ulong(hv)]);
+            const float b_val = float(ab_in[ab_row + 32ul + ulong(hv)]);
+            const float sp = pups_softplus_f32(a_val + dt_bias[hv]);
+            const float neg_a_sp = -metal::exp(A_log[hv]) * sp;
+            const ulong g_idx = t_abs * ulong(HV) + ulong(hv);
+            g_out[g_idx] = (neg_a_sp < -104.0f) ? 0.0f : metal::exp(neg_a_sp);
+            beta_out[g_idx] = pups_sigmoid_f32(b_val);
+        }
+    } else {
+        if (p.apply_l2norm != 0u) {
+            const float sq = metal::fma(xv.x, xv.x, metal::fma(xv.y, xv.y, metal::fma(xv.z, xv.z, xv.w * xv.w)));
+            float inv = metal::rsqrt(metal::simd_sum(sq) + 1e-6f);
+            if (is_q) {
+                inv *= INV_SQRT_128;
+            }
+            xv *= inv;
+        }
+        device bfloat* dst = is_q ? q_out : k_out;
+        const uint hk = is_q ? head : (head - HK);
+        gdn_store_bf4_f32(dst + (t_abs * ulong(HK) + ulong(hk)) * ulong(D) + ulong(lane) * 4ul, xv);
+    }
+}
+
+struct GdnTreeStepParams {
+    uint  T;            // 2..=12
+    uint  z_stride;     // 12288 (fused qkvz) or 4096
+    uint  z_offset;     // 8192 (fused qkvz) or 0
+    float eps;          // 1e-6f
+    int   parent[12];   // topological parent indices: parent[0] = -1, parent[i] < i
+    uint  anc_mask[12]; // bit j set iff j is ancestor-or-self of i
+};
+
+// Exact tree chunkwise Gated DeltaNet verify (1 TG = 128 threads per hv in 0..31).
+// Streams state_in[hv, dv, dk] ONCE read-only (ZERO mutation of ssm_state!), solves exact
+// FP32 tree-masked (I + N) vn = rhs along all root-to-node paths, applies fused Qwen4 gated
+// RMSNorm * sigmoid(z) -> y_norm, and writes compact FP32 delta outputs (kh_out, vn_out, cum_out)
+// for O(1) zero-rollback accepted-path folding!
+// Grid: threadgroups = (32, 1, 1), threadsPerThreadgroup = (128, 1, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void gdn_step_tree_verify(
+    const device bfloat* q_in      [[buffer(0)]], // [T, 16, 128]
+    const device bfloat* k_in      [[buffer(1)]], // [T, 16, 128]
+    const device bfloat* v_in      [[buffer(2)]], // [T, 32, 128]
+    const device float*  g_in      [[buffer(3)]], // [T, 32]
+    const device float*  beta_in   [[buffer(4)]], // [T, 32]
+    const device bfloat* z_in      [[buffer(5)]], // [T, z_stride]
+    const device bfloat* norm_w    [[buffer(6)]], // [128] raw weight (NO +1.0!)
+    const device float*  state_in  [[buffer(7)]], // [32, 128, 128] FP32 READ-ONLY
+    device bfloat*       y_norm    [[buffer(8)]], // [T, 4096] BF16
+    device float*        kh_out    [[buffer(9)]], // [16, 12, 128] FP32
+    device float*        vn_out    [[buffer(10)]], // [32, 12, 128] FP32
+    device float*        cum_out   [[buffer(11)]], // [32, 12] FP32 (cumulative gamma[i])
+    constant GdnTreeStepParams& p  [[buffer(12)]],
+    uint hv   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]], // 0..3
+    uint lane [[thread_index_in_simdgroup]])      // 0..31
+{
+    const uint T = p.T;
+    if (hv >= 32u || T == 0u || T > 12u) {
+        return;
+    }
+    const uint hk = hv >> 1;
+
+    // 11,088 B TG SRAM -> 2-3 TGs/core on Apple7 (32 KB TG SRAM), 0-ULP BF16 Q/K staging.
+    alignas(16) threadgroup bfloat tg_k[12 * 128]; // 3,072 B
+    alignas(16) threadgroup bfloat tg_q[12 * 128]; // 3,072 B
+    alignas(16) threadgroup bfloat tg_y[12 * 128]; // 3,072 B
+    threadgroup float tg_pair[12 * 12];            //   576 B
+    threadgroup float tg_N[12 * 12];               //   576 B
+    threadgroup float tg_A[12 * 12];               //   576 B
+    threadgroup float tg_g[12];                    //    48 B
+    threadgroup float tg_b[12];                    //    48 B
+    threadgroup float tg_gamma[12];                //    48 B
+
+    // 1. Cooperative load of all T <= 12 nodes' Q and K (and save FP32 kh_out once per hk).
+    const bool write_kh = ((hv & 1u) == 0u);
+    for (uint i = sg; i < T; i += 4u) {
+        const ulong src_off = ulong(i) * 2048ul + ulong(hk) * 128ul + ulong(lane) * 4ul;
+        const float4 kf = gdn_load_bf4_f32(k_in + src_off);
+        const float4 qf = gdn_load_bf4_f32(q_in + src_off);
+        *reinterpret_cast<threadgroup ushort4*>(tg_k + i * 128u + lane * 4u) = ushort4(
+            as_type<ushort>(bfloat(kf.x)),
+            as_type<ushort>(bfloat(kf.y)),
+            as_type<ushort>(bfloat(kf.z)),
+            as_type<ushort>(bfloat(kf.w)));
+        *reinterpret_cast<threadgroup ushort4*>(tg_q + i * 128u + lane * 4u) = ushort4(
+            as_type<ushort>(bfloat(qf.x)),
+            as_type<ushort>(bfloat(qf.y)),
+            as_type<ushort>(bfloat(qf.z)),
+            as_type<ushort>(bfloat(qf.w)));
+        if (write_kh) {
+            *reinterpret_cast<device float4*>(
+                kh_out + (ulong(hk) * 12ul + ulong(i)) * 128ul + ulong(lane) * 4ul) = kf;
+        }
+    }
+
+    // 2. Division-free tree cumulative decay gamma[i] and pairwise path decay pair[i, j].
+    if (tid == 0u) {
+        for (uint i = 0u; i < T; ++i) {
+            const float gi = g_in[ulong(i) * 32ul + ulong(hv)];
+            const float bi = beta_in[ulong(i) * 32ul + ulong(hv)];
+            tg_g[i] = gi;
+            tg_b[i] = bi;
+            const int pi = p.parent[i];
+            const float gam = (pi < 0) ? gi : (tg_gamma[uint(pi)] * gi);
+            tg_gamma[i] = gam;
+            cum_out[ulong(hv) * 12ul + ulong(i)] = gam;
+            const uint mask = p.anc_mask[i];
+            for (uint j = 0u; j < T; ++j) {
+                if (j == i) {
+                    tg_pair[i * 12u + j] = 1.0f;
+                } else if (pi >= 0 && ((mask >> j) & 1u) != 0u) {
+                    tg_pair[i * 12u + j] = tg_pair[uint(pi) * 12u + j] * gi;
+                } else {
+                    tg_pair[i * 12u + j] = 0.0f;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Parallel computation of strictly-lower tree Gram matrix N[i, j] and output matrix A[i, j].
+    const uint total_pairs = T * T;
+    for (uint pair_idx = sg; pair_idx < total_pairs; pair_idx += 4u) {
+        const uint i = pair_idx / T;
+        const uint j = pair_idx - i * T;
+        const uint mask = p.anc_mask[i];
+        if (((mask >> j) & 1u) != 0u) {
+            const float4 qi = gdn_bf4_u2_to_f4(*reinterpret_cast<const threadgroup uint2*>(tg_q + i * 128u + lane * 4u));
+            const float4 kj = gdn_bf4_u2_to_f4(*reinterpret_cast<const threadgroup uint2*>(tg_k + j * 128u + lane * 4u));
+            const float qk = metal::simd_sum(metal::dot(qi, kj));
+            float kk = 0.0f;
+            if (j < i) {
+                const float4 ki = gdn_bf4_u2_to_f4(*reinterpret_cast<const threadgroup uint2*>(tg_k + i * 128u + lane * 4u));
+                kk = metal::simd_sum(metal::dot(ki, kj));
+            }
+            if (lane == 0u) {
+                const float pij = tg_pair[i * 12u + j];
+                tg_N[i * 12u + j] = (j < i) ? (tg_b[i] * pij * kk) : 0.0f;
+                tg_A[i * 12u + j] = pij * qk;
+            }
+        } else if (lane == 0u) {
+            tg_N[i * 12u + j] = 0.0f;
+            tg_A[i * 12u + j] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. Stream state_in[hv, dv, :] ONCE read-only (8 passes x 4 SGs x 4 dv rows = 128 dv rows).
+    const uint row_in_sg   = lane >> 3;       // 0..3
+    const uint lane_in_row = lane & 7u;       // 0..7 (8 lanes/row -> 16 dk cols/lane)
+    const uint d0          = lane_in_row * 16u;
+
+    for (uint pass = 0u; pass < 8u; ++pass) {
+        const uint dv = pass * 16u + sg * 4u + row_in_sg;
+        const ulong st_base = (ulong(hv) * 128ul + ulong(dv)) * 128ul + ulong(d0);
+        const device float4* st_src4 = reinterpret_cast<const device float4*>(state_in + st_base);
+        const float4 s0 = st_src4[0];
+        const float4 s1 = st_src4[1];
+        const float4 s2 = st_src4[2];
+        const float4 s3 = st_src4[3];
+
+        float vn[12];
+        for (uint i = 0u; i < T; ++i) {
+            const threadgroup uint2* kp = reinterpret_cast<const threadgroup uint2*>(tg_k + i * 128u + d0);
+            const threadgroup uint2* qp = reinterpret_cast<const threadgroup uint2*>(tg_q + i * 128u + d0);
+            float sk = (metal::dot(s0, gdn_bf4_u2_to_f4(kp[0])) + metal::dot(s1, gdn_bf4_u2_to_f4(kp[1])))
+                     + (metal::dot(s2, gdn_bf4_u2_to_f4(kp[2])) + metal::dot(s3, gdn_bf4_u2_to_f4(kp[3])));
+            float sq = (metal::dot(s0, gdn_bf4_u2_to_f4(qp[0])) + metal::dot(s1, gdn_bf4_u2_to_f4(qp[1])))
+                     + (metal::dot(s2, gdn_bf4_u2_to_f4(qp[2])) + metal::dot(s3, gdn_bf4_u2_to_f4(qp[3])));
+
+            sk += metal::simd_shuffle_xor(sk, ushort(1));
+            sq += metal::simd_shuffle_xor(sq, ushort(1));
+            sk += metal::simd_shuffle_xor(sk, ushort(2));
+            sq += metal::simd_shuffle_xor(sq, ushort(2));
+            sk += metal::simd_shuffle_xor(sk, ushort(4));
+            sq += metal::simd_shuffle_xor(sq, ushort(4));
+
+            if (lane_in_row == 0u) {
+                const float vi = float(v_in[ulong(i) * 4096ul + ulong(hv) * 128ul + ulong(dv)]);
+                const float gam = tg_gamma[i];
+                float delta = (vi - gam * sk) * tg_b[i];
+                const uint row_off = i * 12u;
+                for (uint j = 0u; j < i; ++j) {
+                    delta = metal::fma(-tg_N[row_off + j], vn[j], delta);
+                }
+                vn[i] = delta;
+                vn_out[(ulong(hv) * 12ul + ulong(i)) * 128ul + ulong(dv)] = delta;
+
+                float yi = gam * sq;
+                for (uint j = 0u; j <= i; ++j) {
+                    yi = metal::fma(tg_A[row_off + j], vn[j], yi);
+                }
+                tg_y[i * 128u + dv] = bfloat(yi);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 5. Fused Qwen4 Gated RMSNorm * sigmoid(z) across all T tree nodes (exact match to gdn_step_multi_fused).
+    for (uint t = sg; t < T; t += 4u) {
+        const ulong z_base = ulong(t) * ulong(p.z_stride) + ulong(p.z_offset) + ulong(hv) * 128ul;
+        const ulong y_base = (ulong(t) * 32ul + ulong(hv)) * 128ul;
+
+        float xv[4];
+        float ss = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint c = i * 32u + lane;
+            const float v = float(tg_y[t * 128u + c]);
+            xv[i] = v;
+            ss = metal::fma(v, v, ss);
+        }
+        const float inv_rms = metal::rsqrt(metal::simd_sum(ss) * (1.0f / 128.0f) + p.eps);
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint c = i * 32u + lane;
+            const float n = float(bfloat(xv[i] * inv_rms)) * float(norm_w[c]);
+            const float gv = float(z_in[z_base + ulong(c)]);
+            const float sig = 1.0f / (1.0f + metal::fast::exp(-gv));
+            y_norm[y_base + ulong(c)] = bfloat(n * sig);
+        }
+    }
+}
+
+struct GdnTreeFoldParams {
+    uint n_acc;    // 1..=12
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint path[12]; // accepted tree node indices path[0..n_acc-1]
+};
+
+// Zero-rollback FP32 delta fold: folds ONLY the accepted path[0..n_acc-1] into ssm_state in-place!
+// Zero cross-lane dot reductions, zero exp() calls, exact division-free suffix decay products.
+// Grid: threadgroups = (1, 8, 32), threadsPerThreadgroup = (32, 4, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void gdn_tree_fold_accepted_path(
+    const device float* kh_in       [[buffer(0)]], // [16, 12, 128] FP32
+    const device float* vn_in       [[buffer(1)]], // [32, 12, 128] FP32
+    const device float* g_in        [[buffer(2)]], // [T, 32] FP32
+    device float*       state_inout [[buffer(3)]], // [32, 128, 128] FP32 in-place
+    constant GdnTreeFoldParams& p   [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint hv = tgid.z;
+    if (hv >= 32u || p.n_acc == 0u || p.n_acc > 12u) {
+        return;
+    }
+    const uint hk = hv >> 1;
+    const uint row_in_sg   = lane >> 3;
+    const uint lane_in_row = lane & 7u;
+    const uint dv = tgid.y * 16u + sg * 4u + row_in_sg;
+    if (dv >= 128u) {
+        return;
+    }
+    const uint d0 = lane_in_row * 16u;
+    const ulong st_base = (ulong(hv) * 128ul + ulong(dv)) * 128ul + ulong(d0);
+
+    float w[12];
+    float prod = 1.0f;
+    for (int m = int(p.n_acc) - 1; m >= 0; --m) {
+        w[m] = prod;
+        prod *= g_in[ulong(p.path[m]) * 32ul + ulong(hv)];
+    }
+    const float keep = prod;
+
+    device float4* st4 = reinterpret_cast<device float4*>(state_inout + st_base);
+    float4 s0 = st4[0] * keep;
+    float4 s1 = st4[1] * keep;
+    float4 s2 = st4[2] * keep;
+    float4 s3 = st4[3] * keep;
+
+    for (uint m = 0u; m < p.n_acc; ++m) {
+        const uint node = p.path[m];
+        const float vs = w[m] * vn_in[(ulong(hv) * 12ul + ulong(node)) * 128ul + ulong(dv)];
+        const float4 vs4 = float4(vs);
+        const device float4* kp = reinterpret_cast<const device float4*>(
+            kh_in + (ulong(hk) * 12ul + ulong(node)) * 128ul + ulong(d0));
+        s0 = metal::fma(kp[0], vs4, s0);
+        s1 = metal::fma(kp[1], vs4, s1);
+        s2 = metal::fma(kp[2], vs4, s2);
+        s3 = metal::fma(kp[3], vs4, s3);
+    }
+
+    st4[0] = s0;
+    st4[1] = s1;
+    st4[2] = s2;
+    st4[3] = s3;
+}
+
+struct GdnConvCommitParams {
+    int src_sel[3]; // for s in 0..3: <0 -> conv_state_in[3 + src_sel[s]], >=0 -> qkv_raw_saved[src_sel[s]]
+    int pad;
+};
+
+// Commits the exact last 3 conv rows of [old_conv_state ; qkv_raw[path[0..n_acc-1]]] into conv_state_out.
+// Grid: threadgroups = (32, 3, 1), threadsPerThreadgroup = (256, 1, 1)
+[[max_total_threads_per_threadgroup(256)]]
+kernel void gdn_conv_commit_path(
+    const device bfloat* conv_state_in  [[buffer(0)]], // [3, 8192]
+    const device bfloat* qkv_raw_saved  [[buffer(1)]], // [T, 8192]
+    device bfloat*       conv_state_out [[buffer(2)]], // [3, 8192]
+    constant GdnConvCommitParams& p     [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    constexpr uint C = 8192u;
+    const uint c = gid.x;
+    const uint s = gid.y;
+    if (c >= C || s >= 3u) {
+        return;
+    }
+    const int sel = p.src_sel[s];
+    conv_state_out[ulong(s) * ulong(C) + ulong(c)] = (sel < 0)
+        ? conv_state_in[ulong(3 + sel) * ulong(C) + ulong(c)]
+        : qkv_raw_saved[ulong(sel) * ulong(C) + ulong(c)];
+}
+
+// -----------------------------------------------------------------------------
+// 12b. Tree-Speculative QSA Kernels:
+//      - qsa_qk_norm_rope_tq4_pack_tree (per-node depth RoPE, scratch KV slots pos0..pos0+T-1)
+//      - qsa_indexer_q_norm_rope_tree   (per-node depth RoPE for sparse indexer queries)
+//      - qsa_tq4_attn_decode_tree       (history [0..past_len) + anc_mask[q_idx] tree masking)
+//      - qsa_tree_kv_compact            (TG-staged race-free KV compaction along path[0..n_acc-1])
+// -----------------------------------------------------------------------------
+
+struct QsaTreePrepPackParams {
+    uint  T;
+    uint  pos0;          // base_pos in KV cache
+    uint  k_cap;         // allocated KV cache token capacity
+    uint  q_row_stride;  // 9216
+    uint  k_row_stride;  // 9216
+    uint  v_row_stride;  // 9216
+    float eps;           // 1e-6f
+    float neg_log2_step; // -log2(1e7) / 32.0f
+    uint  depth[12];     // RoPE pos = pos0 + depth[t]; KV slot = pos0 + t
+};
+
+// Grid: threadgroups = (20, T, 1), threadsPerThreadgroup = (128, 1, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qsa_qk_norm_rope_tq4_pack_tree(
+    const device bfloat* q_in          [[buffer(0)]],
+    const device bfloat* k_in          [[buffer(1)]],
+    const device bfloat* v_in          [[buffer(2)]],
+    const device float*  q_norm_p1     [[buffer(3)]],
+    const device float*  k_norm_p1     [[buffer(4)]],
+    device bfloat*       q_out         [[buffer(5)]],
+    device bfloat*       gate_out      [[buffer(6)]],
+    device uchar*        k_codes       [[buffer(7)]],
+    device half*         k_scales      [[buffer(8)]],
+    device uchar*        v_codes       [[buffer(9)]],
+    device half*         v_scales      [[buffer(10)]],
+    constant QsaTreePrepPackParams& p  [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint kind = tgid.x;
+    const uint t    = tgid.y;
+    if (kind >= 20u || t >= p.T) {
+        return;
+    }
+    const uint g0 = sg * 64u + lane * 2u;
+    const uint rope_pos = p.pos0 + p.depth[t];
+    const uint kv_slot  = p.pos0 + t;
+
+    threadgroup float tg_ss[4];
+
+    if (kind < 16u) {
+        const uint h = kind;
+        const device bfloat* src = q_in + ulong(t) * ulong(p.q_row_stride) + ulong(h) * 512ul;
+        float a = float(src[g0]);
+        float b = float(src[g0 + 1u]);
+
+        device bfloat* g_dst = gate_out + (ulong(t) * 16ul + ulong(h)) * 256ul;
+        *reinterpret_cast<device uint*>(g_dst + g0) = *reinterpret_cast<const device uint*>(src + 256u + g0);
+
+        const float ss = metal::simd_sum(a * a + b * b);
+        if (lane == 0u) tg_ss[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = metal::precise::rsqrt(
+            (tg_ss[0] + tg_ss[1] + tg_ss[2] + tg_ss[3]) * (1.0f / 256.0f) + p.eps);
+
+        a = float(bfloat((a * inv_rms) * q_norm_p1[g0]));
+        b = float(bfloat((b * inv_rms) * q_norm_p1[g0 + 1u]));
+
+        if (sg == 0u) {
+            const float pa = metal::simd_shuffle_xor(a, ushort(16));
+            const float pb = metal::simd_shuffle_xor(b, ushort(16));
+            const uint f0 = (lane & 15u) * 2u;
+            const float pos_f = float(rope_pos);
+            const float ang0 = pos_f * metal::precise::exp2(float(f0) * p.neg_log2_step);
+            const float ang1 = pos_f * metal::precise::exp2(float(f0 + 1u) * p.neg_log2_step);
+            const float c0 = metal::precise::cos(ang0), s0 = metal::precise::sin(ang0);
+            const float c1 = metal::precise::cos(ang1), s1 = metal::precise::sin(ang1);
+            if (lane < 16u) {
+                a = a * c0 - pa * s0;
+                b = b * c1 - pb * s1;
+            } else {
+                a = pa * s0 + a * c0;
+                b = pb * s1 + b * c1;
+            }
+        }
+
+        device bfloat* dst = q_out + (ulong(h) * ulong(p.T) + ulong(t)) * 256ul;
+        dst[g0]      = bfloat(a);
+        dst[g0 + 1u] = bfloat(b);
+    } else if (kind < 18u) {
+        const uint kv_h = kind - 16u;
+        const device bfloat* src = k_in + ulong(t) * ulong(p.k_row_stride) + ulong(kv_h) * 256ul;
+        float a = float(src[g0]);
+        float b = float(src[g0 + 1u]);
+
+        const float ss = metal::simd_sum(a * a + b * b);
+        if (lane == 0u) tg_ss[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = metal::precise::rsqrt(
+            (tg_ss[0] + tg_ss[1] + tg_ss[2] + tg_ss[3]) * (1.0f / 256.0f) + p.eps);
+
+        a = float(bfloat((a * inv_rms) * k_norm_p1[g0]));
+        b = float(bfloat((b * inv_rms) * k_norm_p1[g0 + 1u]));
+
+        if (sg == 0u) {
+            const float pa = metal::simd_shuffle_xor(a, ushort(16));
+            const float pb = metal::simd_shuffle_xor(b, ushort(16));
+            const uint f0 = (lane & 15u) * 2u;
+            const float pos_f = float(rope_pos);
+            const float ang0 = pos_f * metal::precise::exp2(float(f0) * p.neg_log2_step);
+            const float ang1 = pos_f * metal::precise::exp2(float(f0 + 1u) * p.neg_log2_step);
+            const float c0 = metal::precise::cos(ang0), s0 = metal::precise::sin(ang0);
+            const float c1 = metal::precise::cos(ang1), s1 = metal::precise::sin(ang1);
+            if (lane < 16u) {
+                a = a * c0 - pa * s0;
+                b = b * c1 - pb * s1;
+            } else {
+                a = pa * s0 + a * c0;
+                b = pb * s1 + b * c1;
+            }
+        }
+        a = float(bfloat(a));
+        b = float(bfloat(b));
+
+        const float b_ss = metal::simd_sum(a * a + b * b);
+        const half s_f16 = half(metal::sqrt(b_ss / 64.0f) + 1e-8f);
+        const float inv_s = 1.0f / metal::max(float(s_f16), 1e-6f);
+        a = a * inv_s * tq4_sign(g0);
+        b = b * inv_s * tq4_sign(g0 + 1u);
+        fwht_64_scaled(a, b, lane);
+
+        const uchar c0 = tq4_quantize_scalar(a);
+        const uchar c1 = tq4_quantize_scalar(b);
+        const ulong tok_slot = ulong(kv_h) * ulong(p.k_cap) + ulong(kv_slot);
+        k_codes[tok_slot * 128ul + ulong(sg) * 32ul + ulong(lane)] = uchar(c0 | (c1 << 4));
+        if (lane == 0u) {
+            k_scales[tok_slot * 4ul + ulong(sg)] = s_f16;
+        }
+    } else {
+        const uint kv_h = kind - 18u;
+        const device bfloat* src = v_in + ulong(t) * ulong(p.v_row_stride) + ulong(kv_h) * 256ul;
+        float a = float(src[g0]);
+        float b = float(src[g0 + 1u]);
+
+        const float b_ss = metal::simd_sum(a * a + b * b);
+        const half s_f16 = half(metal::sqrt(b_ss / 64.0f) + 1e-8f);
+        const float inv_s = 1.0f / metal::max(float(s_f16), 1e-6f);
+        a = a * inv_s * tq4_sign(g0);
+        b = b * inv_s * tq4_sign(g0 + 1u);
+        fwht_64_scaled(a, b, lane);
+
+        const uchar c0 = tq4_quantize_scalar(a);
+        const uchar c1 = tq4_quantize_scalar(b);
+        const ulong tok_slot = ulong(kv_h) * ulong(p.k_cap) + ulong(kv_slot);
+        v_codes[tok_slot * 128ul + ulong(sg) * 32ul + ulong(lane)] = uchar(c0 | (c1 << 4));
+        if (lane == 0u) {
+            v_scales[tok_slot * 4ul + ulong(sg)] = s_f16;
+        }
+    }
+}
+
+struct QsaTreeIdxQParams {
+    uint  T;
+    int   pos0;
+    uint  q_raw_stride;
+    float eps;
+    float neg_log2_step;
+    uint  pad0;
+    uint  pad1;
+    uint  pad2;
+    uint  depth[12];
+};
+
+// Grid: threadgroups = (1, T, 1), threadsPerThreadgroup = (32, 4, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qsa_indexer_q_norm_rope_tree(
+    const device bfloat* idx_q_raw    [[buffer(0)]],
+    const device float*  q_norm_p1    [[buffer(1)]],
+    device bfloat*       idx_q_out    [[buffer(2)]],
+    constant QsaTreeIdxQParams& p     [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint row = tgid.y * 4u + sg;
+    if (row >= p.T * 4u) {
+        return;
+    }
+    const uint t = row >> 2;
+    const uint h = row & 3u;
+    const device bfloat* src = idx_q_raw + ulong(t) * ulong(p.q_raw_stride) + ulong(h) * 128ul;
+
+    float v0 = float(src[lane]);
+    float v1 = float(src[lane + 32u]);
+    float v2 = float(src[lane + 64u]);
+    float v3 = float(src[lane + 96u]);
+
+    const float ss = metal::simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+    const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 128.0f) + p.eps);
+    v0 = float(bfloat((v0 * inv_rms) * q_norm_p1[lane]));
+    v1 = float(bfloat((v1 * inv_rms) * q_norm_p1[lane + 32u]));
+    v2 = float(bfloat((v2 * inv_rms) * q_norm_p1[lane + 64u]));
+    v3 = float(bfloat((v3 * inv_rms) * q_norm_p1[lane + 96u]));
+
+    const float pos = float(p.pos0 + int(p.depth[t]));
+    const float angle = pos * metal::precise::exp2(float(lane) * p.neg_log2_step);
+    const float c = metal::precise::cos(angle);
+    const float s = metal::precise::sin(angle);
+
+    device bfloat* dst = idx_q_out + ulong(row) * 128ul;
+    dst[lane]       = bfloat(v0 * c - v1 * s);
+    dst[lane + 32u] = bfloat(v0 * s + v1 * c);
+    dst[lane + 64u] = bfloat(v2);
+    dst[lane + 96u] = bfloat(v3);
+}
+
+struct QsaTreeAttnParams {
+    uint  l_q;          // T (2..=12)
+    uint  k_cap;
+    int   k_sel;
+    int   past_len;     // base_pos (committed history [0..past_len) visible to all tree nodes)
+    uint  splits;
+    uint  has_sparse;
+    uint  has_gate;
+    float scale;        // 0.0625f
+    uint  anc_mask[12]; // bit j set iff tree node j is ancestor-or-self of q_idx
+};
+
+// Tree-masked Hadamard-domain TQ4 GQA-8 Attention (compatible with qsa_tq4_attn_decode_p2 when splits > 1).
+// Grid: threadgroups = (1, 2, T * splits), threadsPerThreadgroup = (32, 8, 1)
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qsa_tq4_attn_decode_tree(
+    const device bfloat* q          [[buffer(0)]], // [16, T, 256]
+    const device uchar*  k_codes    [[buffer(1)]], // [2, k_cap, 128]
+    const device half*   k_scales   [[buffer(2)]], // [2, k_cap, 4]
+    const device uchar*  v_codes    [[buffer(3)]], // [2, k_cap, 128]
+    const device half*   v_scales   [[buffer(4)]], // [2, k_cap, 4]
+    const device int*    sel_blocks [[buffer(5)]], // [T, k_sel] (unused if has_sparse == 0)
+    const device bfloat* gate       [[buffer(6)]], // [T, 4096]
+    device bfloat*       out_direct [[buffer(7)]], // [T, 4096] if has_gate else [16, T, 256]
+    device float*        part_o     [[buffer(8)]], // [16, T, splits, 256]
+    device float*        part_m     [[buffer(9)]], // [16, T, splits]
+    device float*        part_l     [[buffer(10)]], // [16, T, splits]
+    constant QsaTreeAttnParams& p   [[buffer(11)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]], // 0..7
+    uint  lane [[thread_index_in_simdgroup]])      // 0..31
+{
+    constexpr int D = 256;
+    constexpr int NB = 4;
+    constexpr int C_TOK = 128;
+    constexpr int COMPRESS = 4;
+
+    const uint kv_h  = tgid.y;
+    const uint q_sp  = tgid.z;
+    const uint q_idx = q_sp / p.splits;
+    const uint sp    = q_sp % p.splits;
+    if (kv_h >= 2u || q_idx >= p.l_q) {
+        return;
+    }
+    const uint q_h = kv_h * 8u + sg;
+    const float scale_log2 = p.scale * M_LOG2E_F;
+
+    const device bfloat* qp = q + (ulong(q_h) * ulong(p.l_q) + ulong(q_idx)) * ulong(D);
+    float qa[NB], qb[NB], acca[NB], accb[NB];
+    #pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        const uint g0 = uint(b) * 64u + lane * 2u;
+        qa[b] = float(qp[g0]) * tq4_sign(g0);
+        qb[b] = float(qp[g0 + 1u]) * tq4_sign(g0 + 1u);
+        fwht_64_scaled(qa[b], qb[b], lane);
+        qa[b] *= scale_log2;
+        qb[b] *= scale_log2;
+        acca[b] = 0.0f;
+        accb[b] = 0.0f;
+    }
+    float m = -1e30f;
+    float l = 0.0f;
+
+    const device uchar* kc_head = k_codes  + ulong(kv_h) * ulong(p.k_cap) * ulong(C_TOK) + ulong(lane);
+    const device half4* ks_head = reinterpret_cast<const device half4*>(
+        k_scales + ulong(kv_h) * ulong(p.k_cap) * ulong(NB));
+    const device uchar* vc_head = v_codes  + ulong(kv_h) * ulong(p.k_cap) * ulong(C_TOK) + ulong(lane);
+    const device half4* vs_head = reinterpret_cast<const device half4*>(
+        v_scales + ulong(kv_h) * ulong(p.k_cap) * ulong(NB));
+
+    const int hist_len = p.past_len;
+    const int complete_blks = hist_len / COMPRESS;
+
+    if (p.has_sparse == 0u) {
+        const int b_start = (int(sp) * complete_blks) / int(p.splits);
+        const int b_end   = ((int(sp) + 1) * complete_blks) / int(p.splits);
+        const int tok_end = (sp + 1u == p.splits) ? hist_len : (b_end * COMPRESS);
+        int tok = b_start * COMPRESS;
+        const device uchar* kc_p = kc_head + ulong(tok) * ulong(C_TOK);
+        const device half4* ks_p = ks_head + ulong(tok);
+        const device uchar* vc_p = vc_head + ulong(tok) * ulong(C_TOK);
+        const device half4* vs_p = vs_head + ulong(tok);
+        for (; tok + 4 <= tok_end; tok += 4, kc_p += 512ul, ks_p += 4ul, vc_p += 512ul, vs_p += 4ul) {
+            qsa_tq4_step4_branchless(kc_p, ks_p, vc_p, vs_p, qa, qb, acca, accb, m, l);
+        }
+        for (; tok < tok_end; ++tok, kc_p += 128ul, ks_p += 1ul, vc_p += 128ul, vs_p += 1ul) {
+            qsa_tq4_step1_tail(kc_p, ks_p, vc_p, vs_p, qa, qb, acca, accb, m, l);
+        }
+    } else {
+        const ulong blk_base = ulong(q_idx) * ulong(p.k_sel);
+        const int b_start = (int(sp) * p.k_sel) / int(p.splits);
+        const int b_end   = ((int(sp) + 1) * p.k_sel) / int(p.splits);
+        for (int bi = b_start; bi < b_end; ++bi) {
+            const int blk = sel_blocks[blk_base + ulong(bi)];
+            if (blk >= 0 && blk < complete_blks) {
+                const ulong tok0 = ulong(blk) * 4ul;
+                qsa_tq4_step4_branchless(
+                    kc_head + tok0 * ulong(C_TOK),
+                    ks_head + tok0,
+                    vc_head + tok0 * ulong(C_TOK),
+                    vs_head + tok0,
+                    qa, qb, acca, accb, m, l);
+            }
+        }
+        if (sp + 1u == p.splits) {
+            const int tail_start = complete_blks * COMPRESS;
+            const device uchar* kc_p = kc_head + ulong(tail_start) * ulong(C_TOK);
+            const device half4* ks_p = ks_head + ulong(tail_start);
+            const device uchar* vc_p = vc_head + ulong(tail_start) * ulong(C_TOK);
+            const device half4* vs_p = vs_head + ulong(tail_start);
+            for (int tok = tail_start; tok < hist_len; ++tok, kc_p += 128ul, ks_p += 1ul, vc_p += 128ul, vs_p += 1ul) {
+                qsa_tq4_step1_tail(kc_p, ks_p, vc_p, vs_p, qa, qb, acca, accb, m, l);
+            }
+        }
+    }
+
+    // Last split attends to strictly masked tree ancestors (anc_mask[q_idx]) at slots past_len + j.
+    if (sp + 1u == p.splits) {
+        const uint mask = p.anc_mask[q_idx];
+        for (uint j = 0u; j <= q_idx; ++j) {
+            if (((mask >> j) & 1u) != 0u) {
+                const ulong t_slot = ulong(hist_len) + ulong(j);
+                qsa_tq4_step1_tail(
+                    kc_head + t_slot * ulong(C_TOK),
+                    ks_head + t_slot,
+                    vc_head + t_slot * ulong(C_TOK),
+                    vs_head + t_slot,
+                    qa, qb, acca, accb, m, l);
+            }
+        }
+    }
+
+    if (p.splits == 1u) {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        const ulong gate_base = (ulong(q_idx) * 16ul + ulong(q_h)) * ulong(D);
+        device bfloat* op = (p.has_gate != 0u)
+            ? (out_direct + gate_base)
+            : (out_direct + (ulong(q_h) * ulong(p.l_q) + ulong(q_idx)) * ulong(D));
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            float a = acca[b] * inv_l;
+            float bv = accb[b] * inv_l;
+            fwht_64_scaled(a, bv, lane);
+            const uint g0 = uint(b) * 64u + lane * 2u;
+            float oa = a * tq4_sign(g0);
+            float ob = bv * tq4_sign(g0 + 1u);
+            if (p.has_gate != 0u) {
+                oa *= pups_sigmoid_f32(float(gate[gate_base + ulong(g0)]));
+                ob *= pups_sigmoid_f32(float(gate[gate_base + ulong(g0 + 1u)]));
+            }
+            op[g0]      = bfloat(oa);
+            op[g0 + 1u] = bfloat(ob);
+        }
+    } else {
+        const ulong slot = (ulong(q_h) * ulong(p.l_q) + ulong(q_idx)) * ulong(p.splits) + ulong(sp);
+        device float* po = part_o + slot * ulong(D);
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const uint g0 = uint(b) * 64u + lane * 2u;
+            po[g0]      = acca[b];
+            po[g0 + 1u] = accb[b];
+        }
+        if (lane == 0u) {
+            part_m[slot] = (l > 0.0f) ? m : -INFINITY;
+            part_l[slot] = l;
+        }
+    }
+}
+
+struct QsaTreeCompactParams {
+    uint pos0;
+    uint k_cap;
+    uint n_acc;    // 1..=12
+    uint pad;
+    uint path[12]; // src slot = pos0 + path[m], dst slot = pos0 + m
+};
+
+// Race-free TG-SRAM-staged KV compaction along accepted tree path[0..n_acc-1].
+// Grid: threadgroups = (2, 1, 1), threadsPerThreadgroup = (128, 1, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qsa_tree_kv_compact(
+    device uchar*                  k_codes  [[buffer(0)]], // [2, k_cap, 128]
+    device half*                   k_scales [[buffer(1)]], // [2, k_cap, 4]
+    device uchar*                  v_codes  [[buffer(2)]], // [2, k_cap, 128]
+    device half*                   v_scales [[buffer(3)]], // [2, k_cap, 4]
+    constant QsaTreeCompactParams& p        [[buffer(4)]],
+    uint kv_h [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]])
+{
+    if (kv_h >= 2u || p.n_acc == 0u || p.n_acc > 12u) {
+        return;
+    }
+    threadgroup uchar tg_kc[12 * 128]; // 1,536 B
+    threadgroup uchar tg_vc[12 * 128]; // 1,536 B
+    threadgroup half  tg_ks[12 * 4];   //    96 B
+    threadgroup half  tg_vs[12 * 4];   //    96 B
+
+    const ulong head_tok_base = ulong(kv_h) * ulong(p.k_cap);
+    for (uint m = 0u; m < p.n_acc; ++m) {
+        const ulong src_tok = head_tok_base + ulong(p.pos0 + p.path[m]);
+        tg_kc[m * 128u + tid] = k_codes[src_tok * 128ul + ulong(tid)];
+        tg_vc[m * 128u + tid] = v_codes[src_tok * 128ul + ulong(tid)];
+        if (tid < 4u) {
+            tg_ks[m * 4u + tid] = k_scales[src_tok * 4ul + ulong(tid)];
+            tg_vs[m * 4u + tid] = v_scales[src_tok * 4ul + ulong(tid)];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint m = 0u; m < p.n_acc; ++m) {
+        const ulong dst_tok = head_tok_base + ulong(p.pos0 + m);
+        k_codes[dst_tok * 128ul + ulong(tid)] = tg_kc[m * 128u + tid];
+        v_codes[dst_tok * 128ul + ulong(tid)] = tg_vc[m * 128u + tid];
+        if (tid < 4u) {
+            k_scales[dst_tok * 4ul + ulong(tid)] = tg_ks[m * 4u + tid];
+            v_scales[dst_tok * 4ul + ulong(tid)] = tg_vs[m * 4u + tid];
+        }
+    }
+}

@@ -390,6 +390,113 @@ struct PupSentinelParams {
     pad2: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PleTreeConvParams {
+    t: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    ple_sel: [[i32; 3]; 12],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PleTreeCommitParams {
+    src_sel: [i32; 9],
+    pad: [i32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GdnTreeConvParams {
+    t: u32,
+    qkv_stride: u32,
+    apply_l2norm: u32,
+    pad: u32,
+    conv_sel: [[i32; 3]; 12],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GdnTreeStepParams {
+    t: u32,
+    z_stride: u32,
+    z_offset: u32,
+    eps: f32,
+    parent: [i32; 12],
+    anc_mask: [u32; 12],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GdnTreeFoldParams {
+    n_acc: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    path: [u32; 12],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GdnConvCommitParams {
+    src_sel: [i32; 3],
+    pad: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QsaTreePrepPackParams {
+    t: u32,
+    pos0: u32,
+    k_cap: u32,
+    q_row_stride: u32,
+    k_row_stride: u32,
+    v_row_stride: u32,
+    eps: f32,
+    neg_log2_step: f32,
+    depth: [u32; 12],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QsaTreeIdxQParams {
+    t: u32,
+    pos0: i32,
+    q_raw_stride: u32,
+    eps: f32,
+    neg_log2_step: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    depth: [u32; 12],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QsaTreeAttnParams {
+    l_q: u32,
+    k_cap: u32,
+    k_sel: i32,
+    past_len: i32,
+    splits: u32,
+    has_sparse: u32,
+    has_gate: u32,
+    scale: f32,
+    anc_mask: [u32; 12],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QsaTreeCompactParams {
+    pos0: u32,
+    k_cap: u32,
+    n_acc: u32,
+    pad: u32,
+    path: [u32; 12],
+}
+
 // =============================================================================
 // Pre-Resolved Byte Offsets into `shared_buf` (Zero HashMap Lookups at Runtime)
 // =============================================================================
@@ -2244,6 +2351,565 @@ impl PupEngine {
         state.seq_pos = state.snap_seq_pos + keep;
 
         Ok(cb)
+    }
+
+    // =========================================================================
+    // Zero-Rollback Tree-GDN Delta Fold + Branching Speculative Tree Verify
+    // (`PUPS_TREE_GDN=1`)
+    // =========================================================================
+
+    /// Returns `true` when `state` can safely verify a branching tree of `tree_len` nodes
+    /// without exceeding `max_seq` or bounded-GPU QSA capacity.
+    #[inline]
+    pub fn can_tree_verify_state(&self, state: &ModelState, tree_len: usize) -> bool {
+        if !(2..=crate::dflash::PUPS_TREE_MAX_NODES).contains(&tree_len) {
+            return false;
+        }
+        let end_pos = state.seq_pos.saturating_add(tree_len);
+        state
+            .qsa
+            .iter()
+            .all(|q| end_pos <= q.max_seq && end_pos <= q.gpu_cap)
+    }
+
+    /// Run a full 40-layer branching tree verification pass over `tree` (`2 <= tree.len <= 12`)
+    /// with **ZERO mutation** of GDN `ssm_state`, GDN `conv_state`, Layer-1 PLE `conv_state`/`ngram_ctx`,
+    /// or committed QSA KV history `[0..seq_pos)`.
+    ///
+    /// Returns the target model's exact greedy argmax token ID for every tree node `0..tree.len`.
+    /// Call [`Self::commit_tree_path_async`] or [`Self::commit_tree_path`] after walking `tree`
+    /// with [`crate::dflash::verify_tree_greedy`] to fold ONLY the accepted path in-place!
+    pub fn forward_tree_verify(
+        &mut self,
+        state: &mut ModelState,
+        tree: &crate::dflash::PupDraftTree,
+    ) -> Result<Vec<u32>> {
+        let t_len = tree.len;
+        if !(2..=crate::dflash::PUPS_TREE_MAX_NODES).contains(&t_len) {
+            bail!(
+                "forward_tree_verify requires tree.len in 2..={}, got {t_len}",
+                crate::dflash::PUPS_TREE_MAX_NODES
+            );
+        }
+        if !self.can_tree_verify_state(state, t_len) {
+            bail!(
+                "Tree verify of {t_len} nodes at seq_pos={} exceeds QSA max_seq/gpu_cap",
+                state.seq_pos
+            );
+        }
+
+        // Flush any prior lazy GDN commit so `ssm_state` is clean before read-only tree verify.
+        if state.pending_gdn_accept.is_some() {
+            self.flush_pending_gdn(state)?;
+        }
+
+        // Lazily allocate Tree-GDN scratch (`PUPS_TREE_GDN=1` only) and ensure chunk scratch >= t_len.
+        state.ensure_tree_gdn(&self.ctx.device)?;
+        state
+            .scratch
+            .ensure_prefill_capacity(&self.ctx.device, t_len)?;
+
+        // Upload tree tokens [0..t_len] to unified-memory scratch buffer.
+        state
+            .scratch
+            .tokens_u32
+            .as_mut_slice::<u32>(t_len)
+            .copy_from_slice(&tree.tokens[..t_len]);
+
+        // 1. Ancestor-path Engram n-gram hashing (READ-ONLY on `state.ple.ngram_ctx`!).
+        let has_ple = self.shared.ple.is_some();
+        let engram_gpu_gather = self.engram.supports_gpu_gather();
+        if let Some(ple_w) = self.shared.ple {
+            if engram_gpu_gather {
+                let dst = state.scratch.engram_idx.as_mut_slice::<u32>(t_len * 16);
+                EngramTable::compute_ngram_indices_tree_into(
+                    &tree.tokens[..t_len],
+                    &tree.parent[..t_len],
+                    &state.ple.ngram_ctx,
+                    &ple_w.multipliers,
+                    &ple_w.vocab_sizes,
+                    &ple_w.offsets,
+                    dst,
+                );
+            } else if let Some(ref prefetcher) = self.engram_prefetch {
+                prefetcher.prefetch_tree_tokens(
+                    &tree.tokens[..t_len],
+                    &tree.parent[..t_len],
+                    &state.ple.ngram_ctx,
+                    &ple_w.multipliers,
+                    &ple_w.vocab_sizes,
+                    &ple_w.offsets,
+                    state.scratch.engram_emb.clone(),
+                    0,
+                );
+            } else {
+                let mut indices = vec![0u32; t_len * 16];
+                EngramTable::compute_ngram_indices_tree_into(
+                    &tree.tokens[..t_len],
+                    &tree.parent[..t_len],
+                    &state.ple.ngram_ctx,
+                    &ple_w.multipliers,
+                    &ple_w.vocab_sizes,
+                    &ple_w.offsets,
+                    &mut indices,
+                );
+                let dst = state.scratch.engram_emb.as_mut_slice::<u16>(t_len * 2048);
+                self.engram.gather_cpu_bf16(&indices, dst)?;
+            }
+        }
+
+        // 2. Q8/Q6 Embedding + 4-Stream HC Tiling + Concurrent GPU Engram Gather
+        if self.embed.metal_buf().is_none() {
+            let _hp_nvme = crate::expert_cache::enter_high_prio_nvme_io();
+            let h_dst = state
+                .scratch
+                .h_4stream
+                .as_mut_slice::<u16>(t_len * self.manifest.hidden_size * 4);
+            self.embed
+                .gather_tile4_bf16(&tree.tokens[..t_len], h_dst)?;
+        }
+
+        let mut cb = self.ctx.new_command_buffer();
+        let mut enc = MetalContext::new_concurrent_encoder(&cb);
+
+        {
+            if let Some(emb_buf) = self.embed.metal_buf() {
+                let emb_p = EmbedQ8Params {
+                    t: t_len as u32,
+                    d: self.manifest.hidden_size as u32,
+                    tile4: 1,
+                    vocab_size: self.manifest.vocab_size as u32,
+                };
+                if self.embed.embed_bits == 6 {
+                    let pso_emb = self.ctx.pipeline("embed_q6_tile4")?;
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_emb,
+                        &[
+                            (state.scratch.tokens_u32.raw(), 0),
+                            (emb_buf.raw(), self.embed.q_or_ql_offset()),
+                            (emb_buf.raw(), self.embed.qh_offset()),
+                            (emb_buf.raw(), self.embed.s_offset()),
+                            (state.scratch.h_4stream.raw(), 0),
+                        ],
+                        &[(5, bytemuck::bytes_of(&emb_p))],
+                        (self.manifest.hidden_size.div_ceil(256), t_len, 1),
+                        (256, 1, 1),
+                    );
+                } else {
+                    let pso_emb = self.ctx.pipeline("embed_q8_tile4")?;
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_emb,
+                        &[
+                            (state.scratch.tokens_u32.raw(), 0),
+                            (emb_buf.raw(), self.embed.q_or_ql_offset()),
+                            (emb_buf.raw(), self.embed.s_offset()),
+                            (state.scratch.h_4stream.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&emb_p))],
+                        (self.manifest.hidden_size.div_ceil(256), t_len, 1),
+                        (256, 1, 1),
+                    );
+                }
+            }
+
+            if has_ple
+                && engram_gpu_gather
+                && let Some((trits_lo, trits_hi, scales_f16)) = self.engram.metal_buffers()
+            {
+                let pso_eng = self.ctx.pipeline("engram_ternary_gather")?;
+                let eng_p = EngramGatherParams {
+                    num_rows: (t_len * 16) as u32,
+                    rows_per_shard: self.engram.rows_per_shard as u32,
+                    trits_per_shard: self.engram.trits_bytes_per_shard as u32,
+                    pad: 0,
+                };
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_eng,
+                    &[
+                        (trits_lo.raw(), 0),
+                        (trits_hi.raw(), 0),
+                        (scales_f16.raw(), 0),
+                        (state.scratch.engram_idx.raw(), 0),
+                        (state.scratch.engram_emb.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&eng_p))],
+                    (t_len * 16, 1, 1),
+                    (128, 1, 1),
+                );
+            }
+            MetalContext::barrier_buffers(&enc, &[state.scratch.h_4stream.raw()]);
+        }
+
+        // Keep BoundedSlru decode-mode sizing consistent for `t_len`.
+        if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store {
+            cache.enter_decode_mode_for_batch(t_len);
+        }
+
+        // For resident mode (`--pups-fast`), `pup_moe_smallb_*` natively supports `2 <= T <= 16`
+        // and is much faster than prefill MMA. In BoundedSlru mode with `t_len > 8`, use the
+        // prefill MoE path so `moe_gu_pass2_f32` (sized for 8) is never exceeded.
+        let moe_is_prefill = !self.expert_store.is_resident() && t_len > MAX_VERIFY_LEN;
+
+        let num_layers = self.layers.len();
+        for layer_idx in 0..num_layers {
+            let lw = self.layers[layer_idx];
+
+            // Layer-1 PLE (read-only conv_state, exact tree-ancestor dilated conv1d!)
+            if layer_idx == 1
+                && let Some(ple_w) = self.shared.ple
+            {
+                if !engram_gpu_gather && self.engram_prefetch.is_some() {
+                    enc.endEncoding();
+                    cb.commit();
+                    if let Some(ref prefetcher) = self.engram_prefetch {
+                        prefetcher.wait()?;
+                    }
+                    cb = self.ctx.new_command_buffer();
+                    enc = MetalContext::new_concurrent_encoder(&cb);
+                } else if engram_gpu_gather {
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.engram_emb.raw()]);
+                }
+                self.encode_layer1_ple_tree(&enc, state, ple_w, tree)?;
+            }
+
+            // A. `attn_hyper_connection`
+            self.encode_hc_mix(&enc, state, lw.attn_hc, t_len, true, 0)?;
+
+            // Capture DFlash2 `post_next_hc_mix` taps for all `t_len` tree nodes into `taps_tree`!
+            if let Some(slot) = DFLASH_TAP_LAYERS.iter().position(|&l| l == layer_idx) {
+                let taps_tree_raw = state
+                    .tree_gdn
+                    .as_ref()
+                    .expect("tree_gdn initialized")
+                    .taps_tree
+                    .raw();
+                enc.endEncoding();
+                let blit = cb
+                    .blitCommandEncoder()
+                    .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+                for t in 0..t_len {
+                    let src_off = t * 2048 * 2;
+                    let dst_off = (t * 10240 + slot * 2048) * 2;
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            state.scratch.x_mixed.raw(),
+                            src_off,
+                            taps_tree_raw,
+                            dst_off,
+                            2048 * 2,
+                        );
+                    }
+                }
+                blit.endEncoding();
+                enc = MetalContext::new_concurrent_encoder(&cb);
+            }
+
+            // B. Tree Sequence Mixing (GDN read-only delta verify OR QSA tree-masked attention)
+            match lw.attn {
+                AttnWeights::Gdn(gdn_w) => {
+                    self.encode_gdn_layer_tree(&enc, state, gdn_w, tree)?;
+                }
+                AttnWeights::Qsa(qsa_w) => {
+                    (cb, enc) = self.encode_qsa_layer_tree(cb, enc, state, qsa_w, tree)?;
+                }
+            }
+
+            // C + D. Fused residual inject + `mlp_hyper_connection`
+            self.encode_hc_inject_and_mix(&enc, state, lw.mlp_hc, t_len, true)?;
+
+            // E. MoE (token-independent across tree nodes!)
+            (cb, enc) = self.encode_moe_layer(
+                cb,
+                enc,
+                state,
+                layer_idx,
+                lw.moe,
+                t_len,
+                false,
+                moe_is_prefill,
+                layer_idx + 1 < num_layers,
+                None,
+                None,
+            )?;
+        }
+
+        // 3. Final HC Mixer + LM Head + 2-Stage GPU ArgMax across all `t_len` tree nodes
+        self.encode_hc_mix(&enc, state, self.shared.hc_mixer, t_len, false, 0)?;
+        {
+            let tg = state.tree_gdn.as_ref().expect("tree_gdn initialized");
+            self.encode_lm_head_full(
+                &enc,
+                &state.scratch.x_mixed,
+                0,
+                &tg.logits_f32,
+                0,
+                t_len,
+            )?;
+            MetalContext::barrier_buffers(&enc, &[tg.logits_f32.raw()]);
+            self.encode_argmax_2stage_into(
+                &enc,
+                &tg.logits_f32,
+                &tg.argmax_part_val,
+                &tg.argmax_part_idx,
+                &tg.out_ids_u32,
+                t_len,
+            )?;
+        }
+
+        enc.endEncoding();
+        cb.commit();
+        self.ctx
+            .wait_completed_if_checked(&cb, self.expert_store.is_resident())
+            .map_err(|e| anyhow!(e))?;
+
+        let tg = state.tree_gdn.as_ref().expect("tree_gdn initialized");
+        let ids = tg.out_ids_u32.as_slice::<u32>(t_len).to_vec();
+        if let Some(&last_id) = ids.last() {
+            state
+                .scratch
+                .cauchy_prev_top1
+                .store(last_id, Ordering::Relaxed);
+        }
+        Ok(ids)
+    }
+
+    /// Commit ONLY the accepted tree `path` (`1 <= path.len() <= tree.len`, `path[0] == 0`)
+    /// asynchronously on `ctx.queue` with **ZERO rollback**:
+    /// - Folds `path` into all 30 GDN FP32 `ssm_state`s via `gdn_tree_fold_accepted_path`.
+    /// - Updates all 30 GDN `conv_state`s via `gdn_conv_commit_path` (ping-pong swap).
+    /// - Updates Layer-1 PLE `conv_state` via `ple_conv_commit_path` & advances `ngram_ctx`.
+    /// - Compacts all 10 QSA TQ4 KV caches (`qsa_tree_kv_compact`) and updates sparse indexer keys.
+    /// - Optionally gathers the `path.len()` accepted DFlash2 tap rows from `taps_tree` into
+    ///   `copy_taps_to` BEFORE returning so `dflash_append_and_propose` on `aux_queue` overlaps!
+    pub fn commit_tree_path_async(
+        &self,
+        state: &mut ModelState,
+        tree: &crate::dflash::PupDraftTree,
+        path: &[usize],
+        copy_taps_to: Option<&MtlBuffer>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        let n_acc = path.len();
+        if n_acc == 0 || n_acc > tree.len {
+            bail!(
+                "Invalid commit_tree_path len {n_acc} for tree.len={}",
+                tree.len
+            );
+        }
+        if path[0] != 0 {
+            bail!("commit_tree_path must start at root 0, got {}", path[0]);
+        }
+        for w in path.windows(2) {
+            if w[1] <= w[0] || w[1] >= tree.len {
+                bail!("commit_tree_path must be strictly increasing in 0..{}", tree.len);
+            }
+        }
+
+        let tg = state
+            .tree_gdn
+            .as_ref()
+            .ok_or_else(|| anyhow!("commit_tree_path called without initialized tree_gdn"))?;
+
+        // 0. Gather accepted DFlash2 tap rows on CPU before committing GPU CB so `aux_queue`
+        //    `dflash_append_and_propose` can start immediately without waiting for `cb`!
+        if let Some(taps_dst) = copy_taps_to {
+            let row_u16 = 10240usize;
+            let src_all = tg.taps_tree.as_slice::<u16>(tree.len * row_u16);
+            let dst_all = taps_dst.as_mut_slice::<u16>(n_acc * row_u16);
+            for (m, &node) in path.iter().enumerate() {
+                dst_all[m * row_u16..(m + 1) * row_u16]
+                    .copy_from_slice(&src_all[node * row_u16..(node + 1) * row_u16]);
+            }
+        }
+
+        // Prepare GPU param structs once.
+        let mut path_u32 = [0u32; 12];
+        for (m, &node) in path.iter().enumerate() {
+            path_u32[m] = node as u32;
+        }
+        let fold_p = GdnTreeFoldParams {
+            n_acc: n_acc as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+            path: path_u32,
+        };
+        let gdn_conv_p = GdnConvCommitParams {
+            src_sel: tree.gdn_conv_commit_sel(path),
+            pad: 0,
+        };
+
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_concurrent_encoder(&cb);
+
+        // 1. All 30 GDN layers: zero-rollback FP32 delta fold + conv_state commit!
+        let pso_fold = self.ctx.pipeline("gdn_tree_fold_accepted_path")?;
+        let pso_gdn_conv = self.ctx.pipeline("gdn_conv_commit_path")?;
+        for (gdn_idx, gdn) in state.gdn.iter_mut().enumerate() {
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_fold,
+                &[
+                    (tg.gdn_kh[gdn_idx].raw(), 0),
+                    (tg.gdn_vn[gdn_idx].raw(), 0),
+                    (tg.gdn_g[gdn_idx].raw(), 0),
+                    (gdn.ssm_state.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&fold_p))],
+                (1, 8, 32),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_gdn_conv,
+                &[
+                    (gdn.conv_state.raw(), 0),
+                    (tg.gdn_qkv_raw[gdn_idx].raw(), 0),
+                    (gdn.conv_state_alt.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&gdn_conv_p))],
+                (32, 3, 1),
+                (256, 1, 1),
+            );
+            std::mem::swap(&mut gdn.conv_state, &mut gdn.conv_state_alt);
+        }
+
+        // 2. Layer-1 PLE conv_state commit + CPU n-gram context advance
+        if self.shared.ple.is_some() {
+            let pso_ple_commit = self.ctx.pipeline("ple_conv_commit_path")?;
+            let ple_p = PleTreeCommitParams {
+                src_sel: tree.ple_conv_commit_sel(path),
+                pad: [0; 3],
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_ple_commit,
+                &[
+                    (state.ple.conv_state.raw(), 0),
+                    (tg.ple_gated_normed.raw(), 0),
+                    (state.ple.conv_state_alt.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&ple_p))],
+                (32, 9, 1),
+                (256, 1, 1),
+            );
+            std::mem::swap(&mut state.ple.conv_state, &mut state.ple.conv_state_alt);
+            EngramTable::advance_ngram_ctx_for_path(
+                &tree.tokens[..tree.len],
+                path,
+                &mut state.ple.ngram_ctx,
+            );
+        }
+
+        // 3. All 10 QSA layers: race-free TG-staged KV compaction + sparse indexer pooling!
+        let pso_compact = self.ctx.pipeline("qsa_tree_kv_compact")?;
+        let pso_pool = self.ctx.pipeline("qsa_indexer_pool_k")?;
+        for lw in &self.layers {
+            if let AttnWeights::Qsa(qsa_w) = lw.attn {
+                let qsa_idx = qsa_w.qsa_idx;
+                let qsa = &mut state.qsa[qsa_idx];
+                let base_pos = qsa.offset;
+                let comp_p = QsaTreeCompactParams {
+                    pos0: base_pos as u32,
+                    k_cap: qsa.gpu_cap as u32,
+                    n_acc: n_acc as u32,
+                    pad: 0,
+                    path: path_u32,
+                };
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_compact,
+                    &[
+                        (qsa.k_codes.raw(), 0),
+                        (qsa.k_scales.raw(), 0),
+                        (qsa.v_codes.raw(), 0),
+                        (qsa.v_scales.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&comp_p))],
+                    (2, 1, 1),
+                    (128, 1, 1),
+                );
+
+                // Stage [old_tail ; path_raw_k] into `qsa_idx_pool_stage`, pool any newly completed
+                // 4-token blocks into `idx_pooled_k`, and update `idx_raw_tail` directly on CPU!
+                let old_tail = qsa.tail_len;
+                let total_unpooled = old_tail + n_acc;
+                let n_new_blks = total_unpooled / 4;
+                let new_tail = total_unpooled % 4;
+                let stage = &tg.qsa_idx_pool_stage[qsa_idx];
+                {
+                    let stage_u16 = stage.as_mut_slice::<u16>(total_unpooled * 128);
+                    if old_tail > 0 {
+                        let old_src = qsa.idx_raw_tail.as_slice::<u16>(old_tail * 128);
+                        stage_u16[..old_tail * 128].copy_from_slice(old_src);
+                    }
+                    let raw_all = tg.qsa_idx_raw[qsa_idx].as_slice::<u16>(tree.len * 128);
+                    for (m, &node) in path.iter().enumerate() {
+                        let dst_row = old_tail + m;
+                        stage_u16[dst_row * 128..(dst_row + 1) * 128]
+                            .copy_from_slice(&raw_all[node * 128..(node + 1) * 128]);
+                    }
+                    if new_tail > 0 {
+                        let tail_start = n_new_blks * 4 * 128;
+                        let tail_dst = qsa.idx_raw_tail.as_mut_slice::<u16>(new_tail * 128);
+                        tail_dst.copy_from_slice(
+                            &stage_u16[tail_start..tail_start + new_tail * 128],
+                        );
+                    }
+                }
+                if n_new_blks > 0 {
+                    let pool_p = QsaIdxPoolParams {
+                        n_new_blks: n_new_blks as u32,
+                        blk_off: qsa.n_pooled as u32,
+                        raw_stride: 128,
+                        raw_offset: 0,
+                        eps: NORM_EPS,
+                        neg_log2_step: QSA_NEG_LOG2_STEP,
+                    };
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_pool,
+                        &[
+                            (stage.raw(), 0),
+                            (self.shared_buf.raw(), qsa_w.idx_k_norm_p1),
+                            (qsa.idx_pooled_k.raw(), 0),
+                        ],
+                        &[(3, bytemuck::bytes_of(&pool_p))],
+                        (1, n_new_blks.div_ceil(4), 1),
+                        (32, 4, 1),
+                    );
+                }
+
+                qsa.offset = base_pos + n_acc;
+                qsa.n_pooled += n_new_blks;
+                qsa.tail_len = new_tail;
+            }
+        }
+
+        enc.endEncoding();
+        cb.commit();
+
+        state.seq_pos += n_acc;
+        state.pending_gdn_accept = None;
+        Ok(cb)
+    }
+
+    /// Synchronous wrapper around [`Self::commit_tree_path_async`].
+    #[allow(dead_code)]
+    pub fn commit_tree_path(
+        &self,
+        state: &mut ModelState,
+        tree: &crate::dflash::PupDraftTree,
+        path: &[usize],
+        copy_taps_to: Option<&MtlBuffer>,
+    ) -> Result<()> {
+        let cb = self.commit_tree_path_async(state, tree, path, copy_taps_to)?;
+        self.ctx
+            .wait_completed_if_checked(&cb, self.expert_store.is_resident())
+            .map_err(|e| anyhow!(e))?;
+        Ok(())
     }
 
     // =========================================================================
@@ -4496,6 +5162,141 @@ impl PupEngine {
         Ok(())
     }
 
+    fn encode_layer1_ple_tree(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &ModelState,
+        ple: PleWeights,
+        tree: &crate::dflash::PupDraftTree,
+    ) -> Result<()> {
+        let t_len = tree.len;
+        let use_hadamard = self.manifest.dense_bits == 4 && self.manifest.hadamard_q4;
+        if use_hadamard {
+            self.encode_wht128_bf16(
+                enc,
+                &state.scratch.engram_emb,
+                0,
+                &state.scratch.engram_emb,
+                0,
+                t_len,
+                2048,
+            )?;
+            MetalContext::barrier_buffers(enc, &[state.scratch.engram_emb.raw()]);
+        }
+
+        let key_w = ple.kv;
+        let val_w = match self.manifest.dense_bits {
+            6 => QuantOff {
+                q: ple.kv.q + 8192 * (2048 / 2),
+                qh: ple.kv.qh + 8192 * (2048 / 4),
+                s: ple.kv.s + 8192 * 16 * 2,
+            },
+            4 => QuantOff {
+                q: ple.kv.q + 8192 * (2048 / 2),
+                qh: 0,
+                s: ple.kv.s + 8192 * 16 * 2,
+            },
+            _ => QuantOff {
+                q: ple.kv.q + 8192 * 2048,
+                qh: 0,
+                s: ple.kv.s + 8192 * 16 * 2,
+            },
+        };
+        self.encode_q8_linear(
+            enc,
+            &state.scratch.engram_emb,
+            0,
+            key_w,
+            &state.scratch.qkvz,
+            0,
+            8192,
+            2048,
+            t_len,
+        )?;
+        self.encode_q8_linear(
+            enc,
+            &state.scratch.engram_emb,
+            0,
+            val_w,
+            &state.scratch.ple_val,
+            0,
+            2048,
+            2048,
+            t_len,
+        )?;
+        MetalContext::barrier_buffers(
+            enc,
+            &[state.scratch.qkvz.raw(), state.scratch.ple_val.raw()],
+        );
+
+        let pso_gv = self.ctx.pipeline("ple_gated_value")?;
+        let gv_p = PleGatedParams {
+            t: t_len as u32,
+            eps: NORM_EPS,
+            pad0: 0,
+            pad1: 0,
+        };
+        MetalContext::dispatch_1d(
+            enc,
+            pso_gv,
+            &[
+                (state.scratch.qkvz.raw(), 0),
+                (state.scratch.h_4stream.raw(), 0),
+                (state.scratch.ple_val.raw(), 0),
+                (self.shared_buf.raw(), ple.norm_key_p1),
+                (self.shared_buf.raw(), ple.norm_query_p1),
+                (self.shared_buf.raw(), ple.norm_conv_p1),
+                (state.scratch.ple_gated.raw(), 0),
+                (state.scratch.ple_gated_normed.raw(), 0),
+            ],
+            &[(8, bytemuck::bytes_of(&gv_p))],
+            (t_len * 4, 1, 1),
+            (512, 1, 1),
+        );
+        MetalContext::barrier_buffers(
+            enc,
+            &[
+                state.scratch.ple_gated.raw(),
+                state.scratch.ple_gated_normed.raw(),
+            ],
+        );
+
+        let mut ple_sel_flat = [[0i32; 3]; 12];
+        for i in 0..t_len {
+            ple_sel_flat[i] = [
+                tree.ple_sel[i][0] as i32,
+                tree.ple_sel[i][1] as i32,
+                tree.ple_sel[i][2] as i32,
+            ];
+        }
+        let tg = state.tree_gdn.as_ref().expect("tree_gdn initialized");
+        let pso_conv = self.ctx.pipeline("ple_norm_conv_inject_tree")?;
+        let conv_p = PleTreeConvParams {
+            t: t_len as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+            ple_sel: ple_sel_flat,
+        };
+        MetalContext::dispatch_2d(
+            enc,
+            pso_conv,
+            &[
+                (state.ple.conv_state.raw(), 0),
+                (state.scratch.ple_gated_normed.raw(), 0),
+                (self.shared_buf.raw(), ple.conv_w),
+                (state.scratch.ple_gated.raw(), 0),
+                (state.scratch.h_4stream.raw(), 0),
+                (tg.ple_gated_normed.raw(), 0),
+            ],
+            &[(6, bytemuck::bytes_of(&conv_p))],
+            (32, t_len, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_buffers(enc, &[state.scratch.h_4stream.raw()]);
+        Ok(())
+    }
+
     // =========================================================================
     // Helper: Gated DeltaNet (GDN) Layer (30 layers)
     // =========================================================================
@@ -5019,9 +5820,491 @@ impl PupEngine {
         Ok((cb, enc))
     }
 
-    // =========================================================================
-    // Helper: QSA Full Attention + TQ4 KV + Sparse Indexer (10 layers)
-    // =========================================================================
+    fn encode_gdn_layer_tree(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &ModelState,
+        w: GdnWeights,
+        tree: &crate::dflash::PupDraftTree,
+    ) -> Result<()> {
+        let t_len = tree.len;
+        let use_hadamard = self.manifest.dense_bits == 4 && self.manifest.hadamard_q4;
+        let qkvz_in = if use_hadamard {
+            self.encode_wht128_bf16(
+                enc,
+                &state.scratch.x_mixed,
+                0,
+                &state.scratch.moe_x_rot,
+                0,
+                t_len,
+                2048,
+            )?;
+            MetalContext::barrier_buffers(enc, &[state.scratch.moe_x_rot.raw()]);
+            &state.scratch.moe_x_rot
+        } else {
+            &state.scratch.x_mixed
+        };
+
+        // 1. Concurrent `in_proj_qkvz [12288, 2048]` || `in_proj_ab [64, 2048]`
+        self.encode_q8_linear(
+            enc,
+            qkvz_in,
+            0,
+            w.qkvz,
+            &state.scratch.qkvz,
+            0,
+            12288,
+            2048,
+            t_len,
+        )?;
+        self.encode_bf16_linear(
+            enc,
+            &state.scratch.x_mixed,
+            w.ab,
+            &state.scratch.gdn_ab,
+            64,
+            2048,
+            t_len,
+            false,
+        )?;
+        MetalContext::barrier_buffers(
+            enc,
+            &[state.scratch.qkvz.raw(), state.scratch.gdn_ab.raw()],
+        );
+
+        let gdn = &state.gdn[w.gdn_idx];
+        let tg = state.tree_gdn.as_ref().expect("tree_gdn initialized");
+
+        // 2. Read-only tree causal conv1d + SiLU + Q/K L2-norm + FP32 g/beta + save raw QKV
+        let mut conv_sel_flat = [[0i32; 3]; 12];
+        for i in 0..t_len {
+            conv_sel_flat[i] = [
+                tree.conv_sel[i][0] as i32,
+                tree.conv_sel[i][1] as i32,
+                tree.conv_sel[i][2] as i32,
+            ];
+        }
+        let cg_p = GdnTreeConvParams {
+            t: t_len as u32,
+            qkv_stride: 12288,
+            apply_l2norm: 1,
+            pad: 0,
+            conv_sel: conv_sel_flat,
+        };
+        let pso_cg = self.ctx.pipeline("gdn_conv_and_gates_tree")?;
+        MetalContext::dispatch_3d(
+            enc,
+            pso_cg,
+            &[
+                (state.scratch.qkvz.raw(), 0),
+                (gdn.conv_state.raw(), 0),
+                (self.shared_buf.raw(), w.conv_w),
+                (state.scratch.gdn_ab.raw(), 0),
+                (self.shared_buf.raw(), w.a_log),
+                (self.shared_buf.raw(), w.dt_bias),
+                (state.scratch.gdn_q.raw(), 0),
+                (state.scratch.gdn_k.raw(), 0),
+                (state.scratch.gdn_v.raw(), 0),
+                (tg.gdn_g[w.gdn_idx].raw(), 0),
+                (state.scratch.gdn_beta.raw(), 0),
+                (tg.gdn_qkv_raw[w.gdn_idx].raw(), 0),
+            ],
+            &[(12, bytemuck::bytes_of(&cg_p))],
+            (1, t_len, 64),
+            (32, 1, 1),
+        );
+        MetalContext::barrier_buffers(
+            enc,
+            &[
+                state.scratch.gdn_q.raw(),
+                state.scratch.gdn_k.raw(),
+                state.scratch.gdn_v.raw(),
+                tg.gdn_g[w.gdn_idx].raw(),
+                state.scratch.gdn_beta.raw(),
+            ],
+        );
+
+        // 3. Read-only exact tree chunkwise Gated DeltaNet verify + fused Gated RMSNorm*sigmoid
+        let mut parent_i32 = [-1i32; 12];
+        let mut anc_u32 = [0u32; 12];
+        for i in 0..t_len {
+            parent_i32[i] = tree.parent[i] as i32;
+            anc_u32[i] = tree.anc_mask[i] as u32;
+        }
+        let step_p = GdnTreeStepParams {
+            t: t_len as u32,
+            z_stride: 12288,
+            z_offset: 8192,
+            eps: NORM_EPS,
+            parent: parent_i32,
+            anc_mask: anc_u32,
+        };
+        let pso_step = self.ctx.pipeline("gdn_step_tree_verify")?;
+        MetalContext::dispatch_1d(
+            enc,
+            pso_step,
+            &[
+                (state.scratch.gdn_q.raw(), 0),
+                (state.scratch.gdn_k.raw(), 0),
+                (state.scratch.gdn_v.raw(), 0),
+                (tg.gdn_g[w.gdn_idx].raw(), 0),
+                (state.scratch.gdn_beta.raw(), 0),
+                (state.scratch.qkvz.raw(), 0),
+                (self.shared_buf.raw(), w.norm_w),
+                (gdn.ssm_state.raw(), 0),
+                (state.scratch.attn_y.raw(), 0),
+                (tg.gdn_kh[w.gdn_idx].raw(), 0),
+                (tg.gdn_vn[w.gdn_idx].raw(), 0),
+                (tg.gdn_cum[w.gdn_idx].raw(), 0),
+            ],
+            &[(12, bytemuck::bytes_of(&step_p))],
+            (32, 1, 1),
+            (128, 1, 1),
+        );
+        MetalContext::barrier_buffers(enc, &[state.scratch.attn_y.raw()]);
+
+        // 4. `out_proj [2048, 4096]` -> `sub_out`
+        if use_hadamard {
+            self.encode_wht128_bf16(
+                enc,
+                &state.scratch.attn_y,
+                0,
+                &state.scratch.attn_y,
+                0,
+                t_len,
+                4096,
+            )?;
+            MetalContext::barrier_buffers(enc, &[state.scratch.attn_y.raw()]);
+        }
+        self.encode_q8_linear(
+            enc,
+            &state.scratch.attn_y,
+            0,
+            w.out,
+            &state.scratch.sub_out,
+            0,
+            2048,
+            4096,
+            t_len,
+        )?;
+        MetalContext::barrier_buffers(enc, &[state.scratch.sub_out.raw()]);
+        Ok(())
+    }
+
+    fn encode_qsa_layer_tree(
+        &mut self,
+        cb: Retained<ProtocolObject<dyn objc2_metal::MTLCommandBuffer>>,
+        mut enc: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+        state: &ModelState,
+        w: QsaWeights,
+        tree: &crate::dflash::PupDraftTree,
+    ) -> Result<(
+        Retained<ProtocolObject<dyn objc2_metal::MTLCommandBuffer>>,
+        Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    )> {
+        let t_len = tree.len;
+        let use_hadamard = self.manifest.dense_bits == 4 && self.manifest.hadamard_q4;
+        let qkv_in = if use_hadamard {
+            self.encode_wht128_bf16(
+                &enc,
+                &state.scratch.x_mixed,
+                0,
+                &state.scratch.moe_x_rot,
+                0,
+                t_len,
+                2048,
+            )?;
+            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_x_rot.raw()]);
+            &state.scratch.moe_x_rot
+        } else {
+            &state.scratch.x_mixed
+        };
+
+        // 1. Concurrent `in_proj_qkv [9216, 2048]` || `index_qk_proj [640, 2048]`
+        self.encode_q8_linear(
+            &enc,
+            qkv_in,
+            0,
+            w.qkv,
+            &state.scratch.qkvz,
+            0,
+            9216,
+            2048,
+            t_len,
+        )?;
+        self.encode_bf16_linear(
+            &enc,
+            &state.scratch.x_mixed,
+            w.idx_qk,
+            &state.scratch.idx_qk,
+            640,
+            2048,
+            t_len,
+            false,
+        )?;
+        MetalContext::barrier_buffers(
+            &enc,
+            &[state.scratch.qkvz.raw(), state.scratch.idx_qk.raw()],
+        );
+
+        let qsa = &state.qsa[w.qsa_idx];
+        let tg = state.tree_gdn.as_ref().expect("tree_gdn initialized");
+        let base_pos = qsa.offset;
+
+        let mut depth_u32 = [0u32; 12];
+        let mut anc_u32 = [0u32; 12];
+        for i in 0..t_len {
+            depth_u32[i] = tree.depth[i] as u32;
+            anc_u32[i] = tree.anc_mask[i] as u32;
+        }
+
+        // 2. Per-node depth RoPE + write tree K/V to scratch slots base_pos..base_pos+t_len-1
+        {
+            let pso_prep = self.ctx.pipeline("qsa_qk_norm_rope_tq4_pack_tree")?;
+            let prep_p = QsaTreePrepPackParams {
+                t: t_len as u32,
+                pos0: base_pos as u32,
+                k_cap: qsa.gpu_cap as u32,
+                q_row_stride: 9216,
+                k_row_stride: 9216,
+                v_row_stride: 9216,
+                eps: NORM_EPS,
+                neg_log2_step: QSA_NEG_LOG2_STEP,
+                depth: depth_u32,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_prep,
+                &[
+                    (state.scratch.qkvz.raw(), 0),
+                    (state.scratch.qkvz.raw(), 8192 * 2),
+                    (state.scratch.qkvz.raw(), (8192 + 512) * 2),
+                    (self.shared_buf.raw(), w.q_norm_p1),
+                    (self.shared_buf.raw(), w.k_norm_p1),
+                    (state.scratch.qsa_q_rot.raw(), 0),
+                    (state.scratch.qsa_gate.raw(), 0),
+                    (qsa.k_codes.raw(), 0),
+                    (qsa.k_scales.raw(), 0),
+                    (qsa.v_codes.raw(), 0),
+                    (qsa.v_scales.raw(), 0),
+                ],
+                &[(11, bytemuck::bytes_of(&prep_p))],
+                (20, t_len, 1),
+                (128, 1, 1),
+            );
+        }
+
+        // 3. Save raw indexer K rows [0..t_len] into `tg.qsa_idx_raw[w.qsa_idx]` for accepted-path commit!
+        enc.endEncoding();
+        {
+            let blit = cb
+                .blitCommandEncoder()
+                .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+            for t in 0..t_len {
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        state.scratch.idx_qk.raw(),
+                        (t * 640 + 512) * 2,
+                        tg.qsa_idx_raw[w.qsa_idx].raw(),
+                        t * 128 * 2,
+                        128 * 2,
+                    );
+                }
+            }
+            blit.endEncoding();
+        }
+        enc = MetalContext::new_concurrent_encoder(&cb);
+
+        // 4. Optional Sparse Indexer block selection over committed history [0..qsa.n_pooled)
+        let has_sparse = qsa.n_pooled > QSA_K_SEL;
+        if has_sparse {
+            let idx_q_p = QsaTreeIdxQParams {
+                t: t_len as u32,
+                pos0: base_pos as i32,
+                q_raw_stride: 640,
+                eps: NORM_EPS,
+                neg_log2_step: QSA_NEG_LOG2_STEP,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+                depth: depth_u32,
+            };
+            let pso_iq = self.ctx.pipeline("qsa_indexer_q_norm_rope_tree")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_iq,
+                &[
+                    (state.scratch.idx_qk.raw(), 0),
+                    (self.shared_buf.raw(), w.idx_q_norm_p1),
+                    (state.scratch.idx_q.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&idx_q_p))],
+                (1, t_len, 1),
+                (32, 4, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.idx_q.raw()]);
+
+            let idx_p = QsaIdxScoreTopkParams {
+                t: t_len as u32,
+                n_blks: qsa.n_pooled as u32,
+                k_sel: QSA_K_SEL as u32,
+                pos0: (qsa.n_pooled * 4) as i32,
+                q_raw_stride: 640,
+                eps: NORM_EPS,
+                neg_log2_step: QSA_NEG_LOG2_STEP,
+                pad: 0,
+            };
+            let pso_sc = self.ctx.pipeline("qsa_indexer_score_t4")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_sc,
+                &[
+                    (state.scratch.idx_q.raw(), 0),
+                    (qsa.idx_pooled_k.raw(), 0),
+                    (state.scratch.idx_scores.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&idx_p))],
+                (qsa.n_pooled.div_ceil(16), t_len.div_ceil(4), 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_buffers(&enc, &[state.scratch.idx_scores.raw()]);
+
+            let pso_tk = self.ctx.pipeline("qsa_indexer_score_topk")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_tk,
+                &[
+                    (state.scratch.idx_scores.raw(), 0),
+                    (state.scratch.sel_blocks.raw(), 0),
+                ],
+                &[(2, bytemuck::bytes_of(&idx_p))],
+                (1, t_len, 1),
+                (256, 1, 1),
+            );
+        }
+
+        MetalContext::barrier_buffers(
+            &enc,
+            &[
+                state.scratch.qsa_q_rot.raw(),
+                state.scratch.qsa_gate.raw(),
+                qsa.k_codes.raw(),
+                qsa.k_scales.raw(),
+                qsa.v_codes.raw(),
+                qsa.v_scales.raw(),
+                state.scratch.sel_blocks.raw(),
+            ],
+        );
+
+        // 5. Tree-Masked Hadamard-Domain TQ4 GQA-8 Attention + Fused `sigmoid(gate)`
+        let active_blks = if has_sparse {
+            QSA_K_SEL
+        } else {
+            base_pos / 4
+        };
+        let max_splits_cap = (state.scratch.qsa_part_m.len() / (16 * 4 * t_len))
+            .min(state.scratch.qsa_part_l.len() / (16 * 4 * t_len))
+            .min(state.scratch.qsa_part_o.len() / (16 * 256 * 4 * t_len))
+            .max(1);
+        let splits = qsa_decode_splits(t_len, active_blks, max_splits_cap, false);
+
+        let tree_attn_p = QsaTreeAttnParams {
+            l_q: t_len as u32,
+            k_cap: qsa.gpu_cap as u32,
+            k_sel: QSA_K_SEL as i32,
+            past_len: base_pos as i32,
+            splits,
+            has_sparse: has_sparse as u32,
+            has_gate: 1,
+            scale: QSA_ATTN_SCALE,
+            anc_mask: anc_u32,
+        };
+        let pso_tree_attn = self.ctx.pipeline("qsa_tq4_attn_decode_tree")?;
+        MetalContext::dispatch_3d(
+            &enc,
+            pso_tree_attn,
+            &[
+                (state.scratch.qsa_q_rot.raw(), 0),
+                (qsa.k_codes.raw(), 0),
+                (qsa.k_scales.raw(), 0),
+                (qsa.v_codes.raw(), 0),
+                (qsa.v_scales.raw(), 0),
+                (state.scratch.sel_blocks.raw(), 0),
+                (state.scratch.qsa_gate.raw(), 0),
+                (state.scratch.attn_y.raw(), 0),
+                (state.scratch.qsa_part_o.raw(), 0),
+                (state.scratch.qsa_part_m.raw(), 0),
+                (state.scratch.qsa_part_l.raw(), 0),
+            ],
+            &[(11, bytemuck::bytes_of(&tree_attn_p))],
+            (1, 2, t_len * (splits as usize)),
+            (32, 8, 1),
+        );
+        if splits > 1 {
+            MetalContext::barrier_buffers(
+                &enc,
+                &[
+                    state.scratch.qsa_part_o.raw(),
+                    state.scratch.qsa_part_m.raw(),
+                    state.scratch.qsa_part_l.raw(),
+                ],
+            );
+            let p2_p = QsaTq4AttnParams {
+                l_q: t_len as u32,
+                k_cap: qsa.gpu_cap as u32,
+                k_sel: QSA_K_SEL as i32,
+                past_len: base_pos as i32,
+                splits,
+                has_sparse: has_sparse as u32,
+                has_gate: 1,
+                scale: QSA_ATTN_SCALE,
+            };
+            let pso_p2 = self.ctx.pipeline("qsa_tq4_attn_decode_p2")?;
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_p2,
+                &[
+                    (state.scratch.qsa_part_o.raw(), 0),
+                    (state.scratch.qsa_part_m.raw(), 0),
+                    (state.scratch.qsa_part_l.raw(), 0),
+                    (state.scratch.qsa_gate.raw(), 0),
+                    (state.scratch.attn_y.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&p2_p))],
+                (1, 16, t_len),
+                (32, 4, 1),
+            );
+        }
+        MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+
+        // 6. `o_proj [2048, 4096]` -> `sub_out`
+        if use_hadamard {
+            self.encode_wht128_bf16(
+                &enc,
+                &state.scratch.attn_y,
+                0,
+                &state.scratch.attn_y,
+                0,
+                t_len,
+                4096,
+            )?;
+            MetalContext::barrier_buffers(&enc, &[state.scratch.attn_y.raw()]);
+        }
+        self.encode_q8_linear(
+            &enc,
+            &state.scratch.attn_y,
+            0,
+            w.o,
+            &state.scratch.sub_out,
+            0,
+            2048,
+            4096,
+            t_len,
+        )?;
+        MetalContext::barrier_buffers(&enc, &[state.scratch.sub_out.raw()]);
+
+        Ok((cb, enc))
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn encode_qsa_layer(
@@ -7634,6 +8917,25 @@ impl PupEngine {
         state: &ModelState,
         batch: usize,
     ) -> Result<()> {
+        self.encode_argmax_2stage_into(
+            enc,
+            &state.scratch.logits_f32,
+            &state.scratch.argmax_part_val,
+            &state.scratch.argmax_part_idx,
+            &state.scratch.out_ids_u32,
+            batch,
+        )
+    }
+
+    fn encode_argmax_2stage_into(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        logits_f32: &MtlBuffer,
+        argmax_part_val: &MtlBuffer,
+        argmax_part_idx: &MtlBuffer,
+        out_ids_u32: &MtlBuffer,
+        batch: usize,
+    ) -> Result<()> {
         let valid_vocab = self.manifest.valid_vocab;
         let parts = valid_vocab.div_ceil(8192);
         let params = ArgmaxVocabParams {
@@ -7647,9 +8949,9 @@ impl PupEngine {
             enc,
             pso_p1,
             &[
-                (state.scratch.logits_f32.raw(), 0),
-                (state.scratch.argmax_part_val.raw(), 0),
-                (state.scratch.argmax_part_idx.raw(), 0),
+                (logits_f32.raw(), 0),
+                (argmax_part_val.raw(), 0),
+                (argmax_part_idx.raw(), 0),
             ],
             &[(3, bytemuck::bytes_of(&params))],
             (parts, batch, 1),
@@ -7657,19 +8959,16 @@ impl PupEngine {
         );
         MetalContext::barrier_buffers(
             enc,
-            &[
-                state.scratch.argmax_part_val.raw(),
-                state.scratch.argmax_part_idx.raw(),
-            ],
+            &[argmax_part_val.raw(), argmax_part_idx.raw()],
         );
         let pso_p2 = self.ctx.pipeline("argmax_vocab_f32_p2")?;
         MetalContext::dispatch_1d(
             enc,
             pso_p2,
             &[
-                (state.scratch.argmax_part_val.raw(), 0),
-                (state.scratch.argmax_part_idx.raw(), 0),
-                (state.scratch.out_ids_u32.raw(), 0),
+                (argmax_part_val.raw(), 0),
+                (argmax_part_idx.raw(), 0),
+                (out_ids_u32.raw(), 0),
             ],
             &[(3, bytemuck::bytes_of(&params))],
             (batch, 1, 1),
@@ -13530,6 +14829,729 @@ mod tests {
                     "pup_apply_resident_logit_bias mismatch at tok={tok} e={e}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gdn_tree_verify_and_fold_matches_sequential_exact() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_cg_tree = ctx.pipeline("gdn_conv_and_gates_tree").unwrap();
+        let pso_step_tree = ctx.pipeline("gdn_step_tree_verify").unwrap();
+        let pso_fold = ctx.pipeline("gdn_tree_fold_accepted_path").unwrap();
+        let pso_conv_commit = ctx.pipeline("gdn_conv_commit_path").unwrap();
+
+        let pso_cg_seq = ctx.pipeline("gdn_conv_and_gates").unwrap();
+        let pso_step_seq = ctx.pipeline("gdn_step_multi_fused").unwrap();
+
+        // Build a non-trivial 10-node branching tree:
+        //   Root 0 -> 6-node spine (1..=6) + 3 rescue branches at depths 1, 2, 4!
+        //     0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6
+        //     0 -> 7       (depth 1 rescue)
+        //     1 -> 8       (depth 2 rescue)
+        //     3 -> 9       (depth 4 rescue)
+        let tokens = [10u32, 20, 30, 40, 50, 60, 70, 200, 300, 500];
+        let parents = [-1i8, 0, 1, 2, 3, 4, 5, 0, 1, 3];
+        let tree = crate::dflash::PupDraftTree::from_nodes(&tokens, &parents)
+            .expect("valid 10-node branching tree");
+        let t_len = tree.len;
+
+        // Deterministic synthetic weights, initial states, and node inputs.
+        let mut seed = 0x77EE_6D40_F01D_CAFEu64;
+        let qkv_stride = 12288usize;
+        let mut qkvz_host = vec![0u16; t_len * qkv_stride];
+        for v in &mut qkvz_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.4);
+        }
+        let mut ab_host = vec![0u16; t_len * 64];
+        for v in &mut ab_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.6);
+        }
+        let mut conv_w_host = vec![0u16; 8192 * 4];
+        for v in &mut conv_w_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.3);
+        }
+        let mut a_log_host = vec![0.0f32; 32];
+        let mut dt_bias_host = vec![0.0f32; 32];
+        for hv in 0..32 {
+            a_log_host[hv] = -1.5 + 0.5 * lcg_next(&mut seed);
+            dt_bias_host[hv] = -0.5 + 0.5 * lcg_next(&mut seed);
+        }
+        let mut norm_w_host = vec![0u16; 128];
+        for v in &mut norm_w_host {
+            *v = f32_to_bf16_rne(0.8 + 0.4 * lcg_next(&mut seed));
+        }
+        let mut conv_state_init = vec![0u16; 3 * 8192];
+        for v in &mut conv_state_init {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.35);
+        }
+        let mut ssm_state_init = vec![0.0f32; 32 * 128 * 128];
+        for v in &mut ssm_state_init {
+            *v = lcg_next(&mut seed) * 0.25;
+        }
+
+        let qkvz_buf = MtlBuffer::from_slice(&ctx.device, &qkvz_host).unwrap();
+        let ab_buf = MtlBuffer::from_slice(&ctx.device, &ab_host).unwrap();
+        let conv_w_buf = MtlBuffer::from_slice(&ctx.device, &conv_w_host).unwrap();
+        let a_log_buf = MtlBuffer::from_slice(&ctx.device, &a_log_host).unwrap();
+        let dt_bias_buf = MtlBuffer::from_slice(&ctx.device, &dt_bias_host).unwrap();
+        let norm_w_buf = MtlBuffer::from_slice(&ctx.device, &norm_w_host).unwrap();
+
+        let conv_state_tree = MtlBuffer::from_slice(&ctx.device, &conv_state_init).unwrap();
+        let ssm_state_tree = MtlBuffer::from_slice(&ctx.device, &ssm_state_init).unwrap();
+
+        let q_tree = MtlBuffer::alloc(&ctx.device, t_len * 16 * 128 * 2).unwrap();
+        let k_tree = MtlBuffer::alloc(&ctx.device, t_len * 16 * 128 * 2).unwrap();
+        let v_tree = MtlBuffer::alloc(&ctx.device, t_len * 32 * 128 * 2).unwrap();
+        let g_tree = MtlBuffer::alloc(&ctx.device, t_len * 32 * 4).unwrap();
+        let beta_tree = MtlBuffer::alloc(&ctx.device, t_len * 32 * 4).unwrap();
+        let qkv_raw_saved = MtlBuffer::alloc(&ctx.device, t_len * 8192 * 2).unwrap();
+        let y_norm_tree = MtlBuffer::alloc(&ctx.device, t_len * 4096 * 2).unwrap();
+        let kh_out = MtlBuffer::alloc(&ctx.device, 16 * 12 * 128 * 4).unwrap();
+        let vn_out = MtlBuffer::alloc(&ctx.device, 32 * 12 * 128 * 4).unwrap();
+        let cum_out = MtlBuffer::alloc(&ctx.device, 32 * 12 * 4).unwrap();
+
+        // 1. Run `gdn_conv_and_gates_tree` + `gdn_step_tree_verify` on GPU.
+        let mut conv_sel_flat = [[0i32; 3]; 12];
+        let mut parent_i32 = [-1i32; 12];
+        let mut anc_u32 = [0u32; 12];
+        for i in 0..t_len {
+            conv_sel_flat[i] = [
+                tree.conv_sel[i][0] as i32,
+                tree.conv_sel[i][1] as i32,
+                tree.conv_sel[i][2] as i32,
+            ];
+            parent_i32[i] = tree.parent[i] as i32;
+            anc_u32[i] = tree.anc_mask[i] as u32;
+        }
+        let cg_p = GdnTreeConvParams {
+            t: t_len as u32,
+            qkv_stride: qkv_stride as u32,
+            apply_l2norm: 1,
+            pad: 0,
+            conv_sel: conv_sel_flat,
+        };
+        let step_p = GdnTreeStepParams {
+            t: t_len as u32,
+            z_stride: qkv_stride as u32,
+            z_offset: 8192,
+            eps: NORM_EPS,
+            parent: parent_i32,
+            anc_mask: anc_u32,
+        };
+
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        MetalContext::dispatch_3d(
+            &enc,
+            pso_cg_tree,
+            &[
+                (qkvz_buf.raw(), 0),
+                (conv_state_tree.raw(), 0),
+                (conv_w_buf.raw(), 0),
+                (ab_buf.raw(), 0),
+                (a_log_buf.raw(), 0),
+                (dt_bias_buf.raw(), 0),
+                (q_tree.raw(), 0),
+                (k_tree.raw(), 0),
+                (v_tree.raw(), 0),
+                (g_tree.raw(), 0),
+                (beta_tree.raw(), 0),
+                (qkv_raw_saved.raw(), 0),
+            ],
+            &[(12, bytemuck::bytes_of(&cg_p))],
+            (1, t_len, 64),
+            (32, 1, 1),
+        );
+        MetalContext::dispatch_1d(
+            &enc,
+            pso_step_tree,
+            &[
+                (q_tree.raw(), 0),
+                (k_tree.raw(), 0),
+                (v_tree.raw(), 0),
+                (g_tree.raw(), 0),
+                (beta_tree.raw(), 0),
+                (qkvz_buf.raw(), 0),
+                (norm_w_buf.raw(), 0),
+                (ssm_state_tree.raw(), 0),
+                (y_norm_tree.raw(), 0),
+                (kh_out.raw(), 0),
+                (vn_out.raw(), 0),
+                (cum_out.raw(), 0),
+            ],
+            &[(12, bytemuck::bytes_of(&step_p))],
+            (32, 1, 1),
+            (128, 1, 1),
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        // 2. Assert `ssm_state` and `conv_state` are 100% UNCHANGED (0 bits mutated) after verify!
+        assert_eq!(
+            conv_state_tree.as_slice::<u16>(3 * 8192),
+            &conv_state_init[..],
+            "gdn_conv_and_gates_tree must NOT mutate conv_state"
+        );
+        let ssm_after_verify = ssm_state_tree.as_slice::<f32>(32 * 128 * 128);
+        for (i, (&got, &want)) in ssm_after_verify.iter().zip(ssm_state_init.iter()).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "gdn_step_tree_verify mutated ssm_state at idx {i}"
+            );
+        }
+
+        let y_tree_all = y_norm_tree.as_slice::<u16>(t_len * 4096);
+        let dummy_prev = MtlBuffer::alloc(&ctx.device, 16).unwrap();
+
+        // Helper: run sequential `gdn_conv_and_gates` + `gdn_step_multi_fused` along `path`
+        // and verify BOTH every node's `y_norm` AND folded `(ssm_state, conv_state)`!
+        let check_path = |path: &[usize]| {
+            let p_len = path.len();
+            let mut p_qkvz = vec![0u16; p_len * qkv_stride];
+            let mut p_ab = vec![0u16; p_len * 64];
+            for (m, &node) in path.iter().enumerate() {
+                p_qkvz[m * qkv_stride..(m + 1) * qkv_stride]
+                    .copy_from_slice(&qkvz_host[node * qkv_stride..(node + 1) * qkv_stride]);
+                p_ab[m * 64..(m + 1) * 64].copy_from_slice(&ab_host[node * 64..(node + 1) * 64]);
+            }
+            let p_qkvz_buf = MtlBuffer::from_slice(&ctx.device, &p_qkvz).unwrap();
+            let p_ab_buf = MtlBuffer::from_slice(&ctx.device, &p_ab).unwrap();
+            let seq_conv_in = MtlBuffer::from_slice(&ctx.device, &conv_state_init).unwrap();
+            let seq_conv_out = MtlBuffer::alloc(&ctx.device, 3 * 8192 * 2).unwrap();
+            let seq_conv_hist = MtlBuffer::alloc(&ctx.device, 16).unwrap();
+            let seq_ssm = MtlBuffer::from_slice(&ctx.device, &ssm_state_init).unwrap();
+            let seq_q = MtlBuffer::alloc(&ctx.device, p_len * 16 * 128 * 2).unwrap();
+            let seq_k = MtlBuffer::alloc(&ctx.device, p_len * 16 * 128 * 2).unwrap();
+            let seq_v = MtlBuffer::alloc(&ctx.device, p_len * 32 * 128 * 2).unwrap();
+            let seq_g = MtlBuffer::alloc(&ctx.device, p_len * 32 * 4).unwrap();
+            let seq_b = MtlBuffer::alloc(&ctx.device, p_len * 32 * 4).unwrap();
+            let seq_y = MtlBuffer::alloc(&ctx.device, p_len * 4096 * 2).unwrap();
+
+            let seq_cg_p = GdnConvGatesParams {
+                t: p_len as u32,
+                qkv_stride: qkv_stride as u32,
+                apply_l2norm: 1,
+                write_history: 0,
+                keep: 0,
+                pad: 0,
+            };
+            let seq_step_p = GdnStepMultiParams {
+                t: p_len as u32,
+                write_state: 1,
+                prev_keep: 0,
+                z_stride: qkv_stride as u32,
+                z_offset: 8192,
+                eps: NORM_EPS,
+                pad0: 0,
+                pad1: 0,
+            };
+
+            // Also run `gdn_tree_fold_accepted_path` + `gdn_conv_commit_path` on fresh copies!
+            let folded_ssm = MtlBuffer::from_slice(&ctx.device, &ssm_state_init).unwrap();
+            let folded_conv_out = MtlBuffer::alloc(&ctx.device, 3 * 8192 * 2).unwrap();
+            let mut path_u32 = [0u32; 12];
+            for (m, &node) in path.iter().enumerate() {
+                path_u32[m] = node as u32;
+            }
+            let fold_p = GdnTreeFoldParams {
+                n_acc: p_len as u32,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+                path: path_u32,
+            };
+            let cc_p = GdnConvCommitParams {
+                src_sel: tree.gdn_conv_commit_sel(path),
+                pad: 0,
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_cg_seq,
+                &[
+                    (p_qkvz_buf.raw(), 0),
+                    (seq_conv_in.raw(), 0),
+                    (conv_w_buf.raw(), 0),
+                    (p_ab_buf.raw(), 0),
+                    (a_log_buf.raw(), 0),
+                    (dt_bias_buf.raw(), 0),
+                    (seq_q.raw(), 0),
+                    (seq_k.raw(), 0),
+                    (seq_v.raw(), 0),
+                    (seq_g.raw(), 0),
+                    (seq_b.raw(), 0),
+                    (seq_conv_out.raw(), 0),
+                    (seq_conv_hist.raw(), 0),
+                ],
+                &[(13, bytemuck::bytes_of(&seq_cg_p))],
+                (1, p_len.div_ceil(4), 64),
+                (32, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_step_seq,
+                &[
+                    (seq_q.raw(), 0),
+                    (seq_k.raw(), 0),
+                    (seq_v.raw(), 0),
+                    (seq_g.raw(), 0),
+                    (seq_b.raw(), 0),
+                    (p_qkvz_buf.raw(), 0),
+                    (norm_w_buf.raw(), 0),
+                    (seq_ssm.raw(), 0),
+                    (seq_y.raw(), 0),
+                    (seq_ssm.raw(), 0),
+                    (dummy_prev.raw(), 0),
+                    (dummy_prev.raw(), 0),
+                    (dummy_prev.raw(), 0),
+                    (dummy_prev.raw(), 0),
+                ],
+                &[(14, bytemuck::bytes_of(&seq_step_p))],
+                (32, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_fold,
+                &[
+                    (kh_out.raw(), 0),
+                    (vn_out.raw(), 0),
+                    (g_tree.raw(), 0),
+                    (folded_ssm.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&fold_p))],
+                (1, 8, 32),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_conv_commit,
+                &[
+                    (conv_state_tree.raw(), 0),
+                    (qkv_raw_saved.raw(), 0),
+                    (folded_conv_out.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&cc_p))],
+                (32, 3, 1),
+                (256, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+
+            // Check 1: Every node's BF16 `y_norm` along `path` matches sequential!
+            let seq_y_s = seq_y.as_slice::<u16>(p_len * 4096);
+            for (m, &node) in path.iter().enumerate() {
+                let mut max_abs = 0.0f32;
+                let mut max_bf16_ulp = 0u16;
+                let mut err_sq = 0.0f64;
+                let mut ref_sq = 0.0f64;
+                for c in 0..4096 {
+                    let au = y_tree_all[node * 4096 + c];
+                    let bu = seq_y_s[m * 4096 + c];
+                    let a = crate::pack::bf16_to_f32(au);
+                    let b = crate::pack::bf16_to_f32(bu);
+                    let d = (a - b).abs();
+                    if d > max_abs {
+                        max_abs = d;
+                    }
+                    let ulp = if (au ^ bu) & 0x8000 == 0 {
+                        au.abs_diff(bu)
+                    } else {
+                        (au & 0x7FFF).saturating_add(bu & 0x7FFF)
+                    };
+                    if ulp > max_bf16_ulp {
+                        max_bf16_ulp = ulp;
+                    }
+                    err_sq += (d as f64) * (d as f64);
+                    ref_sq += (b as f64) * (b as f64);
+                }
+                let rel_l2 = (err_sq.sqrt() / ref_sq.sqrt().max(1e-12)) as f32;
+                assert!(
+                    max_bf16_ulp <= 2 && rel_l2 < 5e-4,
+                    "y_norm mismatch on path {path:?} node={node}: max_abs={max_abs} max_bf16_ulp={max_bf16_ulp} rel_l2={rel_l2}"
+                );
+            }
+
+            // Check 2: Folded FP32 `ssm_state` matches sequential `ssm_state` (< 1e-4 max_abs, < 1e-5 rel_l2)!
+            let s_got = folded_ssm.as_slice::<f32>(32 * 128 * 128);
+            let s_ref = seq_ssm.as_slice::<f32>(32 * 128 * 128);
+            let mut max_abs = 0.0f32;
+            let mut err_sq = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            for (&a, &b) in s_got.iter().zip(s_ref.iter()) {
+                let d = (a - b).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+                err_sq += (d as f64) * (d as f64);
+                ref_sq += (b as f64) * (b as f64);
+            }
+            let rel_l2 = (err_sq.sqrt() / ref_sq.sqrt().max(1e-12)) as f32;
+            assert!(
+                max_abs < 1e-4 && rel_l2 < 1e-5,
+                "folded ssm_state mismatch on path {path:?}: max_abs={max_abs} rel_l2={rel_l2}"
+            );
+
+            // Check 3: Committed `conv_state` is 0-ULP bit-identical to sequential `conv_state`!
+            assert_eq!(
+                folded_conv_out.as_slice::<u16>(3 * 8192),
+                seq_conv_out.as_slice::<u16>(3 * 8192),
+                "committed conv_state mismatch on path {path:?}"
+            );
+        };
+
+        // 3. Test EVERY root-to-node path in the 10-node tree (full spine + every prefix + all 3 rescue branches!)
+        for target_node in 0..t_len {
+            let mut path = Vec::new();
+            let mut cur = target_node as i8;
+            while cur >= 0 {
+                path.push(cur as usize);
+                cur = tree.parent[cur as usize];
+            }
+            path.reverse();
+            check_path(&path);
+        }
+    }
+
+    #[test]
+    fn gdn_tree_qsa_verify_and_compact_matches_sequential_exact() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_prep_seq = ctx.pipeline("qsa_qk_norm_rope_tq4_pack").unwrap();
+        let pso_attn_seq = ctx.pipeline("qsa_tq4_attn_decode").unwrap();
+        let pso_prep_tree = ctx.pipeline("qsa_qk_norm_rope_tq4_pack_tree").unwrap();
+        let pso_attn_tree = ctx.pipeline("qsa_tq4_attn_decode_tree").unwrap();
+        let pso_compact = ctx.pipeline("qsa_tree_kv_compact").unwrap();
+
+        // 10-node branching tree with 3 rescue branches
+        let tokens = [10u32, 20, 30, 40, 50, 60, 70, 200, 300, 500];
+        let parents = [-1i8, 0, 1, 2, 3, 4, 5, 0, 1, 3];
+        let tree = crate::dflash::PupDraftTree::from_nodes(&tokens, &parents).unwrap();
+        let t_len = tree.len;
+        let base_pos = 19usize; // non-multiple-of-4 history length to exercise both 4-tok & tail paths!
+        let k_cap = 64usize;
+
+        let mut seed = 0x95A7_73EE_C001_55AAu64;
+        let mut hist_qkv = vec![0u16; base_pos * 9216];
+        for v in &mut hist_qkv {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.5);
+        }
+        let mut tree_qkv = vec![0u16; t_len * 9216];
+        for v in &mut tree_qkv {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.5);
+        }
+        let mut q_norm_p1 = vec![0.0f32; 256];
+        let mut k_norm_p1 = vec![0.0f32; 256];
+        for i in 0..256 {
+            q_norm_p1[i] = 1.0 + 0.1 * lcg_next(&mut seed);
+            k_norm_p1[i] = 1.0 + 0.1 * lcg_next(&mut seed);
+        }
+
+        let hist_qkv_buf = MtlBuffer::from_slice(&ctx.device, &hist_qkv).unwrap();
+        let tree_qkv_buf = MtlBuffer::from_slice(&ctx.device, &tree_qkv).unwrap();
+        let qn_buf = MtlBuffer::from_slice(&ctx.device, &q_norm_p1).unwrap();
+        let kn_buf = MtlBuffer::from_slice(&ctx.device, &k_norm_p1).unwrap();
+        let dummy = MtlBuffer::alloc(&ctx.device, 64).unwrap();
+
+        // Populate history KV cache [0..base_pos)
+        let kc_base = MtlBuffer::alloc(&ctx.device, 2 * k_cap * 128).unwrap();
+        let ks_base = MtlBuffer::alloc(&ctx.device, 2 * k_cap * 4 * 2).unwrap();
+        let vc_base = MtlBuffer::alloc(&ctx.device, 2 * k_cap * 128).unwrap();
+        let vs_base = MtlBuffer::alloc(&ctx.device, 2 * k_cap * 4 * 2).unwrap();
+        let q_tmp = MtlBuffer::alloc(&ctx.device, 16 * base_pos * 256 * 2).unwrap();
+        let g_tmp = MtlBuffer::alloc(&ctx.device, base_pos * 4096 * 2).unwrap();
+        {
+            let prep_h = QsaPrepPackParams {
+                t: base_pos as u32,
+                pos0: 0,
+                k_cap: k_cap as u32,
+                q_row_stride: 9216,
+                k_row_stride: 9216,
+                v_row_stride: 9216,
+                eps: NORM_EPS,
+                neg_log2_step: QSA_NEG_LOG2_STEP,
+            };
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_prep_seq,
+                &[
+                    (hist_qkv_buf.raw(), 0),
+                    (hist_qkv_buf.raw(), 8192 * 2),
+                    (hist_qkv_buf.raw(), (8192 + 512) * 2),
+                    (qn_buf.raw(), 0),
+                    (kn_buf.raw(), 0),
+                    (q_tmp.raw(), 0),
+                    (g_tmp.raw(), 0),
+                    (kc_base.raw(), 0),
+                    (ks_base.raw(), 0),
+                    (vc_base.raw(), 0),
+                    (vs_base.raw(), 0),
+                ],
+                &[(11, bytemuck::bytes_of(&prep_h))],
+                (20, base_pos, 1),
+                (128, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        let kc_hist_snap = kc_base.as_slice::<u8>(2 * k_cap * 128).to_vec();
+        let ks_hist_snap = ks_base.as_slice::<u16>(2 * k_cap * 4).to_vec();
+        let vc_hist_snap = vc_base.as_slice::<u8>(2 * k_cap * 128).to_vec();
+        let vs_hist_snap = vs_base.as_slice::<u16>(2 * k_cap * 4).to_vec();
+
+        // Run tree QSA verify
+        let kc_tree = MtlBuffer::from_slice(&ctx.device, &kc_hist_snap).unwrap();
+        let ks_tree = MtlBuffer::from_slice(&ctx.device, &ks_hist_snap).unwrap();
+        let vc_tree = MtlBuffer::from_slice(&ctx.device, &vc_hist_snap).unwrap();
+        let vs_tree = MtlBuffer::from_slice(&ctx.device, &vs_hist_snap).unwrap();
+        let q_rot_tree = MtlBuffer::alloc(&ctx.device, 16 * t_len * 256 * 2).unwrap();
+        let gate_tree = MtlBuffer::alloc(&ctx.device, t_len * 4096 * 2).unwrap();
+        let out_tree = MtlBuffer::alloc(&ctx.device, t_len * 4096 * 2).unwrap();
+
+        let mut depth_u32 = [0u32; 12];
+        let mut anc_u32 = [0u32; 12];
+        for i in 0..t_len {
+            depth_u32[i] = tree.depth[i] as u32;
+            anc_u32[i] = tree.anc_mask[i] as u32;
+        }
+        let prep_t = QsaTreePrepPackParams {
+            t: t_len as u32,
+            pos0: base_pos as u32,
+            k_cap: k_cap as u32,
+            q_row_stride: 9216,
+            k_row_stride: 9216,
+            v_row_stride: 9216,
+            eps: NORM_EPS,
+            neg_log2_step: QSA_NEG_LOG2_STEP,
+            depth: depth_u32,
+        };
+        let attn_t = QsaTreeAttnParams {
+            l_q: t_len as u32,
+            k_cap: k_cap as u32,
+            k_sel: QSA_K_SEL as i32,
+            past_len: base_pos as i32,
+            splits: 1,
+            has_sparse: 0,
+            has_gate: 1,
+            scale: QSA_ATTN_SCALE,
+            anc_mask: anc_u32,
+        };
+        {
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_prep_tree,
+                &[
+                    (tree_qkv_buf.raw(), 0),
+                    (tree_qkv_buf.raw(), 8192 * 2),
+                    (tree_qkv_buf.raw(), (8192 + 512) * 2),
+                    (qn_buf.raw(), 0),
+                    (kn_buf.raw(), 0),
+                    (q_rot_tree.raw(), 0),
+                    (gate_tree.raw(), 0),
+                    (kc_tree.raw(), 0),
+                    (ks_tree.raw(), 0),
+                    (vc_tree.raw(), 0),
+                    (vs_tree.raw(), 0),
+                ],
+                &[(11, bytemuck::bytes_of(&prep_t))],
+                (20, t_len, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_attn_tree,
+                &[
+                    (q_rot_tree.raw(), 0),
+                    (kc_tree.raw(), 0),
+                    (ks_tree.raw(), 0),
+                    (vc_tree.raw(), 0),
+                    (vs_tree.raw(), 0),
+                    (dummy.raw(), 0),
+                    (gate_tree.raw(), 0),
+                    (out_tree.raw(), 0),
+                    (dummy.raw(), 0),
+                    (dummy.raw(), 0),
+                    (dummy.raw(), 0),
+                ],
+                &[(11, bytemuck::bytes_of(&attn_t))],
+                (1, 2, t_len),
+                (32, 8, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+
+        // Verify rescue branch path [0, 1, 2, 3, 9] matches sequential QSA output AND compacted KV 0-ULP!
+        let rescue_path = [0usize, 1, 2, 3, 9];
+        let p_len = rescue_path.len();
+        let mut p_qkv = vec![0u16; p_len * 9216];
+        for (m, &node) in rescue_path.iter().enumerate() {
+            p_qkv[m * 9216..(m + 1) * 9216]
+                .copy_from_slice(&tree_qkv[node * 9216..(node + 1) * 9216]);
+        }
+        let p_qkv_buf = MtlBuffer::from_slice(&ctx.device, &p_qkv).unwrap();
+        let kc_seq = MtlBuffer::from_slice(&ctx.device, &kc_hist_snap).unwrap();
+        let ks_seq = MtlBuffer::from_slice(&ctx.device, &ks_hist_snap).unwrap();
+        let vc_seq = MtlBuffer::from_slice(&ctx.device, &vc_hist_snap).unwrap();
+        let vs_seq = MtlBuffer::from_slice(&ctx.device, &vs_hist_snap).unwrap();
+        let q_rot_seq = MtlBuffer::alloc(&ctx.device, 16 * p_len * 256 * 2).unwrap();
+        let gate_seq = MtlBuffer::alloc(&ctx.device, p_len * 4096 * 2).unwrap();
+        let out_seq = MtlBuffer::alloc(&ctx.device, p_len * 4096 * 2).unwrap();
+
+        let prep_s = QsaPrepPackParams {
+            t: p_len as u32,
+            pos0: base_pos as u32,
+            k_cap: k_cap as u32,
+            q_row_stride: 9216,
+            k_row_stride: 9216,
+            v_row_stride: 9216,
+            eps: NORM_EPS,
+            neg_log2_step: QSA_NEG_LOG2_STEP,
+        };
+        let attn_s = QsaTq4AttnParams {
+            l_q: p_len as u32,
+            k_cap: k_cap as u32,
+            k_sel: QSA_K_SEL as i32,
+            past_len: base_pos as i32,
+            splits: 1,
+            has_sparse: 0,
+            has_gate: 1,
+            scale: QSA_ATTN_SCALE,
+        };
+        let mut path_u32 = [0u32; 12];
+        for (m, &node) in rescue_path.iter().enumerate() {
+            path_u32[m] = node as u32;
+        }
+        let comp_p = QsaTreeCompactParams {
+            pos0: base_pos as u32,
+            k_cap: k_cap as u32,
+            n_acc: p_len as u32,
+            pad: 0,
+            path: path_u32,
+        };
+        {
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_prep_seq,
+                &[
+                    (p_qkv_buf.raw(), 0),
+                    (p_qkv_buf.raw(), 8192 * 2),
+                    (p_qkv_buf.raw(), (8192 + 512) * 2),
+                    (qn_buf.raw(), 0),
+                    (kn_buf.raw(), 0),
+                    (q_rot_seq.raw(), 0),
+                    (gate_seq.raw(), 0),
+                    (kc_seq.raw(), 0),
+                    (ks_seq.raw(), 0),
+                    (vc_seq.raw(), 0),
+                    (vs_seq.raw(), 0),
+                ],
+                &[(11, bytemuck::bytes_of(&prep_s))],
+                (20, p_len, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_attn_seq,
+                &[
+                    (q_rot_seq.raw(), 0),
+                    (kc_seq.raw(), 0),
+                    (ks_seq.raw(), 0),
+                    (vc_seq.raw(), 0),
+                    (vs_seq.raw(), 0),
+                    (dummy.raw(), 0),
+                    (gate_seq.raw(), 0),
+                    (out_seq.raw(), 0),
+                    (dummy.raw(), 0),
+                    (dummy.raw(), 0),
+                    (dummy.raw(), 0),
+                ],
+                &[(11, bytemuck::bytes_of(&attn_s))],
+                (1, 2, p_len),
+                (32, 8, 1),
+            );
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_compact,
+                &[
+                    (kc_tree.raw(), 0),
+                    (ks_tree.raw(), 0),
+                    (vc_tree.raw(), 0),
+                    (vs_tree.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&comp_p))],
+                (2, 1, 1),
+                (128, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+
+        // 1. Attention outputs along rescue path match sequential within <= 1 BF16 ULP!
+        let y_t = out_tree.as_slice::<u16>(t_len * 4096);
+        let y_s = out_seq.as_slice::<u16>(p_len * 4096);
+        for (m, &node) in rescue_path.iter().enumerate() {
+            let mut max_ulp = 0u16;
+            for c in 0..4096 {
+                let au = y_t[node * 4096 + c];
+                let bu = y_s[m * 4096 + c];
+                let ulp = if (au ^ bu) & 0x8000 == 0 {
+                    au.abs_diff(bu)
+                } else {
+                    (au & 0x7FFF).saturating_add(bu & 0x7FFF)
+                };
+                if ulp > max_ulp {
+                    max_ulp = ulp;
+                }
+            }
+            assert!(
+                max_ulp <= 1,
+                "QSA tree attn mismatch at rescue node={node} (m={m}): max_bf16_ulp={max_ulp}"
+            );
+        }
+
+        // 2. Compacted TQ4 KV slots [0..base_pos + p_len) are 0-ULP bit-identical to sequential!
+        let end_tok = base_pos + p_len;
+        for h in 0..2 {
+            let c_base = h * k_cap * 128;
+            let s_base = h * k_cap * 4;
+            assert_eq!(
+                &kc_tree.as_slice::<u8>(2 * k_cap * 128)[c_base..c_base + end_tok * 128],
+                &kc_seq.as_slice::<u8>(2 * k_cap * 128)[c_base..c_base + end_tok * 128],
+                "compacted k_codes mismatch for head {h}"
+            );
+            assert_eq!(
+                &vc_tree.as_slice::<u8>(2 * k_cap * 128)[c_base..c_base + end_tok * 128],
+                &vc_seq.as_slice::<u8>(2 * k_cap * 128)[c_base..c_base + end_tok * 128],
+                "compacted v_codes mismatch for head {h}"
+            );
+            assert_eq!(
+                &ks_tree.as_slice::<u16>(2 * k_cap * 4)[s_base..s_base + end_tok * 4],
+                &ks_seq.as_slice::<u16>(2 * k_cap * 4)[s_base..s_base + end_tok * 4],
+                "compacted k_scales mismatch for head {h}"
+            );
+            assert_eq!(
+                &vs_tree.as_slice::<u16>(2 * k_cap * 4)[s_base..s_base + end_tok * 4],
+                &vs_seq.as_slice::<u16>(2 * k_cap * 4)[s_base..s_base + end_tok * 4],
+                "compacted v_scales mismatch for head {h}"
+            );
         }
     }
 }

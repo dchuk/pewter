@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2027-01-01T00:10:00Z",
+  "updated_utc": "2027-01-01T01:55:00Z",
   "techniques": [
     {
       "id": "ane-hybrid-prefill",
@@ -3539,6 +3539,49 @@
       "revisit_when": "Only if ever building an explicitly lossy 200B+ ultra-compressed mode.",
       "first_seen": "2026-12-27",
       "experiment_ids": []
+    },
+    {
+      "id": "spec-pups-zero-rollback-tree-gdn",
+      "title": "Zero-Rollback Tree-GDN Ancestor Delta Fold for Branching Speculative Trees",
+      "category": "speculative",
+      "models": [
+        "pups"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "rejected",
+      "default_on": false,
+      "flags": [
+        "PUPS_TREE_GDN=1",
+        "PUPS_TREE_GDN_NODES"
+      ],
+      "source": "luokelabs/qwen3.5-4b-ane (tree_build.py + fold.c)",
+      "source_url": "https://github.com/luokelabs/qwen3.5-4b-ane",
+      "mechanism": "Replaces the causal triangle in chunkwise Gated DeltaNet with the tree ancestor bitmask and leaves ssm_state/conv_state untouched during verify, emitting compact per-row (kh, vn, cum) deltas and folding only the accepted path via a single Metal kernel (zero rollback, ~59 MB delta scratch vs 480 MB naive snapshots).",
+      "measured": "Live M1 Pro GPU parity verified (rel_l2<=1.31e-7, 0-bit mutation during verify, tree-8 token-identical to baseline), but 3-round paired sweep (--pups-fast pp512-tg128) regressed: baseline 71.01 -> tree-8 55.96 (-21.59%, extra fold/compact DRAM passes vs lazy GDN), tree-10 35.37 (-50.16%), tree-12 32.24 (-54.67%, 0/3 wins) due to T>8 MoE/Q8 kernel cliff & 256E unique-expert fan-out. Opt-in PUPS_TREE_GDN=1 retained (0 B RAM when off).",
+      "effort": "medium",
+      "files": [
+        "shaders/gdn_qsa.metal",
+        "shaders/hc_ple.metal",
+        "src/dflash.rs",
+        "src/engram.rs",
+        "src/state.rs",
+        "src/model.rs",
+        "src/main.rs"
+      ],
+      "synergies": [
+        "pups-fused-gdn-and-gqa8-qsa",
+        "spec-adaptive-roofline-dflash-tree",
+        "warpgrid-treestack-ershov-gdn"
+      ],
+      "conflicts": [],
+      "revisit_when": "Revisit for dense Gated DeltaNet models (zero MoE unique-expert fan-out) or after adding T=9..12 fused MoE/Q8 verify kernels + lazy-prologue fold fusion on 400-800 GB/s Max/Ultra chips.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [
+        "pups-tree-gdn-parity",
+        "pups-tree-gdn-sweep"
+      ]
     }
   ],
   "combinations": [

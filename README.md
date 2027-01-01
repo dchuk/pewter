@@ -480,6 +480,7 @@ Below is how `pewter` tackles each wall — explained in plain English first, wi
 | **[beamivalice/sushi](https://github.com/beamivalice/sushi)** | Apache-2.0 | 16-TG split exact MSD radix-select QSA top-K (`PUPS_QSA_SPLIT_RADIX=1`), winsorized `epoch_moved` live round cost table + `>= 32K` adaptive serial cutoff, and opt-in per-layer router-gap auto cache bias (`PUPS_EXPERT_CACHE_BIAS`) |
 | **[AmaLS367/AmaFloat](https://github.com/AmaLS367/AmaFloat)** | Apache-2.0 | FIFO `VecDeque` DMA completion polling (`expert_cache.rs`) and lossless checkpoint/KV research (`StateZ` / `KVZ`) |
 | **[Zefan-Cai/LastKV](https://github.com/Zefan-Cai/LastKV)** | Apache-2.0 | `16 MiB` persistent prefill scratch pool residency cap (`memory_plan.rs`) and 10L→1L global KV retrofit research |
+| **[luokelabs/qwen3.5-4b-ane](https://github.com/luokelabs/qwen3.5-4b-ane)** | Apache-2.0 | Opt-in Zero-Rollback Tree-GDN ancestor-matrix delta fold prototype (`PUPS_TREE_GDN=1`, `shaders/gdn_qsa.metal` + `hc_ple.metal`) |
 | **[longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)** & **[labcoder/gpui-ai](https://github.com/labcoder/gpui-ai)** | Apache-2.0 / MIT | Native macOS desktop UI component library (`TextView::markdown`, `MessageScroller`, `Bubble`, `Textarea`, `Collapsible`, `ShimmerText`, `TabBar`, `Progress`, `Switch`) and AI chat UX patterns |
 | **[pi-mono](https://github.com/badlogic/pi-mono)** | MIT | End-to-end agentic coding evaluation harness |
 

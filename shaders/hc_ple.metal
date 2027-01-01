@@ -942,6 +942,90 @@ kernel void ple_rollback_conv_state(
 }
 
 // =============================================================================
+// 6b. Tree-Speculative Layer-1 PLE Dilated Conv1d (k=4, d=3, state_len=9)
+//     Zero mutation of conv_state during verify; commits only accepted path!
+// =============================================================================
+
+struct PleTreeConvParams {
+    uint T;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    int  ple_sel[36]; // [12 * 3]: for each node t, [9-back, 6-back, 3-back]
+};
+
+struct PleTreeCommitParams {
+    int src_sel[9]; // <0 -> conv_state_in[9 + s], >=0 -> gated_normed_saved[s]
+    int pad[3];
+};
+
+// Grid: threadgroups = (32, T, 1), threadsPerThreadgroup = (256, 1, 1)
+kernel void ple_norm_conv_inject_tree(
+    const device bfloat* conv_state_in      [[buffer(0)]], // [9, 8192] READ-ONLY
+    const device bfloat* gated_normed       [[buffer(1)]], // [T, 8192]
+    const device bfloat* conv_w             [[buffer(2)]], // [8192, 4]
+    const device bfloat* gated              [[buffer(3)]], // [T, 8192]
+    device bfloat*       h_inout            [[buffer(4)]], // [T, 8192] in-place residual
+    device bfloat*       gated_normed_saved [[buffer(5)]], // [T, 8192] saved for path commit
+    constant PleTreeConvParams& p           [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    constexpr uint CH = 8192u;
+    const uint c = gid.x;
+    const uint t = gid.y;
+    if (c >= CH || t >= p.T) {
+        return;
+    }
+    const ulong c_sz = ulong(CH);
+    const device bfloat* w_c = conv_w + ulong(c) * 4ul;
+
+    const int s0 = p.ple_sel[t * 3u + 0u];
+    const int s1 = p.ple_sel[t * 3u + 1u];
+    const int s2 = p.ple_sel[t * 3u + 2u];
+
+    const float x0 = float((s0 < 0) ? conv_state_in[ulong(9 + s0) * c_sz + ulong(c)]
+                                    : gated_normed[ulong(s0) * c_sz + ulong(c)]);
+    const float x1 = float((s1 < 0) ? conv_state_in[ulong(9 + s1) * c_sz + ulong(c)]
+                                    : gated_normed[ulong(s1) * c_sz + ulong(c)]);
+    const float x2 = float((s2 < 0) ? conv_state_in[ulong(9 + s2) * c_sz + ulong(c)]
+                                    : gated_normed[ulong(s2) * c_sz + ulong(c)]);
+    const bfloat x3_bf = gated_normed[ulong(t) * c_sz + ulong(c)];
+    const float x3 = float(x3_bf);
+
+    const ulong idx = ulong(t) * c_sz + ulong(c);
+    gated_normed_saved[idx] = x3_bf;
+
+    float acc = x0 * float(w_c[0]);
+    acc = metal::fma(x1, float(w_c[1]), acc);
+    acc = metal::fma(x2, float(w_c[2]), acc);
+    acc = metal::fma(x3, float(w_c[3]), acc);
+
+    const bfloat sv = bfloat(acc * hc_sigmoid_f32(acc));
+    const bfloat ple = bfloat(float(gated[idx]) + float(sv));
+    h_inout[idx] = bfloat(float(h_inout[idx]) + float(ple));
+}
+
+// Grid: threadgroups = (32, 9, 1), threadsPerThreadgroup = (256, 1, 1)
+kernel void ple_conv_commit_path(
+    const device bfloat* conv_state_in      [[buffer(0)]], // [9, 8192]
+    const device bfloat* gated_normed_saved [[buffer(1)]], // [T, 8192]
+    device bfloat*       conv_state_out     [[buffer(2)]], // [9, 8192]
+    constant PleTreeCommitParams& p         [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    constexpr uint CH = 8192u;
+    const uint c = gid.x;
+    const uint s = gid.y;
+    if (c >= CH || s >= 9u) {
+        return;
+    }
+    const int sel = p.src_sel[s];
+    conv_state_out[ulong(s) * ulong(CH) + ulong(c)] = (sel < 0)
+        ? conv_state_in[ulong(9 + sel) * ulong(CH) + ulong(c)]
+        : gated_normed_saved[ulong(sel) * ulong(CH) + ulong(c)];
+}
+
+// =============================================================================
 // 7. Zero-Sync GPU Ternary Engram Gather (4.42 GB, 128 Shards x 1,250,028 Rows)
 // =============================================================================
 // Grid:  threadgroups = (T * 16, 1, 1), threadsPerThreadgroup = (128, 1, 1)

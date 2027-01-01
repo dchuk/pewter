@@ -2149,6 +2149,8 @@ impl RuntimeBundle {
             let mut bulk_tracker = crate::prompt_lookup::BulkCopyTracker::new(self.engine.bulk_copy);
             let mut bulk_taps_buf: Option<MtlBuffer> = None;
             let mut next_round_bypassed = false;
+            let use_tree_gdn = is_greedy && dflash::pups_tree_gdn_enabled();
+            let tree_gdn_nodes = dflash::pups_tree_gdn_nodes();
             while generated.len() < max_tokens {
                 cycles += 1;
                 copy_fp.tick_round();
@@ -2330,6 +2332,134 @@ impl RuntimeBundle {
                         )?;
                         pending_pl_len = None;
                     }
+                    continue;
+                }
+
+                // Opt-in Zero-Rollback Tree-GDN Delta Fold + Branching DFlash-2 Tree Verify
+                // (`PUPS_TREE_GDN=1`, default OFF for 0 RAM overhead and 0 behavior change).
+                if use_tree_gdn && self.engine.can_tree_verify_state(&self.state, tree_gdn_nodes) {
+                    let tree = if let Some(pl_len) = pending_pl_len {
+                        let k = pl_len.min(tree_gdn_nodes - 1).max(1);
+                        dflash::PupDraftTree::build_linear_chain(cur_tok, &greedy_drafts[..k])
+                    } else {
+                        self.df_ring.as_ref().unwrap().build_draft_tree(
+                            cur_tok,
+                            &greedy_drafts,
+                            tree_gdn_nodes,
+                            valid_vocab,
+                        )
+                    };
+                    let k_draft = tree.len - 1;
+                    total_drafted += k_draft;
+
+                    let target_argmax = self.engine.forward_tree_verify(&mut self.state, &tree)?;
+                    let outcome = dflash::verify_tree_greedy(&tree, &target_argmax);
+                    let n_acc = outcome.n_accepted;
+                    let keep = outcome.accepted_path.len();
+                    total_accepted += n_acc;
+
+                    if pending_pl_len.is_some() {
+                        copy_fp.record_copy_outcome(k_draft, n_acc);
+                        bulk_tracker.record_copy_block(k_draft, n_acc);
+                    } else {
+                        bulk_tracker.record_non_copy_block();
+                    }
+                    let step_ms = round_t0.elapsed().as_secs_f64() * 1000.0;
+                    adaptive_ctrl.observe_spec_outcome(k_draft, n_acc);
+                    adaptive_ctrl.update_step_timing(k_draft, step_ms, 1.0 - ema_miss);
+
+                    let trials = (n_acc + 1).min(k_draft).max(1);
+                    let alpha_cyc = (n_acc as f64) / (trials as f64);
+                    ema_alpha = (0.75 * ema_alpha + 0.25 * alpha_cyc).clamp(0.05, 0.96);
+                    ema_acc = 0.7 * ema_acc + 0.3 * (n_acc as f64);
+
+                    if let Some(ref mut sl) = self.df_shortlist {
+                        sl.observe_tokens(&outcome.emitted_tokens);
+                    }
+
+                    let mut hit_eos = false;
+                    let mut emitted_kept = 0usize;
+                    for &tok in &outcome.emitted_tokens {
+                        if generated.len() >= max_tokens {
+                            break;
+                        }
+                        generated.push(tok);
+                        emitted_kept += 1;
+                        let keep_going = on_token(tok, None);
+                        if !keep_going || (stop_on_eos && self.tokenizer.is_eos(tok)) {
+                            hit_eos = true;
+                            break;
+                        }
+                    }
+                    let final_keep = compute_spec_final_keep(
+                        keep,
+                        emitted_kept,
+                        hit_eos || generated.len() >= max_tokens,
+                    );
+
+                    let taps_buf = self.state.scratch.taps_buf.clone();
+                    let commit_cb = self.engine.commit_tree_path_async(
+                        &mut self.state,
+                        &tree,
+                        &outcome.accepted_path[..final_keep],
+                        Some(&taps_buf),
+                    )?;
+                    self.fed_tokens
+                        .extend_from_slice(&tree.path_tokens(&outcome.accepted_path[..final_keep]));
+                    cur_tok = outcome.bonus_token;
+
+                    if let Some(ref store) = self.telemetry {
+                        let dt = t0.elapsed().as_secs_f64().max(1e-6);
+                        let live_tps = generated.len().saturating_sub(1) as f64 / dt;
+                        store.record_decode_tick(
+                            live_tps,
+                            self.fed_tokens.len(),
+                            Some((n_acc, k_draft, tree.len, ema_acc)),
+                        );
+                    }
+                    self.sync_slru_telemetry();
+
+                    if hit_eos || generated.len() >= max_tokens {
+                        let dr = self.drafter.as_ref().unwrap();
+                        let ring = self.df_ring.as_mut().unwrap();
+                        dr.append_context_hidden(&self.engine.ctx, ring, &taps_buf, final_keep)?;
+                        commit_cb.waitUntilCompleted();
+                        break;
+                    }
+
+                    let next_k_pl = choose_k_draft(
+                        self.adaptive_draft,
+                        is_bounded_slru,
+                        ema_acc,
+                        ema_alpha,
+                        ema_miss,
+                        ema_pf_hit,
+                        true,
+                    );
+                    if let Some((pl_drafts, pl_len)) =
+                        try_copy_draft(&self.fed_tokens, cur_tok, next_k_pl, &copy_fp)
+                    {
+                        let dr = self.drafter.as_ref().unwrap();
+                        let ring = self.df_ring.as_mut().unwrap();
+                        dr.append_context_hidden(&self.engine.ctx, ring, &taps_buf, keep)?;
+                        greedy_drafts = pl_drafts;
+                        pending_pl_len = Some(pl_len);
+                    } else {
+                        let dr = self.drafter.as_ref().unwrap();
+                        let ring = self.df_ring.as_mut().unwrap();
+                        let sl = self.df_shortlist.as_mut().unwrap();
+                        greedy_drafts = self.engine.dflash_append_and_propose(
+                            &self.state,
+                            dr,
+                            ring,
+                            sl,
+                            &taps_buf,
+                            keep,
+                            cur_tok,
+                        )?;
+                        pending_pl_len = None;
+                    }
+                    commit_cb.waitUntilCompleted();
                     continue;
                 }
 

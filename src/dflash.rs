@@ -2542,6 +2542,409 @@ impl DFlashRingState {
         }
         (ids, logits)
     }
+
+    /// Build a Spine-First branching speculative tree of size `<= max_nodes` from the latest
+    /// DFlash-2 top-16 shortlist candidates with **ZERO extra DFlash draft passes**.
+    pub fn build_draft_tree(
+        &self,
+        anchor_tok: u32,
+        spine_drafts: &[u32; DFLASH_NUM_PROPOSALS],
+        max_nodes: usize,
+        valid_vocab: usize,
+    ) -> PupDraftTree {
+        let (cand_ids, cand_logits) = self.read_top16_candidates();
+        PupDraftTree::build_spine_first(
+            anchor_tok,
+            spine_drafts,
+            &cand_ids,
+            &cand_logits,
+            max_nodes,
+            valid_vocab,
+        )
+    }
+}
+
+// =============================================================================
+// Zero-Rollback Tree-GDN Speculative Branching Tree (`PUPS_TREE_GDN=1`)
+// =============================================================================
+
+/// Maximum number of nodes supported in a Pack-of-Pups branching speculative tree.
+pub const PUPS_TREE_MAX_NODES: usize = 12;
+/// Default branching tree node budget when `PUPS_TREE_GDN=1` (`1` root + `7` spine + `2` rescue branches).
+pub const PUPS_TREE_DEFAULT_NODES: usize = 10;
+
+/// Parse `PUPS_TREE_GDN` env value (default OFF `false`; `"1"|"true"|"yes"|"on"` enables).
+#[inline]
+pub fn parse_pups_tree_gdn_env(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Returns `true` when Zero-Rollback Tree-GDN branching verification is opted in via `PUPS_TREE_GDN=1`
+/// (default `false` for zero RAM overhead and zero behavior change).
+pub fn pups_tree_gdn_enabled() -> bool {
+    std::env::var("PUPS_TREE_GDN")
+        .ok()
+        .is_some_and(|raw| parse_pups_tree_gdn_env(&raw))
+}
+
+/// Configured branching tree node count (`PUPS_TREE_GDN_NODES`, default `10`, clamped `2..=12`).
+pub fn pups_tree_gdn_nodes() -> usize {
+    std::env::var("PUPS_TREE_GDN_NODES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(PUPS_TREE_DEFAULT_NODES)
+        .clamp(2, PUPS_TREE_MAX_NODES)
+}
+
+/// Topological branching draft tree (`len` in `2..=12`, root = `0`, `parent[0] = -1`, `parent[i] < i`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PupDraftTree {
+    pub tokens: [u32; PUPS_TREE_MAX_NODES],
+    pub len: usize,
+    pub parent: [i8; PUPS_TREE_MAX_NODES],
+    pub depth: [u8; PUPS_TREE_MAX_NODES],
+    /// `anc_mask[i]`: bit `j` is set iff node `j` is an ancestor-or-self of node `i` (`anc_mask[0] = 1`).
+    pub anc_mask: [u16; PUPS_TREE_MAX_NODES],
+    /// `conv_sel[i] = [1-back, 2-back, 3-back]`:
+    /// - `>= 0`: tree row index `0..len`
+    /// - `-1`: `conv_state[2]` (1-back history)
+    /// - `-2`: `conv_state[1]` (2-back history)
+    /// - `-3`: `conv_state[0]` (3-back history)
+    pub conv_sel: [[i8; 3]; PUPS_TREE_MAX_NODES],
+    /// `ple_sel[i] = [9-back, 6-back, 3-back]` for Layer-1 PLE dilated conv1d (`k=4, d=3, state_len=9`):
+    /// - `>= 0`: tree row index `0..len`
+    /// - `-9..-1`: `ple.conv_state[9 + s]`
+    pub ple_sel: [[i8; 3]; PUPS_TREE_MAX_NODES],
+}
+
+impl PupDraftTree {
+    /// Construct and validate a [`PupDraftTree`] from parallel topological `tokens` and `parents`
+    /// slices (`2 <= len <= 12`, `parents[0] == -1`, `0 <= parents[i] < i` for `i >= 1`).
+    pub fn from_nodes(tokens_in: &[u32], parents_in: &[i8]) -> Result<Self> {
+        let len = tokens_in.len();
+        if len != parents_in.len() {
+            bail!(
+                "PupDraftTree tokens len ({len}) != parents len ({})",
+                parents_in.len()
+            );
+        }
+        if !(2..=PUPS_TREE_MAX_NODES).contains(&len) {
+            bail!(
+                "PupDraftTree len must be in 2..={PUPS_TREE_MAX_NODES}, got {len}"
+            );
+        }
+        if parents_in[0] != -1 {
+            bail!("PupDraftTree root parent[0] must be -1, got {}", parents_in[0]);
+        }
+
+        let mut tokens = [0u32; PUPS_TREE_MAX_NODES];
+        let mut parent = [-1i8; PUPS_TREE_MAX_NODES];
+        let mut depth = [0u8; PUPS_TREE_MAX_NODES];
+        let mut anc_mask = [0u16; PUPS_TREE_MAX_NODES];
+        let mut conv_sel = [[0i8; 3]; PUPS_TREE_MAX_NODES];
+        let mut ple_sel = [[0i8; 3]; PUPS_TREE_MAX_NODES];
+
+        tokens[0] = tokens_in[0];
+        parent[0] = -1;
+        depth[0] = 0;
+        anc_mask[0] = 1u16;
+
+        for i in 1..len {
+            let p = parents_in[i];
+            if p < 0 || (p as usize) >= i {
+                bail!("PupDraftTree non-topological parent[{i}] = {p}");
+            }
+            let pu = p as usize;
+            tokens[i] = tokens_in[i];
+            parent[i] = p;
+            depth[i] = depth[pu] + 1;
+            anc_mask[i] = anc_mask[pu] | (1u16 << i);
+        }
+
+        #[inline]
+        fn step_back(parent: &[i8; PUPS_TREE_MAX_NODES], cur: i8) -> i8 {
+            if cur >= 0 {
+                parent[cur as usize]
+            } else {
+                cur - 1
+            }
+        }
+
+        for i in 0..len {
+            let b1 = step_back(&parent, i as i8);
+            let b2 = step_back(&parent, b1);
+            let b3 = step_back(&parent, b2);
+            conv_sel[i] = [b1, b2, b3];
+
+            let mut cur = b3;
+            for _ in 0..3 {
+                cur = step_back(&parent, cur);
+            }
+            let b6 = cur;
+            for _ in 0..3 {
+                cur = step_back(&parent, cur);
+            }
+            let b9 = cur;
+            ple_sel[i] = [b9, b6, b3];
+        }
+
+        Ok(Self {
+            tokens,
+            len,
+            parent,
+            depth,
+            anc_mask,
+            conv_sel,
+            ple_sel,
+        })
+    }
+
+    /// Build a pure linear chain tree `0 -> 1 -> ... -> drafts.len()` (`1 <= drafts.len() <= 11`).
+    pub fn build_linear_chain(anchor_tok: u32, drafts: &[u32]) -> Self {
+        let k = drafts.len().clamp(1, PUPS_TREE_MAX_NODES - 1);
+        let mut toks = Vec::with_capacity(k + 1);
+        let mut parents = Vec::with_capacity(k + 1);
+        toks.push(anchor_tok);
+        parents.push(-1i8);
+        for (idx, &d) in drafts[..k].iter().enumerate() {
+            toks.push(d);
+            parents.push(idx as i8);
+        }
+        Self::from_nodes(&toks, &parents).expect("linear chain tree is always valid")
+    }
+
+    /// Build a **Spine-First branching tree** of size `T <= max_nodes` (`2..=12`) from DFlash-2's
+    /// lattice-walked spine `spine_drafts` and `[7, 16]` shortlist top-16 `(cand_ids, cand_logits)`:
+    ///
+    /// - Root `0` = `anchor_tok`.
+    /// - Spine nodes `1..=k_spine` = `spine_drafts[0..k_spine]` (`k_spine = 7` whenever `max_nodes >= 9`,
+    ///   so the tree is a strict superset of the full 7-draft linear spine!).
+    /// - Rescue branches `k_spine+1..max_nodes` = highest-value runner-up tokens (top-2 and high-prob
+    ///   top-3 candidates distinct from the spine token) ranked by `p_runner_up * prod_anc_p`.
+    pub fn build_spine_first(
+        anchor_tok: u32,
+        spine_drafts: &[u32],
+        cand_ids: &[[u32; DFLASH_SELECTOR_TOPK]],
+        cand_logits: &[[f32; DFLASH_SELECTOR_TOPK]],
+        max_nodes: usize,
+        valid_vocab: usize,
+    ) -> Self {
+        let max_nodes = max_nodes.clamp(2, PUPS_TREE_MAX_NODES);
+        let max_spine_avail = spine_drafts.len().min(cand_ids.len()).min(cand_logits.len());
+        let k_spine = if max_nodes >= 9 {
+            max_spine_avail.min(7).min(max_nodes - 1)
+        } else if max_nodes >= 5 {
+            max_spine_avail.min(max_nodes - 2)
+        } else {
+            max_spine_avail.min(max_nodes - 1)
+        }
+        .max(1);
+
+        let mut toks: Vec<u32> = Vec::with_capacity(max_nodes);
+        let mut parents: Vec<i8> = Vec::with_capacity(max_nodes);
+        toks.push(anchor_tok);
+        parents.push(-1i8);
+        for s in 0..k_spine {
+            toks.push(spine_drafts[s]);
+            parents.push(s as i8);
+        }
+
+        let rescue_budget = max_nodes.saturating_sub(toks.len());
+        if rescue_budget > 0 {
+            // Compute top-16 softmax probabilities per spine slot and cumulative spine survival prob.
+            let mut cum_anc_p = 1.0f64;
+            let mut rescue_cands: Vec<(usize, u32, f64)> = Vec::with_capacity(k_spine * 3);
+
+            for s in 0..k_spine {
+                let ids = &cand_ids[s];
+                let logits = &cand_logits[s];
+
+                let mut max_l = f32::NEG_INFINITY;
+                for &v in logits {
+                    if v.is_finite() && v > max_l {
+                        max_l = v;
+                    }
+                }
+                let mut probs = [0.0f64; DFLASH_SELECTOR_TOPK];
+                if max_l.is_finite() {
+                    let mut sum = 0.0f64;
+                    for j in 0..DFLASH_SELECTOR_TOPK {
+                        if logits[j].is_finite() {
+                            let e = ((logits[j] - max_l) as f64).exp();
+                            probs[j] = e;
+                            sum += e;
+                        }
+                    }
+                    if sum > 0.0 && sum.is_finite() {
+                        for p in &mut probs {
+                            *p /= sum;
+                        }
+                    }
+                }
+
+                // Rank distinct runner-up candidates at slot s (skipping spine_drafts[s]).
+                let spine_tok = spine_drafts[s];
+                let mut p_spine = 0.0f64;
+                let mut runners: Vec<(u32, f64)> = Vec::with_capacity(DFLASH_SELECTOR_TOPK);
+                for j in 0..DFLASH_SELECTOR_TOPK {
+                    let tid = ids[j];
+                    let pr = probs[j];
+                    if tid == spine_tok {
+                        if pr > p_spine {
+                            p_spine = pr;
+                        }
+                        continue;
+                    }
+                    if (tid as usize) >= valid_vocab || pr <= 0.0 {
+                        continue;
+                    }
+                    if !runners.iter().any(|&(t, _)| t == tid) {
+                        runners.push((tid, pr));
+                    }
+                }
+                if p_spine <= 0.0 {
+                    // Fallback if lattice walk selected a token with tiny top-16 prob.
+                    p_spine = probs[0].max(0.25);
+                }
+                runners.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+                // Top-2 runner-up always eligible; top-3 eligible if prob >= 0.12.
+                if let Some(&(tok2, p2)) = runners.first() {
+                    rescue_cands.push((s, tok2, cum_anc_p * p2));
+                }
+                if let Some(&(tok3, p3)) = runners.get(1)
+                    && p3 >= 0.12
+                {
+                    rescue_cands.push((s, tok3, cum_anc_p * p3));
+                }
+
+                cum_anc_p *= p_spine.clamp(0.05, 1.0);
+            }
+
+            rescue_cands.sort_by(|a, b| {
+                b.2.total_cmp(&a.2)
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+
+            for (parent_node, tok, _score) in rescue_cands {
+                if toks.len() >= max_nodes {
+                    break;
+                }
+                let p_i8 = parent_node as i8;
+                // Avoid duplicate sibling under the same parent.
+                let dup_sibling = (1..toks.len())
+                    .any(|idx| parents[idx] == p_i8 && toks[idx] == tok);
+                if dup_sibling {
+                    continue;
+                }
+                toks.push(tok);
+                parents.push(p_i8);
+            }
+        }
+
+        Self::from_nodes(&toks, &parents).expect("spine-first tree is always valid")
+    }
+
+    /// Return the tokens along `path` (`[self.tokens[path[0]], ...]`).
+    pub fn path_tokens(&self, path: &[usize]) -> Vec<u32> {
+        path.iter().map(|&idx| self.tokens[idx]).collect()
+    }
+
+    /// Compute the 3 source row indices for `gdn_conv_commit_path` (`[old_conv_state; qkv_raw[path]]`):
+    /// `< 0` indexes `conv_state_in[3 + sel]`, `>= 0` indexes `qkv_raw_saved[sel]`.
+    pub fn gdn_conv_commit_sel(&self, path: &[usize]) -> [i32; 3] {
+        let n_acc = path.len();
+        let mut sel = [0i32; 3];
+        for s in 0..3usize {
+            let pos = n_acc + s;
+            sel[s] = if pos < 3 {
+                (pos as i32) - 3
+            } else {
+                path[pos - 3] as i32
+            };
+        }
+        sel
+    }
+
+    /// Compute the 9 source row indices for `ple_conv_commit_path` (`[old_conv_state; gated_normed[path]]`):
+    /// `< 0` indexes `ple.conv_state[9 + sel]`, `>= 0` indexes `gated_normed_saved[sel]`.
+    pub fn ple_conv_commit_sel(&self, path: &[usize]) -> [i32; 9] {
+        let n_acc = path.len();
+        let mut sel = [0i32; 9];
+        for s in 0..9usize {
+            let pos = n_acc + s;
+            sel[s] = if pos < 9 {
+                (pos as i32) - 9
+            } else {
+                path[pos - 9] as i32
+            };
+        }
+        sel
+    }
+}
+
+/// Outcome of lossless greedy verification walking a [`PupDraftTree`] against target argmax IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeVerifyOutcome {
+    /// Accepted root-to-leaf/interior node indices in `tree` (always starts with `0`, length `1..=tree.len`).
+    pub accepted_path: Vec<usize>,
+    /// Emitted output tokens (`n_accepted` accepted draft tokens followed by `bonus_token`).
+    pub emitted_tokens: Vec<u32>,
+    /// Bonus/correction token predicted at the final accepted node (`target_argmax[accepted_path.last()]`).
+    pub bonus_token: u32,
+    /// Number of accepted draft tokens (`accepted_path.len() - 1`).
+    pub n_accepted: usize,
+    /// `true` when the accepted path pivoted onto a non-spine rescue branch.
+    pub took_rescue_branch: bool,
+}
+
+/// 100% lossless greedy tree verification: starting at root `cur = 0`, reads `pred = target_argmax[cur]`;
+/// if `cur` has a child `c` in `tree` with `tree.tokens[c] == pred`, emits `pred`, pushes `c` onto
+/// `accepted_path`, advances `cur = c`, and repeats; otherwise emits `pred` as `bonus_token` and stops.
+pub fn verify_tree_greedy(tree: &PupDraftTree, target_argmax: &[u32]) -> TreeVerifyOutcome {
+    assert!(
+        tree.len >= 1 && target_argmax.len() >= tree.len,
+        "verify_tree_greedy requires target_argmax.len() ({}) >= tree.len ({})",
+        target_argmax.len(),
+        tree.len
+    );
+    let mut accepted_path = Vec::with_capacity(tree.len);
+    let mut emitted_tokens = Vec::with_capacity(tree.len);
+    let mut cur = 0usize;
+    accepted_path.push(0);
+    let mut took_rescue_branch = false;
+
+    loop {
+        let pred = target_argmax[cur];
+        let mut matched: Option<usize> = None;
+        for c in (cur + 1)..tree.len {
+            if tree.parent[c] as usize == cur && tree.tokens[c] == pred {
+                matched = Some(c);
+                break;
+            }
+        }
+        emitted_tokens.push(pred);
+        if let Some(c) = matched {
+            if c != cur + 1 {
+                took_rescue_branch = true;
+            }
+            accepted_path.push(c);
+            cur = c;
+        } else {
+            let n_accepted = accepted_path.len() - 1;
+            return TreeVerifyOutcome {
+                accepted_path,
+                emitted_tokens,
+                bonus_token: pred,
+                n_accepted,
+                took_rescue_branch,
+            };
+        }
+    }
 }
 
 /// Lossless greedy verification of `k` (`<= 7`) DFlash2 proposals against target argmax predictions
@@ -5339,5 +5742,139 @@ mod tests {
         assert_eq!(ctrl.choose_k_draft(7), 7);
         // Legacy raw_predicted_step_ms uses linear per_token_gpu_ms (22 + 2.5*3 + 3 = 32.5)
         assert!((ctrl.raw_predicted_step_ms(3, 0.55) - 32.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pup_draft_tree_ancestors_conv_sel_and_ple_sel() {
+        // 10-node branching tree:
+        //   0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6  (spine)
+        //   0 -> 7                           (rescue at depth 1)
+        //   1 -> 8                           (rescue at depth 2)
+        //   3 -> 9                           (rescue at depth 4)
+        let tokens = [100, 101, 102, 103, 104, 105, 106, 201, 202, 204];
+        let parents = [-1, 0, 1, 2, 3, 4, 5, 0, 1, 3];
+        let tree = PupDraftTree::from_nodes(&tokens, &parents).expect("valid tree");
+
+        assert_eq!(tree.len, 10);
+        assert_eq!(&tree.depth[..10], &[0, 1, 2, 3, 4, 5, 6, 1, 2, 4]);
+
+        // Ancestor masks (bit j set iff j is ancestor-or-self of i)
+        assert_eq!(tree.anc_mask[0], 0b00_0000_0001);
+        assert_eq!(tree.anc_mask[1], 0b00_0000_0011);
+        assert_eq!(tree.anc_mask[3], 0b00_0000_1111);
+        assert_eq!(tree.anc_mask[6], 0b00_0111_1111);
+        assert_eq!(tree.anc_mask[7], (1 << 0) | (1 << 7));
+        assert_eq!(tree.anc_mask[8], (1 << 0) | (1 << 1) | (1 << 8));
+        assert_eq!(tree.anc_mask[9], (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 9));
+
+        // GDN conv_sel = [1-back, 2-back, 3-back]
+        assert_eq!(tree.conv_sel[0], [-1, -2, -3]);
+        assert_eq!(tree.conv_sel[1], [0, -1, -2]);
+        assert_eq!(tree.conv_sel[2], [1, 0, -1]);
+        assert_eq!(tree.conv_sel[3], [2, 1, 0]);
+        assert_eq!(tree.conv_sel[7], [0, -1, -2]); // rescue child of root 0
+        assert_eq!(tree.conv_sel[8], [1, 0, -1]);  // rescue child of node 1
+        assert_eq!(tree.conv_sel[9], [3, 2, 1]);   // rescue child of node 3
+
+        // PLE dilated conv_sel = [9-back, 6-back, 3-back]
+        assert_eq!(tree.ple_sel[0], [-9, -6, -3]);
+        assert_eq!(tree.ple_sel[3], [-6, -3, 0]);
+        assert_eq!(tree.ple_sel[6], [-3, 0, 3]);
+        assert_eq!(tree.ple_sel[9], [-5, -2, 1]); // path [0,1,2,3,9]: 3-back=1, 6-back=-2, 9-back=-5
+
+        // Conv commit selectors for a rescue path [0, 1, 2, 3, 9] and short path [0, 7]
+        assert_eq!(tree.gdn_conv_commit_sel(&[0, 1, 2, 3, 9]), [2, 3, 9]);
+        assert_eq!(tree.gdn_conv_commit_sel(&[0, 7]), [-1, 0, 7]);
+        assert_eq!(tree.gdn_conv_commit_sel(&[0]), [-2, -1, 0]);
+        assert_eq!(
+            tree.ple_conv_commit_sel(&[0, 7]),
+            [-7, -6, -5, -4, -3, -2, -1, 0, 7]
+        );
+
+        // Validation rejects non-topological parent or bad lengths
+        assert!(PupDraftTree::from_nodes(&[1], &[-1]).is_err());
+        assert!(PupDraftTree::from_nodes(&[1, 2], &[0, 0]).is_err());
+        assert!(PupDraftTree::from_nodes(&[1, 2, 3], &[-1, 2, 0]).is_err());
+    }
+
+    #[test]
+    fn pup_draft_tree_spine_first_builder_and_lossless_greedy_walk() {
+        // Spine tokens from DFlash-2 lattice walk
+        let anchor = 10u32;
+        let spine = [20u32, 30, 40, 50, 60, 70, 80];
+
+        // Construct shortlist top-16 candidates where slot 0 and slot 2 have strong runner-ups
+        let mut cand_ids = [[0u32; DFLASH_SELECTOR_TOPK]; DFLASH_NUM_PROPOSALS];
+        let mut cand_logits = [[-10.0f32; DFLASH_SELECTOR_TOPK]; DFLASH_NUM_PROPOSALS];
+        for s in 0..DFLASH_NUM_PROPOSALS {
+            cand_ids[s][0] = spine[s];
+            cand_logits[s][0] = 4.0;
+            cand_ids[s][1] = 1000 + s as u32;
+            cand_logits[s][1] = 1.0; // low runner-up by default
+            for j in 2..DFLASH_SELECTOR_TOPK {
+                cand_ids[s][j] = 2000 + (s * 16 + j) as u32;
+                cand_logits[s][j] = -5.0;
+            }
+        }
+        // Make slot 0 (child of root 0) have a very close runner-up 500, and slot 2 (child of node 2)
+        // have a strong runner-up 502!
+        cand_ids[0][1] = 500;
+        cand_logits[0][1] = 3.8;
+        cand_ids[2][1] = 502;
+        cand_logits[2][1] = 3.6;
+
+        let tree = PupDraftTree::build_spine_first(anchor, &spine, &cand_ids, &cand_logits, 10, 248_077);
+        assert_eq!(tree.len, 10);
+        // Nodes 0..=7 must be the full spine
+        assert_eq!(tree.tokens[0], anchor);
+        assert_eq!(&tree.tokens[1..8], &spine);
+        assert_eq!(&tree.parent[0..8], &[-1, 0, 1, 2, 3, 4, 5, 6]);
+        // Nodes 8 and 9 must be the two high-value rescues: 500 under parent 0, and 502 under parent 2!
+        assert_eq!(tree.tokens[8], 500);
+        assert_eq!(tree.parent[8], 0);
+        assert_eq!(tree.tokens[9], 502);
+        assert_eq!(tree.parent[9], 2);
+
+        // Case 1: Full spine accept (all 7 spine tokens match + bonus 999)
+        let mut target_preds = [999u32; 10];
+        for s in 0..7 {
+            target_preds[s] = spine[s];
+        }
+        let out_full = verify_tree_greedy(&tree, &target_preds);
+        assert_eq!(out_full.accepted_path, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(out_full.emitted_tokens, vec![20, 30, 40, 50, 60, 70, 80, 999]);
+        assert_eq!(out_full.bonus_token, 999);
+        assert_eq!(out_full.n_accepted, 7);
+        assert!(!out_full.took_rescue_branch);
+
+        // Case 2: Rescue branch pivot at depth 2 (node 2 rejects spine 40, picks rescue 502 = node 9,
+        //         and node 9 predicts bonus 777!)
+        let mut target_rescue = [888u32; 10];
+        target_rescue[0] = 20;  // matches spine node 1
+        target_rescue[1] = 30;  // matches spine node 2
+        target_rescue[2] = 502; // misses spine node 3 (40), hits rescue node 9 (502)!
+        target_rescue[9] = 777; // bonus token predicted after node 9
+        let out_rescue = verify_tree_greedy(&tree, &target_rescue);
+        assert_eq!(out_rescue.accepted_path, vec![0, 1, 2, 9]);
+        assert_eq!(out_rescue.emitted_tokens, vec![20, 30, 502, 777]);
+        assert_eq!(out_rescue.bonus_token, 777);
+        assert_eq!(out_rescue.n_accepted, 3);
+        assert!(out_rescue.took_rescue_branch);
+
+        // Case 3: Immediate root reject (root predicts 42, neither 20 nor 500)
+        let mut target_rej = [888u32; 10];
+        target_rej[0] = 42;
+        let out_rej = verify_tree_greedy(&tree, &target_rej);
+        assert_eq!(out_rej.accepted_path, vec![0]);
+        assert_eq!(out_rej.emitted_tokens, vec![42]);
+        assert_eq!(out_rej.bonus_token, 42);
+        assert_eq!(out_rej.n_accepted, 0);
+        assert!(!out_rej.took_rescue_branch);
+
+        // Env toggle helpers
+        assert!(!parse_pups_tree_gdn_env("0"));
+        assert!(!parse_pups_tree_gdn_env("false"));
+        assert!(parse_pups_tree_gdn_env("1"));
+        assert!(parse_pups_tree_gdn_env("true"));
     }
 }

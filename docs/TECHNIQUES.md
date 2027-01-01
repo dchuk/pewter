@@ -4,8 +4,8 @@
 
 Permanent, git-tracked knowledge base of every inference optimization technique discovered across upstream radar sweeps, shipped in `pewter`, kept opt-in, rejected with negative evidence, or tested in multi-feature combinations.
 
-- **Last Updated:** `2027-01-01T00:10:00Z` · **Total Techniques:** `112` · **Tracked Combinations:** `15`
-- **By Status:** `accepted=44` · `opt-in=23` · `queued=3` · `discovered=28` · `rejected=14` · `superseded=0`
+- **Last Updated:** `2027-01-01T01:55:00Z` · **Total Techniques:** `113` · **Tracked Combinations:** `15`
+- **By Status:** `accepted=44` · `opt-in=23` · `queued=3` · `discovered=28` · `rejected=15` · `superseded=0`
 - **Query CLI:** `./scripts/render-techniques.py --status discovered --chip apple7` · `./scripts/render-techniques.py --combos` · Paired A/B & multi-arm sweeps: [`scripts/bench-ab.py`](../scripts/bench-ab.py) → [`benchmarks/experiments.csv`](../benchmarks/experiments.csv) & [`docs/EXPERIMENTS.md`](EXPERIMENTS.md)
 
 ---
@@ -168,7 +168,7 @@ Implemented toggles that trade speed vs. RAM, require external sidecar files, ta
 
 ---
 
-## 6. Rejected & Negative-Evidence Registry (14)
+## 6. Rejected & Negative-Evidence Registry (15)
 
 Disproven on Apple Silicon or backed by upstream paired A/B negative evidence. Do **not** re-implement unless the listed **Revisit When** trigger changes.
 
@@ -188,9 +188,10 @@ Disproven on Apple Silicon or backed by upstream paired A/B negative evidence. D
 | `precog-lossy-sender-kv-mapper` | **PreCog-kv 4.8B Sender + Lossy KV Mapper Sidecar** | Pack-of-Pups · All | — | [b-ostrov/PreCog-kv](https://github.com/b-ostrov/PreCog-kv) | Lossy (94.4% vs 96.4% native), +3.8 GB RAM + Python/coremltools stack; Pack-of-Pups already achieves 424 tok/s lossless native prefill. | Do not port to pewter's zero-Python lossless engine. |
 | `dram-cpu-cache-flush-before-sleep` | **CPU Cache Flush Before Sleep (Alternative to PEWTER_WAIT_AWAKE)** | All · All | — | [koshibatRL/dram-per-token 4da1d814](https://github.com/koshibatRL/dram-per-token) | Upstream negative evidence: recovers 91-93% of GPU snoop gain but loses E2E (-3.3% vs -4.3%) from 2-4 ms flush overhead. | Revisit only if Metal ICBs eliminate host command-buffer encoding dirtiness. |
 | `localmaxxer-lossy-svd-standin-experts` | **Rank-4 INT8 SVD Lossy Stand-In MoE Experts** | Pack-of-Pups · All | — | [LocalMaxxer/LocalMaxxer standin.rs](https://github.com/LocalMaxxer/LocalMaxxer) | Lossy output divergence; incompatible with pewter's exact target-weight guarantee. | Only if ever building an explicitly lossy 200B+ ultra-compressed mode. |
+| `spec-pups-zero-rollback-tree-gdn` | **Zero-Rollback Tree-GDN Ancestor Delta Fold for Branching Speculative Trees** | Pack-of-Pups · All | `PUPS_TREE_GDN=1` `PUPS_TREE_GDN_NODES` | [luokelabs/qwen3.5-4b-ane (tree_build.py + fold.c)](https://github.com/luokelabs/qwen3.5-4b-ane) | Live M1 Pro GPU parity verified (rel_l2<=1.31e-7, 0-bit mutation during verify, tree-8 token-identical to baseline), but 3-round paired sweep (--pups-fast pp512-tg128) regressed: baseline 71.01 -> tree-8 55.96 (-21.59%, extra fold/compact DRAM passes vs lazy GDN), tree-10 35.37 (-50.16%), tree-12 32.24 (-54.67%, 0/3 wins) due to T>8 MoE/Q8 kernel cliff & 256E unique-expert fan-out. Opt-in PUPS_TREE_GDN=1 retained (0 B RAM when off). | Revisit for dense Gated DeltaNet models (zero MoE unique-expert fan-out) or after adding T=9..12 fused MoE/Q8 verify kernels + lazy-prologue fold fusion on 400-800 GB/s Max/Ultra chips. |
 
 ---
 
 ## Category Breakdown
 
-`ane`: 7 · `attention`: 11 · `gui`: 1 · `kernel`: 23 · `kv`: 11 · `moe`: 4 · `quant`: 8 · `serving`: 11 · `speculative`: 24 · `streaming`: 11 · `tooling`: 1
+`ane`: 7 · `attention`: 11 · `gui`: 1 · `kernel`: 23 · `kv`: 11 · `moe`: 4 · `quant`: 8 · `serving`: 11 · `speculative`: 25 · `streaming`: 11 · `tooling`: 1

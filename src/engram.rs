@@ -1144,6 +1144,76 @@ impl EngramTable {
         out
     }
 
+    /// Exact ancestor-path n-gram hashing for a topological speculative draft tree
+    /// (`parent[0] = -1`, `parent[i] < i` for `i >= 1`).
+    ///
+    /// Does **NOT** mutate `ctx` (zero mutation during tree verify!); each node `i` hashes
+    /// `[parent(parent(i)), parent(i), i]` falling back to committed `ctx = [prev2, prev1]`
+    /// before root `0`, matching [`Self::compute_ngram_indices_into`] bit-for-bit along every
+    /// root-to-node path.
+    pub fn compute_ngram_indices_tree_into(
+        tree_tokens: &[u32],
+        tree_parents: &[i8],
+        ctx: &[i64; 2],
+        mult: &[i64; 3],
+        vocab_sizes: &[i64; 16],
+        offsets: &[i64; 16],
+        out: &mut [u32],
+    ) {
+        let t_len = tree_tokens.len();
+        assert_eq!(tree_parents.len(), t_len);
+        assert!(
+            out.len() >= t_len * 16,
+            "compute_ngram_indices_tree_into: out slice too small ({} < {})",
+            out.len(),
+            t_len * 16
+        );
+        for i in 0..t_len {
+            let p1 = tree_parents[i];
+            let (prev2, prev1) = if p1 < 0 {
+                (ctx[0], ctx[1])
+            } else {
+                let p1u = p1 as usize;
+                let p2 = tree_parents[p1u];
+                let prev2 = if p2 < 0 {
+                    ctx[1]
+                } else {
+                    tree_tokens[p2 as usize] as i64
+                };
+                (prev2, tree_tokens[p1u] as i64)
+            };
+
+            let tok0 = tree_tokens[i] as i64;
+            let blk1 = prev1 == ENGRAM_EOS_ID;
+            let tok1 = if blk1 { ENGRAM_EOS_ID } else { prev1 };
+            let blk2 = blk1 || (prev2 == ENGRAM_EOS_ID);
+            let tok2 = if blk2 { ENGRAM_EOS_ID } else { prev2 };
+
+            let m0 = tok0.wrapping_mul(mult[0]);
+            let mix2 = m0 ^ tok1.wrapping_mul(mult[1]);
+            let mix3 = mix2 ^ tok2.wrapping_mul(mult[2]);
+
+            let row_out = &mut out[i * 16..(i + 1) * 16];
+            for h in 0..8 {
+                let r = mix2.rem_euclid(vocab_sizes[h]);
+                row_out[h] = (r + offsets[h]) as u32;
+            }
+            for h in 8..16 {
+                let r = mix3.rem_euclid(vocab_sizes[h]);
+                row_out[h] = (r + offsets[h]) as u32;
+            }
+        }
+    }
+
+    /// Advance committed Layer-1 PLE n-gram context `ctx` along the accepted tree `path`.
+    #[inline]
+    pub fn advance_ngram_ctx_for_path(tree_tokens: &[u32], path: &[usize], ctx: &mut [i64; 2]) {
+        for &node in path {
+            ctx[0] = ctx[1];
+            ctx[1] = tree_tokens[node] as i64;
+        }
+    }
+
     /// Decode `indices.len()` rows (each 128 elements) into `out_bf16` (`u16` RNE BF16 bit patterns).
     ///
     /// Deduplicates `indices` in `O(N)` via `EpochDedupIndexer`, decodes each unique row once,
@@ -1811,6 +1881,47 @@ impl AsyncEngramPrefetch {
         indices.resize(n_idx, 0);
         EngramTable::compute_ngram_indices_into(
             token_ids,
+            ctx,
+            mult,
+            vocab_sizes,
+            offsets,
+            &mut indices,
+        );
+        st.last_error = None;
+        st.in_flight = true;
+        st.pending = Some(PrefetchWork::Full {
+            indices,
+            out_buf,
+            out_offset_u16,
+        });
+        cv.notify_one();
+    }
+
+    /// Zero-allocation tree-speculative variant of [`Self::prefetch_tokens`]: computes exact
+    /// ancestor-path n-gram indices without mutating `ctx` and wakes the background worker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefetch_tree_tokens(
+        &self,
+        tree_tokens: &[u32],
+        tree_parents: &[i8],
+        ctx: &[i64; 2],
+        mult: &[i64; 3],
+        vocab_sizes: &[i64; 16],
+        offsets: &[i64; 16],
+        out_buf: MtlBuffer,
+        out_offset_u16: usize,
+    ) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        while st.in_flight {
+            st = cv.wait(st).unwrap();
+        }
+        let mut indices = std::mem::take(&mut st.recycled_indices);
+        let n_idx = tree_tokens.len() * 16;
+        indices.resize(n_idx, 0);
+        EngramTable::compute_ngram_indices_tree_into(
+            tree_tokens,
+            tree_parents,
             ctx,
             mult,
             vocab_sizes,
