@@ -47,18 +47,18 @@ One binary automatically detects and runs all four model families:
 
 ## Performance vs. Baseline (Apple M1 Pro)
 
-Measured on a 5-year-old **Apple M1 Pro (14-core GPU, 32 GB RAM, 200 GB/s DRAM)** comparing `pewter`'s early baselines against **`v0.6.0`** (all gains verified with paired alternating `A,B / B,A` runs and exact output parity in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)):
+Measured on a 5-year-old **Apple M1 Pro (14-core GPU, 32 GB RAM, 200 GB/s DRAM)** comparing `pewter`'s early baselines against **`v0.7.0`** (all gains verified with paired alternating `A,B / B,A` and multi-arm `--combo-arm` runs in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) and [`docs/TECHNIQUES.md`](docs/TECHNIQUES.md)):
 
-| Model Family & Preset | Metric | Early Baseline | `v0.6.0` Now | Stacked Improvement |
+| Model Family & Preset | Metric | Early Baseline | `v0.7.0` Now | Stacked Improvement |
 | :--- | :--- | :---: | :---: | :--- |
 | **Pack-of-Pups 35B MoE** (`--pups-fast`, `12.0 GB`) | Prompt Read (`pp512`)<br>3-Domain Write (`tg128`)<br>2K Verbatim Copy (`--bulk-copy`) | `386.0 tok/s`<br>`~61.0 tok/s`<br>`97.5 tok/s` | **`423.9 tok/s`**<br>**`71.4 tok/s`**<br>**`132.8 tok/s`** | **`+9.8%`** prefill (Hybrid ANE)<br>**`+17.1%`** write *(near 200 GB/s bus limit)*<br>**`+36.1%`** file rewrites & quoting *(bit-exact)* |
-| **Pack-of-Pups 35B MoE** (`--pups-low-ram`, `3.3 GB`) | 3-Domain Write (`tg128`) | `~18–20 tok/s` | **`23.6 tok/s`** | **`+24–31%`** in 3.3 GB RAM *(+ in-flight anchor Engram prefetch)* |
-| **Muse Glimmer 1.5-30B** (`--glimmer-fast`, `10.2 GB`) | Prompt Read (`pp512`)<br>DFlash-2 Write (`tg128`)<br>Long-Context KV (`--kv-quant k8v4`) | `57.3 tok/s`<br>`9.1–12.45 tok/s`<br>`272 B/head/tok` (`Q8`) | **`87.4 tok/s`**<br>**`14.26 tok/s`**<br>**`208 B/head/tok`** | **`+52.6%`** prefill (Hybrid ANE + `BM64`)<br>**`+14.5%`** vs early DFlash-2 (**`1.56×`** vs standalone)<br>**`−23.5%`** KV RAM vs `Q8` (**`2.46×`** smaller than BF16) |
+| **Pack-of-Pups 35B MoE** (`--pups-low-ram`, `3.3 GB`) | 3-Domain Write (`tg128` / `tg64`) | `~16.5–20 tok/s` | **`22.8–23.6 tok/s`** | **`+38.7%`** via zero-syscall UMA sentinel spin-wait (`-22.0%` wall) |
+| **Muse Glimmer 1.5-30B** (`--glimmer-fast`, `10.2 GB`) | Prompt Read (`pp512`)<br>DFlash-2 Write (`tg128` / `tg64`)<br>Long-Context KV (`--kv-quant k8v4`) | `57.3 tok/s`<br>`9.1–12.45 tok/s`<br>`272 B/head/tok` (`Q8`) | **`87.4 tok/s`**<br>**`14.3–15.1 tok/s`**<br>**`208 B/head/tok`** | **`+52.6%`** prefill (Hybrid ANE + `BM64`)<br>**`+3.55%`** v0.7 `R=2` + roofline + `B=2..4` synergy (**`1.66×`** vs standalone)<br>**`−23.5%`** KV RAM vs `Q8` (**`2.46×`** smaller than BF16) |
 | **Muse Glimmer 1.5-30B** (`--glimmer-low-ram`) | Active Metal RAM | `16.76 GB` (`Q4_K`) | **`8.46 GB`** | **`−49.5%` RAM** (zero-RAM `ContextCopyOnly`, `9.1–13.9 tok/s`) |
-| **Inkling-2-Mini 26.4B** (`--inkling-fast`, `8.5 GB`) | Prompt Read (`pp512`)<br>Standalone Write (`tg128`) | `139.9 tok/s`<br>`18.15 tok/s` | **`163.9 tok/s`**<br>**`19.70 tok/s`** | **`+17.2%`** prefill (ANE 3× loop reuse + `BM64` + BF16 acts)<br>**`+8.5%`** decode *(Apache-2.0 native Metal)* |
+| **Inkling-2-Mini 26.4B** (`--inkling-fast`, `8.5 GB`) | Prompt Read (`pp512`)<br>Standalone Write (`tg128` / `tg64`) | `139.9 tok/s`<br>`18.15 tok/s` | **`163.9 tok/s`**<br>**`21.3 tok/s`** | **`+17.2%`** prefill (ANE 3× loop reuse + `BM64` + BF16 acts)<br>**`+17.4%`** decode (`+1.91%` v0.7 4-in-1 ctrl + 188-barrier MoE fusion) |
 | **Neutrino-2 26.4B** (`--neutrino-fast`, `5.5 GB`) | Prompt Read (`pp512`)<br>Speculative Write (`tg128`) | `183.8 tok/s`<br>`26.8 tok/s` | **`201.4 tok/s`**<br>**`30.0 tok/s`** | **`+9.6%`** prefill · **`+11.9%`** decode (`32K` ctx, `0.08 s` load) |
 
-- **How these stack out of the box:** Hybrid `GPU || ANE` prefill, 32-bit inner-loop indexing, lazy running-max softmax, two-point shallow (`2K`) + deep prefix checkpointing, in-flight anchor Engram prefetch, runtime wrapped-SWA probing, and auto-cached 70.7K `vocab.bin` pruned draft `lm_head` are all **on by default**.
+- **How these stack out of the box:** Hybrid `GPU || ANE` prefill, zero-syscall UMA sentinel spin-wait (`PEWTER_UMA_SENTINEL=1`), Glimmer `R=2` KV-share + roofline + `B=2..4` verify, Inkling 4-in-1 loop ctrl + MoE fusion, exact `block_accept`, lazy JSON-unescaped copy drafting, WaveFit `split_k`, and auto-cached 70.7K `vocab.bin` are all **on by default**.
 - **Optional workload boosters:** Pass `--bulk-copy` for `+36%` faster long file rewrites/quoting, `--kv-quant k8v4` for `23.5%` smaller Glimmer KV caches, `--neural-selector 1` for AtomicBot's 6.5 KB `MUSETR01` tree MLP, or `--prefill int8` on Apple M5+ hardware.
 
 ---
@@ -79,7 +79,7 @@ brew install dchuk/tap/pewter
 # Cargo (crates.io — installs the `pewter` CLI binary)
 cargo install pewter-metal
 
-# Or download `Pewter-v0.6.0-aarch64-apple-darwin.zip` from GitHub Releases for the native macOS app
+# Or download `Pewter-v0.7.0-aarch64-apple-darwin.zip` from GitHub Releases for the native macOS app
 ```
 
 <details>
