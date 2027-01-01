@@ -142,6 +142,149 @@ fn inkling_dspark_env_enabled() -> bool {
     }
 }
 
+/// Returns `true` when SWA Split-K partitions are halved on Inkling's 40 SWA visits (`w=1024`)
+/// vs its 8 global visits (`INKLING_SWA_HALF_SPLITK`, default `false` opt-in on Apple7 M1 Pro
+/// after `-0.08%` solo A/B at `pp512`).
+fn inkling_swa_half_splitk_enabled() -> bool {
+    match std::env::var("INKLING_SWA_HALF_SPLITK") {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => false,
+    }
+}
+
+/// Compute Split-K partition count for Inkling decode/verify attention.
+/// When `swa_half_splitk` is enabled, halves partitions on the 40 SWA visits (`w=1024`),
+/// cutting Split-K launch & reduce overhead while preserving 0-ULP online-softmax parity.
+#[inline]
+pub fn inkling_compute_attn_splits(
+    t_len: usize,
+    eff_keys: usize,
+    is_swa: bool,
+    swa_half_splitk: bool,
+) -> usize {
+    if t_len > 16 {
+        return 1;
+    }
+    if is_swa && swa_half_splitk {
+        if eff_keys > 512 {
+            (eff_keys / 256).clamp(2, INKLING_MAX_ATTN_SPLITS / 2)
+        } else {
+            1
+        }
+    } else if eff_keys > 256 {
+        (eff_keys / 128).clamp(2, INKLING_MAX_ATTN_SPLITS)
+    } else {
+        1
+    }
+}
+
+/// Returns `true` when register-only IQ4_NL/IQ4_XS + `uzu` `0x54005400u` high-nibble +
+/// `ora-vllm` `0x6400` FP16-magic IQ2/Q4K kernels are enabled (`INKLING_ORA_IQ_OPT`,
+/// default `true` ON; set `=0` to revert to LUT-based kernels for paired A/B).
+fn inkling_ora_iq_opt_enabled() -> bool {
+    match std::env::var("INKLING_ORA_IQ_OPT") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+        Err(_) => true,
+    }
+}
+
+/// Returns `true` when load-time planar Split-`Q8_0` repacking (`[all int8][all fp16 scales]`,
+/// 0 extra bytes, 100% coalesced 16-byte `uint4` loads) is enabled (`INKLING_SPLIT_Q8`,
+/// default `false` opt-in on Apple7 M1 Pro after `-3.66%` prefill / `+0.72%` decode A/B).
+fn inkling_split_q8_enabled() -> bool {
+    match std::env::var("INKLING_SPLIT_Q8") {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => false,
+    }
+}
+
+/// Values-preserving planar Split-`Q8_0` repack (`Kryzern/ember-engine`):
+/// converts each row of `k / 32` interleaved 34-byte GGUF `Q8_0` blocks (`[f16 d, i8[32]]`)
+/// into `[all k int8 quants][all k/32 f16 scales]` (**0 extra bytes**).
+/// Requires `k % 256 == 0` so every row, quant plane, and scale plane is 16-byte aligned.
+pub fn repack_q8_0_to_split(src: &[u8], rows: usize, k: usize) -> Result<Vec<u8>> {
+    if !k.is_multiple_of(256) {
+        bail!("repack_q8_0_to_split requires k % 256 == 0, got {k}");
+    }
+    let n_blk = k / 32;
+    let row_bytes = n_blk * 34;
+    let total_bytes = rows * row_bytes;
+    if src.len() < total_bytes {
+        bail!(
+            "repack_q8_0_to_split src too small: {} < {total_bytes}",
+            src.len()
+        );
+    }
+    let mut dst = vec![0u8; total_bytes];
+    for r in 0..rows {
+        let s_row = &src[r * row_bytes..(r + 1) * row_bytes];
+        let d_row = &mut dst[r * row_bytes..(r + 1) * row_bytes];
+        for b in 0..n_blk {
+            let blk = &s_row[b * 34..(b + 1) * 34];
+            d_row[b * 32..(b + 1) * 32].copy_from_slice(&blk[2..34]);
+            d_row[k + b * 2..k + (b + 1) * 2].copy_from_slice(&blk[0..2]);
+        }
+    }
+    Ok(dst)
+}
+
+/// KV cache storage precision mode for `Inkling-2-Mini` (`INKLING_KV_QUANT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InklingKvQuantMode {
+    /// Default FP16 KV cache (unchanged baseline).
+    Fp16,
+    /// Opt-in 128K hybrid KV (`INKLING_KV_QUANT=q4_hybrid`):
+    /// 8 full-attention visits stored as split `Q4_0` (72 B/head = 576 B/pos -> 1.125 GiB @ 128K)
+    /// and 40 SWA visits (`w=1024`) stored as `Q8` (128 B int8 + 2 B FP16 scale/head).
+    Q4Hybrid,
+}
+
+/// Parse `INKLING_KV_QUANT` from environment (default `Fp16`; `"q4_hybrid"` enables 128K hybrid KV).
+pub fn inkling_kv_quant_mode_from_env() -> InklingKvQuantMode {
+    match std::env::var("INKLING_KV_QUANT") {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "q4_hybrid" | "q4-hybrid" | "q4_0_hybrid" | "hybrid" => InklingKvQuantMode::Q4Hybrid,
+            _ => InklingKvQuantMode::Fp16,
+        },
+        Err(_) => InklingKvQuantMode::Fp16,
+    }
+}
+
+/// Compute total `(global_kv_bytes, swa_kv_bytes)` across all logical slots for `max_seq` and `mode`.
+pub fn inkling_kv_footprint_bytes(
+    hp: &InklingHyperParams,
+    max_seq: usize,
+    mode: InklingKvQuantMode,
+) -> (usize, usize) {
+    let sched = hp.execution_schedule();
+    let n_swa = sched.iter().filter(|&&(_, phys, _)| hp.is_swa_phys[phys]).count();
+    let n_global = sched.len().saturating_sub(n_swa);
+    let swa_cap = hp.swa_window + INKLING_DEFAULT_PREFILL_CHUNK;
+    match mode {
+        InklingKvQuantMode::Fp16 => {
+            let global_b = n_global * max_seq * hp.kv_dim * 2 * 2;
+            let swa_b = n_swa * swa_cap * hp.kv_dim * 2 * 2;
+            (global_b, swa_b)
+        }
+        InklingKvQuantMode::Q4Hybrid => {
+            // Global: 72 B/head ([64 B packed nibbles][8 B = 4 half scales]) x 2 (K + V)
+            let global_b = n_global * max_seq * hp.n_head_kv * 72 * 2;
+            // SWA: 128 B int8 + 2 B half scale per head x 2 (K + V)
+            let swa_b = n_swa * swa_cap * hp.n_head_kv * (hp.head_dim + 2) * 2;
+            (global_b, swa_b)
+        }
+    }
+}
+
+/// Returns `true` when 5-layer `IQ4_NL` DFlash-2 companion drafting is enabled
+/// (`INKLING_DFLASH2`, opt-in default `false` until live M1 Pro paired A/B proves a win).
+fn inkling_dflash2_env_enabled() -> bool {
+    match std::env::var("INKLING_DFLASH2") {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => false,
+    }
+}
+
 /// Collision-density gate for Apple7 zero-barrier 128-slot `uint64_t` SIMD-ballot MoE dedup
 /// (`KyaniteLabs/SandRunes` PR #502): `2 <= T < 32`, `top_k * T <= 128`, `2 * top_k * T >= n_expert`.
 #[inline]
@@ -341,6 +484,164 @@ pub fn discover_dspark_companion_path(model_path: &Path) -> Option<PathBuf> {
         let rank = if lower.contains("q8_0") {
             0usize
         } else if lower.contains("bf16") {
+            1usize
+        } else {
+            2usize
+        };
+        (rank, lower)
+    });
+    candidates.into_iter().next()
+}
+
+/// Role of a tensor inside a 5-layer `dflash2-Inkling-2-Mini-IQ4_NL.gguf` companion file
+/// (`Kryzern/ember-engine/src/spec/dflash2_impl.cuh`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DFlash2TensorRole {
+    FcWeight,
+    HiddenNorm,
+    OutputNorm,
+    TokenEmbdNorm,
+    SelectorHiddenProj,
+    SelectorPredCodebook,
+    SelectorSuccCodebook,
+    LayerAttnNorm(usize),
+    LayerFfnNorm(usize),
+    LayerAttnQ(usize),
+    LayerAttnK(usize),
+    LayerAttnV(usize),
+    LayerAttnO(usize),
+    LayerAttnQNorm(usize),
+    LayerAttnKNorm(usize),
+    LayerMlpGate(usize),
+    LayerMlpUp(usize),
+    LayerMlpDown(usize),
+    LayerAttnConvProj(usize),
+    LayerAttnConvBase(usize),
+    LayerMlpConvProj(usize),
+    LayerMlpConvBase(usize),
+}
+
+/// Parse a tensor name from a DFlash-2 GGUF (`dflash2-Inkling-2-Mini-IQ4_NL.gguf`,
+/// `Kryzern/ember-engine` layout).
+pub fn parse_dflash2_tensor_role(name: &str) -> Option<DFlash2TensorRole> {
+    if let Some(rest) = name.strip_prefix("layers.") {
+        let (idx_s, suf) = rest.split_once('.')?;
+        let layer: usize = idx_s.parse().ok()?;
+        return match suf {
+            "input_layernorm.weight" => Some(DFlash2TensorRole::LayerAttnNorm(layer)),
+            "post_attention_layernorm.weight" => Some(DFlash2TensorRole::LayerFfnNorm(layer)),
+            "self_attn.q_proj.weight" => Some(DFlash2TensorRole::LayerAttnQ(layer)),
+            "self_attn.k_proj.weight" => Some(DFlash2TensorRole::LayerAttnK(layer)),
+            "self_attn.v_proj.weight" => Some(DFlash2TensorRole::LayerAttnV(layer)),
+            "self_attn.o_proj.weight" => Some(DFlash2TensorRole::LayerAttnO(layer)),
+            "self_attn.q_norm.weight" => Some(DFlash2TensorRole::LayerAttnQNorm(layer)),
+            "self_attn.k_norm.weight" => Some(DFlash2TensorRole::LayerAttnKNorm(layer)),
+            "mlp.gate_proj.weight" => Some(DFlash2TensorRole::LayerMlpGate(layer)),
+            "mlp.up_proj.weight" => Some(DFlash2TensorRole::LayerMlpUp(layer)),
+            "mlp.down_proj.weight" => Some(DFlash2TensorRole::LayerMlpDown(layer)),
+            "attention_conv.kernel_projection.weight" => Some(DFlash2TensorRole::LayerAttnConvProj(layer)),
+            "attention_conv.base_kernel" => Some(DFlash2TensorRole::LayerAttnConvBase(layer)),
+            "mlp_conv.kernel_projection.weight" => Some(DFlash2TensorRole::LayerMlpConvProj(layer)),
+            "mlp_conv.base_kernel" => Some(DFlash2TensorRole::LayerMlpConvBase(layer)),
+            _ => None,
+        };
+    }
+    match name {
+        "fc.weight" => Some(DFlash2TensorRole::FcWeight),
+        "hidden_norm.weight" => Some(DFlash2TensorRole::HiddenNorm),
+        "norm.weight" => Some(DFlash2TensorRole::OutputNorm),
+        "token_embd_norm.weight" => Some(DFlash2TensorRole::TokenEmbdNorm),
+        "candidate_selector.hidden_projection.weight" => Some(DFlash2TensorRole::SelectorHiddenProj),
+        "candidate_selector.predecessor_codebook" => Some(DFlash2TensorRole::SelectorPredCodebook),
+        "candidate_selector.successor_codebook" => Some(DFlash2TensorRole::SelectorSuccCodebook),
+        _ => None,
+    }
+}
+
+/// Detect whether a set of GGUF tensor names matches the 5-layer Inkling-2-Mini DFlash-2
+/// drafter architecture (`Kryzern/ember-engine`'s `"fc.weight"` + CandidateSelector signature).
+pub fn is_dflash2_tensor_names<S: AsRef<str>>(names: &[S]) -> bool {
+    let mut has_fc = false;
+    let mut has_hnorm = false;
+    let mut has_sel = false;
+    for n in names {
+        match n.as_ref() {
+            "fc.weight" => has_fc = true,
+            "hidden_norm.weight" => has_hnorm = true,
+            "candidate_selector.hidden_projection.weight" => has_sel = true,
+            _ => {}
+        }
+    }
+    has_fc && has_hnorm && has_sel
+}
+
+/// Detect whether an open GGUF file is a 5-layer Inkling-2-Mini DFlash-2 drafter
+/// (matching `Kryzern/ember-engine`'s `"fc.weight"` + CandidateSelector signature).
+pub fn is_dflash2_gguf(gguf: &GgufFile) -> bool {
+    is_dflash2_tensor_names(&gguf.tensor_order)
+}
+
+/// Auto-discover a companion `dflash2-*.gguf` beside `model_path` (or inside `companions/`
+/// or the shared HuggingFace Hub cache for `Kryzern/ember-engine`), honoring
+/// `INKLING_DFLASH2_PATH` if explicitly set. Prefers `IQ4_NL` over `Q8_0`.
+pub fn discover_dflash2_companion_path(model_path: &Path) -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("INKLING_DFLASH2_PATH") {
+        let p = PathBuf::from(raw.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = model_path.parent() {
+        search_dirs.push(parent.to_path_buf());
+        search_dirs.push(parent.join("companions"));
+    }
+    for root in hf_hub_roots() {
+        let snaps = root.join("models--Kryzern--ember-engine").join("snapshots");
+        if let Ok(entries) = fs::read_dir(&snaps) {
+            let mut snap_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            snap_dirs.sort();
+            for snap in snap_dirs.into_iter().rev() {
+                search_dirs.push(snap);
+            }
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for dir in &search_dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let lower = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if lower.starts_with("dflash2") && lower.ends_with(".gguf") {
+                candidates.push(p);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by_key(|p| {
+        let lower = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let rank = if lower.contains("iq4_nl") {
+            0usize
+        } else if lower.contains("q8_0") {
             1usize
         } else {
             2usize
@@ -1940,6 +2241,39 @@ struct InkDsMarkovVocabParams {
     pad0: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InkD2ConvParams {
+    b: u32,
+    h: u32,
+    side: u32,
+    add_to_out: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InkD2TopkParams {
+    k: u32,
+    n_vocab: u32,
+    row_stride: u32,
+    pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InkD2SelectorParams {
+    k: u32,
+    rank: u32,
+    anchor_tok: u32,
+    use_sampling: u32,
+    temperature: f32,
+    min_p: f32,
+    unary_softcap: f32,
+    pad0: u32,
+    seed: u64,
+    pad1: u64,
+}
+
 // =============================================================================
 // Physical Layer Weight Layout (Zero-Copy Mapped per Physical Layer)
 // =============================================================================
@@ -1996,6 +2330,8 @@ struct InklingPhysLayer {
     ffn_down_exps: InklingTensorLoc,
     // Cross-pass loop controls (only for core_start..core_end)
     loop_w: Option<InklingLoopWeights>,
+    /// Load-time planar Split-`Q8_0` repacked buffers keyed by `loc.off` (`INKLING_SPLIT_Q8=1`).
+    split_q8: HashMap<usize, MtlBuffer>,
 }
 
 // =============================================================================
@@ -2112,9 +2448,12 @@ impl InklingAnePrefill {
 
 struct InklingSlotState {
     is_swa: bool,
+    kv_mode: InklingKvQuantMode,
     k_cap: usize,
-    k_cache: MtlBuffer, // FP16 [k_cap, n_head_kv, head_dim]
-    v_cache: MtlBuffer, // FP16 [k_cap, n_head_kv, head_dim]
+    k_cache: MtlBuffer,          // FP16 [k_cap, kv_dim] OR Q4_0 [k_cap, n_head_kv, 72B] OR Q8 [k_cap, kv_dim] i8
+    v_cache: MtlBuffer,          // FP16 [k_cap, kv_dim] OR Q4_0 [k_cap, n_head_kv, 72B] OR Q8 [k_cap, kv_dim] i8
+    k_scales: Option<MtlBuffer>, // SWA Q8 per-head FP16 scales [k_cap, n_head_kv]
+    v_scales: Option<MtlBuffer>, // SWA Q8 per-head FP16 scales [k_cap, n_head_kv]
     // Persistent 3-slot F32 short-conv histories (chronological: [0]=t-3, [1]=t-2, [2]=t-1)
     k_hist: MtlBuffer,         // [3, kv_dim]
     v_hist: MtlBuffer,         // [3, kv_dim]
@@ -2128,21 +2467,40 @@ impl InklingSlotState {
         hp: &InklingHyperParams,
         is_swa: bool,
         max_seq: usize,
+        kv_mode: InklingKvQuantMode,
     ) -> Result<Self> {
         let k_cap = if is_swa {
             hp.swa_window + INKLING_DEFAULT_PREFILL_CHUNK
         } else {
             max_seq
         };
-        let kv_bytes = k_cap * hp.kv_dim * 2;
+        let (kv_bytes, scale_bytes) = match (kv_mode, is_swa) {
+            (InklingKvQuantMode::Fp16, _) => (k_cap * hp.kv_dim * 2, 0usize),
+            (InklingKvQuantMode::Q4Hybrid, false) => (k_cap * hp.n_head_kv * 72, 0usize),
+            (InklingKvQuantMode::Q4Hybrid, true) => (k_cap * hp.kv_dim, k_cap * hp.n_head_kv * 2),
+        };
         let hist_kv_bytes = (hp.l_cache - 1) * hp.kv_dim * 4;
         let hist_h_bytes = (hp.l_cache - 1) * hp.hidden * 4;
 
+        let k_scales = if scale_bytes > 0 {
+            Some(MtlBuffer::alloc(device, scale_bytes)?)
+        } else {
+            None
+        };
+        let v_scales = if scale_bytes > 0 {
+            Some(MtlBuffer::alloc(device, scale_bytes)?)
+        } else {
+            None
+        };
+
         let s = Self {
             is_swa,
+            kv_mode,
             k_cap,
             k_cache: MtlBuffer::alloc(device, kv_bytes)?,
             v_cache: MtlBuffer::alloc(device, kv_bytes)?,
+            k_scales,
+            v_scales,
             k_hist: MtlBuffer::alloc(device, hist_kv_bytes)?,
             v_hist: MtlBuffer::alloc(device, hist_kv_bytes)?,
             attn_post_hist: MtlBuffer::alloc(device, hist_h_bytes)?,
@@ -2162,7 +2520,10 @@ impl InklingSlotState {
     }
 
     fn kv_bytes(&self) -> usize {
-        self.k_cache.len() + self.v_cache.len()
+        self.k_cache.len()
+            + self.v_cache.len()
+            + self.k_scales.as_ref().map(|b| b.len()).unwrap_or(0)
+            + self.v_scales.as_ref().map(|b| b.len()).unwrap_or(0)
     }
 
     fn hist_bytes(&self) -> usize {
@@ -2915,6 +3276,607 @@ impl InklingDSparkState {
     }
 }
 
+// =============================================================================
+// 5-Layer IQ4_NL DFlash-2 Drafter Weights & Runtime State (`Kryzern/ember-engine`)
+// =============================================================================
+
+/// Dense projection backing for DFlash-2 (`IQ4_NL` or `Q8_0`, with optional planar Split-`Q8_0`).
+enum DFlash2MatTensor {
+    Mapped {
+        off: usize,
+        dtype: GgmlType,
+        split_q8: Option<MtlBuffer>,
+    },
+    OwnedQ8 {
+        buf: MtlBuffer,
+        is_split: bool,
+    },
+}
+
+impl DFlash2MatTensor {
+    fn resolve<'a>(
+        &'a self,
+        slice: &'a MappedMetalSlice,
+    ) -> (&'a ProtocolObject<dyn MTLBuffer>, InklingTensorLoc, Option<&'a MtlBuffer>) {
+        match self {
+            Self::Mapped { off, dtype, split_q8 } => (
+                slice.buf.raw(),
+                InklingTensorLoc { off: *off, dtype: *dtype },
+                split_q8.as_ref(),
+            ),
+            Self::OwnedQ8 { buf, is_split } => (
+                buf.raw(),
+                InklingTensorLoc { off: 0, dtype: GgmlType::Q8_0 },
+                if *is_split { Some(buf) } else { None },
+            ),
+        }
+    }
+
+    fn push_resident<'a>(&'a self, out: &mut Vec<&'a MtlBuffer>) {
+        match self {
+            Self::Mapped { split_q8: Some(b), .. } => out.push(b),
+            Self::OwnedQ8 { buf, .. } => out.push(buf),
+            Self::Mapped { split_q8: None, .. } => {}
+        }
+    }
+}
+
+struct DFlash2LayerWeights {
+    attn_norm: MtlBuffer,
+    ffn_norm: MtlBuffer,
+    q_norm: MtlBuffer,
+    k_norm: MtlBuffer,
+    q_proj: DFlash2MatTensor,
+    k_proj: DFlash2MatTensor,
+    v_proj: DFlash2MatTensor,
+    o_proj: DFlash2MatTensor,
+    mlp_gate: DFlash2MatTensor,
+    mlp_up: DFlash2MatTensor,
+    mlp_down: DFlash2MatTensor,
+    attn_conv_proj: DFlash2MatTensor,
+    attn_conv_base: MtlBuffer,
+    mlp_conv_proj: DFlash2MatTensor,
+    mlp_conv_base: MtlBuffer,
+}
+
+pub struct InklingDFlash2Weights {
+    pub path: PathBuf,
+    pub num_layers: usize,
+    pub hidden: usize,
+    pub ffn: usize,
+    pub n_heads: usize,
+    pub n_kv: usize,
+    pub head_dim: usize,
+    pub block_size: usize,
+    pub rank: usize,
+    pub window: usize,
+    pub ring_cap: usize,
+    pub mask_token_id: u32,
+    pub vocab_unpadded: usize,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub unary_softcap: f32,
+    pub tap_ids: [usize; 4],
+    slice: MappedMetalSlice,
+    fc: DFlash2MatTensor,
+    hidden_norm: MtlBuffer,
+    output_norm: MtlBuffer,
+    hidden_proj: DFlash2MatTensor,
+    pred_codebook: DSparkQ8Tensor,
+    succ_codebook: DSparkQ8Tensor,
+    layers: Vec<DFlash2LayerWeights>,
+    extra_bytes: usize,
+}
+
+impl InklingDFlash2Weights {
+    fn load(
+        path: &Path,
+        device: &ProtocolObject<dyn MTLDevice>,
+        hp: &InklingHyperParams,
+    ) -> Result<Self> {
+        let gguf = GgufFile::open(path)
+            .with_context(|| format!("Failed to open DFlash-2 GGUF '{}'", path.display()))?;
+        if !is_dflash2_gguf(&gguf) {
+            bail!(
+                "GGUF '{}' does not match DFlash-2 architecture (missing fc.weight / hidden_norm / candidate_selector)",
+                path.display()
+            );
+        }
+
+        // Validate every tensor name is recognized via `parse_dflash2_tensor_role`.
+        let mut max_layer_seen = 0usize;
+        let mut found_layer = false;
+        for name in &gguf.tensor_order {
+            match parse_dflash2_tensor_role(name) {
+                Some(
+                    DFlash2TensorRole::LayerAttnQ(l)
+                    | DFlash2TensorRole::LayerAttnK(l)
+                    | DFlash2TensorRole::LayerAttnV(l)
+                    | DFlash2TensorRole::LayerAttnO(l)
+                    | DFlash2TensorRole::LayerAttnNorm(l)
+                    | DFlash2TensorRole::LayerFfnNorm(l)
+                    | DFlash2TensorRole::LayerAttnQNorm(l)
+                    | DFlash2TensorRole::LayerAttnKNorm(l)
+                    | DFlash2TensorRole::LayerMlpGate(l)
+                    | DFlash2TensorRole::LayerMlpUp(l)
+                    | DFlash2TensorRole::LayerMlpDown(l)
+                    | DFlash2TensorRole::LayerAttnConvProj(l)
+                    | DFlash2TensorRole::LayerAttnConvBase(l)
+                    | DFlash2TensorRole::LayerMlpConvProj(l)
+                    | DFlash2TensorRole::LayerMlpConvBase(l),
+                ) => {
+                    found_layer = true;
+                    max_layer_seen = max_layer_seen.max(l);
+                }
+                Some(_) => {}
+                None => {
+                    bail!(
+                        "Unexpected tensor '{name}' in DFlash-2 GGUF '{}'",
+                        path.display()
+                    );
+                }
+            }
+        }
+        if !found_layer {
+            bail!("No layer tensors found in DFlash-2 GGUF '{}'", path.display());
+        }
+        let num_layers = max_layer_seen + 1;
+
+        let fc_info = gguf.tensor("fc.weight")?;
+        let hidden = fc_info.n_rows();
+        let fc_cols = fc_info.n_cols();
+        if hidden != hp.hidden || fc_cols != 4 * hp.hidden {
+            bail!(
+                "DFlash-2 fc.weight shape [{fc_cols}, {hidden}] != expected [{}, {}]",
+                4 * hp.hidden,
+                hp.hidden
+            );
+        }
+
+        let q0_info = gguf.tensor("layers.0.self_attn.q_proj.weight")?;
+        let k0_info = gguf.tensor("layers.0.self_attn.k_proj.weight")?;
+        let g0_info = gguf.tensor("layers.0.mlp.gate_proj.weight")?;
+        let hp_info = gguf.tensor("candidate_selector.hidden_projection.weight")?;
+        let pred_info = gguf.tensor("candidate_selector.predecessor_codebook")?;
+
+        let head_dim = gguf.get_u32("dflash.attention.key_length").unwrap_or(128) as usize;
+        let q_dim = q0_info.n_rows();
+        let kv_dim = k0_info.n_rows();
+        let n_heads = q_dim / head_dim;
+        let n_kv = kv_dim / head_dim;
+        let ffn = g0_info.n_rows();
+        let rank = hp_info.n_rows();
+        let cb_vocab = pred_info.n_rows();
+        if head_dim != 128 || q_dim % head_dim != 0 || kv_dim % head_dim != 0 || rank != 256 {
+            bail!(
+                "Unsupported DFlash-2 geometry: q_dim={q_dim} kv_dim={kv_dim} head_dim={head_dim} rank={rank}"
+            );
+        }
+        if cb_vocab < hp.vocab_unpadded {
+            bail!(
+                "DFlash-2 codebook vocab {cb_vocab} < target vocab_unpadded {}",
+                hp.vocab_unpadded
+            );
+        }
+        let vocab_unpadded = hp.vocab_unpadded;
+
+        let block_size = gguf.get_u32("dflash.block_size").unwrap_or(8) as usize;
+        let window = gguf
+            .get_u32("dflash.attention.sliding_window")
+            .unwrap_or(2048) as usize;
+        let ring_cap = window + 32;
+        let mask_token_id = gguf.get_u32("dflash.mask_token_id").unwrap_or(200_056);
+        let eps = gguf
+            .get_f32("dflash.attention.layer_norm_rms_epsilon")
+            .unwrap_or(1e-6);
+        let rope_theta = gguf.get_f32("dflash.rope.freq_base").unwrap_or(10_000.0);
+        let unary_softcap = gguf
+            .get_f32("dflash.final_logit_softcapping")
+            .unwrap_or(hp.final_logit_softcapping);
+        let taps_vec = gguf
+            .get_u32_array("dflash.target_layers")
+            .unwrap_or_else(|| vec![5, 23, 41, 48]);
+        if taps_vec.len() != 4 {
+            bail!("DFlash-2 target_layers len {} != 4", taps_vec.len());
+        }
+        let tap_ids = [
+            taps_vec[0] as usize,
+            taps_vec[1] as usize,
+            taps_vec[2] as usize,
+            taps_vec[3] as usize,
+        ];
+        for &t in &tap_ids {
+            if t > hp.n_slots {
+                bail!("DFlash-2 tap {t} > n_slots {}", hp.n_slots);
+            }
+        }
+
+        // Single zero-copy mmap across the entire DFlash-2 payload!
+        let mut min_off = u64::MAX;
+        let mut max_end = 0u64;
+        for name in &gguf.tensor_order {
+            let t = gguf.tensor(name)?;
+            min_off = min_off.min(t.offset);
+            max_end = max_end.max(t.offset + t.n_bytes);
+        }
+        let span_bytes = (max_end - min_off) as usize;
+        let slice = gguf.map_range_metal(gguf.data_start + min_off, span_bytes, device)?;
+        let slice_inner = slice.inner_offset;
+        let split_q8_on = inkling_split_q8_enabled();
+        let mut extra_bytes = 0usize;
+
+        let load_mat = |name: &str, extra: &mut usize| -> Result<DFlash2MatTensor> {
+            let t = gguf.tensor(name)?;
+            let off = slice_inner + (t.offset - min_off) as usize;
+            if t.dtype == GgmlType::IQ4_NL {
+                return Ok(DFlash2MatTensor::Mapped {
+                    off,
+                    dtype: GgmlType::IQ4_NL,
+                    split_q8: None,
+                });
+            }
+            if t.dtype == GgmlType::Q8_0 {
+                let split_q8 = if split_q8_on && t.n_cols().is_multiple_of(256) {
+                    let raw = slice.buf.as_slice::<u8>(slice.buf.len());
+                    let repacked = repack_q8_0_to_split(
+                        &raw[off..off + t.n_bytes as usize],
+                        t.n_rows(),
+                        t.n_cols(),
+                    )?;
+                    let buf = MtlBuffer::from_slice(device, &repacked)?;
+                    *extra += buf.len();
+                    Some(buf)
+                } else {
+                    None
+                };
+                return Ok(DFlash2MatTensor::Mapped {
+                    off,
+                    dtype: GgmlType::Q8_0,
+                    split_q8,
+                });
+            }
+            // Fallback for BF16/F32 tensors: quantize rows to Q8_0 (or Split-Q8_0) once at load time.
+            let cols = t.n_cols();
+            let rows = t.n_rows();
+            let raw = gguf.read_tensor_bytes(name)?;
+            let src_rb = t.dtype.row_bytes(cols);
+            let dst_rb = GgmlType::Q8_0.row_bytes(cols);
+            let mut q8_bytes = vec![0u8; rows * dst_rb];
+            let mut row_f32 = vec![0.0f32; cols];
+            for r in 0..rows {
+                dequant_row_f32(t.dtype, &raw[r * src_rb..(r + 1) * src_rb], &mut row_f32)?;
+                quantize_f32_row_to_q8_0(&row_f32, &mut q8_bytes[r * dst_rb..(r + 1) * dst_rb])?;
+            }
+            let is_split = split_q8_on && cols.is_multiple_of(256);
+            let payload = if is_split {
+                repack_q8_0_to_split(&q8_bytes, rows, cols)?
+            } else {
+                q8_bytes
+            };
+            let buf = MtlBuffer::from_slice(device, &payload)?;
+            *extra += buf.len();
+            Ok(DFlash2MatTensor::OwnedQ8 { buf, is_split })
+        };
+
+        let load_raw_q8 = |name: &str, extra: &mut usize| -> Result<DSparkQ8Tensor> {
+            let t = gguf.tensor(name)?;
+            if t.dtype == GgmlType::Q8_0 {
+                return Ok(DSparkQ8Tensor::Mapped(
+                    slice_inner + (t.offset - min_off) as usize,
+                ));
+            }
+            let cols = t.n_cols();
+            let rows = t.n_rows();
+            let raw = gguf.read_tensor_bytes(name)?;
+            let src_rb = t.dtype.row_bytes(cols);
+            let dst_rb = GgmlType::Q8_0.row_bytes(cols);
+            let mut q8_bytes = vec![0u8; rows * dst_rb];
+            let mut row_f32 = vec![0.0f32; cols];
+            for r in 0..rows {
+                dequant_row_f32(t.dtype, &raw[r * src_rb..(r + 1) * src_rb], &mut row_f32)?;
+                quantize_f32_row_to_q8_0(&row_f32, &mut q8_bytes[r * dst_rb..(r + 1) * dst_rb])?;
+            }
+            let buf = MtlBuffer::from_slice(device, &q8_bytes)?;
+            *extra += buf.len();
+            Ok(DSparkQ8Tensor::Owned(buf))
+        };
+
+        let load_f32_buf = |name: &str, extra: &mut usize| -> Result<MtlBuffer> {
+            let vals = gguf.read_tensor_f32(name)?;
+            let buf = MtlBuffer::from_slice(device, &vals)?;
+            *extra += buf.len();
+            Ok(buf)
+        };
+
+        let fc = load_mat("fc.weight", &mut extra_bytes)?;
+        let hidden_norm = load_f32_buf("hidden_norm.weight", &mut extra_bytes)?;
+        let output_norm = load_f32_buf("norm.weight", &mut extra_bytes)?;
+        let hidden_proj =
+            load_mat("candidate_selector.hidden_projection.weight", &mut extra_bytes)?;
+        let pred_codebook =
+            load_raw_q8("candidate_selector.predecessor_codebook", &mut extra_bytes)?;
+        let succ_codebook =
+            load_raw_q8("candidate_selector.successor_codebook", &mut extra_bytes)?;
+
+        let mut layers = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            let p = format!("layers.{l}");
+            layers.push(DFlash2LayerWeights {
+                attn_norm: load_f32_buf(&format!("{p}.input_layernorm.weight"), &mut extra_bytes)?,
+                ffn_norm: load_f32_buf(
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    &mut extra_bytes,
+                )?,
+                q_norm: load_f32_buf(&format!("{p}.self_attn.q_norm.weight"), &mut extra_bytes)?,
+                k_norm: load_f32_buf(&format!("{p}.self_attn.k_norm.weight"), &mut extra_bytes)?,
+                q_proj: load_mat(&format!("{p}.self_attn.q_proj.weight"), &mut extra_bytes)?,
+                k_proj: load_mat(&format!("{p}.self_attn.k_proj.weight"), &mut extra_bytes)?,
+                v_proj: load_mat(&format!("{p}.self_attn.v_proj.weight"), &mut extra_bytes)?,
+                o_proj: load_mat(&format!("{p}.self_attn.o_proj.weight"), &mut extra_bytes)?,
+                mlp_gate: load_mat(&format!("{p}.mlp.gate_proj.weight"), &mut extra_bytes)?,
+                mlp_up: load_mat(&format!("{p}.mlp.up_proj.weight"), &mut extra_bytes)?,
+                mlp_down: load_mat(&format!("{p}.mlp.down_proj.weight"), &mut extra_bytes)?,
+                attn_conv_proj: load_mat(
+                    &format!("{p}.attention_conv.kernel_projection.weight"),
+                    &mut extra_bytes,
+                )?,
+                attn_conv_base: load_f32_buf(
+                    &format!("{p}.attention_conv.base_kernel"),
+                    &mut extra_bytes,
+                )?,
+                mlp_conv_proj: load_mat(
+                    &format!("{p}.mlp_conv.kernel_projection.weight"),
+                    &mut extra_bytes,
+                )?,
+                mlp_conv_base: load_f32_buf(
+                    &format!("{p}.mlp_conv.base_kernel"),
+                    &mut extra_bytes,
+                )?,
+            });
+        }
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            num_layers,
+            hidden,
+            ffn,
+            n_heads,
+            n_kv,
+            head_dim,
+            block_size,
+            rank,
+            window,
+            ring_cap,
+            mask_token_id,
+            vocab_unpadded,
+            eps,
+            rope_theta,
+            unary_softcap,
+            tap_ids,
+            slice,
+            fc,
+            hidden_norm,
+            output_norm,
+            hidden_proj,
+            pred_codebook,
+            succ_codebook,
+            layers,
+            extra_bytes,
+        })
+    }
+
+    fn weight_bytes(&self) -> usize {
+        self.slice.byte_len + self.extra_bytes
+    }
+
+    fn push_resident<'a>(&'a self, out: &mut Vec<&'a MtlBuffer>) {
+        out.push(&self.slice.buf);
+        self.fc.push_resident(out);
+        out.push(&self.hidden_norm);
+        out.push(&self.output_norm);
+        self.hidden_proj.push_resident(out);
+        self.pred_codebook.push_resident(out);
+        self.succ_codebook.push_resident(out);
+        for l in &self.layers {
+            out.push(&l.attn_norm);
+            out.push(&l.ffn_norm);
+            out.push(&l.q_norm);
+            out.push(&l.k_norm);
+            l.q_proj.push_resident(out);
+            l.k_proj.push_resident(out);
+            l.v_proj.push_resident(out);
+            l.o_proj.push_resident(out);
+            l.mlp_gate.push_resident(out);
+            l.mlp_up.push_resident(out);
+            l.mlp_down.push_resident(out);
+            l.attn_conv_proj.push_resident(out);
+            out.push(&l.attn_conv_base);
+            l.mlp_conv_proj.push_resident(out);
+            out.push(&l.mlp_conv_base);
+        }
+    }
+}
+
+struct InklingDFlash2State {
+    seq_pos: usize,
+    max_t: usize,
+    layers: Vec<InklingDSparkLayerKv>,
+    taps: MtlBuffer,          // [max_t, 4, H] BF16
+    ctx_fc: MtlBuffer,        // [max_t, H] BF16
+    ctx_norm: MtlBuffer,      // [max_t, H] BF16
+    ctx_k: MtlBuffer,         // [max_t, kv_dim] BF16
+    ctx_v: MtlBuffer,         // [max_t, kv_dim] BF16
+    blk_h: MtlBuffer,         // [B, H] BF16
+    blk_norm: MtlBuffer,      // [B, H] BF16
+    blk_conv_coeff: MtlBuffer,// [B, 4 * (H/16)] BF16
+    blk_conv_in: MtlBuffer,   // [B, H] BF16
+    blk_q_raw: MtlBuffer,     // [B, q_dim] BF16
+    blk_q_rot: MtlBuffer,     // [B, q_dim] BF16
+    blk_k_raw: MtlBuffer,     // [B, kv_dim] BF16
+    blk_k_blk: MtlBuffer,     // [B, kv_dim] BF16
+    blk_v_blk: MtlBuffer,     // [B, kv_dim] BF16
+    blk_attn: MtlBuffer,      // [B, q_dim] BF16
+    blk_proj: MtlBuffer,      // [B, H] BF16
+    blk_mlp_gate: MtlBuffer,  // [B, ffn] BF16
+    blk_mlp_up: MtlBuffer,    // [B, ffn] BF16
+    blk_mlp_out: MtlBuffer,   // [B, ffn] BF16
+    final_h: MtlBuffer,       // [B, H] BF16
+    h_proj: MtlBuffer,        // [K, rank] BF16
+    s1_ids: MtlBuffer,        // [K, 128, 16] u32
+    s1_vals: MtlBuffer,       // [K, 128, 16] f32
+    s2_ids: MtlBuffer,        // [K, 16] u32
+    s2_vals: MtlBuffer,       // [K, 16] f32
+    out_drafts: MtlBuffer,    // [K] u32
+    out_conf: MtlBuffer,      // [K] f32
+    out_q_ids: MtlBuffer,     // [K, 16] u32
+    out_q_probs: MtlBuffer,   // [K, 16] f32
+    attn_part_o: MtlBuffer,   // [B, n_heads, MAX_SPLITS, 128] f32
+    attn_part_ml: MtlBuffer,  // [B, n_heads, MAX_SPLITS, 2] f32
+}
+
+impl InklingDFlash2State {
+    fn alloc(device: &ProtocolObject<dyn MTLDevice>, d2: &InklingDFlash2Weights) -> Result<Self> {
+        let h = d2.hidden;
+        let qd = d2.n_heads * d2.head_dim;
+        let kvd = d2.n_kv * d2.head_dim;
+        let b = d2.block_size;
+        let slots = b - 1;
+        let conv_out = 4 * (h / 16);
+        let max_t = INKLING_MAX_VERIFY_T;
+
+        let mut layers = Vec::with_capacity(d2.num_layers);
+        for _ in 0..d2.num_layers {
+            let cap = d2.ring_cap;
+            layers.push(InklingDSparkLayerKv {
+                is_local: true,
+                cap,
+                k_cache: MtlBuffer::alloc(device, cap * kvd * 2)?,
+                v_cache: MtlBuffer::alloc(device, cap * kvd * 2)?,
+            });
+        }
+
+        Ok(Self {
+            seq_pos: 0,
+            max_t,
+            layers,
+            taps: MtlBuffer::alloc(device, max_t * 4 * h * 2)?,
+            ctx_fc: MtlBuffer::alloc(device, max_t * h * 2)?,
+            ctx_norm: MtlBuffer::alloc(device, max_t * h * 2)?,
+            ctx_k: MtlBuffer::alloc(device, max_t * kvd * 2)?,
+            ctx_v: MtlBuffer::alloc(device, max_t * kvd * 2)?,
+            blk_h: MtlBuffer::alloc(device, b * h * 2)?,
+            blk_norm: MtlBuffer::alloc(device, b * h * 2)?,
+            blk_conv_coeff: MtlBuffer::alloc(device, b * conv_out * 2)?,
+            blk_conv_in: MtlBuffer::alloc(device, b * h * 2)?,
+            blk_q_raw: MtlBuffer::alloc(device, b * qd * 2)?,
+            blk_q_rot: MtlBuffer::alloc(device, b * qd * 2)?,
+            blk_k_raw: MtlBuffer::alloc(device, b * kvd * 2)?,
+            blk_k_blk: MtlBuffer::alloc(device, b * kvd * 2)?,
+            blk_v_blk: MtlBuffer::alloc(device, b * kvd * 2)?,
+            blk_attn: MtlBuffer::alloc(device, b * qd * 2)?,
+            blk_proj: MtlBuffer::alloc(device, b * h * 2)?,
+            blk_mlp_gate: MtlBuffer::alloc(device, b * d2.ffn * 2)?,
+            blk_mlp_up: MtlBuffer::alloc(device, b * d2.ffn * 2)?,
+            blk_mlp_out: MtlBuffer::alloc(device, b * d2.ffn * 2)?,
+            final_h: MtlBuffer::alloc(device, b * h * 2)?,
+            h_proj: MtlBuffer::alloc(device, slots * d2.rank * 2)?,
+            s1_ids: MtlBuffer::alloc(device, slots * 128 * 16 * 4)?,
+            s1_vals: MtlBuffer::alloc(device, slots * 128 * 16 * 4)?,
+            s2_ids: MtlBuffer::alloc(device, slots * 16 * 4)?,
+            s2_vals: MtlBuffer::alloc(device, slots * 16 * 4)?,
+            out_drafts: MtlBuffer::alloc(device, slots * 4)?,
+            out_conf: MtlBuffer::alloc(device, slots * 4)?,
+            out_q_ids: MtlBuffer::alloc(device, slots * 16 * 4)?,
+            out_q_probs: MtlBuffer::alloc(device, slots * 16 * 4)?,
+            attn_part_o: MtlBuffer::alloc(
+                device,
+                b * d2.n_heads * INKLING_MAX_ATTN_SPLITS * d2.head_dim * 4,
+            )?,
+            attn_part_ml: MtlBuffer::alloc(
+                device,
+                b * d2.n_heads * INKLING_MAX_ATTN_SPLITS * 8,
+            )?,
+        })
+    }
+
+    fn ensure_max_t(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        d2: &InklingDFlash2Weights,
+        need_t: usize,
+    ) -> Result<()> {
+        if self.max_t < need_t {
+            let h = d2.hidden;
+            let kvd = d2.n_kv * d2.head_dim;
+            self.taps = MtlBuffer::alloc(device, need_t * 4 * h * 2)?;
+            self.ctx_fc = MtlBuffer::alloc(device, need_t * h * 2)?;
+            self.ctx_norm = MtlBuffer::alloc(device, need_t * h * 2)?;
+            self.ctx_k = MtlBuffer::alloc(device, need_t * kvd * 2)?;
+            self.ctx_v = MtlBuffer::alloc(device, need_t * kvd * 2)?;
+            self.max_t = need_t;
+        }
+        Ok(())
+    }
+
+    fn shrink_after_prefill(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        d2: &InklingDFlash2Weights,
+    ) -> Result<()> {
+        if self.max_t > INKLING_MAX_VERIFY_T {
+            let h = d2.hidden;
+            let kvd = d2.n_kv * d2.head_dim;
+            let t = INKLING_MAX_VERIFY_T;
+            self.taps = MtlBuffer::alloc(device, t * 4 * h * 2)?;
+            self.ctx_fc = MtlBuffer::alloc(device, t * h * 2)?;
+            self.ctx_norm = MtlBuffer::alloc(device, t * h * 2)?;
+            self.ctx_k = MtlBuffer::alloc(device, t * kvd * 2)?;
+            self.ctx_v = MtlBuffer::alloc(device, t * kvd * 2)?;
+            self.max_t = t;
+        }
+        Ok(())
+    }
+
+    fn total_bytes(&self) -> usize {
+        let kv: usize = self
+            .layers
+            .iter()
+            .map(|l| l.k_cache.len() + l.v_cache.len())
+            .sum();
+        kv + self.taps.len()
+            + self.ctx_fc.len()
+            + self.ctx_norm.len()
+            + self.ctx_k.len()
+            + self.ctx_v.len()
+            + self.blk_h.len()
+            + self.blk_norm.len()
+            + self.blk_conv_coeff.len()
+            + self.blk_conv_in.len()
+            + self.blk_q_raw.len()
+            + self.blk_q_rot.len()
+            + self.blk_k_raw.len()
+            + self.blk_k_blk.len()
+            + self.blk_v_blk.len()
+            + self.blk_attn.len()
+            + self.blk_proj.len()
+            + self.blk_mlp_gate.len()
+            + self.blk_mlp_up.len()
+            + self.blk_mlp_out.len()
+            + self.final_h.len()
+            + self.h_proj.len()
+            + self.s1_ids.len()
+            + self.s1_vals.len()
+            + self.s2_ids.len()
+            + self.s2_vals.len()
+            + self.out_drafts.len()
+            + self.out_conf.len()
+            + self.out_q_ids.len()
+            + self.out_q_probs.len()
+            + self.attn_part_o.len()
+            + self.attn_part_ml.len()
+    }
+}
+
 /// Optional verify-mode raw conv-input capture for 100% bit-exact rollback of all 48 short-conv slots.
 struct InklingVerifyConvBuf {
     k_raw: Vec<MtlBuffer>,         // [n_slots] each [MAX_VERIFY_T, kv_dim] F32
@@ -2946,14 +3908,16 @@ impl InklingVerifyConvBuf {
     }
 }
 
-/// Mutable inference state for `Inkling-2-Mini` (48 logical KV + short-conv slots + optional DSpark KV).
+/// Mutable inference state for `Inkling-2-Mini` (48 logical KV + short-conv slots + optional DSpark/DFlash-2 KV).
 pub struct InklingState {
     pub max_seq: usize,
     pub seq_pos: usize,
+    pub kv_mode: InklingKvQuantMode,
     slots: Vec<InklingSlotState>,
     scratch: InklingScratch,
     verify_conv: Option<InklingVerifyConvBuf>,
     dspark: Option<InklingDSparkState>,
+    dflash2: Option<InklingDFlash2State>,
 }
 
 impl InklingState {
@@ -2962,15 +3926,17 @@ impl InklingState {
         hp: &InklingHyperParams,
         max_seq: usize,
     ) -> Result<Self> {
-        Self::new_with_dspark(device, hp, max_seq, None)
+        Self::new_with_drafters(device, hp, max_seq, None, None)
     }
 
-    fn new_with_dspark(
+    fn new_with_drafters(
         device: &ProtocolObject<dyn MTLDevice>,
         hp: &InklingHyperParams,
         max_seq: usize,
         dspark_w: Option<&InklingDSparkWeights>,
+        dflash2_w: Option<&InklingDFlash2Weights>,
     ) -> Result<Self> {
+        let kv_mode = inkling_kv_quant_mode_from_env();
         let sched = hp.execution_schedule();
         let mut slots = Vec::with_capacity(hp.n_slots);
         for &(_, phys, _) in &sched {
@@ -2979,6 +3945,7 @@ impl InklingState {
                 hp,
                 hp.is_swa_phys[phys],
                 max_seq,
+                kv_mode,
             )?);
         }
         let scratch = InklingScratch::alloc(device, hp, INKLING_MAX_VERIFY_T, false)?;
@@ -2986,13 +3953,19 @@ impl InklingState {
             Some(ds) => Some(InklingDSparkState::alloc(device, ds, max_seq)?),
             None => None,
         };
+        let dflash2 = match dflash2_w {
+            Some(d2) => Some(InklingDFlash2State::alloc(device, d2)?),
+            None => None,
+        };
         Ok(Self {
             max_seq,
             seq_pos: 0,
+            kv_mode,
             slots,
             scratch,
             verify_conv: None,
             dspark,
+            dflash2,
         })
     }
 
@@ -3003,6 +3976,9 @@ impl InklingState {
         }
         if let Some(ds) = self.dspark.as_mut() {
             ds.seq_pos = 0;
+        }
+        if let Some(d2) = self.dflash2.as_mut() {
+            d2.seq_pos = 0;
         }
     }
 
@@ -3030,12 +4006,16 @@ impl InklingState {
         device: &ProtocolObject<dyn MTLDevice>,
         hp: &InklingHyperParams,
         dspark_w: Option<&InklingDSparkWeights>,
+        dflash2_w: Option<&InklingDFlash2Weights>,
     ) -> Result<()> {
         if self.scratch.max_t > INKLING_MAX_VERIFY_T || self.scratch.act_elem_bytes < 4 {
             self.scratch = InklingScratch::alloc(device, hp, INKLING_MAX_VERIFY_T, false)?;
         }
         if let (Some(ds_st), Some(ds_w)) = (self.dspark.as_mut(), dspark_w) {
             ds_st.shrink_after_prefill(device, ds_w)?;
+        }
+        if let (Some(d2_st), Some(d2_w)) = (self.dflash2.as_mut(), dflash2_w) {
+            d2_st.shrink_after_prefill(device, d2_w)?;
         }
         Ok(())
     }
@@ -3063,7 +4043,17 @@ impl InklingState {
                     .sum()
             })
             .unwrap_or(0);
-        base + ds_kv
+        let d2_kv: usize = self
+            .dflash2
+            .as_ref()
+            .map(|d| {
+                d.layers
+                    .iter()
+                    .map(|l| l.k_cache.len() + l.v_cache.len())
+                    .sum()
+            })
+            .unwrap_or(0);
+        base + ds_kv + d2_kv
     }
 
     pub fn state_bytes(&self) -> usize {
@@ -3073,7 +4063,8 @@ impl InklingState {
             .map(|s| s.kv_bytes() + s.hist_bytes())
             .sum();
         let ds_b = self.dspark.as_ref().map(|d| d.total_bytes()).unwrap_or(0);
-        kv + self.scratch.total_bytes() + ds_b
+        let d2_b = self.dflash2.as_ref().map(|d| d.total_bytes()).unwrap_or(0);
+        kv + self.scratch.total_bytes() + ds_b + d2_b
     }
 }
 
@@ -3123,33 +4114,61 @@ fn iq_smallb_rows_tgs(dtype: GgmlType) -> (usize, usize) {
     }
 }
 
-fn moe_gu_prefix(dtype: GgmlType) -> Result<&'static str> {
-    match dtype {
-        GgmlType::IQ2_XXS => Ok("iq2xxs"),
-        GgmlType::IQ2_XS => Ok("iq2xs"),
-        GgmlType::IQ2_S => Ok("iq2s"),
-        GgmlType::IQ1_S => Ok("iq1s"),
-        GgmlType::IQ1_M => Ok("iq1m"),
-        GgmlType::Q4_K => Ok("q4k"),
-        GgmlType::Q5_K => Ok("q5k"),
-        GgmlType::IQ4_XS => Ok("iq4xs"),
-        GgmlType::Q6_K => Ok("q6k"),
-        other => bail!("Unsupported MoE gate_up dtype {other:?}"),
+fn moe_gu_prefix_opt(dtype: GgmlType, ora_opt: bool) -> Result<&'static str> {
+    match (dtype, ora_opt) {
+        (GgmlType::IQ2_XXS, true) => Ok("iq2xxs_ora"),
+        (GgmlType::IQ2_XXS, false) => Ok("iq2xxs"),
+        (GgmlType::IQ2_XS, true) => Ok("iq2xs_ora"),
+        (GgmlType::IQ2_XS, false) => Ok("iq2xs"),
+        (GgmlType::IQ2_S, true) => Ok("iq2s_ora"),
+        (GgmlType::IQ2_S, false) => Ok("iq2s"),
+        (GgmlType::IQ1_S, _) => Ok("iq1s"),
+        (GgmlType::IQ1_M, _) => Ok("iq1m"),
+        (GgmlType::Q4_K, true) => Ok("q4k_ora"),
+        (GgmlType::Q4_K, false) => Ok("q4k"),
+        (GgmlType::Q5_K, _) => Ok("q5k"),
+        (GgmlType::IQ4_XS, true) => Ok("iq4xs_ora"),
+        (GgmlType::IQ4_XS, false) => Ok("iq4xs"),
+        (GgmlType::Q6_K, _) => Ok("q6k"),
+        (other, _) => bail!("Unsupported MoE gate_up dtype {other:?}"),
+    }
+}
+
+fn moe_down_prefix_opt(dtype: GgmlType, ora_opt: bool) -> Result<&'static str> {
+    match (dtype, ora_opt) {
+        (GgmlType::Q2_0, _) => Ok("q2_0"),
+        (GgmlType::IQ4_NL, true) => Ok("iq4nl_ora"),
+        (GgmlType::IQ4_NL, false) => Ok("iq4nl"),
+        (other, _) => bail!("Unsupported MoE down dtype {other:?}"),
     }
 }
 
 fn shortlist_lm_kernel_name(dtype: GgmlType) -> Option<&'static str> {
-    match dtype {
-        GgmlType::IQ4_XS => Some("ink_lm_head_shortlist_iq4xs"),
-        GgmlType::Q4_K => Some("ink_lm_head_shortlist_q4k"),
-        GgmlType::Q5_K => Some("ink_lm_head_shortlist_q5k"),
-        GgmlType::Q6_K => Some("ink_lm_head_shortlist_q6k"),
-        GgmlType::Q8_0 => Some("ink_lm_head_shortlist_q8_0"),
-        GgmlType::IQ2_S => Some("ink_lm_head_shortlist_iq2s"),
-        GgmlType::IQ2_XS => Some("ink_lm_head_shortlist_iq2xs"),
-        GgmlType::IQ2_XXS => Some("ink_lm_head_shortlist_iq2xxs"),
-        GgmlType::IQ1_M => Some("ink_lm_head_shortlist_iq1m"),
-        GgmlType::IQ1_S => Some("ink_lm_head_shortlist_iq1s"),
+    shortlist_lm_kernel_name_opt(dtype, false, false)
+}
+
+fn shortlist_lm_kernel_name_opt(
+    dtype: GgmlType,
+    ora_opt: bool,
+    split_q8: bool,
+) -> Option<&'static str> {
+    match (dtype, ora_opt, split_q8) {
+        (GgmlType::IQ4_XS, true, _) => Some("ink_lm_head_shortlist_iq4xs_ora"),
+        (GgmlType::IQ4_XS, false, _) => Some("ink_lm_head_shortlist_iq4xs"),
+        (GgmlType::Q4_K, true, _) => Some("ink_lm_head_shortlist_q4k_ora"),
+        (GgmlType::Q4_K, false, _) => Some("ink_lm_head_shortlist_q4k"),
+        (GgmlType::Q5_K, _, _) => Some("ink_lm_head_shortlist_q5k"),
+        (GgmlType::Q6_K, _, _) => Some("ink_lm_head_shortlist_q6k"),
+        (GgmlType::Q8_0, _, true) => Some("ink_lm_head_shortlist_q8_0_split"),
+        (GgmlType::Q8_0, _, false) => Some("ink_lm_head_shortlist_q8_0"),
+        (GgmlType::IQ2_S, true, _) => Some("ink_lm_head_shortlist_iq2s_ora"),
+        (GgmlType::IQ2_S, false, _) => Some("ink_lm_head_shortlist_iq2s"),
+        (GgmlType::IQ2_XS, true, _) => Some("ink_lm_head_shortlist_iq2xs_ora"),
+        (GgmlType::IQ2_XS, false, _) => Some("ink_lm_head_shortlist_iq2xs"),
+        (GgmlType::IQ2_XXS, true, _) => Some("ink_lm_head_shortlist_iq2xxs_ora"),
+        (GgmlType::IQ2_XXS, false, _) => Some("ink_lm_head_shortlist_iq2xxs"),
+        (GgmlType::IQ1_M, _, _) => Some("ink_lm_head_shortlist_iq1m"),
+        (GgmlType::IQ1_S, _, _) => Some("ink_lm_head_shortlist_iq1s"),
         _ => None,
     }
 }
@@ -3178,6 +4197,7 @@ pub struct InklingEngine {
     tok_norm: MappedMetalSlice,
     output_weight: MappedMetalSlice,
     output_weight_dtype: GgmlType,
+    output_weight_split: Option<MtlBuffer>,
     output_norm: MappedMetalSlice,
     output_res_query: MappedMetalSlice,
     phys_layers: Vec<InklingPhysLayer>,
@@ -3187,8 +4207,11 @@ pub struct InklingEngine {
     ane: Mutex<Option<InklingAnePrefill>>,
     dspark: Option<InklingDSparkWeights>,
     dspark_status_note: String,
+    dflash2: Option<InklingDFlash2Weights>,
+    dflash2_status_note: String,
     mapped_bytes: usize,
     stacked_ctrl_bytes: usize,
+    split_q8_bytes: usize,
 }
 
 impl InklingEngine {
@@ -3227,7 +4250,25 @@ impl InklingEngine {
             + output_norm.byte_len
             + output_res_query.byte_len;
         let mut stacked_ctrl_bytes = 0usize;
+        let mut split_q8_bytes = 0usize;
         let stack_ctrl_on = inkling_stack_loop_ctrl_enabled();
+        let split_q8_on = inkling_split_q8_enabled();
+
+        let output_weight_split = if split_q8_on
+            && output_weight_dtype == GgmlType::Q8_0
+            && hp.hidden.is_multiple_of(256)
+        {
+            let out_t = gguf.tensor("output.weight")?;
+            let raw = output_weight.buf.as_slice::<u8>(output_weight.buf.len());
+            let src = &raw[output_weight.inner_offset
+                ..output_weight.inner_offset + out_t.n_bytes as usize];
+            let repacked = repack_q8_0_to_split(src, out_t.n_rows(), out_t.n_cols())?;
+            let buf = MtlBuffer::from_slice(&ctx.device, &repacked)?;
+            split_q8_bytes += buf.len();
+            Some(buf)
+        } else {
+            None
+        };
 
         // Zero-copy map each of the 24 physical layers as ONE contiguous Metal slice!
         let mut phys_layers = Vec::with_capacity(hp.n_phys);
@@ -3338,14 +4379,45 @@ impl InklingEngine {
                 None
             };
 
+            let attn_q = loc("attn_q.weight")?;
+            let attn_k = loc("attn_k.weight")?;
+            let attn_v = loc("attn_v.weight")?;
+            let attn_output = loc("attn_output.weight")?;
+            let attn_gate = loc("attn_gate.weight")?;
+
+            let mut split_q8: HashMap<usize, MtlBuffer> = HashMap::new();
+            if split_q8_on {
+                let raw = slice.buf.as_slice::<u8>(slice.buf.len());
+                for (suf, t_loc) in [
+                    ("attn_q.weight", attn_q),
+                    ("attn_k.weight", attn_k),
+                    ("attn_v.weight", attn_v),
+                    ("attn_output.weight", attn_output),
+                    ("attn_gate.weight", attn_gate),
+                ] {
+                    if t_loc.dtype == GgmlType::Q8_0 {
+                        let name = format!("blk.{i}.{suf}");
+                        let ti = gguf.tensor(&name)?;
+                        if ti.n_cols().is_multiple_of(256) {
+                            let src = &raw[t_loc.off..t_loc.off + ti.n_bytes as usize];
+                            let repacked =
+                                repack_q8_0_to_split(src, ti.n_rows(), ti.n_cols())?;
+                            let buf = MtlBuffer::from_slice(&ctx.device, &repacked)?;
+                            split_q8_bytes += buf.len();
+                            split_q8.insert(t_loc.off, buf);
+                        }
+                    }
+                }
+            }
+
             phys_layers.push(InklingPhysLayer {
                 slice,
                 is_swa,
-                attn_q: loc("attn_q.weight")?,
-                attn_k: loc("attn_k.weight")?,
-                attn_v: loc("attn_v.weight")?,
-                attn_output: loc("attn_output.weight")?,
-                attn_gate: loc("attn_gate.weight")?,
+                attn_q,
+                attn_k,
+                attn_v,
+                attn_output,
+                attn_gate,
                 attn_q_clip: loc("attn_q_clip.weight")?,
                 attn_sink_proj: loc("attn_sink_proj.weight")?,
                 attn_rel: loc("attn_rel.weight")?,
@@ -3369,6 +4441,7 @@ impl InklingEngine {
                 ffn_gate_up_exps: loc("ffn_gate_up_exps.weight")?,
                 ffn_down_exps: loc("ffn_down_exps.weight")?,
                 loop_w,
+                split_q8,
             });
         }
 
@@ -3414,6 +4487,36 @@ impl InklingEngine {
             )
         };
 
+        // Auto-discover & load 5-layer IQ4_NL `dflash2-*.gguf` companion (`INKLING_DFLASH2=1`).
+        let (dflash2, dflash2_status_note) = if !inkling_dflash2_env_enabled() {
+            (None, "disabled (INKLING_DFLASH2=0)".to_string())
+        } else if let Some(d2_path) = discover_dflash2_companion_path(gguf_path) {
+            match InklingDFlash2Weights::load(&d2_path, &ctx.device, &hp) {
+                Ok(d2_w) => {
+                    let fname = d2_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("dflash2.gguf");
+                    let note = format!(
+                        "{fname} ({}L, B={}, w={}, taps={:?}, {:.2} GB)",
+                        d2_w.num_layers,
+                        d2_w.block_size,
+                        d2_w.window,
+                        d2_w.tap_ids,
+                        d2_w.weight_bytes() as f64 / 1e9
+                    );
+                    (Some(d2_w), note)
+                }
+                Err(e) => (None, format!("unavailable ({e})")),
+            }
+        } else {
+            (
+                None,
+                "absent (no dflash2-*.gguf beside model or in HF cache Kryzern/ember-engine)"
+                    .to_string(),
+            )
+        };
+
         // Build compact high-frequency shortlist (`0..~4080` + special IDs, sorted & deduped; 16 KB!)
         let mut init_specials: Vec<u32> = Vec::new();
         for key in [
@@ -3446,10 +4549,16 @@ impl InklingEngine {
         res_bufs.push(&shortlist_ids);
         res_bufs.push(&tok_norm.buf);
         res_bufs.push(&output_weight.buf);
+        if let Some(ref ows) = output_weight_split {
+            res_bufs.push(ows);
+        }
         res_bufs.push(&output_norm.buf);
         res_bufs.push(&output_res_query.buf);
         for l in &phys_layers {
             res_bufs.push(&l.slice.buf);
+            for sb in l.split_q8.values() {
+                res_bufs.push(sb);
+            }
             if let Some(ref lw) = l.loop_w {
                 if let Some(ref d) = lw.ctrl_down_stacked {
                     res_bufs.push(d);
@@ -3461,6 +4570,9 @@ impl InklingEngine {
         }
         if let Some(ref ds) = dspark {
             ds.push_resident(&mut res_bufs);
+        }
+        if let Some(ref d2) = dflash2 {
+            d2.push_resident(&mut res_bufs);
         }
         ctx.register_resident(&res_bufs);
 
@@ -3475,6 +4587,7 @@ impl InklingEngine {
                 tok_norm,
                 output_weight,
                 output_weight_dtype,
+                output_weight_split,
                 output_norm,
                 output_res_query,
                 phys_layers,
@@ -3484,8 +4597,11 @@ impl InklingEngine {
                 ane,
                 dspark,
                 dspark_status_note,
+                dflash2,
+                dflash2_status_note,
                 mapped_bytes,
                 stacked_ctrl_bytes,
+                split_q8_bytes,
             },
             gguf,
         ))
@@ -3528,6 +4644,18 @@ impl InklingEngine {
         &self.dspark_status_note
     }
 
+    pub fn dflash2_active(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    pub fn dflash2_status_note(&self) -> &str {
+        &self.dflash2_status_note
+    }
+
+    pub fn drafter_active(&self) -> bool {
+        self.dspark.is_some() || self.dflash2.is_some()
+    }
+
     pub fn active_ram_bytes(&self, state: &InklingState) -> usize {
         let emb_c = self
             .embed_cache
@@ -3535,9 +4663,12 @@ impl InklingEngine {
             .map(|c| c.cache_bytes())
             .unwrap_or(0);
         let ds_w = self.dspark.as_ref().map(|d| d.weight_bytes()).unwrap_or(0);
+        let d2_w = self.dflash2.as_ref().map(|d| d.weight_bytes()).unwrap_or(0);
         self.mapped_bytes
             + self.stacked_ctrl_bytes
+            + self.split_q8_bytes
             + ds_w
+            + d2_w
             + self.iq_tables.len()
             + self.shortlist_ids.len()
             + emb_c
@@ -3562,25 +4693,33 @@ impl InklingEngine {
         k: usize,
         t_len: usize,
     ) -> Result<()> {
-        if w_loc.dtype == GgmlType::Q8_0 {
+        self.encode_quant_proj_split(enc, x_buf, x_off, w_buf, w_loc, None, y_buf, y_off, m, k, t_len)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_quant_proj_split(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &ProtocolObject<dyn MTLBuffer>,
+        x_off: usize,
+        w_buf: &ProtocolObject<dyn MTLBuffer>,
+        w_loc: InklingTensorLoc,
+        split_q8: Option<&MtlBuffer>,
+        y_buf: &ProtocolObject<dyn MTLBuffer>,
+        y_off: usize,
+        m: usize,
+        k: usize,
+        t_len: usize,
+    ) -> Result<()> {
+        if w_loc.dtype == GgmlType::IQ4_NL {
             let p = InkMatParams {
                 m: m as u32,
                 k: k as u32,
                 t: t_len as u32,
                 pad0: 0,
             };
-            if t_len >= INKLING_MMA_64X32_THRESHOLD {
-                let pso = self.ctx.pipeline("ink_q8_0_gemm_bf16_64x32")?;
-                MetalContext::dispatch_2d(
-                    enc,
-                    pso,
-                    &[(x_buf, x_off), (w_buf, w_loc.off), (y_buf, y_off)],
-                    &[(3, bytemuck::bytes_of(&p))],
-                    (m.div_ceil(32), t_len.div_ceil(64), 1),
-                    (128, 1, 1),
-                );
-            } else if t_len >= 8 {
-                let pso = self.ctx.pipeline("ink_q8_0_gemm_bf16")?;
+            if t_len >= 8 {
+                let pso = self.ctx.pipeline("ink_iq4nl_gemm_bf16")?;
                 MetalContext::dispatch_2d(
                     enc,
                     pso,
@@ -3590,11 +4729,70 @@ impl InklingEngine {
                     (128, 1, 1),
                 );
             } else {
-                let pso = self.ctx.pipeline("ink_q8_0_gemv_bf16")?;
+                let pso = self.ctx.pipeline("ink_iq4nl_gemv_bf16")?;
                 MetalContext::dispatch_2d(
                     enc,
                     pso,
                     &[(x_buf, x_off), (w_buf, w_loc.off), (y_buf, y_off)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(8), t_len, 1),
+                    (128, 1, 1),
+                );
+            }
+            return Ok(());
+        }
+
+        if w_loc.dtype == GgmlType::Q8_0 {
+            let use_split = split_q8.is_some() && k.is_multiple_of(256);
+            let (q8_buf, q8_off) = if let Some(sb) = split_q8.filter(|_| use_split) {
+                (sb.raw(), 0usize)
+            } else {
+                (w_buf, w_loc.off)
+            };
+            let p = InkMatParams {
+                m: m as u32,
+                k: k as u32,
+                t: t_len as u32,
+                pad0: 0,
+            };
+            if t_len >= INKLING_MMA_64X32_THRESHOLD {
+                let pso = self.ctx.pipeline(if use_split {
+                    "ink_q8_0_split_gemm_bf16_64x32"
+                } else {
+                    "ink_q8_0_gemm_bf16_64x32"
+                })?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso,
+                    &[(x_buf, x_off), (q8_buf, q8_off), (y_buf, y_off)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(32), t_len.div_ceil(64), 1),
+                    (128, 1, 1),
+                );
+            } else if t_len >= 8 {
+                let pso = self.ctx.pipeline(if use_split {
+                    "ink_q8_0_split_gemm_bf16"
+                } else {
+                    "ink_q8_0_gemm_bf16"
+                })?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso,
+                    &[(x_buf, x_off), (q8_buf, q8_off), (y_buf, y_off)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(32), t_len.div_ceil(32), 1),
+                    (128, 1, 1),
+                );
+            } else {
+                let pso = self.ctx.pipeline(if use_split {
+                    "ink_q8_0_split_gemv_bf16"
+                } else {
+                    "ink_q8_0_gemv_bf16"
+                })?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso,
+                    &[(x_buf, x_off), (q8_buf, q8_off), (y_buf, y_off)],
                     &[(3, bytemuck::bytes_of(&p))],
                     (m.div_ceil(8), t_len, 1),
                     (128, 1, 1),
@@ -4594,6 +5792,8 @@ impl InklingEngine {
         let use_bf16_act = t_len > 8 && inkling_prefill_bf16_enabled();
         let use_moe_fuse = inkling_moe_fuse_enabled();
         let use_ballot_dedup_env = inkling_simd_ballot_dedup_enabled();
+        let swa_half_splitk = inkling_swa_half_splitk_enabled();
+        let ora_iq_opt = inkling_ora_iq_opt_enabled();
         state.ensure_scratch(&self.ctx.device, &self.hp, t_len, use_bf16_act)?;
         if verify_mode || short_spec_step_idx.is_some() {
             state.ensure_verify_conv(&self.ctx.device, &self.hp)?;
@@ -4605,6 +5805,14 @@ impl InklingEngine {
             let ds_st = state.dspark.as_mut().expect("dspark state");
             ds_st.ensure_max_t(&self.ctx.device, ds_w, t_len)?;
         }
+        let do_dflash2_taps =
+            capture_dspark_taps && self.dflash2.is_some() && state.dflash2.is_some();
+        if do_dflash2_taps {
+            let d2_w = self.dflash2.as_ref().expect("dflash2 weights");
+            let d2_st = state.dflash2.as_mut().expect("dflash2 state");
+            d2_st.ensure_max_t(&self.ctx.device, d2_w, t_len)?;
+        }
+        let do_drafter_taps = do_dspark_taps || do_dflash2_taps;
 
         // 1. Gather BF16 token embeddings via zero-RAM SSD reader + hot cache
         {
@@ -4646,6 +5854,7 @@ impl InklingEngine {
         let sc = &state.scratch;
         let verify_conv = state.verify_conv.as_ref();
         let ds_state_ref = state.dspark.as_ref();
+        let d2_state_ref = state.dflash2.as_ref();
 
         // Open initial CB (optionally snapshotting all 48 short-conv histories on short_spec step 0!)
         let mut cb = self.ctx.new_command_buffer();
@@ -4743,6 +5952,10 @@ impl InklingEngine {
         let pso_r_clip = self.ctx.pipeline("ink_rel_clip_f32")?;
         let pso_attn_1pass = self.ctx.pipeline("ink_attn_single_pass")?;
         let pso_attn_part = self.ctx.pipeline("ink_attn_splitk_part")?;
+        let pso_attn_1pass_q4 = self.ctx.pipeline("ink_attn_single_pass_q4_0")?;
+        let pso_attn_part_q4 = self.ctx.pipeline("ink_attn_splitk_part_q4_0")?;
+        let pso_attn_1pass_q8 = self.ctx.pipeline("ink_attn_single_pass_q8")?;
+        let pso_attn_part_q8 = self.ctx.pipeline("ink_attn_splitk_part_q8")?;
         let pso_attn_red = self.ctx.pipeline("ink_attn_splitk_reduce")?;
         let pso_router_mat = self.ctx.pipeline("ink_f32_gemv_bf16_in")?;
         let pso_router_gemm = self.ctx.pipeline("ink_f32_gemm_bf16_in")?;
@@ -4787,7 +6000,7 @@ impl InklingEngine {
                 prev_pass = pass;
             }
 
-            // Capture DSpark target hidden tap entering visit `visit_idx` (after loop reset!)
+            // Capture DSpark / DFlash-2 target hidden tap entering visit `visit_idx` (after loop reset!)
             if do_dspark_taps
                 && let (Some(ds_w), Some(ds_st)) = (self.dspark.as_ref(), ds_state_ref)
             {
@@ -4797,6 +6010,22 @@ impl InklingEngine {
                             &enc,
                             sc.cur.raw(),
                             ds_st.taps.raw(),
+                            t_len,
+                            tap_i,
+                            use_bf16_act,
+                        )?;
+                    }
+                }
+            }
+            if do_dflash2_taps
+                && let (Some(d2_w), Some(d2_st)) = (self.dflash2.as_ref(), d2_state_ref)
+            {
+                for (tap_i, &target_v) in d2_w.tap_ids.iter().enumerate() {
+                    if target_v == visit_idx {
+                        self.encode_dspark_capture_tap(
+                            &enc,
+                            sc.cur.raw(),
+                            d2_st.taps.raw(),
                             t_len,
                             tap_i,
                             use_bf16_act,
@@ -5090,11 +6319,7 @@ impl InklingEngine {
             } else {
                 pos_start + t_len
             };
-            let n_splits = if t_len <= 16 && eff_keys > 256 {
-                (eff_keys / 128).clamp(2, INKLING_MAX_ATTN_SPLITS)
-            } else {
-                1
-            };
+            let n_splits = inkling_compute_attn_splits(t_len, eff_keys, is_swa, swa_half_splitk);
             let attn_p = InkAttnParams {
                 t: t_len as u32,
                 n_head: hp.n_head as u32,
@@ -5115,44 +6340,136 @@ impl InklingEngine {
             };
             if n_splits == 1 {
                 let gqa_ratio = hp.n_head / hp.n_head_kv;
-                MetalContext::dispatch_2d(
-                    &enc,
-                    pso_attn_1pass,
-                    &[
-                        (sc.q_f32.raw(), 0),
-                        (slot.k_cache.raw(), 0),
-                        (slot.v_cache.raw(), 0),
-                        (sc.r_f32.raw(), 0),
-                        (w_raw, layer.attn_rel_bias.off),
-                        (sc.sinks_f32.raw(), 0),
-                        (gate_raw_buf, 0),
-                        (sc.attn_gated_bf16.raw(), 0),
-                    ],
-                    &[(8, bytemuck::bytes_of(&attn_p))],
-                    (hp.n_head_kv, t_len, 1),
-                    (32, gqa_ratio, 1),
-                );
+                match (slot.kv_mode, is_swa) {
+                    (InklingKvQuantMode::Q4Hybrid, true) => {
+                        let k_sc = slot.k_scales.as_ref().expect("SWA Q8 k_scales");
+                        let v_sc = slot.v_scales.as_ref().expect("SWA Q8 v_scales");
+                        MetalContext::dispatch_2d(
+                            &enc,
+                            pso_attn_1pass_q8,
+                            &[
+                                (sc.q_f32.raw(), 0),
+                                (slot.k_cache.raw(), 0),
+                                (slot.v_cache.raw(), 0),
+                                (k_sc.raw(), 0),
+                                (v_sc.raw(), 0),
+                                (sc.r_f32.raw(), 0),
+                                (w_raw, layer.attn_rel_bias.off),
+                                (sc.sinks_f32.raw(), 0),
+                                (gate_raw_buf, 0),
+                                (sc.attn_gated_bf16.raw(), 0),
+                            ],
+                            &[(10, bytemuck::bytes_of(&attn_p))],
+                            (hp.n_head_kv, t_len, 1),
+                            (32, gqa_ratio, 1),
+                        );
+                    }
+                    (InklingKvQuantMode::Q4Hybrid, false) => {
+                        MetalContext::dispatch_2d(
+                            &enc,
+                            pso_attn_1pass_q4,
+                            &[
+                                (sc.q_f32.raw(), 0),
+                                (slot.k_cache.raw(), 0),
+                                (slot.v_cache.raw(), 0),
+                                (sc.r_f32.raw(), 0),
+                                (w_raw, layer.attn_rel_bias.off),
+                                (sc.sinks_f32.raw(), 0),
+                                (gate_raw_buf, 0),
+                                (sc.attn_gated_bf16.raw(), 0),
+                            ],
+                            &[(8, bytemuck::bytes_of(&attn_p))],
+                            (hp.n_head_kv, t_len, 1),
+                            (32, gqa_ratio, 1),
+                        );
+                    }
+                    (InklingKvQuantMode::Fp16, _) => {
+                        MetalContext::dispatch_2d(
+                            &enc,
+                            pso_attn_1pass,
+                            &[
+                                (sc.q_f32.raw(), 0),
+                                (slot.k_cache.raw(), 0),
+                                (slot.v_cache.raw(), 0),
+                                (sc.r_f32.raw(), 0),
+                                (w_raw, layer.attn_rel_bias.off),
+                                (sc.sinks_f32.raw(), 0),
+                                (gate_raw_buf, 0),
+                                (sc.attn_gated_bf16.raw(), 0),
+                            ],
+                            &[(8, bytemuck::bytes_of(&attn_p))],
+                            (hp.n_head_kv, t_len, 1),
+                            (32, gqa_ratio, 1),
+                        );
+                    }
+                }
             } else {
                 let gqa_ratio = hp.n_head / hp.n_head_kv;
                 let max_t_tile = (12 / gqa_ratio.max(1)).clamp(1, 4);
                 let t_tile = t_len.min(max_t_tile);
-                MetalContext::dispatch_3d(
-                    &enc,
-                    pso_attn_part,
-                    &[
-                        (sc.q_f32.raw(), 0),
-                        (slot.k_cache.raw(), 0),
-                        (slot.v_cache.raw(), 0),
-                        (sc.r_f32.raw(), 0),
-                        (w_raw, layer.attn_rel_bias.off),
-                        (sc.sinks_f32.raw(), 0),
-                        (sc.part_o.raw(), 0),
-                        (sc.part_ml.raw(), 0),
-                    ],
-                    &[(8, bytemuck::bytes_of(&attn_p))],
-                    (hp.n_head_kv, n_splits, t_len.div_ceil(t_tile)),
-                    (32, gqa_ratio, t_tile),
-                );
+                match (slot.kv_mode, is_swa) {
+                    (InklingKvQuantMode::Q4Hybrid, true) => {
+                        let k_sc = slot.k_scales.as_ref().expect("SWA Q8 k_scales");
+                        let v_sc = slot.v_scales.as_ref().expect("SWA Q8 v_scales");
+                        MetalContext::dispatch_3d(
+                            &enc,
+                            pso_attn_part_q8,
+                            &[
+                                (sc.q_f32.raw(), 0),
+                                (slot.k_cache.raw(), 0),
+                                (slot.v_cache.raw(), 0),
+                                (k_sc.raw(), 0),
+                                (v_sc.raw(), 0),
+                                (sc.r_f32.raw(), 0),
+                                (w_raw, layer.attn_rel_bias.off),
+                                (sc.sinks_f32.raw(), 0),
+                                (sc.part_o.raw(), 0),
+                                (sc.part_ml.raw(), 0),
+                            ],
+                            &[(10, bytemuck::bytes_of(&attn_p))],
+                            (hp.n_head_kv, n_splits, t_len.div_ceil(t_tile)),
+                            (32, gqa_ratio, t_tile),
+                        );
+                    }
+                    (InklingKvQuantMode::Q4Hybrid, false) => {
+                        MetalContext::dispatch_3d(
+                            &enc,
+                            pso_attn_part_q4,
+                            &[
+                                (sc.q_f32.raw(), 0),
+                                (slot.k_cache.raw(), 0),
+                                (slot.v_cache.raw(), 0),
+                                (sc.r_f32.raw(), 0),
+                                (w_raw, layer.attn_rel_bias.off),
+                                (sc.sinks_f32.raw(), 0),
+                                (sc.part_o.raw(), 0),
+                                (sc.part_ml.raw(), 0),
+                            ],
+                            &[(8, bytemuck::bytes_of(&attn_p))],
+                            (hp.n_head_kv, n_splits, t_len.div_ceil(t_tile)),
+                            (32, gqa_ratio, t_tile),
+                        );
+                    }
+                    (InklingKvQuantMode::Fp16, _) => {
+                        MetalContext::dispatch_3d(
+                            &enc,
+                            pso_attn_part,
+                            &[
+                                (sc.q_f32.raw(), 0),
+                                (slot.k_cache.raw(), 0),
+                                (slot.v_cache.raw(), 0),
+                                (sc.r_f32.raw(), 0),
+                                (w_raw, layer.attn_rel_bias.off),
+                                (sc.sinks_f32.raw(), 0),
+                                (sc.part_o.raw(), 0),
+                                (sc.part_ml.raw(), 0),
+                            ],
+                            &[(8, bytemuck::bytes_of(&attn_p))],
+                            (hp.n_head_kv, n_splits, t_len.div_ceil(t_tile)),
+                            (32, gqa_ratio, t_tile),
+                        );
+                    }
+                }
                 MetalContext::barrier_all(&enc);
                 MetalContext::dispatch_2d(
                     &enc,
@@ -5171,12 +6488,13 @@ impl InklingEngine {
             MetalContext::barrier_all(&enc);
 
             // 5. Output projection `attn_output` -> `attn_post_conv` + block residual update (`inkling2.cpp:452-466`)
-            self.encode_quant_proj(
+            self.encode_quant_proj_split(
                 &enc,
                 sc.attn_gated_bf16.raw(),
                 0,
                 w_raw,
                 layer.attn_output,
+                layer.split_q8.get(&layer.attn_output.off),
                 sc.attn_o_bf16.raw(),
                 0,
                 h,
@@ -5453,12 +6771,9 @@ impl InklingEngine {
             MetalContext::barrier_all(&enc);
 
             // 6b. MoE `ffn_gate_up_exps` (fused SiTU) + `ffn_down_exps`
-            let gu_prefix = moe_gu_prefix(layer.ffn_gate_up_exps.dtype)?;
-            let dn_prefix = match layer.ffn_down_exps.dtype {
-                GgmlType::Q2_0 => "q2_0",
-                GgmlType::IQ4_NL => "iq4nl",
-                other => bail!("Unsupported MoE down dtype {other:?} in blk.{phys}"),
-            };
+            let gu_prefix = moe_gu_prefix_opt(layer.ffn_gate_up_exps.dtype, ora_iq_opt)?;
+            let dn_prefix = moe_down_prefix_opt(layer.ffn_down_exps.dtype, ora_iq_opt)
+                .with_context(|| format!("Unsupported MoE down dtype in blk.{phys}"))?;
 
             let gu_p = InkMoeParams {
                 t: t_len as u32,
@@ -5842,9 +7157,9 @@ impl InklingEngine {
             }
         }
 
-        // 7. Final Output Mix + Norm + Optional DSpark Tap 48 & Commit + Softcapped LM Head
+        // 7. Final Output Mix + Norm + Optional DSpark/DFlash-2 Tap 48 & Commit + Softcapped LM Head
         let mut argmax_computed = false;
-        if compute_logits > 0 || do_dspark_taps {
+        if compute_logits > 0 || do_drafter_taps {
             match short_spec {
                 ShortSpecStep::Draft {
                     step_idx,
@@ -5915,9 +7230,9 @@ impl InklingEngine {
                     }
                 }
                 ShortSpecStep::None => {
-                    if do_dspark_taps {
-                        // Compute final output mix + output_norm for ALL `t_len` rows so DSpark
-                        // tap `48` (`== hp.n_slots`) captures every row's final normalized state!
+                    if do_drafter_taps {
+                        // Compute final output mix + output_norm for ALL `t_len` rows so DSpark /
+                        // DFlash-2 tap `48` (`== hp.n_slots`) captures every row's final normalized state!
                         if use_moe_fuse && !use_bf16_act {
                             self.encode_mix_rms_norm_f32_to_bf16(
                                 &enc,
@@ -5959,7 +7274,9 @@ impl InklingEngine {
                             MetalContext::barrier_all(&enc);
                         }
 
-                        if let (Some(ds_w), Some(ds_st)) = (self.dspark.as_ref(), ds_state_ref) {
+                        if do_dspark_taps
+                            && let (Some(ds_w), Some(ds_st)) = (self.dspark.as_ref(), ds_state_ref)
+                        {
                             for (tap_i, &target_v) in ds_w.tap_ids.iter().enumerate() {
                                 if target_v == hp.n_slots {
                                     self.encode_dspark_capture_tap(
@@ -5975,6 +7292,27 @@ impl InklingEngine {
                             MetalContext::barrier_all(&enc);
                             if commit_dspark_taps {
                                 self.encode_dspark_commit(&enc, ds_w, ds_st, pos_start, t_len)?;
+                            }
+                        }
+
+                        if do_dflash2_taps
+                            && let (Some(d2_w), Some(d2_st)) = (self.dflash2.as_ref(), d2_state_ref)
+                        {
+                            for (tap_i, &target_v) in d2_w.tap_ids.iter().enumerate() {
+                                if target_v == hp.n_slots {
+                                    self.encode_dspark_capture_tap(
+                                        &enc,
+                                        sc.ffn_norm_bf16.raw(),
+                                        d2_st.taps.raw(),
+                                        t_len,
+                                        tap_i,
+                                        true,
+                                    )?;
+                                }
+                            }
+                            MetalContext::barrier_all(&enc);
+                            if commit_dspark_taps {
+                                self.encode_dflash2_commit(&enc, d2_w, d2_st, pos_start, t_len)?;
                             }
                         }
 
@@ -6104,6 +7442,11 @@ impl InklingEngine {
                     ds_st.seq_pos = state.seq_pos;
                 }
             }
+            if do_dflash2_taps && commit_dspark_taps {
+                if let Some(d2_st) = state.dflash2.as_mut() {
+                    d2_st.seq_pos = state.seq_pos;
+                }
+            }
         }
 
         if argmax_computed {
@@ -6144,9 +7487,9 @@ impl InklingEngine {
         let is_swa = layer.is_swa;
 
         // Concurrent Q, K, V, R, Sink, Dynamic Conv Taps, and (optionally) Gate!
-        self.encode_quant_proj(enc, q_bf_raw, 0, w_raw, layer.attn_q, sc.q_bf16.raw(), 0, hp.q_dim, hp.hidden, t_len)?;
-        self.encode_quant_proj(enc, k_bf_raw, 0, w_raw, layer.attn_k, sc.k_bf16.raw(), 0, hp.kv_dim, hp.hidden, t_len)?;
-        self.encode_quant_proj(enc, v_bf_raw, 0, w_raw, layer.attn_v, sc.v_bf16.raw(), 0, hp.kv_dim, hp.hidden, t_len)?;
+        self.encode_quant_proj_split(enc, q_bf_raw, 0, w_raw, layer.attn_q, layer.split_q8.get(&layer.attn_q.off), sc.q_bf16.raw(), 0, hp.q_dim, hp.hidden, t_len)?;
+        self.encode_quant_proj_split(enc, k_bf_raw, 0, w_raw, layer.attn_k, layer.split_q8.get(&layer.attn_k.off), sc.k_bf16.raw(), 0, hp.kv_dim, hp.hidden, t_len)?;
+        self.encode_quant_proj_split(enc, v_bf_raw, 0, w_raw, layer.attn_v, layer.split_q8.get(&layer.attn_v.off), sc.v_bf16.raw(), 0, hp.kv_dim, hp.hidden, t_len)?;
         self.encode_bf16_mat_f32(enc, q_bf_raw, w_raw, layer.attn_rel, sc.r_f32.raw(), hp.n_head * hp.rel_len, hp.hidden, t_len)?;
         self.encode_bf16_mat_f32(enc, q_bf_raw, w_raw, layer.attn_sink_proj, sc.sinks_f32.raw(), hp.n_head, hp.hidden, t_len)?;
         if !is_swa {
@@ -6156,7 +7499,7 @@ impl InklingEngine {
             self.encode_bf16_mat_f32(enc, v_bf_raw, w_raw, vp, sc.v_dyn_f32.raw(), hp.l_cache * hp.n_head_kv, hp.hidden, t_len)?;
         }
         if run_gpu_gate {
-            self.encode_quant_proj(enc, q_bf_raw, 0, w_raw, layer.attn_gate, sc.gate_bf16.raw(), 0, hp.q_dim, hp.hidden, t_len)?;
+            self.encode_quant_proj_split(enc, q_bf_raw, 0, w_raw, layer.attn_gate, layer.split_q8.get(&layer.attn_gate.off), sc.gate_bf16.raw(), 0, hp.q_dim, hp.hidden, t_len)?;
         }
         MetalContext::barrier_all(enc);
 
@@ -6327,15 +7670,6 @@ impl InklingEngine {
             log_floor_inv: 1.0f32 / (hp.log_scale_floor as f32),
             log_alpha: hp.log_scale_alpha,
         };
-        MetalContext::dispatch_2d(
-            enc,
-            pso_k_clip,
-            &[(sc.k_conv_f32.raw(), 0), (slot.k_cache.raw(), 0)],
-            &[(2, bytemuck::bytes_of(&k_clip_p))],
-            (hp.n_head_kv, t_len, 1),
-            (32, 1, 1),
-        );
-
         let v_norm_p = InkVNormParams {
             t: t_len as u32,
             n_head_kv: hp.n_head_kv as u32,
@@ -6346,14 +7680,76 @@ impl InklingEngine {
             is_swa: u32::from(is_swa),
             pad0: 0,
         };
-        MetalContext::dispatch_2d(
-            enc,
-            pso_v_norm,
-            &[(sc.v_conv_f32.raw(), 0), (slot.v_cache.raw(), 0)],
-            &[(2, bytemuck::bytes_of(&v_norm_p))],
-            (hp.n_head_kv, t_len, 1),
-            (32, 1, 1),
-        );
+        match (slot.kv_mode, is_swa) {
+            (InklingKvQuantMode::Q4Hybrid, true) => {
+                let k_sc = slot.k_scales.as_ref().expect("SWA Q8 k_scales");
+                let v_sc = slot.v_scales.as_ref().expect("SWA Q8 v_scales");
+                let pso_kq8 = self.ctx.pipeline("ink_k_clip_and_cache_q8")?;
+                let pso_vq8 = self.ctx.pipeline("ink_v_norm_and_cache_q8")?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_kq8,
+                    &[
+                        (sc.k_conv_f32.raw(), 0),
+                        (slot.k_cache.raw(), 0),
+                        (k_sc.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&k_clip_p))],
+                    (hp.n_head_kv, t_len, 1),
+                    (32, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_vq8,
+                    &[
+                        (sc.v_conv_f32.raw(), 0),
+                        (slot.v_cache.raw(), 0),
+                        (v_sc.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&v_norm_p))],
+                    (hp.n_head_kv, t_len, 1),
+                    (32, 1, 1),
+                );
+            }
+            (InklingKvQuantMode::Q4Hybrid, false) => {
+                let pso_kq4 = self.ctx.pipeline("ink_k_clip_and_cache_q4_0")?;
+                let pso_vq4 = self.ctx.pipeline("ink_v_norm_and_cache_q4_0")?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_kq4,
+                    &[(sc.k_conv_f32.raw(), 0), (slot.k_cache.raw(), 0)],
+                    &[(2, bytemuck::bytes_of(&k_clip_p))],
+                    (hp.n_head_kv, t_len, 1),
+                    (32, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_vq4,
+                    &[(sc.v_conv_f32.raw(), 0), (slot.v_cache.raw(), 0)],
+                    &[(2, bytemuck::bytes_of(&v_norm_p))],
+                    (hp.n_head_kv, t_len, 1),
+                    (32, 1, 1),
+                );
+            }
+            (InklingKvQuantMode::Fp16, _) => {
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_k_clip,
+                    &[(sc.k_conv_f32.raw(), 0), (slot.k_cache.raw(), 0)],
+                    &[(2, bytemuck::bytes_of(&k_clip_p))],
+                    (hp.n_head_kv, t_len, 1),
+                    (32, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_v_norm,
+                    &[(sc.v_conv_f32.raw(), 0), (slot.v_cache.raw(), 0)],
+                    &[(2, bytemuck::bytes_of(&v_norm_p))],
+                    (hp.n_head_kv, t_len, 1),
+                    (32, 1, 1),
+                );
+            }
+        }
         MetalContext::barrier_all(enc);
         Ok(())
     }
@@ -6399,8 +7795,18 @@ impl InklingEngine {
         let v_out = hp.vocab_unpadded;
 
         if self.output_weight_dtype == GgmlType::Q8_0 {
+            let use_split = self.output_weight_split.is_some() && hp.hidden.is_multiple_of(256);
+            let (ow_buf, ow_off) = if let Some(sb) = self.output_weight_split.as_ref().filter(|_| use_split) {
+                (sb.raw(), 0usize)
+            } else {
+                (self.output_weight.buf.raw(), self.output_weight.inner_offset)
+            };
             let mut row_off = 0usize;
-            let pso = self.ctx.pipeline("ink_lm_head_batch_q8_0")?;
+            let pso = self.ctx.pipeline(if use_split {
+                "ink_lm_head_batch_q8_0_split"
+            } else {
+                "ink_lm_head_batch_q8_0"
+            })?;
             while row_off < logit_rows {
                 let chunk_b = (logit_rows - row_off).min(8);
                 let p = InkLmBatchParams {
@@ -6414,7 +7820,7 @@ impl InklingEngine {
                     pso,
                     &[
                         (x_buf, x_off + row_off * hp.hidden * 2),
-                        (self.output_weight.buf.raw(), self.output_weight.inner_offset),
+                        (ow_buf, ow_off),
                         (logits_buf, row_off * v_out * 4),
                     ],
                     &[(3, bytemuck::bytes_of(&p))],
@@ -6520,12 +7926,17 @@ impl InklingEngine {
         shortlist_buf: &ProtocolObject<dyn MTLBuffer>,
         k_short: usize,
     ) -> Result<()> {
-        let name = shortlist_lm_kernel_name(self.output_weight_dtype).ok_or_else(|| {
-            anyhow!(
-                "No shortlist LM head kernel for output.weight dtype {:?}",
-                self.output_weight_dtype
-            )
-        })?;
+        let ora_opt = inkling_ora_iq_opt_enabled();
+        let use_split_q8 = self.output_weight_dtype == GgmlType::Q8_0
+            && self.output_weight_split.is_some()
+            && self.hp.hidden.is_multiple_of(256);
+        let name = shortlist_lm_kernel_name_opt(self.output_weight_dtype, ora_opt, use_split_q8)
+            .ok_or_else(|| {
+                anyhow!(
+                    "No shortlist LM head kernel for output.weight dtype {:?}",
+                    self.output_weight_dtype
+                )
+            })?;
         let p = InkShortlistLmParams {
             k_short: k_short as u32,
             h: self.hp.hidden as u32,
@@ -6534,12 +7945,17 @@ impl InklingEngine {
         };
         let pso = self.ctx.pipeline(name)?;
         if self.output_weight_dtype == GgmlType::Q8_0 {
+            let (ow_buf, ow_off) = if let Some(sb) = self.output_weight_split.as_ref().filter(|_| use_split_q8) {
+                (sb.raw(), 0usize)
+            } else {
+                (self.output_weight.buf.raw(), self.output_weight.inner_offset)
+            };
             MetalContext::dispatch_1d(
                 enc,
                 pso,
                 &[
                     (x_buf, x_off),
-                    (self.output_weight.buf.raw(), self.output_weight.inner_offset),
+                    (ow_buf, ow_off),
                     (shortlist_buf, 0),
                     (out_logits, 0),
                 ],
@@ -6809,6 +8225,11 @@ impl InklingEngine {
         {
             self.encode_dspark_commit(&enc, ds_w, ds_st, start_pos, n_keep)?;
         }
+        if commit_dspark
+            && let (Some(d2_w), Some(d2_st)) = (self.dflash2.as_ref(), state.dflash2.as_ref())
+        {
+            self.encode_dflash2_commit(&enc, d2_w, d2_st, start_pos, n_keep)?;
+        }
 
         enc.endEncoding();
         cb.commit();
@@ -6824,6 +8245,11 @@ impl InklingEngine {
             && let Some(ds_st) = state.dspark.as_mut()
         {
             ds_st.seq_pos = state.seq_pos;
+        }
+        if commit_dspark
+            && let Some(d2_st) = state.dflash2.as_mut()
+        {
+            d2_st.seq_pos = state.seq_pos;
         }
         Ok(())
     }
@@ -7580,6 +9006,625 @@ impl InklingEngine {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // 5-Layer IQ4_NL DFlash-2 Companion Drafter (`Kryzern/ember-engine`)
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_dflash2_mat_proj(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        d2_w: &InklingDFlash2Weights,
+        x_buf: &ProtocolObject<dyn MTLBuffer>,
+        x_off: usize,
+        w_t: &DFlash2MatTensor,
+        y_buf: &ProtocolObject<dyn MTLBuffer>,
+        y_off: usize,
+        m: usize,
+        k: usize,
+        t_len: usize,
+    ) -> Result<()> {
+        let (w_buf, loc, split_q8) = w_t.resolve(&d2_w.slice);
+        self.encode_quant_proj_split(enc, x_buf, x_off, w_buf, loc, split_q8, y_buf, y_off, m, k, t_len)
+    }
+
+    /// Encode DFlash-2 context KV commit for `rows` captured rows `[0..rows)` at positions
+    /// `[start_pos .. start_pos + rows)`: `fc.weight` -> `hidden_norm` -> 5-layer ring K/V append.
+    fn encode_dflash2_commit(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        d2_w: &InklingDFlash2Weights,
+        d2_st: &InklingDFlash2State,
+        start_pos: usize,
+        rows: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let h = d2_w.hidden;
+        let kvd = d2_w.n_kv * d2_w.head_dim;
+
+        // All 5 DFlash-2 layers are SWA `w=2048` rings (`cap=2080`): skip older rows beyond `window`.
+        let (row_off, l_pos, l_rows) = if rows > d2_w.window {
+            let skip = rows - d2_w.window;
+            (skip, start_pos + skip, d2_w.window)
+        } else {
+            (0usize, start_pos, rows)
+        };
+        let tap_byte_off = row_off * 4 * h * 2;
+
+        // 1. `taps[row_off..row_off+l_rows, 4*H]` -> `fc.weight` -> `ctx_fc[l_rows, H]`
+        self.encode_dflash2_mat_proj(
+            enc,
+            d2_w,
+            d2_st.taps.raw(),
+            tap_byte_off,
+            &d2_w.fc,
+            d2_st.ctx_fc.raw(),
+            0,
+            h,
+            4 * h,
+            l_rows,
+        )?;
+        MetalContext::barrier_all(enc);
+
+        // 2. `hidden_norm` -> `ctx_norm[l_rows, H]`
+        let np = InkNormParams {
+            t: l_rows as u32,
+            h: h as u32,
+            eps: d2_w.eps,
+            pad0: 0,
+        };
+        let pso_norm = self.ctx.pipeline("ink_rms_norm_bf16_to_bf16")?;
+        MetalContext::dispatch_1d(
+            enc,
+            pso_norm,
+            &[
+                (d2_st.ctx_fc.raw(), 0),
+                (d2_w.hidden_norm.raw(), 0),
+                (d2_st.ctx_norm.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&np))],
+            (l_rows, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(enc);
+
+        // 3. Project context K & V + per-head K RMSNorm + NeoX RoPE into all 5 SWA rings!
+        let pso_kappend = self.ctx.pipeline("ink_ds_k_norm_rope_append_bf16")?;
+        for (lw, lkv) in d2_w.layers.iter().zip(d2_st.layers.iter()) {
+            self.encode_dflash2_mat_proj(
+                enc,
+                d2_w,
+                d2_st.ctx_norm.raw(),
+                0,
+                &lw.k_proj,
+                d2_st.ctx_k.raw(),
+                0,
+                kvd,
+                h,
+                l_rows,
+            )?;
+            self.encode_dflash2_mat_proj(
+                enc,
+                d2_w,
+                d2_st.ctx_norm.raw(),
+                0,
+                &lw.v_proj,
+                d2_st.ctx_v.raw(),
+                0,
+                kvd,
+                h,
+                l_rows,
+            )?;
+            MetalContext::barrier_all(enc);
+
+            let rp = InkDsRopeParams {
+                rows: l_rows as u32,
+                start_pos: l_pos as u32,
+                cap: lkv.cap as u32,
+                n_heads: d2_w.n_heads as u32,
+                n_kv: d2_w.n_kv as u32,
+                is_ring: 1,
+                eps: d2_w.eps,
+                theta: d2_w.rope_theta,
+            };
+            MetalContext::dispatch_2d(
+                enc,
+                pso_kappend,
+                &[
+                    (d2_st.ctx_k.raw(), 0),
+                    (d2_st.ctx_v.raw(), 0),
+                    (lw.k_norm.raw(), 0),
+                    (lkv.k_cache.raw(), 0),
+                    (lkv.v_cache.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&rp))],
+                (d2_w.n_kv, l_rows, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+        }
+        Ok(())
+    }
+
+    /// Run a full 5-layer `IQ4_NL` DFlash-2 block-8 draft round in ONE Metal command buffer:
+    ///   - 5 non-causal SWA-2048 layers with 2-tap grouped dynamic depthwise conv (`attn` + `mlp`)
+    ///   - Un-softcapped target `lm_head` on slots `1..=count` + `hidden_projection` (`rank=256`)
+    ///   - Exact 2-stage full-vocab Top-16 + sequential rank-256 CandidateSelector walk
+    ///
+    /// Returns `(draft_ids, slot_confs, Option<(q_ids [count*16], q_probs [count*16])>)`.
+    /// In sampling mode (`temperature > 0`), the sparse top-16 `q` distribution enables
+    /// mathematically lossless Leviathan rejection sampling against the target!
+    pub fn dflash2_draft(
+        &self,
+        state: &mut InklingState,
+        anchor_tok: u32,
+        prefix_len: usize,
+        draft_count: usize,
+        sampling: SamplingParams,
+        rng: &mut Rng64,
+    ) -> Result<(Vec<u32>, Vec<f32>, Option<(Vec<u32>, Vec<f32>)>)> {
+        let d2_w = self
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow!("dflash2_draft called without loaded DFlash-2 companion"))?;
+        let d2_st = state
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow!("dflash2_draft called without DFlash-2 state"))?;
+        if d2_st.seq_pos != prefix_len {
+            bail!(
+                "DFlash-2 KV seq_pos ({}) out of sync with target prefix_len ({prefix_len})",
+                d2_st.seq_pos
+            );
+        }
+        let max_slots = d2_w.block_size - 1;
+        let count = draft_count.clamp(1, max_slots);
+        let b = count + 1;
+        let h = d2_w.hidden;
+        let qd = d2_w.n_heads * d2_w.head_dim;
+        let kvd = d2_w.n_kv * d2_w.head_dim;
+        let conv_out = 4 * (h / 16);
+        let sc = &state.scratch;
+        let greedy = sampling.temperature <= 0.0;
+
+        // 1. Gather raw BF16 embeddings for `[anchor_tok, mask_tok, ..., mask_tok]` into `sc.emb_bf16`.
+        let mut blk_toks = vec![d2_w.mask_token_id; b];
+        blk_toks[0] = anchor_tok;
+        {
+            let mut emb_cache = self
+                .embed_cache
+                .lock()
+                .map_err(|_| anyhow!("InklingEmbedCache mutex poisoned"))?;
+            let emb_dst = sc.emb_bf16.as_mut_slice::<u16>(b * h);
+            emb_cache.gather_bf16(&self.ssd, &blk_toks, emb_dst)?;
+        }
+
+        let pso_norm = self.ctx.pipeline("ink_rms_norm_bf16_to_bf16")?;
+        let pso_gconv = self.ctx.pipeline("ink_d2_grouped_conv_bf16")?;
+        let pso_qk_rope = self.ctx.pipeline("ink_ds_qk_norm_rope_bf16")?;
+        let pso_attn_1 = self.ctx.pipeline("ink_ds_bidir_attn_single")?;
+        let pso_attn_p = self.ctx.pipeline("ink_ds_bidir_attn_splitk_part")?;
+        let pso_attn_r = self.ctx.pipeline("ink_ds_bidir_attn_splitk_reduce")?;
+        let pso_swiglu = self.ctx.pipeline("ink_ds_swiglu_bf16")?;
+        let pso_topk1 = self.ctx.pipeline("ink_d2_topk16_stage1")?;
+        let pso_topk2 = self.ctx.pipeline("ink_d2_topk16_stage2")?;
+        let pso_walk = self.ctx.pipeline("ink_d2_selector_walk")?;
+
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_concurrent_encoder(&cb);
+
+        // 1a. Target `token_embd_norm` on `[B, H]` -> `d2_st.blk_h`
+        let emb_np = InkNormParams {
+            t: b as u32,
+            h: h as u32,
+            eps: self.hp.rms_eps,
+            pad0: 0,
+        };
+        MetalContext::dispatch_1d(
+            &enc,
+            pso_norm,
+            &[
+                (sc.emb_bf16.raw(), 0),
+                (self.tok_norm.buf.raw(), self.tok_norm.inner_offset),
+                (d2_st.blk_h.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&emb_np))],
+            (b, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(&enc);
+
+        let d2_np = InkNormParams {
+            t: b as u32,
+            h: h as u32,
+            eps: d2_w.eps,
+            pad0: 0,
+        };
+        let conv_prep_p = InkD2ConvParams {
+            b: b as u32,
+            h: h as u32,
+            side: 0,
+            add_to_out: 0,
+        };
+        let conv_fin_p = InkD2ConvParams {
+            b: b as u32,
+            h: h as u32,
+            side: 1,
+            add_to_out: 1,
+        };
+        let gqa_ratio = d2_w.n_heads / d2_w.n_kv;
+        let eff_ctx = prefix_len.min(d2_w.window);
+        let n_splits = inkling_compute_attn_splits(b, eff_ctx, true, inkling_swa_half_splitk_enabled());
+
+        // 2. Run all 5 DFlash-2 transformer layers with grouped dynamic depthwise convs!
+        for (lw, lkv) in d2_w.layers.iter().zip(d2_st.layers.iter()) {
+            // 2a. Pre-attention RMSNorm -> `blk_norm`
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_norm,
+                &[
+                    (d2_st.blk_h.raw(), 0),
+                    (lw.attn_norm.raw(), 0),
+                    (d2_st.blk_norm.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&d2_np))],
+                (b, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            // 2b. `attention_conv.prepare`: coeff = proj(norm) -> grouped conv(norm, coeff, base, side=0) -> `blk_conv_in`
+            self.encode_dflash2_mat_proj(
+                &enc,
+                d2_w,
+                d2_st.blk_norm.raw(),
+                0,
+                &lw.attn_conv_proj,
+                d2_st.blk_conv_coeff.raw(),
+                0,
+                conv_out,
+                h,
+                b,
+            )?;
+            MetalContext::barrier_all(&enc);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_gconv,
+                &[
+                    (d2_st.blk_norm.raw(), 0),
+                    (d2_st.blk_conv_coeff.raw(), 0),
+                    (lw.attn_conv_base.raw(), 0),
+                    (d2_st.blk_conv_in.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&conv_prep_p))],
+                (h.div_ceil(256), b, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            // 2c. Concurrent Q, K, V projections -> Q/K RMSNorm + RoPE -> non-causal SWA-2048 attention -> O proj
+            self.encode_dflash2_mat_proj(&enc, d2_w, d2_st.blk_conv_in.raw(), 0, &lw.q_proj, d2_st.blk_q_raw.raw(), 0, qd, h, b)?;
+            self.encode_dflash2_mat_proj(&enc, d2_w, d2_st.blk_conv_in.raw(), 0, &lw.k_proj, d2_st.blk_k_raw.raw(), 0, kvd, h, b)?;
+            self.encode_dflash2_mat_proj(&enc, d2_w, d2_st.blk_conv_in.raw(), 0, &lw.v_proj, d2_st.blk_v_blk.raw(), 0, kvd, h, b)?;
+            MetalContext::barrier_all(&enc);
+
+            let rp = InkDsRopeParams {
+                rows: b as u32,
+                start_pos: prefix_len as u32,
+                cap: lkv.cap as u32,
+                n_heads: d2_w.n_heads as u32,
+                n_kv: d2_w.n_kv as u32,
+                is_ring: 1,
+                eps: d2_w.eps,
+                theta: d2_w.rope_theta,
+            };
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_qk_rope,
+                &[
+                    (d2_st.blk_q_raw.raw(), 0),
+                    (d2_st.blk_k_raw.raw(), 0),
+                    (lw.q_norm.raw(), 0),
+                    (lw.k_norm.raw(), 0),
+                    (d2_st.blk_q_rot.raw(), 0),
+                    (d2_st.blk_k_blk.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&rp))],
+                (d2_w.n_heads + d2_w.n_kv, b, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            let ap = InkDsAttnParams {
+                b: b as u32,
+                n_head: d2_w.n_heads as u32,
+                n_head_kv: d2_w.n_kv as u32,
+                head_dim: d2_w.head_dim as u32,
+                prefix_len: prefix_len as u32,
+                cap: lkv.cap as u32,
+                is_ring: 1,
+                window: d2_w.window as u32,
+                n_splits: n_splits as u32,
+                scale: 1.0f32 / (d2_w.head_dim as f32).sqrt(),
+                pad0: 0,
+                pad1: 0,
+            };
+            if n_splits == 1 {
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_attn_1,
+                    &[
+                        (d2_st.blk_q_rot.raw(), 0),
+                        (lkv.k_cache.raw(), 0),
+                        (lkv.v_cache.raw(), 0),
+                        (d2_st.blk_k_blk.raw(), 0),
+                        (d2_st.blk_v_blk.raw(), 0),
+                        (d2_st.blk_attn.raw(), 0),
+                    ],
+                    &[(6, bytemuck::bytes_of(&ap))],
+                    (d2_w.n_kv, b, 1),
+                    (32, gqa_ratio, 1),
+                );
+            } else {
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_attn_p,
+                    &[
+                        (d2_st.blk_q_rot.raw(), 0),
+                        (lkv.k_cache.raw(), 0),
+                        (lkv.v_cache.raw(), 0),
+                        (d2_st.blk_k_blk.raw(), 0),
+                        (d2_st.blk_v_blk.raw(), 0),
+                        (d2_st.attn_part_o.raw(), 0),
+                        (d2_st.attn_part_ml.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&ap))],
+                    (d2_w.n_kv, n_splits, b),
+                    (32, gqa_ratio, 1),
+                );
+                MetalContext::barrier_all(&enc);
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_attn_r,
+                    &[
+                        (d2_st.attn_part_o.raw(), 0),
+                        (d2_st.attn_part_ml.raw(), 0),
+                        (d2_st.blk_attn.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&ap))],
+                    (d2_w.n_heads, b, 1),
+                    (32, 1, 1),
+                );
+            }
+            MetalContext::barrier_all(&enc);
+
+            self.encode_dflash2_mat_proj(&enc, d2_w, d2_st.blk_attn.raw(), 0, &lw.o_proj, d2_st.blk_proj.raw(), 0, h, qd, b)?;
+            MetalContext::barrier_all(&enc);
+
+            // 2d. `attention_conv.finish` + residual add into `blk_h`
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_gconv,
+                &[
+                    (d2_st.blk_proj.raw(), 0),
+                    (d2_st.blk_conv_coeff.raw(), 0),
+                    (lw.attn_conv_base.raw(), 0),
+                    (d2_st.blk_h.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&conv_fin_p))],
+                (h.div_ceil(256), b, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            // 2e. Post-attention RMSNorm + `mlp_conv.prepare`
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_norm,
+                &[
+                    (d2_st.blk_h.raw(), 0),
+                    (lw.ffn_norm.raw(), 0),
+                    (d2_st.blk_norm.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&d2_np))],
+                (b, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            self.encode_dflash2_mat_proj(
+                &enc,
+                d2_w,
+                d2_st.blk_norm.raw(),
+                0,
+                &lw.mlp_conv_proj,
+                d2_st.blk_conv_coeff.raw(),
+                0,
+                conv_out,
+                h,
+                b,
+            )?;
+            MetalContext::barrier_all(&enc);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_gconv,
+                &[
+                    (d2_st.blk_norm.raw(), 0),
+                    (d2_st.blk_conv_coeff.raw(), 0),
+                    (lw.mlp_conv_base.raw(), 0),
+                    (d2_st.blk_conv_in.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&conv_prep_p))],
+                (h.div_ceil(256), b, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            // 2f. SwiGLU MLP + `mlp_conv.finish` + residual add into `blk_h`
+            self.encode_dflash2_mat_proj(&enc, d2_w, d2_st.blk_conv_in.raw(), 0, &lw.mlp_gate, d2_st.blk_mlp_gate.raw(), 0, d2_w.ffn, h, b)?;
+            self.encode_dflash2_mat_proj(&enc, d2_w, d2_st.blk_conv_in.raw(), 0, &lw.mlp_up, d2_st.blk_mlp_up.raw(), 0, d2_w.ffn, h, b)?;
+            MetalContext::barrier_all(&enc);
+
+            let n_mlp = (b * d2_w.ffn) as u32;
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_swiglu,
+                &[
+                    (d2_st.blk_mlp_gate.raw(), 0),
+                    (d2_st.blk_mlp_up.raw(), 0),
+                    (d2_st.blk_mlp_out.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&n_mlp))],
+                ((n_mlp as usize).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            self.encode_dflash2_mat_proj(&enc, d2_w, d2_st.blk_mlp_out.raw(), 0, &lw.mlp_down, d2_st.blk_proj.raw(), 0, h, d2_w.ffn, b)?;
+            MetalContext::barrier_all(&enc);
+
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_gconv,
+                &[
+                    (d2_st.blk_proj.raw(), 0),
+                    (d2_st.blk_conv_coeff.raw(), 0),
+                    (lw.mlp_conv_base.raw(), 0),
+                    (d2_st.blk_h.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&conv_fin_p))],
+                (h.div_ceil(256), b, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+        }
+
+        // 3. Final norm -> `d2_st.final_h[B, H]`, then concurrent un-softcapped target LM head
+        //    AND `candidate_selector.hidden_projection` on rows `1..=count`!
+        MetalContext::dispatch_1d(
+            &enc,
+            pso_norm,
+            &[
+                (d2_st.blk_h.raw(), 0),
+                (d2_w.output_norm.raw(), 0),
+                (d2_st.final_h.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&d2_np))],
+            (b, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(&enc);
+
+        let pred_off = h * 2; // skip anchor row 0 -> rows 1..=count
+        self.encode_lm_head_from_ex(&enc, d2_st.final_h.raw(), pred_off, sc.logits.raw(), count, 0.0)?;
+        self.encode_dflash2_mat_proj(
+            &enc,
+            d2_w,
+            d2_st.final_h.raw(),
+            pred_off,
+            &d2_w.hidden_proj,
+            d2_st.h_proj.raw(),
+            0,
+            d2_w.rank,
+            h,
+            count,
+        )?;
+        MetalContext::barrier_all(&enc);
+
+        // 4. Exact 2-stage Top-16 over full vocab (`vocab_unpadded`) + rank-256 CandidateSelector walk!
+        let tk_p = InkD2TopkParams {
+            k: count as u32,
+            n_vocab: d2_w.vocab_unpadded as u32,
+            row_stride: d2_w.vocab_unpadded as u32,
+            pad0: 0,
+        };
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_topk1,
+            &[
+                (sc.logits.raw(), 0),
+                (d2_st.s1_ids.raw(), 0),
+                (d2_st.s1_vals.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&tk_p))],
+            (128, count, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(&enc);
+
+        MetalContext::dispatch_1d(
+            &enc,
+            pso_topk2,
+            &[
+                (d2_st.s1_ids.raw(), 0),
+                (d2_st.s1_vals.raw(), 0),
+                (d2_st.s2_ids.raw(), 0),
+                (d2_st.s2_vals.raw(), 0),
+            ],
+            &[(4, bytemuck::bytes_of(&tk_p))],
+            (count, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(&enc);
+
+        let (pred_buf, pred_cb_off) = d2_w.pred_codebook.buf_and_off(&d2_w.slice);
+        let (succ_buf, succ_cb_off) = d2_w.succ_codebook.buf_and_off(&d2_w.slice);
+        let sel_seed = rng.next_u64();
+        let sel_p = InkD2SelectorParams {
+            k: count as u32,
+            rank: d2_w.rank as u32,
+            anchor_tok,
+            use_sampling: u32::from(!greedy),
+            temperature: sampling.temperature,
+            min_p: 0.0,
+            unary_softcap: d2_w.unary_softcap,
+            pad0: 0,
+            seed: sel_seed,
+            pad1: 0,
+        };
+        MetalContext::dispatch_1d(
+            &enc,
+            pso_walk,
+            &[
+                (d2_st.s2_ids.raw(), 0),
+                (d2_st.s2_vals.raw(), 0),
+                (d2_st.h_proj.raw(), 0),
+                (pred_buf, pred_cb_off),
+                (succ_buf, succ_cb_off),
+                (d2_st.out_drafts.raw(), 0),
+                (d2_st.out_conf.raw(), 0),
+                (d2_st.out_q_ids.raw(), 0),
+                (d2_st.out_q_probs.raw(), 0),
+            ],
+            &[(9, bytemuck::bytes_of(&sel_p))],
+            (1, 1, 1),
+            (512, 1, 1),
+        );
+
+        enc.endEncoding();
+        cb.commit();
+        crate::metal::wait_command_buffer_if(&cb, true);
+        if let Some(err) = cb.error() {
+            bail!(
+                "Metal CB failed in dflash2_draft: {}",
+                err.localizedDescription()
+            );
+        }
+
+        let ids = d2_st.out_drafts.as_slice::<u32>(count).to_vec();
+        let confs = d2_st.out_conf.as_slice::<f32>(count).to_vec();
+        let sparse_q = if greedy {
+            None
+        } else {
+            let q_ids = d2_st.out_q_ids.as_slice::<u32>(count * 16).to_vec();
+            let q_probs = d2_st.out_q_probs.as_slice::<f32>(count * 16).to_vec();
+            Some((q_ids, q_probs))
+        };
+        Ok((ids, confs, sparse_q))
+    }
+
     /// Release ephemeral ANE + large prefill scratch buffers after prefill finishes.
     pub fn release_prefill_scratch(&self, state: &mut InklingState) -> Result<()> {
         if let Ok(mut guard) = self.ane.lock() {
@@ -7587,7 +9632,12 @@ impl InklingEngine {
                 ane.release_scratch();
             }
         }
-        state.shrink_scratch_after_prefill(&self.ctx.device, &self.hp, self.dspark.as_ref())
+        state.shrink_scratch_after_prefill(
+            &self.ctx.device,
+            &self.hp,
+            self.dspark.as_ref(),
+            self.dflash2.as_ref(),
+        )
     }
 
     /// Read row `row_idx` (`0..logit_rows`) of unpadded FP32 logits (`0..vocab_unpadded`).
@@ -7613,6 +9663,9 @@ pub struct InklingDecodeStats {
     pub dspark_steps: usize,
     pub dspark_proposed: usize,
     pub dspark_accepted: usize,
+    pub dflash2_steps: usize,
+    pub dflash2_proposed: usize,
+    pub dflash2_accepted: usize,
     pub short_spec_bursts: usize,
     pub short_spec_drafted: usize,
     pub short_spec_accepted: usize,
@@ -7643,17 +9696,24 @@ impl InklingRuntime {
             );
             engine.set_shortlist_ids(&sl_ids)?;
         }
-        let state = InklingState::new_with_dspark(
+        let state = InklingState::new_with_drafters(
             &engine.ctx.device,
             &engine.hp,
             cfg.max_seq,
             engine.dspark.as_ref(),
+            engine.dflash2.as_ref(),
         )?;
         {
-            let mut state_bufs: Vec<&MtlBuffer> = Vec::with_capacity(state.slots.len() * 6 + 16);
+            let mut state_bufs: Vec<&MtlBuffer> = Vec::with_capacity(state.slots.len() * 8 + 32);
             for sl in &state.slots {
                 state_bufs.push(&sl.k_cache);
                 state_bufs.push(&sl.v_cache);
+                if let Some(ref ks) = sl.k_scales {
+                    state_bufs.push(ks);
+                }
+                if let Some(ref vs) = sl.v_scales {
+                    state_bufs.push(vs);
+                }
                 state_bufs.push(&sl.k_hist);
                 state_bufs.push(&sl.v_hist);
                 state_bufs.push(&sl.attn_post_hist);
@@ -7661,6 +9721,12 @@ impl InklingRuntime {
             }
             if let Some(ref ds_st) = state.dspark {
                 for l in &ds_st.layers {
+                    state_bufs.push(&l.k_cache);
+                    state_bufs.push(&l.v_cache);
+                }
+            }
+            if let Some(ref d2_st) = state.dflash2 {
+                for l in &d2_st.layers {
                     state_bufs.push(&l.k_cache);
                     state_bufs.push(&l.v_cache);
                 }
@@ -7680,9 +9746,18 @@ impl InklingRuntime {
             } else {
                 ""
             };
+            let kv_tag = match state.kv_mode {
+                InklingKvQuantMode::Fp16 => "",
+                InklingKvQuantMode::Q4Hybrid => " | kv=q4_hybrid",
+            };
             let ds_tag = format!(" | dspark={}", engine.dspark_status_note());
+            let d2_tag = if engine.dflash2_active() || inkling_dflash2_env_enabled() {
+                format!(" | dflash2={}", engine.dflash2_status_note())
+            } else {
+                String::new()
+            };
             eprintln!(
-                "[Inkling-2-Mini] Loaded {} ({} phys / {} logical slots, H={}, 128E top-8, ctx={}) in {:.0} ms | RAM {:.2} GB (SSD-streamed token_embd){ane_tag}{spec_tag}{ds_tag}",
+                "[Inkling-2-Mini] Loaded {} ({} phys / {} logical slots, H={}, 128E top-8, ctx={}) in {:.0} ms | RAM {:.2} GB (SSD-streamed token_embd){kv_tag}{ane_tag}{spec_tag}{ds_tag}{d2_tag}",
                 cfg.model_path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -7749,7 +9824,7 @@ impl InklingRuntime {
         let greedy = sampling.temperature <= 0.0;
         let grammar_active = grammar.as_deref().is_some_and(|g| !g.is_bypassed());
         let ane_on = self.engine.ane_prefill_active();
-        let dspark_on = self.engine.dspark_active();
+        let drafter_on = self.engine.drafter_active();
 
         let mut offset = 0usize;
         let mut last_argmax: Option<u32> = None;
@@ -7775,8 +9850,8 @@ impl InklingRuntime {
                 if is_last { 1 } else { 0 },
                 false,
                 is_last && greedy && !grammar_active,
-                dspark_on,
-                dspark_on,
+                drafter_on,
+                drafter_on,
             )?;
             offset += chunk;
         }
@@ -7891,16 +9966,21 @@ impl InklingRuntime {
 
         let mut copy_win = ContextCopyWindow::default();
         let dspark_loaded = self.engine.dspark_active();
+        let dflash2_loaded = self.engine.dflash2_active();
+        let drafter_loaded = dspark_loaded || dflash2_loaded;
 
         while stats.tokens_generated < max_tokens && self.state.seq_pos + 1 < self.state.max_seq {
             let grammar_active = grammar.as_deref().is_some_and(|g| !g.is_bypassed());
             let spec_active = use_spec && !want_lp && !grammar_active;
+            let dflash2_active =
+                use_spec && dflash2_loaded && !want_lp && !grammar_active;
             let dspark_active =
-                use_spec && dspark_loaded && !want_lp && !grammar_active;
+                use_spec && dspark_loaded && !dflash2_active && !want_lp && !grammar_active;
             let short_spec_active = greedy
                 && !want_lp
                 && !grammar_active
                 && !dspark_active
+                && !dflash2_active
                 && short_spec_env
                 && short_spec_k >= 2
                 && engine_short_spec_ok;
@@ -7942,7 +10022,7 @@ impl InklingRuntime {
                     b_len,
                     true,
                     false,
-                    dspark_loaded,
+                    drafter_loaded,
                     false,
                 )?;
                 stats.verify_steps += 1;
@@ -7991,10 +10071,10 @@ impl InklingRuntime {
                 copy_win.observe(draft.len(), accepted);
                 self.sam.observe_outcome(draft.len(), accepted);
 
-                // Commit EXACT `1 + accepted` tokens to KV, short-conv, and DSpark KV!
+                // Commit EXACT `1 + accepted` tokens to KV, short-conv, and drafter KV!
                 let n_keep = 1 + accepted;
                 self.engine
-                    .commit_verify_state_ex(&mut self.state, n_keep, dspark_loaded)?;
+                    .commit_verify_state_ex(&mut self.state, n_keep, drafter_loaded)?;
 
                 if stopped {
                     break;
@@ -8011,6 +10091,160 @@ impl InklingRuntime {
                 continue;
             } else if spec_active {
                 copy_win.observe_miss();
+            }
+
+            // 1c. 5-Layer IQ4_NL DFlash-2 Companion Speculative Drafting (`Kryzern/ember-engine`):
+            //     Runs 5-layer SWA-2048 non-causal block-8 + dynamic grouped conv + rank-256
+            //     CandidateSelector and verifies with 100% lossless greedy / sparse-16 rejection!
+            if dflash2_active && rem_tokens >= 2 && rem_ctx >= 2 {
+                let d2_max_draft = self
+                    .engine
+                    .dflash2
+                    .as_ref()
+                    .map(|d| d.block_size - 1)
+                    .unwrap_or(0)
+                    .min(rem_tokens.saturating_sub(1))
+                    .min(rem_ctx);
+                if d2_max_draft >= 2 {
+                    let prefix_len = self.state.seq_pos;
+                    let (d2_ids, d2_confs, d2_sparse_q) = self.engine.dflash2_draft(
+                        &mut self.state,
+                        cur_tok,
+                        prefix_len,
+                        d2_max_draft,
+                        sampling,
+                        rng,
+                    )?;
+                    let use_k = if let Ok(raw) = std::env::var("INKLING_DFLASH2_FIXED_DRAFTS") {
+                        raw.trim()
+                            .parse::<usize>()
+                            .map(|n| n.clamp(1, d2_ids.len()))
+                            .unwrap_or_else(|_| dspark_choose_verify_drafts(&d2_confs, d2_ids.len()))
+                    } else {
+                        dspark_choose_verify_drafts(&d2_confs, d2_ids.len())
+                    };
+                    let d2_draft = &d2_ids[..use_k];
+
+                    let mut batch = Vec::with_capacity(1 + use_k);
+                    batch.push(cur_tok);
+                    batch.extend_from_slice(d2_draft);
+                    let b_len = batch.len();
+
+                    self.engine.forward_tokens_dspark(
+                        &mut self.state,
+                        &batch,
+                        b_len,
+                        true,
+                        false,
+                        true,
+                        false,
+                    )?;
+                    stats.verify_steps += 1;
+                    stats.draft_proposed += use_k;
+                    stats.dflash2_steps += 1;
+                    stats.dflash2_proposed += use_k;
+
+                    let mut accepted = 0usize;
+                    let mut next_tok = 0u32;
+                    let mut stopped = false;
+
+                    for (i, &cand) in d2_draft.iter().enumerate() {
+                        let logits = self.engine.logits_row(&self.state, i);
+                        let (is_acc, corr_tok) = if greedy {
+                            let tgt = sample_from_logits(logits, sampling, rng) as u32;
+                            (tgt == cand, tgt)
+                        } else {
+                            // Exact sparse-16 Leviathan/Chen rejection sampling:
+                            // accept with min(1, p(cand)/q(cand)); on reject, sample normalized max(0, p - q).
+                            let p = compute_probs_top_p(logits, sampling);
+                            let p_c = p.get(cand as usize).copied().unwrap_or(0.0);
+                            if let Some((ref all_q_ids, ref all_q_probs)) = d2_sparse_q {
+                                let q_ids = &all_q_ids[i * 16..(i + 1) * 16];
+                                let q_probs = &all_q_probs[i * 16..(i + 1) * 16];
+                                let mut q_c = 0.0f32;
+                                for j in 0..16 {
+                                    if q_ids[j] == cand {
+                                        q_c += q_probs[j];
+                                    }
+                                }
+                                let acc_prob = if q_c > 1e-12 {
+                                    (p_c / q_c).min(1.0)
+                                } else {
+                                    0.0
+                                };
+                                if rng.next_f32() < acc_prob {
+                                    (true, cand)
+                                } else {
+                                    let mut res = p.clone();
+                                    for j in 0..16 {
+                                        let vid = q_ids[j] as usize;
+                                        if vid < res.len() {
+                                            res[vid] = (res[vid] - q_probs[j]).max(0.0);
+                                        }
+                                    }
+                                    let rsum: f32 = res.iter().sum();
+                                    let tok = if rsum > 1e-12 {
+                                        let inv = 1.0 / rsum;
+                                        for v in &mut res {
+                                            *v *= inv;
+                                        }
+                                        sample_categorical(&res, rng) as u32
+                                    } else {
+                                        sample_categorical(&p, rng) as u32
+                                    };
+                                    (false, tok)
+                                }
+                            } else {
+                                (false, sample_categorical(&p, rng) as u32)
+                            }
+                        };
+
+                        if is_acc {
+                            accepted += 1;
+                            stats.draft_accepted += 1;
+                            stats.dflash2_accepted += 1;
+                            stats.tokens_generated += 1;
+                            self.history.push(cand);
+                            self.sam.feed_token(cand);
+                            if eos_set.contains(&cand)
+                                || !on_token(cand, None)
+                                || stats.tokens_generated >= max_tokens
+                            {
+                                next_tok = cand;
+                                stopped = true;
+                                break;
+                            }
+                        } else {
+                            next_tok = corr_tok;
+                            break;
+                        }
+                    }
+
+                    if !stopped && accepted == use_k {
+                        let bonus_logits = self.engine.logits_row(&self.state, use_k);
+                        next_tok = sample_from_logits(bonus_logits, sampling, rng) as u32;
+                    }
+
+                    let n_keep = 1 + accepted;
+                    self.engine
+                        .commit_verify_state_ex(&mut self.state, n_keep, true)?;
+
+                    if stopped {
+                        break;
+                    }
+
+                    stats.tokens_generated += 1;
+                    cur_tok = next_tok;
+                    if eos_set.contains(&cur_tok)
+                        || !on_token(cur_tok, None)
+                        || stats.tokens_generated >= max_tokens
+                    {
+                        break;
+                    }
+                    self.history.push(cur_tok);
+                    self.sam.feed_token(cur_tok);
+                    continue;
+                }
             }
 
             // 1b. GGUF DSpark Companion Speculative Drafting (`DeeStiz/quench` PR #246):
@@ -8242,8 +10476,8 @@ impl InklingRuntime {
                 1,
                 false,
                 greedy && !want_lp && !grammar_active,
-                dspark_loaded,
-                dspark_loaded,
+                drafter_loaded,
+                drafter_loaded,
             )?;
             let next_tok = if let (Some(guard), Some(tk)) = (grammar.as_deref_mut(), grammar_tok)
                 && !guard.is_bypassed()
@@ -8810,7 +11044,9 @@ pub fn run_bench(cfg: InklingConfig, pp_len: usize, tg_len: usize) -> Result<()>
     let standalone_mean = standalone_tps.iter().sum::<f64>() / standalone_tps.len() as f64;
     println!("    Mean  : {:7.2} tok/s", standalone_mean);
 
-    let spec_hdr = if rt.engine.dspark_active() {
+    let spec_hdr = if rt.engine.dflash2_active() {
+        format!("Speculative Decode (DFlash-2 5L IQ4_NL B=8 + ContextCopyOnly SAM 7->15, tg{tg_len})")
+    } else if rt.engine.dspark_active() {
         format!("Speculative Decode (DSpark B=8 + ContextCopyOnly SAM 7->15, tg{tg_len})")
     } else {
         format!("ContextCopyOnly Speculation (0 MB RAM, SAM 7->15, tg{tg_len})")
@@ -8833,7 +11069,9 @@ pub fn run_bench(cfg: InklingConfig, pp_len: usize, tg_len: usize) -> Result<()>
             |_, _| true,
         )?;
         copy_tps.push(st.tok_per_sec);
-        let ds_part = if st.dspark_proposed > 0 {
+        let ds_part = if st.dflash2_proposed > 0 {
+            format!(" | dflash2 {}/{}", st.dflash2_accepted, st.dflash2_proposed)
+        } else if st.dspark_proposed > 0 {
             format!(" | dspark {}/{}", st.dspark_accepted, st.dspark_proposed)
         } else {
             String::new()
@@ -11499,5 +13737,791 @@ mod tests {
             h_unfused.as_slice::<u32>(3 * 64),
             "Fused MoE down + post_hist must be 0-ULP bit-exact"
         );
+    }
+
+    #[test]
+    fn test_sprint_a3_pure_rust_helpers_and_dflash2_parser() {
+        // 1. SWA half Split-K partition logic (`INKLING_SWA_HALF_SPLITK`)
+        assert_eq!(inkling_compute_attn_splits(1, 1024, true, false), 8);
+        assert_eq!(inkling_compute_attn_splits(1, 1024, true, true), 4);
+        assert_eq!(inkling_compute_attn_splits(1, 512, true, false), 4);
+        assert_eq!(inkling_compute_attn_splits(1, 512, true, true), 1);
+        assert_eq!(inkling_compute_attn_splits(1, 768, true, true), 3);
+        // Global visits remain full Split-K regardless of `swa_half_splitk`
+        assert_eq!(inkling_compute_attn_splits(1, 1024, false, true), 8);
+        assert_eq!(inkling_compute_attn_splits(1, 4096, false, true), INKLING_MAX_ATTN_SPLITS);
+        // Prefill (`t_len > 16`) always uses single-pass
+        assert_eq!(inkling_compute_attn_splits(32, 1024, true, true), 1);
+        assert_eq!(inkling_compute_attn_splits(32, 4096, false, true), 1);
+
+        // 2. ORA IQ opt prefix selection
+        assert_eq!(moe_gu_prefix_opt(GgmlType::IQ2_S, true).unwrap(), "iq2s_ora");
+        assert_eq!(moe_gu_prefix_opt(GgmlType::IQ2_S, false).unwrap(), "iq2s");
+        assert_eq!(moe_gu_prefix_opt(GgmlType::IQ4_XS, true).unwrap(), "iq4xs_ora");
+        assert_eq!(moe_gu_prefix_opt(GgmlType::Q4_K, true).unwrap(), "q4k_ora");
+        assert_eq!(moe_down_prefix_opt(GgmlType::IQ4_NL, true).unwrap(), "iq4nl_ora");
+        assert_eq!(moe_down_prefix_opt(GgmlType::IQ4_NL, false).unwrap(), "iq4nl");
+        assert_eq!(
+            shortlist_lm_kernel_name_opt(GgmlType::Q8_0, true, true),
+            Some("ink_lm_head_shortlist_q8_0_split")
+        );
+        assert_eq!(
+            shortlist_lm_kernel_name_opt(GgmlType::IQ4_XS, true, false),
+            Some("ink_lm_head_shortlist_iq4xs_ora")
+        );
+
+        // 3. Planar Split-Q8_0 repack (0 extra bytes, exact byte preservation)
+        let (rows, k) = (4usize, 256usize);
+        let rb = GgmlType::Q8_0.row_bytes(k);
+        let mut src = vec![0u8; rows * rb];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xFF) as u8;
+        }
+        let split = repack_q8_0_to_split(&src, rows, k).unwrap();
+        assert_eq!(split.len(), src.len(), "Split-Q8_0 must add 0 extra bytes");
+        for r in 0..rows {
+            for blk in 0..(k / 32) {
+                let s_blk = &src[r * rb + blk * 34..r * rb + (blk + 1) * 34];
+                assert_eq!(&split[r * rb + blk * 32..r * rb + (blk + 1) * 32], &s_blk[2..34]);
+                assert_eq!(&split[r * rb + k + blk * 2..r * rb + k + (blk + 1) * 2], &s_blk[0..2]);
+            }
+        }
+        assert!(repack_q8_0_to_split(&src, 1, 128).is_err());
+
+        // 4. 128K Hybrid KV footprint math (8 global Q4_0 visits = exact 1.125 GiB @ 128K!)
+        let hp = InklingHyperParams {
+            n_phys: 24,
+            core_start: 6,
+            core_end: 18,
+            n_passes: 3,
+            n_slots: 48,
+            gate_rank: 64,
+            hidden: 2304,
+            n_head: 24,
+            n_head_kv: 8,
+            head_dim: 128,
+            q_dim: 3072,
+            kv_dim: 1024,
+            n_expert: 128,
+            n_expert_used: 8,
+            n_ff_exp: 1152,
+            vocab_padded: 201_024,
+            vocab_unpadded: 200_058,
+            rms_eps: 1e-6,
+            qk_clip: 22.627_417,
+            rel_len: 16,
+            rel_extent: 1024,
+            rel_clip: 8.0,
+            log_scale_floor: 8192,
+            log_scale_alpha: 0.1,
+            swa_window: 1024,
+            is_swa_phys: (0..24).map(|i| i % 6 != 5).collect(),
+            l_cache: 4,
+            attn_res_block_size: 6,
+            situ_beta: 4.0,
+            situ_linear_beta: 25.0,
+            expert_weights_scale: 8.0,
+            expert_weights_norm_eps: 1e-20,
+            final_logit_softcapping: 30.0,
+        };
+        let (fp16_g, fp16_s) = inkling_kv_footprint_bytes(&hp, 131_072, InklingKvQuantMode::Fp16);
+        let (q4_g, q4_s) = inkling_kv_footprint_bytes(&hp, 131_072, InklingKvQuantMode::Q4Hybrid);
+        // 8 global visits * 131072 pos * 8 kv_heads * 72 B/head * 2 (K+V) = 1,207,959,552 B = 1.125 GiB
+        assert_eq!(q4_g, 1_207_959_552, "128K global Q4_0 KV must be exactly 1.125 GiB");
+        assert_eq!(fp16_g, 4_294_967_296, "128K global FP16 KV must be 4.0 GiB");
+        assert!(q4_s < fp16_s, "SWA Q8 KV ({q4_s}) must be smaller than FP16 ({fp16_s})");
+        assert!(q4_s < 130 * 1024 * 1024, "SWA Q8 KV ({q4_s}) must stay under 130 MiB");
+
+        // 5. DFlash-2 tensor role parser & architecture detection
+        assert_eq!(parse_dflash2_tensor_role("fc.weight"), Some(DFlash2TensorRole::FcWeight));
+        assert_eq!(parse_dflash2_tensor_role("hidden_norm.weight"), Some(DFlash2TensorRole::HiddenNorm));
+        assert_eq!(parse_dflash2_tensor_role("norm.weight"), Some(DFlash2TensorRole::OutputNorm));
+        assert_eq!(
+            parse_dflash2_tensor_role("candidate_selector.hidden_projection.weight"),
+            Some(DFlash2TensorRole::SelectorHiddenProj)
+        );
+        assert_eq!(
+            parse_dflash2_tensor_role("candidate_selector.predecessor_codebook"),
+            Some(DFlash2TensorRole::SelectorPredCodebook)
+        );
+        assert_eq!(
+            parse_dflash2_tensor_role("candidate_selector.successor_codebook"),
+            Some(DFlash2TensorRole::SelectorSuccCodebook)
+        );
+        assert_eq!(
+            parse_dflash2_tensor_role("layers.0.self_attn.q_proj.weight"),
+            Some(DFlash2TensorRole::LayerAttnQ(0))
+        );
+        assert_eq!(
+            parse_dflash2_tensor_role("layers.4.attention_conv.kernel_projection.weight"),
+            Some(DFlash2TensorRole::LayerAttnConvProj(4))
+        );
+        assert_eq!(
+            parse_dflash2_tensor_role("layers.4.attention_conv.base_kernel"),
+            Some(DFlash2TensorRole::LayerAttnConvBase(4))
+        );
+        assert_eq!(
+            parse_dflash2_tensor_role("layers.3.mlp_conv.kernel_projection.weight"),
+            Some(DFlash2TensorRole::LayerMlpConvProj(3))
+        );
+        assert_eq!(
+            parse_dflash2_tensor_role("layers.3.mlp_conv.base_kernel"),
+            Some(DFlash2TensorRole::LayerMlpConvBase(3))
+        );
+        assert_eq!(
+            parse_dflash2_tensor_role("layers.2.mlp.down_proj.weight"),
+            Some(DFlash2TensorRole::LayerMlpDown(2))
+        );
+        assert_eq!(parse_dflash2_tensor_role("blk.0.attn_q.weight"), None);
+        assert!(is_dflash2_tensor_names(&[
+            "fc.weight",
+            "hidden_norm.weight",
+            "candidate_selector.hidden_projection.weight",
+            "layers.0.self_attn.q_proj.weight",
+        ]));
+        assert!(!is_dflash2_tensor_names(&[
+            "blk.0.ctx_mix.weight",
+            "markov_w1.weight",
+        ]));
+    }
+
+    #[test]
+    fn test_sprint_a3_metal_split_q8_and_ora_iq_zero_ulp_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let iq_tbl = MtlBuffer::from_slice(dev, &build_iq_tables_gpu_bytes()).unwrap();
+
+        let mut seed = 0xA3A3_5151_9090_1234u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        };
+
+        // 1. Planar Split-Q8_0 vs interleaved Q8_0: 0-ULP bit-exact across GEMV, 32x32 MMA,
+        //    64x32 MMA, batched LM head, and shortlist LM head!
+        let (m, k) = (128usize, 512usize);
+        let rb_q8 = GgmlType::Q8_0.row_bytes(k);
+        let mut w_q8 = vec![0u8; m * rb_q8];
+        for r in 0..m {
+            for b in 0..(k / 32) {
+                let off = r * rb_q8 + b * 34;
+                w_q8[off..off + 2]
+                    .copy_from_slice(&f16::from_f32(0.02 + 0.001 * (r % 17) as f32).to_le_bytes());
+                for j in 0..32 {
+                    w_q8[off + 2 + j] = next_u8();
+                }
+            }
+        }
+        let w_split = repack_q8_0_to_split(&w_q8, m, k).unwrap();
+        let w_q8_b = MtlBuffer::from_slice(dev, &w_q8).unwrap();
+        let w_sp_b = MtlBuffer::from_slice(dev, &w_split).unwrap();
+
+        let max_t = 64usize;
+        let x_bf: Vec<u16> = (0..max_t * k)
+            .map(|i| f32_to_bf16_rne(((i * 13 + 7) % 31) as f32 * 0.08 - 1.2))
+            .collect();
+        let x_b = MtlBuffer::from_slice(dev, &x_bf).unwrap();
+
+        // 1a. GEMV (T=3), GEMM 32x32 (T=16), GEMM 64x32 (T=64)
+        for &(t_len, k_base, k_split, grid) in &[
+            (3usize, "ink_q8_0_gemv_bf16", "ink_q8_0_split_gemv_bf16", (m.div_ceil(8), 3usize, 1usize)),
+            (16usize, "ink_q8_0_gemm_bf16", "ink_q8_0_split_gemm_bf16", (m.div_ceil(32), 16usize.div_ceil(32), 1usize)),
+            (64usize, "ink_q8_0_gemm_bf16_64x32", "ink_q8_0_split_gemm_bf16_64x32", (m.div_ceil(32), 64usize.div_ceil(64), 1usize)),
+        ] {
+            let y_base = MtlBuffer::alloc(dev, t_len * m * 2).unwrap();
+            let y_sp = MtlBuffer::alloc(dev, t_len * m * 2).unwrap();
+            let mp = InkMatParams { m: m as u32, k: k as u32, t: t_len as u32, pad0: 0 };
+            run_cb(&ctx, |enc| {
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline(k_base).unwrap(),
+                    &[(x_b.raw(), 0), (w_q8_b.raw(), 0), (y_base.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&mp))],
+                    grid,
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline(k_split).unwrap(),
+                    &[(x_b.raw(), 0), (w_sp_b.raw(), 0), (y_sp.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&mp))],
+                    grid,
+                    (128, 1, 1),
+                );
+            });
+            assert_eq!(
+                y_sp.as_slice::<u16>(t_len * m),
+                y_base.as_slice::<u16>(t_len * m),
+                "{k_split} must be 0-ULP bit-exact vs {k_base} (T={t_len})"
+            );
+        }
+
+        // 1b. Batched Q8_0 LM head & shortlist Q8_0 LM head
+        let lm_b = 4usize;
+        let l_base = MtlBuffer::alloc(dev, lm_b * m * 4).unwrap();
+        let l_sp = MtlBuffer::alloc(dev, lm_b * m * 4).unwrap();
+        let lmp = InkLmBatchParams { m: m as u32, k: k as u32, b: lm_b as u32, softcap: 30.0 };
+        let sl_ids: Vec<u32> = (0..64u32).map(|i| (i * 2) % (m as u32)).collect();
+        let sl_b = MtlBuffer::from_slice(dev, &sl_ids).unwrap();
+        let s_base = MtlBuffer::alloc(dev, 64 * 4).unwrap();
+        let s_sp = MtlBuffer::alloc(dev, 64 * 4).unwrap();
+        let slp = InkShortlistLmParams { k_short: 64, h: k as u32, softcap: 30.0, pad0: 0 };
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_lm_head_batch_q8_0").unwrap(),
+                &[(x_b.raw(), 0), (w_q8_b.raw(), 0), (l_base.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&lmp))],
+                (m.div_ceil(8), 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_lm_head_batch_q8_0_split").unwrap(),
+                &[(x_b.raw(), 0), (w_sp_b.raw(), 0), (l_sp.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&lmp))],
+                (m.div_ceil(8), 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_lm_head_shortlist_q8_0").unwrap(),
+                &[(x_b.raw(), 0), (w_q8_b.raw(), 0), (sl_b.raw(), 0), (s_base.raw(), 0)],
+                &[(4, bytemuck::bytes_of(&slp))],
+                (64usize.div_ceil(8), 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_lm_head_shortlist_q8_0_split").unwrap(),
+                &[(x_b.raw(), 0), (w_sp_b.raw(), 0), (sl_b.raw(), 0), (s_sp.raw(), 0)],
+                &[(4, bytemuck::bytes_of(&slp))],
+                (64usize.div_ceil(8), 1, 1),
+                (128, 1, 1),
+            );
+        });
+        assert_eq!(
+            l_sp.as_slice::<u32>(lm_b * m),
+            l_base.as_slice::<u32>(lm_b * m),
+            "ink_lm_head_batch_q8_0_split must be 0-ULP bit-exact"
+        );
+        assert_eq!(
+            s_sp.as_slice::<u32>(64),
+            s_base.as_slice::<u32>(64),
+            "ink_lm_head_shortlist_q8_0_split must be 0-ULP bit-exact"
+        );
+
+        // 2. ORA register-only IQ4_XS / IQ2_S / Q4_K gate_up & IQ4_NL down vs baseline -> 0-ULP bit-exact!
+        let (k_gu, n_ff, ku, nexp) = (256usize, 16usize, 2usize, 4usize);
+        let ids_b = MtlBuffer::from_slice(dev, &[2u32, 1u32]).unwrap();
+        let moe_p = InkMoeParams {
+            t: 1,
+            k: k_gu as u32,
+            n_out: n_ff as u32,
+            k_used: ku as u32,
+            n_expert: nexp as u32,
+            situ_beta: 4.0,
+            situ_lb: 25.0,
+            act_bf16: 0,
+        };
+        for &(dtype, base_k, ora_k) in &[
+            (GgmlType::IQ4_XS, "ink_moe_gu_situ_iq4xs_decode", "ink_moe_gu_situ_iq4xs_ora_decode"),
+            (GgmlType::IQ2_S, "ink_moe_gu_situ_iq2s_decode", "ink_moe_gu_situ_iq2s_ora_decode"),
+            (GgmlType::Q4_K, "ink_moe_gu_situ_q4k_decode", "ink_moe_gu_situ_q4k_ora_decode"),
+        ] {
+            let rb = dtype.row_bytes(k_gu);
+            let mut w_raw = vec![0u8; nexp * 2 * n_ff * rb];
+            for r in 0..(nexp * 2 * n_ff) {
+                let off = r * rb;
+                w_raw[off..off + 2].copy_from_slice(&f16::from_f32(0.02).to_le_bytes());
+                if dtype == GgmlType::Q4_K {
+                    w_raw[off + 2..off + 4].copy_from_slice(&f16::from_f32(0.01).to_le_bytes());
+                    for j in 4..rb { w_raw[off + j] = next_u8(); }
+                } else {
+                    for j in 2..rb { w_raw[off + j] = next_u8(); }
+                }
+            }
+            let wb = MtlBuffer::from_slice(dev, &w_raw).unwrap();
+            let o_base = MtlBuffer::alloc(dev, ku * n_ff * 4).unwrap();
+            let o_ora = MtlBuffer::alloc(dev, ku * n_ff * 4).unwrap();
+            run_cb(&ctx, |enc| {
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(base_k).unwrap(),
+                    &[(x_b.raw(), 0), (wb.raw(), 0), (iq_tbl.raw(), 0), (ids_b.raw(), 0), (o_base.raw(), 0)],
+                    &[(5, bytemuck::bytes_of(&moe_p))],
+                    (n_ff.div_ceil(8), ku, 1),
+                    (64, 1, 1),
+                );
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(ora_k).unwrap(),
+                    &[(x_b.raw(), 0), (wb.raw(), 0), (iq_tbl.raw(), 0), (ids_b.raw(), 0), (o_ora.raw(), 0)],
+                    &[(5, bytemuck::bytes_of(&moe_p))],
+                    (n_ff.div_ceil(8), ku, 1),
+                    (64, 1, 1),
+                );
+            });
+            assert_eq!(
+                o_ora.as_slice::<u32>(ku * n_ff),
+                o_base.as_slice::<u32>(ku * n_ff),
+                "{ora_k} must be 0-ULP bit-exact vs {base_k}"
+            );
+        }
+
+        // 3. Register-only IQ4_NL MoE down + dense IQ4_NL GEMV/GEMM parity
+        let (n_out_dn, k_dn) = (64usize, 256usize);
+        let rb_iq4nl = GgmlType::IQ4_NL.row_bytes(k_dn);
+        let mut w_nl = vec![0u8; nexp * n_out_dn * rb_iq4nl];
+        for r in 0..(nexp * n_out_dn) {
+            for b in 0..(k_dn / 32) {
+                let off = r * rb_iq4nl + b * 18;
+                w_nl[off..off + 2].copy_from_slice(&f16::from_f32(0.025).to_le_bytes());
+                for j in 0..16 { w_nl[off + 2 + j] = next_u8(); }
+            }
+        }
+        let h_in: Vec<f32> = (0..ku * k_dn).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+        let tw_b = MtlBuffer::from_slice(dev, &[0.6f32, 0.4f32]).unwrap();
+        let h_b = MtlBuffer::from_slice(dev, &h_in).unwrap();
+        let w_nl_b = MtlBuffer::from_slice(dev, &w_nl).unwrap();
+        let dn_base = MtlBuffer::alloc(dev, n_out_dn * 4).unwrap();
+        let dn_ora = MtlBuffer::alloc(dev, n_out_dn * 4).unwrap();
+        let dn_p = InkMoeParams {
+            t: 1,
+            k: k_dn as u32,
+            n_out: n_out_dn as u32,
+            k_used: ku as u32,
+            n_expert: nexp as u32,
+            situ_beta: 4.0,
+            situ_lb: 25.0,
+            act_bf16: 0,
+        };
+        let y_gemv = MtlBuffer::alloc(dev, 3 * n_out_dn * 2).unwrap();
+        let y_gemm = MtlBuffer::alloc(dev, 12 * n_out_dn * 2).unwrap();
+        let mp_gv = InkMatParams { m: n_out_dn as u32, k: k_dn as u32, t: 3, pad0: 0 };
+        let mp_gm = InkMatParams { m: n_out_dn as u32, k: k_dn as u32, t: 12, pad0: 0 };
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ink_moe_down_iq4nl_decode").unwrap(),
+                &[(h_b.raw(), 0), (w_nl_b.raw(), 0), (ids_b.raw(), 0), (tw_b.raw(), 0), (dn_base.raw(), 0)],
+                &[(5, bytemuck::bytes_of(&dn_p))],
+                (n_out_dn.div_ceil(8), 1, 1),
+                (64, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ink_moe_down_iq4nl_ora_decode").unwrap(),
+                &[(h_b.raw(), 0), (w_nl_b.raw(), 0), (ids_b.raw(), 0), (tw_b.raw(), 0), (dn_ora.raw(), 0)],
+                &[(5, bytemuck::bytes_of(&dn_p))],
+                (n_out_dn.div_ceil(8), 1, 1),
+                (64, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ink_iq4nl_gemv_bf16").unwrap(),
+                &[(x_b.raw(), 0), (w_nl_b.raw(), 0), (y_gemv.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&mp_gv))],
+                (n_out_dn.div_ceil(8), 3, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ink_iq4nl_gemm_bf16").unwrap(),
+                &[(x_b.raw(), 0), (w_nl_b.raw(), 0), (y_gemm.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&mp_gm))],
+                (n_out_dn.div_ceil(32), 12usize.div_ceil(32), 1),
+                (128, 1, 1),
+            );
+        });
+        assert_eq!(
+            dn_ora.as_slice::<u32>(n_out_dn),
+            dn_base.as_slice::<u32>(n_out_dn),
+            "ink_moe_down_iq4nl_ora_decode must be 0-ULP bit-exact vs baseline"
+        );
+        let mut row_f = vec![0.0f32; k_dn];
+        for r in 0..n_out_dn {
+            dequant_row_f32(GgmlType::IQ4_NL, &w_nl[r * rb_iq4nl..(r + 1) * rb_iq4nl], &mut row_f).unwrap();
+            let expected: f32 = (0..k_dn).map(|c| row_f[c] * bf16_to_f32(x_bf[c])).sum();
+            let got_v = bf16_to_f32(y_gemv.as_slice::<u16>(3 * n_out_dn)[r]);
+            let got_m = bf16_to_f32(y_gemm.as_slice::<u16>(12 * n_out_dn)[r]);
+            assert!((got_v - expected).abs() <= 0.05 * expected.abs().max(1.0));
+            assert!((got_m - expected).abs() <= 0.05 * expected.abs().max(1.0));
+        }
+    }
+
+    #[test]
+    fn test_sprint_a3_metal_128k_hybrid_kv_attention_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+
+        let (n_head, n_head_kv, head_dim) = (24usize, 8usize, 128usize);
+        let (rel_len, rel_extent) = (16usize, 64usize);
+        let seq_len = 640usize; // > 512 -> tests both single-pass AND Split-K (n_splits=4)!
+        let k_cap = 1024usize;
+        let gqa_ratio = n_head / n_head_kv;
+
+        let mut k_in: Vec<f32> = (0..seq_len * n_head_kv * head_dim)
+            .map(|i| (((i * 17 + 5) % 41) as f32 - 20.0) * 0.06)
+            .collect();
+        let v_in: Vec<f32> = (0..seq_len * n_head_kv * head_dim)
+            .map(|i| (((i * 23 + 11) % 37) as f32 - 18.0) * 0.07)
+            .collect();
+        let q_in: Vec<f32> = (0..n_head * head_dim)
+            .map(|i| (((i * 13 + 3) % 29) as f32 - 14.0) * 0.08)
+            .collect();
+        // Inject realistic peaked attention keys across splits (otherwise 640 flat zero-mean
+        // uniform tokens cancel the attention output by ~25x to 0.004, amplifying 4-bit noise).
+        for kv_h in 0..n_head_kv {
+            let q_base = (kv_h * gqa_ratio) * head_dim;
+            for &pos in &[37usize, 211, 419, 601] {
+                let k_base = (pos * n_head_kv + kv_h) * head_dim;
+                for d in 0..head_dim {
+                    k_in[k_base + d] += q_in[q_base + d] * 0.9;
+                }
+            }
+        }
+        let r_in: Vec<f32> = (0..n_head * rel_len)
+            .map(|i| (((i * 7 + 1) % 15) as f32 - 7.0) * 0.05)
+            .collect();
+        let rel_bias: Vec<f32> = (0..rel_extent * rel_len)
+            .map(|i| (((i * 11 + 2) % 19) as f32 - 9.0) * 0.03)
+            .collect();
+        let sinks: Vec<f32> = (0..n_head).map(|h| -1.5 + 0.05 * h as f32).collect();
+        let gate_bf: Vec<u16> = (0..n_head * head_dim)
+            .map(|i| f32_to_bf16_rne(((i % 17) as f32 - 8.0) * 0.15))
+            .collect();
+
+        let k_in_b = MtlBuffer::from_slice(dev, &k_in).unwrap();
+        let v_in_b = MtlBuffer::from_slice(dev, &v_in).unwrap();
+        let q_b = MtlBuffer::from_slice(dev, &q_in).unwrap();
+        let r_b = MtlBuffer::from_slice(dev, &r_in).unwrap();
+        let rb_b = MtlBuffer::from_slice(dev, &rel_bias).unwrap();
+        let snk_b = MtlBuffer::from_slice(dev, &sinks).unwrap();
+        let gate_b = MtlBuffer::from_slice(dev, &gate_bf).unwrap();
+
+        // Allocate FP16, Global Q4_0 (72 B/head), and SWA Q8 (128 B + 2 B scale/head) caches
+        let k_fp16 = MtlBuffer::alloc(dev, k_cap * n_head_kv * head_dim * 2).unwrap();
+        let v_fp16 = MtlBuffer::alloc(dev, k_cap * n_head_kv * head_dim * 2).unwrap();
+        let k_q4 = MtlBuffer::alloc(dev, k_cap * n_head_kv * 72).unwrap();
+        let v_q4 = MtlBuffer::alloc(dev, k_cap * n_head_kv * 72).unwrap();
+        let k_q8 = MtlBuffer::alloc(dev, k_cap * n_head_kv * head_dim).unwrap();
+        let v_q8 = MtlBuffer::alloc(dev, k_cap * n_head_kv * head_dim).unwrap();
+        let ks_q8 = MtlBuffer::alloc(dev, k_cap * n_head_kv * 2).unwrap();
+        let vs_q8 = MtlBuffer::alloc(dev, k_cap * n_head_kv * 2).unwrap();
+
+        let out_fp16 = MtlBuffer::alloc(dev, n_head * head_dim * 2).unwrap();
+        let out_q4_1p = MtlBuffer::alloc(dev, n_head * head_dim * 2).unwrap();
+        let out_q4_sk = MtlBuffer::alloc(dev, n_head * head_dim * 2).unwrap();
+        let out_q8_1p = MtlBuffer::alloc(dev, n_head * head_dim * 2).unwrap();
+        let out_q8_sk = MtlBuffer::alloc(dev, n_head * head_dim * 2).unwrap();
+        let part_o = MtlBuffer::alloc(dev, n_head * 4 * head_dim * 4).unwrap();
+        let part_ml = MtlBuffer::alloc(dev, n_head * 4 * 8).unwrap();
+
+        let kc_p = InkQkClipParams {
+            t: seq_len as u32,
+            n_heads: n_head_kv as u32,
+            head_dim: head_dim as u32,
+            has_scale: 0,
+            threshold: 22.627_417,
+            apply_tau: 0,
+            pos_start: 0,
+            k_cap: k_cap as u32,
+            is_swa: 0,
+            write_kv: 1,
+            log_floor_inv: 1.0 / 8192.0,
+            log_alpha: 0.1,
+        };
+        let vn_p = InkVNormParams {
+            t: seq_len as u32,
+            n_head_kv: n_head_kv as u32,
+            head_dim: head_dim as u32,
+            eps: 1e-6,
+            pos_start: 0,
+            k_cap: k_cap as u32,
+            is_swa: 0,
+            pad0: 0,
+        };
+        let ap_1p = InkAttnParams {
+            t: 1,
+            n_head: n_head as u32,
+            n_head_kv: n_head_kv as u32,
+            head_dim: head_dim as u32,
+            pos_start: (seq_len - 1) as u32,
+            k_cap: k_cap as u32,
+            is_swa: 0,
+            swa_window: 1024,
+            rel_len: rel_len as u32,
+            rel_extent: rel_extent as u32,
+            n_splits: 1,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+            gate_is_fp16: 0,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        let ap_sk = InkAttnParams { n_splits: 4, ..ap_1p };
+
+        run_cb(&ctx, |enc| {
+            // Write all 3 KV cache representations
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_k_clip_and_cache").unwrap(), &[(k_in_b.raw(), 0), (k_fp16.raw(), 0)], &[(2, bytemuck::bytes_of(&kc_p))], (n_head_kv, seq_len, 1), (32, 1, 1));
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_v_norm_and_cache").unwrap(), &[(v_in_b.raw(), 0), (v_fp16.raw(), 0)], &[(2, bytemuck::bytes_of(&vn_p))], (n_head_kv, seq_len, 1), (32, 1, 1));
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_k_clip_and_cache_q4_0").unwrap(), &[(k_in_b.raw(), 0), (k_q4.raw(), 0)], &[(2, bytemuck::bytes_of(&kc_p))], (n_head_kv, seq_len, 1), (32, 1, 1));
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_v_norm_and_cache_q4_0").unwrap(), &[(v_in_b.raw(), 0), (v_q4.raw(), 0)], &[(2, bytemuck::bytes_of(&vn_p))], (n_head_kv, seq_len, 1), (32, 1, 1));
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_k_clip_and_cache_q8").unwrap(), &[(k_in_b.raw(), 0), (k_q8.raw(), 0), (ks_q8.raw(), 0)], &[(3, bytemuck::bytes_of(&kc_p))], (n_head_kv, seq_len, 1), (32, 1, 1));
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_v_norm_and_cache_q8").unwrap(), &[(v_in_b.raw(), 0), (v_q8.raw(), 0), (vs_q8.raw(), 0)], &[(3, bytemuck::bytes_of(&vn_p))], (n_head_kv, seq_len, 1), (32, 1, 1));
+            MetalContext::barrier_all(enc);
+
+            // Single-pass FP16, Q4_0, Q8
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_attn_single_pass").unwrap(), &[(q_b.raw(), 0), (k_fp16.raw(), 0), (v_fp16.raw(), 0), (r_b.raw(), 0), (rb_b.raw(), 0), (snk_b.raw(), 0), (gate_b.raw(), 0), (out_fp16.raw(), 0)], &[(8, bytemuck::bytes_of(&ap_1p))], (n_head_kv, 1, 1), (32, gqa_ratio, 1));
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_attn_single_pass_q4_0").unwrap(), &[(q_b.raw(), 0), (k_q4.raw(), 0), (v_q4.raw(), 0), (r_b.raw(), 0), (rb_b.raw(), 0), (snk_b.raw(), 0), (gate_b.raw(), 0), (out_q4_1p.raw(), 0)], &[(8, bytemuck::bytes_of(&ap_1p))], (n_head_kv, 1, 1), (32, gqa_ratio, 1));
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_attn_single_pass_q8").unwrap(), &[(q_b.raw(), 0), (k_q8.raw(), 0), (v_q8.raw(), 0), (ks_q8.raw(), 0), (vs_q8.raw(), 0), (r_b.raw(), 0), (rb_b.raw(), 0), (snk_b.raw(), 0), (gate_b.raw(), 0), (out_q8_1p.raw(), 0)], &[(10, bytemuck::bytes_of(&ap_1p))], (n_head_kv, 1, 1), (32, gqa_ratio, 1));
+            MetalContext::barrier_all(enc);
+
+            // Split-K Q4_0 -> shared reduce
+            MetalContext::dispatch_3d(enc, ctx.pipeline("ink_attn_splitk_part_q4_0").unwrap(), &[(q_b.raw(), 0), (k_q4.raw(), 0), (v_q4.raw(), 0), (r_b.raw(), 0), (rb_b.raw(), 0), (snk_b.raw(), 0), (part_o.raw(), 0), (part_ml.raw(), 0)], &[(8, bytemuck::bytes_of(&ap_sk))], (n_head_kv, 4, 1), (32, gqa_ratio, 1));
+            MetalContext::barrier_all(enc);
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_attn_splitk_reduce").unwrap(), &[(part_o.raw(), 0), (part_ml.raw(), 0), (gate_b.raw(), 0), (out_q4_sk.raw(), 0)], &[(4, bytemuck::bytes_of(&ap_sk))], (n_head, 1, 1), (32, 1, 1));
+            MetalContext::barrier_all(enc);
+
+            // Split-K Q8 -> shared reduce
+            MetalContext::dispatch_3d(enc, ctx.pipeline("ink_attn_splitk_part_q8").unwrap(), &[(q_b.raw(), 0), (k_q8.raw(), 0), (v_q8.raw(), 0), (ks_q8.raw(), 0), (vs_q8.raw(), 0), (r_b.raw(), 0), (rb_b.raw(), 0), (snk_b.raw(), 0), (part_o.raw(), 0), (part_ml.raw(), 0)], &[(10, bytemuck::bytes_of(&ap_sk))], (n_head_kv, 4, 1), (32, gqa_ratio, 1));
+            MetalContext::barrier_all(enc);
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_attn_splitk_reduce").unwrap(), &[(part_o.raw(), 0), (part_ml.raw(), 0), (gate_b.raw(), 0), (out_q8_sk.raw(), 0)], &[(4, bytemuck::bytes_of(&ap_sk))], (n_head, 1, 1), (32, 1, 1));
+        });
+
+        let to_f32 = |buf: &MtlBuffer| -> Vec<f32> {
+            buf.as_slice::<u16>(n_head * head_dim)
+                .iter()
+                .map(|&u| bf16_to_f32(u))
+                .collect()
+        };
+        let cosine = |a: &[f32], b: &[f32]| -> f64 {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+        };
+        let ref_v = to_f32(&out_fp16);
+        let q4_1p_v = to_f32(&out_q4_1p);
+        let q4_sk_v = to_f32(&out_q4_sk);
+        let q8_1p_v = to_f32(&out_q8_1p);
+        let q8_sk_v = to_f32(&out_q8_sk);
+        let c_q4_1p = cosine(&ref_v, &q4_1p_v);
+        let c_q4_sk = cosine(&ref_v, &q4_sk_v);
+        let c_q4_self = cosine(&q4_1p_v, &q4_sk_v);
+        let c_q8_1p = cosine(&ref_v, &q8_1p_v);
+        let c_q8_sk = cosine(&ref_v, &q8_sk_v);
+        assert!(c_q4_1p > 0.992, "Q4_0 single-pass KV attention cos={c_q4_1p:.6} <= 0.992");
+        assert!(c_q4_sk > 0.992, "Q4_0 split-K KV attention cos={c_q4_sk:.6} <= 0.992");
+        assert!(c_q4_self > 0.9999, "Q4_0 1p vs split-K cos={c_q4_self:.6} <= 0.9999");
+        assert!(c_q8_1p > 0.9995, "Q8 single-pass KV attention cos={c_q8_1p:.6} <= 0.9995");
+        assert!(c_q8_sk > 0.9995, "Q8 split-K KV attention cos={c_q8_sk:.6} <= 0.9995");
+    }
+
+    #[test]
+    fn test_sprint_a3_metal_dflash2_conv_topk16_selector_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+
+        // 1. `ink_d2_grouped_conv_bf16` (prepare side=0 + finish side=1 with residual add)
+        let (b_rows, h) = (8usize, 256usize);
+        let groups = h / 16;
+        let proj_out = groups * 4;
+        let x_bf: Vec<u16> = (0..b_rows * h)
+            .map(|i| f32_to_bf16_rne(((i * 11 + 3) % 23) as f32 * 0.08 - 0.9))
+            .collect();
+        let coeff_bf: Vec<u16> = (0..b_rows * proj_out)
+            .map(|i| f32_to_bf16_rne(((i * 7 + 5) % 19) as f32 * 0.04 - 0.35))
+            .collect();
+        let base_k: Vec<f32> = (0..4 * h)
+            .map(|i| (((i * 5 + 1) % 17) as f32 - 8.0) * 0.05)
+            .collect();
+        let res_bf: Vec<u16> = (0..b_rows * h)
+            .map(|i| f32_to_bf16_rne(((i * 3 + 2) % 13) as f32 * 0.1 - 0.6))
+            .collect();
+
+        let x_b = MtlBuffer::from_slice(dev, &x_bf).unwrap();
+        let c_b = MtlBuffer::from_slice(dev, &coeff_bf).unwrap();
+        let bk_b = MtlBuffer::from_slice(dev, &base_k).unwrap();
+        let out_prep = MtlBuffer::alloc(dev, b_rows * h * 2).unwrap();
+        let out_fin = MtlBuffer::from_slice(dev, &res_bf).unwrap();
+        let p0 = InkD2ConvParams { b: b_rows as u32, h: h as u32, side: 0, add_to_out: 0 };
+        let p1 = InkD2ConvParams { b: b_rows as u32, h: h as u32, side: 1, add_to_out: 1 };
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_d2_grouped_conv_bf16").unwrap(), &[(x_b.raw(), 0), (c_b.raw(), 0), (bk_b.raw(), 0), (out_prep.raw(), 0)], &[(4, bytemuck::bytes_of(&p0))], (h.div_ceil(256), b_rows, 1), (256, 1, 1));
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_d2_grouped_conv_bf16").unwrap(), &[(x_b.raw(), 0), (c_b.raw(), 0), (bk_b.raw(), 0), (out_fin.raw(), 0)], &[(4, bytemuck::bytes_of(&p1))], (h.div_ceil(256), b_rows, 1), (256, 1, 1));
+        });
+        let got_p = out_prep.as_slice::<u16>(b_rows * h);
+        let got_f = out_fin.as_slice::<u16>(b_rows * h);
+        for r in 0..b_rows {
+            for col in 0..h {
+                let g = col >> 4;
+                let idx = r * h + col;
+                let mut exp0 = (base_k[col] + bf16_to_f32(coeff_bf[r * proj_out + g])) * bf16_to_f32(x_bf[idx]);
+                if r >= 1 {
+                    exp0 += (base_k[h + col] + bf16_to_f32(coeff_bf[r * proj_out + groups + g])) * bf16_to_f32(x_bf[idx - h]);
+                }
+                assert!((bf16_to_f32(got_p[idx]) - exp0).abs() <= 0.02 * exp0.abs().max(1.0));
+                let mut exp1 = (base_k[2 * h + col] + bf16_to_f32(coeff_bf[r * proj_out + 2 * groups + g])) * bf16_to_f32(x_bf[idx]);
+                if r >= 1 {
+                    exp1 += (base_k[3 * h + col] + bf16_to_f32(coeff_bf[r * proj_out + 3 * groups + g])) * bf16_to_f32(x_bf[idx - h]);
+                }
+                let exp_fin = bf16_to_f32(res_bf[idx]) + exp1;
+                assert!((bf16_to_f32(got_f[idx]) - exp_fin).abs() <= 0.02 * exp_fin.abs().max(1.0));
+            }
+        }
+
+        // 2. Exact 2-stage Top-16 over full Inkling vocab (`n_vocab = 200_058`, `K = 2`)
+        let (k_slots, n_vocab) = (2usize, 200_058usize);
+        let mut logits = vec![-5.0f32; k_slots * n_vocab];
+        let planted: [[(usize, f32); 16]; 2] = [
+            [
+                (17, 15.0), (199_999, 14.5), (50_123, 14.0), (1024, 13.5),
+                (77_777, 13.0), (123_456, 12.5), (42, 12.0), (88_888, 11.5),
+                (155_000, 11.0), (3_333, 10.5), (99_999, 10.0), (65_536, 9.5),
+                (200_057, 9.0), (1, 8.5), (140_000, 8.0), (25_000, 7.5),
+            ],
+            [
+                (200_000, 20.0), (12, 19.0), (100_001, 18.0), (9_999, 17.0),
+                (180_000, 16.0), (45_678, 15.0), (512, 14.0), (150_123, 13.0),
+                (33_333, 12.0), (66_666, 11.0), (111_111, 10.0), (777, 9.0),
+                (190_000, 8.0), (5_555, 7.0), (80_000, 6.0), (2_048, 5.0),
+            ],
+        ];
+        for s in 0..k_slots {
+            for &(vid, val) in &planted[s] {
+                logits[s * n_vocab + vid] = val;
+            }
+        }
+        let lg_b = MtlBuffer::from_slice(dev, &logits).unwrap();
+        let s1_i = MtlBuffer::alloc(dev, k_slots * 128 * 16 * 4).unwrap();
+        let s1_v = MtlBuffer::alloc(dev, k_slots * 128 * 16 * 4).unwrap();
+        let s2_i = MtlBuffer::alloc(dev, k_slots * 16 * 4).unwrap();
+        let s2_v = MtlBuffer::alloc(dev, k_slots * 16 * 4).unwrap();
+        let tkp = InkD2TopkParams { k: k_slots as u32, n_vocab: n_vocab as u32, row_stride: n_vocab as u32, pad0: 0 };
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_2d(enc, ctx.pipeline("ink_d2_topk16_stage1").unwrap(), &[(lg_b.raw(), 0), (s1_i.raw(), 0), (s1_v.raw(), 0)], &[(3, bytemuck::bytes_of(&tkp))], (128, k_slots, 1), (256, 1, 1));
+            MetalContext::barrier_all(enc);
+            MetalContext::dispatch_1d(enc, ctx.pipeline("ink_d2_topk16_stage2").unwrap(), &[(s1_i.raw(), 0), (s1_v.raw(), 0), (s2_i.raw(), 0), (s2_v.raw(), 0)], &[(4, bytemuck::bytes_of(&tkp))], (k_slots, 1, 1), (256, 1, 1));
+        });
+        let got_ids = s2_i.as_slice::<u32>(k_slots * 16);
+        let got_vals = s2_v.as_slice::<f32>(k_slots * 16);
+        for s in 0..k_slots {
+            for j in 0..16 {
+                assert_eq!(got_ids[s * 16 + j], planted[s][j].0 as u32, "Top-16 id mismatch at row={s} j={j}");
+                assert!((got_vals[s * 16 + j] - planted[s][j].1).abs() < 1e-5);
+            }
+        }
+
+        // 3. Rank-256 CandidateSelector walk (greedy parity vs CPU reference + stochastic prob sum = 1)
+        let (rank, small_v) = (256usize, 32usize);
+        let cb_rb = GgmlType::Q8_0.row_bytes(rank);
+        let mut pred_cb = vec![0u8; small_v * cb_rb];
+        let mut succ_cb = vec![0u8; small_v * cb_rb];
+        for v in 0..small_v {
+            let p_f: Vec<f32> = (0..rank).map(|r| (((v * 7 + r * 3) % 19) as f32 - 9.0) * 0.05).collect();
+            let s_f: Vec<f32> = (0..rank).map(|r| (((v * 11 + r * 5) % 23) as f32 - 11.0) * 0.05).collect();
+            quantize_f32_row_to_q8_0(&p_f, &mut pred_cb[v * cb_rb..(v + 1) * cb_rb]).unwrap();
+            quantize_f32_row_to_q8_0(&s_f, &mut succ_cb[v * cb_rb..(v + 1) * cb_rb]).unwrap();
+        }
+        let cand_ids: Vec<u32> = (0..k_slots * 16).map(|i| (i % small_v) as u32).collect();
+        let unary_vals: Vec<f32> = (0..k_slots * 16).map(|i| 4.0 - (i % 16) as f32 * 0.15).collect();
+        let h_proj_bf: Vec<u16> = (0..k_slots * rank)
+            .map(|i| f32_to_bf16_rne(((i * 13 + 1) % 17) as f32 * 0.06 - 0.5))
+            .collect();
+
+        let cid_b = MtlBuffer::from_slice(dev, &cand_ids).unwrap();
+        let un_b = MtlBuffer::from_slice(dev, &unary_vals).unwrap();
+        let hp_b = MtlBuffer::from_slice(dev, &h_proj_bf).unwrap();
+        let pcb_b = MtlBuffer::from_slice(dev, &pred_cb).unwrap();
+        let scb_b = MtlBuffer::from_slice(dev, &succ_cb).unwrap();
+        let out_d = MtlBuffer::alloc(dev, k_slots * 4).unwrap();
+        let out_c = MtlBuffer::alloc(dev, k_slots * 4).unwrap();
+        let out_qi = MtlBuffer::alloc(dev, k_slots * 16 * 4).unwrap();
+        let out_qp = MtlBuffer::alloc(dev, k_slots * 16 * 4).unwrap();
+
+        let sel_greedy = InkD2SelectorParams {
+            k: k_slots as u32,
+            rank: rank as u32,
+            anchor_tok: 5,
+            use_sampling: 0,
+            temperature: 0.0,
+            min_p: 0.0,
+            unary_softcap: 30.0,
+            pad0: 0,
+            seed: 42,
+            pad1: 0,
+        };
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_d2_selector_walk").unwrap(),
+                &[
+                    (cid_b.raw(), 0), (un_b.raw(), 0), (hp_b.raw(), 0),
+                    (pcb_b.raw(), 0), (scb_b.raw(), 0),
+                    (out_d.raw(), 0), (out_c.raw(), 0), (out_qi.raw(), 0), (out_qp.raw(), 0),
+                ],
+                &[(9, bytemuck::bytes_of(&sel_greedy))],
+                (1, 1, 1),
+                (512, 1, 1),
+            );
+        });
+        // Verify greedy walk against exact CPU calculation
+        let mut prev = 5usize;
+        let mut p_row = vec![0.0f32; rank];
+        let mut s_row = vec![0.0f32; rank];
+        for s in 0..k_slots {
+            dequant_row_f32(GgmlType::Q8_0, &pred_cb[prev * cb_rb..(prev + 1) * cb_rb], &mut p_row).unwrap();
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_tok = 0u32;
+            for c in 0..16 {
+                let cid = cand_ids[s * 16 + c] as usize;
+                dequant_row_f32(GgmlType::Q8_0, &succ_cb[cid * cb_rb..(cid + 1) * cb_rb], &mut s_row).unwrap();
+                let mut dot = 0.0f32;
+                for r in 0..rank {
+                    dot += p_row[r] * bf16_to_f32(h_proj_bf[s * rank + r]) * s_row[r];
+                }
+                let unary = 30.0 * (unary_vals[s * 16 + c] / 30.0).tanh();
+                let sc = unary + dot;
+                if sc > best_v {
+                    best_v = sc;
+                    best_tok = cid as u32;
+                }
+            }
+            assert_eq!(out_d.as_slice::<u32>(k_slots)[s], best_tok, "Selector greedy walk mismatch at slot {s}");
+            prev = best_tok as usize;
+        }
+        // Stochastic mode: probabilities must sum to 1.0 and picked token must be in top-16
+        let sel_stoch = InkD2SelectorParams { use_sampling: 1, temperature: 0.8, ..sel_greedy };
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_d2_selector_walk").unwrap(),
+                &[
+                    (cid_b.raw(), 0), (un_b.raw(), 0), (hp_b.raw(), 0),
+                    (pcb_b.raw(), 0), (scb_b.raw(), 0),
+                    (out_d.raw(), 0), (out_c.raw(), 0), (out_qi.raw(), 0), (out_qp.raw(), 0),
+                ],
+                &[(9, bytemuck::bytes_of(&sel_stoch))],
+                (1, 1, 1),
+                (512, 1, 1),
+            );
+        });
+        let st_d = out_d.as_slice::<u32>(k_slots);
+        let st_qi = out_qi.as_slice::<u32>(k_slots * 16);
+        let st_qp = out_qp.as_slice::<f32>(k_slots * 16);
+        for s in 0..k_slots {
+            let psum: f32 = st_qp[s * 16..(s + 1) * 16].iter().sum();
+            assert!((psum - 1.0).abs() < 1e-4, "Stochastic selector probs sum={psum} != 1.0");
+            assert!(st_qi[s * 16..(s + 1) * 16].contains(&st_d[s]));
+        }
     }
 }

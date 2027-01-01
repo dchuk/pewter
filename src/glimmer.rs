@@ -605,6 +605,92 @@ pub fn glimmer_cauchy_lm_head_enabled() -> bool {
     parse_env_bool("GLIMMER_CAUCHY_LM_HEAD").unwrap_or(false)
 }
 
+/// Resolve ORA 3-op `0x6400` FP16-magic IQ unpack + register-only `IQ4_XS` LUT + UZU branchless
+/// `0x5400` high-nibble unpack (`GLIMMER_ORA_IQ_OPT=1|0`, default `false` opt-in on Apple7 M1 Pro
+/// after `-2.03%` decode / `-1.18%` prefill A/B).
+pub fn glimmer_ora_iq_opt_enabled() -> bool {
+    parse_env_bool("GLIMMER_ORA_IQ_OPT").unwrap_or(false)
+}
+
+/// Resolve Q4_K superblock header + quant-word lo/hi nibble register reuse in MMA/prefill loops
+/// (`GLIMMER_Q4K_REG_REUSE=1|0`, default `false` opt-in on Apple7 M1 Pro after `-2.55%` decode /
+/// `-0.64%` prefill A/B).
+pub fn glimmer_q4k_reg_reuse_enabled() -> bool {
+    parse_env_bool("GLIMMER_Q4K_REG_REUSE").unwrap_or(false)
+}
+
+/// Resolve SWA half Split-K partitioning across Glimmer's 39 local SWA layers + per-group `s_qs`
+/// TG SRAM scale offload in Q8/K8V4 attention (`GLIMMER_SWA_HALF_SPLITK=1|0`, default `false`
+/// opt-in on Apple7 M1 Pro after `-2.76%` decode / `-0.97%` prefill at `pp512`).
+pub fn glimmer_swa_half_splitk_enabled() -> bool {
+    parse_env_bool("GLIMMER_SWA_HALF_SPLITK").unwrap_or(false)
+}
+
+/// Resolve opt-in startup GPU-quantized Gaussian Lloyd-Max draft `lm_head` bit-width
+/// (`GLIMMER_DRAFT_LMQ_BITS=0|2`, default `0` = off / keep default `vocab.bin`; `=2` quantizes
+/// `output.weight` at startup in ~0.15s to 2-bit `{-107, -32, +32, +107}` centroids across all
+/// 202K vocab rows with 0 disk bytes and 0 OOV).
+pub fn glimmer_draft_lmq_bits() -> u32 {
+    std::env::var("GLIMMER_DRAFT_LMQ_BITS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// Pick the active Q4_K MMA kernel variant `[base, _ora, _regreuse, _ora_regreuse]` from
+/// `(GLIMMER_ORA_IQ_OPT, GLIMMER_Q4K_REG_REUSE)` with zero heap allocation on the hot path.
+#[inline]
+fn select_q4k_mma_kernel(variants: [&'static str; 4]) -> &'static str {
+    let idx = usize::from(glimmer_ora_iq_opt_enabled())
+        | (usize::from(glimmer_q4k_reg_reuse_enabled()) << 1);
+    variants[idx]
+}
+
+/// Return `"_ora"` when `GLIMMER_ORA_IQ_OPT=1` and the given `(dtype, is_mma_or_prefill)` kernel
+/// has an ORA/UZU `_ora` variant in `shaders/iq_gemv.metal`.
+#[inline]
+fn iq_ora_suffix(dtype: GgmlType, is_mma_or_prefill: bool) -> &'static str {
+    if !glimmer_ora_iq_opt_enabled() {
+        return "";
+    }
+    if dtype == GgmlType::IQ4_XS {
+        return "_ora";
+    }
+    if is_mma_or_prefill
+        && matches!(
+            dtype,
+            GgmlType::Q5_K
+                | GgmlType::Q6_K
+                | GgmlType::IQ3_S
+                | GgmlType::IQ3_XXS
+                | GgmlType::IQ2_S
+                | GgmlType::IQ2_XS
+                | GgmlType::IQ2_XXS
+        )
+    {
+        "_ora"
+    } else {
+        ""
+    }
+}
+
+/// Map GGML IQ / Q5_K / Q6_K dtype to `GLIMMER_IDX_FMT_*` enum ID in `shaders/glimmer.metal`.
+#[inline]
+fn glimmer_idx_fmt_for_dtype(dtype: GgmlType) -> Result<u32> {
+    match dtype {
+        GgmlType::Q5_K => Ok(0),
+        GgmlType::IQ4_XS => Ok(1),
+        GgmlType::IQ3_S => Ok(2),
+        GgmlType::IQ3_XXS => Ok(3),
+        GgmlType::IQ2_S => Ok(4),
+        GgmlType::IQ2_XS => Ok(5),
+        GgmlType::IQ2_XXS => Ok(6),
+        GgmlType::IQ1_M => Ok(7),
+        GgmlType::Q6_K => Ok(8),
+        other => bail!("Unsupported IQ/K-quant format for GlimmerDraftLmq2: {other:?}"),
+    }
+}
+
 // =============================================================================
 // Public Configuration
 // =============================================================================
@@ -982,6 +1068,19 @@ struct GlimmerCauchyLmHeadParams {
     softcap: f32,
     safety_mult: f32,
     safety_add: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GlimmerLmq2Params {
+    m: u32,
+    n: u32,
+    b: u32,
+    fmt: u32,
+    logit_scale: f32,
+    softcap: f32,
+    pad0: u32,
+    pad1: u32,
 }
 
 // =============================================================================
@@ -1689,6 +1788,41 @@ pub fn choose_glimmer_r2_splits(t_len: usize, eff_keys: usize) -> u32 {
     };
     let n_tiles = eff_keys.div_ceil(8).max(1);
     desired.min(n_tiles).min(GLIMMER_MAX_ATTN_SPLITS).max(1) as u32
+}
+
+/// Layer-aware Split-K count (`ember-engine` `71b71f27`): halves Split-K partitions (capped `<= 16`)
+/// on Glimmer's 39 local SWA layers (`window > 0`) when `swa_half_splitk` is enabled, cutting
+/// `part_o`/`part_m`/`part_l` DRAM traffic in half while leaving the 13 global layers untouched.
+#[inline]
+pub fn choose_glimmer_attn_splits_for_layer(
+    t_len: usize,
+    eff_keys: usize,
+    is_swa: bool,
+    swa_half_splitk: bool,
+) -> u32 {
+    let base = choose_glimmer_attn_splits(t_len, eff_keys);
+    if is_swa && swa_half_splitk && base > 1 {
+        (base / 2).min(16).max(1)
+    } else {
+        base
+    }
+}
+
+/// Layer-aware `R=2` KV-sharing Split-K count (`ember-engine` `71b71f27`): halves Split-K partitions
+/// (capped `<= 16`) on Glimmer's 39 local SWA layers (`window > 0`) when `swa_half_splitk` is enabled.
+#[inline]
+pub fn choose_glimmer_r2_splits_for_layer(
+    t_len: usize,
+    eff_keys: usize,
+    is_swa: bool,
+    swa_half_splitk: bool,
+) -> u32 {
+    let base = choose_glimmer_r2_splits(t_len, eff_keys);
+    if is_swa && swa_half_splitk && base > 1 {
+        (base / 2).min(16).max(1)
+    } else {
+        base
+    }
 }
 
 /// Pure decision helper for `glimmer_gqa_attn_gated_r2_p1` dispatch (`GLIMMER_R2_KVSHARE`).
@@ -5810,6 +5944,109 @@ impl GlimmerCauchyLmHead {
     }
 }
 
+/// Startup GPU-quantized 2-bit Gaussian Lloyd-Max draft `lm_head` (`GLIMMER_DRAFT_LMQ_BITS=2`).
+/// Uses `{-107, -32, +32, +107}` centroids per 32-weight group (`10 B / 32 weights = 2.5 bpw`,
+/// ~1/4 of Q8 BW, 0 disk bytes, 0 OOV across all 202,048 vocab rows).
+pub struct GlimmerDraftLmq2 {
+    pub q_codes: MtlBuffer,
+    pub scales: MtlBuffer,
+    pub quantize_ms: f64,
+}
+
+impl GlimmerDraftLmq2 {
+    pub fn quantize_from_target(
+        ctx: &MetalContext,
+        output_weight: &MappedMetalSlice,
+        dtype: GgmlType,
+        iq_tables: &MtlBuffer,
+        vocab_size: usize,
+        hidden: usize,
+    ) -> Result<Self> {
+        if vocab_size == 0 || hidden == 0 || !hidden.is_multiple_of(256) {
+            bail!(
+                "GlimmerDraftLmq2 requires vocab_size > 0 and hidden multiple of 256 (got {vocab_size} x {hidden})"
+            );
+        }
+        let t0 = Instant::now();
+        let n_grp = hidden / 32;
+        let n_blocks = hidden / 256;
+        let q_codes = MtlBuffer::alloc(&ctx.device, vocab_size * n_grp * 8)?;
+        let scales = MtlBuffer::alloc(&ctx.device, vocab_size * n_grp * 2)?;
+
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        if dtype == GgmlType::Q4_K {
+            let p = GlimmerLmq2Params {
+                m: vocab_size as u32,
+                n: hidden as u32,
+                b: 0,
+                fmt: 0,
+                logit_scale: 0.0,
+                softcap: 0.0,
+                pad0: 0,
+                pad1: 0,
+            };
+            let pso = ctx.pipeline("glimmer_lmq2_quantize_q4k")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso,
+                &[
+                    (output_weight.buf.raw(), output_weight.inner_offset),
+                    (q_codes.raw(), 0),
+                    (scales.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&p))],
+                (vocab_size, n_blocks, 1),
+                (256, 1, 1),
+            );
+        } else {
+            let fmt = glimmer_idx_fmt_for_dtype(dtype)?;
+            let p = GlimmerLmq2Params {
+                m: vocab_size as u32,
+                n: hidden as u32,
+                b: 0,
+                fmt,
+                logit_scale: 0.0,
+                softcap: 0.0,
+                pad0: 0,
+                pad1: 0,
+            };
+            let pso = ctx.pipeline("glimmer_lmq2_quantize_iq")?;
+            MetalContext::dispatch_2d(
+                &enc,
+                pso,
+                &[
+                    (output_weight.buf.raw(), output_weight.inner_offset),
+                    (iq_tables.raw(), 0),
+                    (q_codes.raw(), 0),
+                    (scales.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&p))],
+                (vocab_size, n_blocks, 1),
+                (256, 1, 1),
+            );
+        }
+        enc.endEncoding();
+        cb.commit();
+        crate::metal::wait_command_buffer(&cb);
+        if let Some(err) = cb.error() {
+            bail!("Metal error during GlimmerDraftLmq2 quantization ({dtype:?}): {err:?}");
+        }
+        let quantize_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        ctx.register_resident(&[&q_codes, &scales]);
+        Ok(Self {
+            q_codes,
+            scales,
+            quantize_ms,
+        })
+    }
+
+    #[inline]
+    pub fn resident_bytes(&self) -> usize {
+        self.q_codes.len() + self.scales.len()
+    }
+}
+
 /// Native Rust + Metal 3.1/4.0 Muse Glimmer 1.5-30B inference engine.
 pub struct GlimmerEngine {
     pub ctx: MetalContext,
@@ -5821,6 +6058,7 @@ pub struct GlimmerEngine {
     output_weight_dtype: GgmlType,
     output_norm: MappedMetalSlice,
     cauchy_lm_head: Option<GlimmerCauchyLmHead>,
+    draft_lmq2: Option<GlimmerDraftLmq2>,
     iq_tables: MtlBuffer,
     layer_layouts: Vec<GlimmerLayerLayout>,
     weights: GlimmerWeightStore,
@@ -5888,6 +6126,27 @@ impl GlimmerEngine {
                 tau_atomic,
                 seed_rows: GLIMMER_CAUCHY_SEED_ROWS.min(hp.vocab_size).max(1),
             })
+        } else {
+            None
+        };
+
+        let draft_lmq2 = if glimmer_draft_lmq_bits() == 2 {
+            let lmq = GlimmerDraftLmq2::quantize_from_target(
+                &ctx,
+                &output_weight,
+                output_weight_dtype,
+                &iq_tables,
+                hp.vocab_size,
+                hp.hidden,
+            )?;
+            eprintln!(
+                "[glimmer-lmq2] GPU-quantized 2-bit Lloyd-Max draft lm_head ({} x {}, {:.1} MB, 0 OOV) in {:.1} ms",
+                hp.vocab_size,
+                hp.hidden,
+                lmq.resident_bytes() as f64 / (1024.0 * 1024.0),
+                lmq.quantize_ms,
+            );
+            Some(lmq)
         } else {
             None
         };
@@ -6119,6 +6378,7 @@ impl GlimmerEngine {
                 output_weight_dtype,
                 output_norm,
                 cauchy_lm_head,
+                draft_lmq2,
                 iq_tables,
                 layer_layouts,
                 weights,
@@ -6174,6 +6434,11 @@ impl GlimmerEngine {
     #[inline]
     pub fn iq_tables_buf(&self) -> &MtlBuffer {
         &self.iq_tables
+    }
+
+    #[inline]
+    pub fn draft_lmq2(&self) -> Option<&GlimmerDraftLmq2> {
+        self.draft_lmq2.as_ref()
     }
 
     /// Gather raw BF16 token embeddings directly from the SSD-streamed cache (also used by DFlash-2).
@@ -6233,6 +6498,7 @@ impl GlimmerEngine {
         self.output_weight.byte_len
             + self.output_norm.byte_len
             + self.cauchy_lm_head.as_ref().map_or(0, |c| c.resident_bytes())
+            + self.draft_lmq2.as_ref().map_or(0, |l| l.resident_bytes())
             + self.iq_tables.len()
             + layer_w_bytes
             + state.resident_bytes()
@@ -6346,7 +6612,12 @@ impl GlimmerEngine {
                     (64, 1, 1),
                 );
             } else if b <= 8 {
-                let pso = self.ctx.pipeline("q4k_gemv_smallb_b8")?;
+                let pso = self.ctx.pipeline(select_q4k_mma_kernel([
+                    "q4k_gemv_smallb_b8",
+                    "q4k_gemv_smallb_b8_ora",
+                    "q4k_gemv_smallb_b8_regreuse",
+                    "q4k_gemv_smallb_b8_ora_regreuse",
+                ]))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso,
@@ -6356,7 +6627,12 @@ impl GlimmerEngine {
                     (32, 1, 1),
                 );
             } else if b <= 16 {
-                let pso = self.ctx.pipeline("q4k_gemv_smallb")?;
+                let pso = self.ctx.pipeline(select_q4k_mma_kernel([
+                    "q4k_gemv_smallb",
+                    "q4k_gemv_smallb_ora",
+                    "q4k_gemv_smallb_regreuse",
+                    "q4k_gemv_smallb_ora_regreuse",
+                ]))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso,
@@ -6366,7 +6642,12 @@ impl GlimmerEngine {
                     (32, 1, 1),
                 );
             } else if use_quant_prefill_bm64(b) {
-                let pso = self.ctx.pipeline("q4k_gemm_prefill_bm64")?;
+                let pso = self.ctx.pipeline(select_q4k_mma_kernel([
+                    "q4k_gemm_prefill_bm64",
+                    "q4k_gemm_prefill_bm64_ora",
+                    "q4k_gemm_prefill_bm64_regreuse",
+                    "q4k_gemm_prefill_bm64_ora_regreuse",
+                ]))?;
                 MetalContext::dispatch_2d(
                     enc,
                     pso,
@@ -6376,7 +6657,12 @@ impl GlimmerEngine {
                     (128, 1, 1),
                 );
             } else {
-                let pso = self.ctx.pipeline("q4k_gemm_prefill")?;
+                let pso = self.ctx.pipeline(select_q4k_mma_kernel([
+                    "q4k_gemm_prefill",
+                    "q4k_gemm_prefill_ora",
+                    "q4k_gemm_prefill_regreuse",
+                    "q4k_gemm_prefill_ora_regreuse",
+                ]))?;
                 MetalContext::dispatch_2d(
                     enc,
                     pso,
@@ -6390,6 +6676,8 @@ impl GlimmerEngine {
         }
 
         let prefix = iq_kernel_prefix(w_dtype)?;
+        let ora_t14 = iq_ora_suffix(w_dtype, false);
+        let ora_mma = iq_ora_suffix(w_dtype, true);
         let bufs = [
             (x_buf, x_off),
             (w_buf, w_off),
@@ -6398,7 +6686,7 @@ impl GlimmerEngine {
         ];
         if b == 1 {
             let (rows_tg, tgs) = iq_t1_rows_tgs(w_dtype);
-            let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemv_t1"))?;
+            let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemv_t1{ora_t14}"))?;
             MetalContext::dispatch_1d(
                 enc,
                 pso,
@@ -6416,7 +6704,9 @@ impl GlimmerEngine {
                     (y_buf, y_off),
                     (self.iq_tables.raw(), 0),
                 ];
-                let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemv_t{b}_xt"))?;
+                let pso = self
+                    .ctx
+                    .pipeline(&format!("iq_{prefix}_gemv_t{b}_xt{ora_t14}"))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso,
@@ -6426,7 +6716,9 @@ impl GlimmerEngine {
                     (tgs, 1, 1),
                 );
             } else {
-                let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemv_t{b}"))?;
+                let pso = self
+                    .ctx
+                    .pipeline(&format!("iq_{prefix}_gemv_t{b}{ora_t14}"))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso,
@@ -6438,7 +6730,9 @@ impl GlimmerEngine {
             }
         } else if verify_b24 && b <= 8 {
             let (sb_rows, sb_tgs) = iq_smallb_rows_tgs(w_dtype);
-            let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemv_smallb_b8"))?;
+            let pso = self
+                .ctx
+                .pipeline(&format!("iq_{prefix}_gemv_smallb_b8{ora_mma}"))?;
             MetalContext::dispatch_1d(
                 enc,
                 pso,
@@ -6449,7 +6743,9 @@ impl GlimmerEngine {
             );
         } else if b <= 16 {
             let (sb_rows, sb_tgs) = iq_smallb_rows_tgs(w_dtype);
-            let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemv_smallb"))?;
+            let pso = self
+                .ctx
+                .pipeline(&format!("iq_{prefix}_gemv_smallb{ora_mma}"))?;
             MetalContext::dispatch_1d(
                 enc,
                 pso,
@@ -6459,7 +6755,9 @@ impl GlimmerEngine {
                 (sb_tgs, 1, 1),
             );
         } else if use_quant_prefill_bm64(b) {
-            let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemm_prefill_bm64"))?;
+            let pso = self
+                .ctx
+                .pipeline(&format!("iq_{prefix}_gemm_prefill_bm64{ora_mma}"))?;
             MetalContext::dispatch_2d(
                 enc,
                 pso,
@@ -6469,7 +6767,9 @@ impl GlimmerEngine {
                 (128, 1, 1),
             );
         } else {
-            let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemm_prefill"))?;
+            let pso = self
+                .ctx
+                .pipeline(&format!("iq_{prefix}_gemm_prefill{ora_mma}"))?;
             MetalContext::dispatch_2d(
                 enc,
                 pso,
@@ -6817,15 +7117,17 @@ impl GlimmerEngine {
                 t_len,
                 eff_keys,
             );
+        let is_swa = kv.window > 0;
+        let swa_half_splitk = glimmer_swa_half_splitk_enabled();
         let use_r2 = !force_swa_ring4
             && use_glimmer_r2_kvshare(kv.quant, hp.n_heads, hp.n_kv_heads, t_len);
         let use_1pass = !use_r2 && use_glimmer_attn_1pass(t_len, eff_keys);
         let splits: u32 = if use_r2 {
-            choose_glimmer_r2_splits(t_len, eff_keys)
+            choose_glimmer_r2_splits_for_layer(t_len, eff_keys, is_swa, swa_half_splitk)
         } else if use_1pass {
             1
         } else {
-            choose_glimmer_attn_splits(t_len, eff_keys)
+            choose_glimmer_attn_splits_for_layer(t_len, eff_keys, is_swa, swa_half_splitk)
         };
         let attn_p = GlimmerGqaAttnParams {
             t: t_len as u32,
@@ -6838,7 +7140,7 @@ impl GlimmerEngine {
             has_gate: 1,
             scale: hp.attn_scale,
             is_tree: is_tree_u32,
-            pad1: 0,
+            pad1: u32::from(!swa_half_splitk),
             pad2: 0,
             tree_depths,
             tree_anc_mask,
@@ -8082,7 +8384,12 @@ impl GlimmerEngine {
                     (64, 1, 1),
                 );
             } else if logit_rows <= 8 {
-                let pso_lm = self.ctx.pipeline("q4k_lm_head_batch_b8")?;
+                let pso_lm = self.ctx.pipeline(select_q4k_mma_kernel([
+                    "q4k_lm_head_batch_b8",
+                    "q4k_lm_head_batch_b8_ora",
+                    "q4k_lm_head_batch_b8_regreuse",
+                    "q4k_lm_head_batch_b8_ora_regreuse",
+                ]))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso_lm,
@@ -8092,7 +8399,12 @@ impl GlimmerEngine {
                     (32, 1, 1),
                 );
             } else {
-                let pso_lm = self.ctx.pipeline("q4k_lm_head_batch")?;
+                let pso_lm = self.ctx.pipeline(select_q4k_mma_kernel([
+                    "q4k_lm_head_batch",
+                    "q4k_lm_head_batch_ora",
+                    "q4k_lm_head_batch_regreuse",
+                    "q4k_lm_head_batch_ora_regreuse",
+                ]))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso_lm,
@@ -8104,6 +8416,8 @@ impl GlimmerEngine {
             }
         } else {
             let prefix = iq_kernel_prefix(self.output_weight_dtype)?;
+            let ora_t14 = iq_ora_suffix(self.output_weight_dtype, false);
+            let ora_mma = iq_ora_suffix(self.output_weight_dtype, true);
             let lm_bufs = [
                 (sc.x_norm.raw(), x_norm_byte_off),
                 (
@@ -8115,7 +8429,9 @@ impl GlimmerEngine {
             ];
             if logit_rows == 1 {
                 let (rows_tg, tgs) = iq_t1_rows_tgs(self.output_weight_dtype);
-                let pso_lm = self.ctx.pipeline(&format!("iq_{prefix}_lm_head_t1"))?;
+                let pso_lm = self
+                    .ctx
+                    .pipeline(&format!("iq_{prefix}_lm_head_t1{ora_t14}"))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso_lm,
@@ -8146,7 +8462,7 @@ impl GlimmerEngine {
                 ];
                 let pso_lm = self
                     .ctx
-                    .pipeline(&format!("iq_{prefix}_lm_head_t{logit_rows}_xt"))?;
+                    .pipeline(&format!("iq_{prefix}_lm_head_t{logit_rows}_xt{ora_t14}"))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso_lm,
@@ -8159,7 +8475,7 @@ impl GlimmerEngine {
                 let (sb_rows, sb_tgs) = iq_smallb_rows_tgs(self.output_weight_dtype);
                 let pso_lm = self
                     .ctx
-                    .pipeline(&format!("iq_{prefix}_lm_head_batch_b8"))?;
+                    .pipeline(&format!("iq_{prefix}_lm_head_batch_b8{ora_mma}"))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso_lm,
@@ -8170,7 +8486,9 @@ impl GlimmerEngine {
                 );
             } else {
                 let (sb_rows, sb_tgs) = iq_smallb_rows_tgs(self.output_weight_dtype);
-                let pso_lm = self.ctx.pipeline(&format!("iq_{prefix}_lm_head_batch"))?;
+                let pso_lm = self
+                    .ctx
+                    .pipeline(&format!("iq_{prefix}_lm_head_batch{ora_mma}"))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso_lm,
@@ -11861,7 +12179,12 @@ impl GlimmerDFlashDrafter {
                         (64, 1, 1),
                     );
                 } else if b <= 8 {
-                    let pso = ctx.pipeline("q4k_gemv_smallb_b8")?;
+                    let pso = ctx.pipeline(select_q4k_mma_kernel([
+                        "q4k_gemv_smallb_b8",
+                        "q4k_gemv_smallb_b8_ora",
+                        "q4k_gemv_smallb_b8_regreuse",
+                        "q4k_gemv_smallb_b8_ora_regreuse",
+                    ]))?;
                     MetalContext::dispatch_1d(
                         enc,
                         pso,
@@ -11871,7 +12194,12 @@ impl GlimmerDFlashDrafter {
                         (32, 1, 1),
                     );
                 } else if b <= 16 {
-                    let pso = ctx.pipeline("q4k_gemv_smallb")?;
+                    let pso = ctx.pipeline(select_q4k_mma_kernel([
+                        "q4k_gemv_smallb",
+                        "q4k_gemv_smallb_ora",
+                        "q4k_gemv_smallb_regreuse",
+                        "q4k_gemv_smallb_ora_regreuse",
+                    ]))?;
                     MetalContext::dispatch_1d(
                         enc,
                         pso,
@@ -11881,7 +12209,12 @@ impl GlimmerDFlashDrafter {
                         (32, 1, 1),
                     );
                 } else if use_quant_prefill_bm64(b) {
-                    let pso = ctx.pipeline("q4k_gemm_prefill_bm64")?;
+                    let pso = ctx.pipeline(select_q4k_mma_kernel([
+                        "q4k_gemm_prefill_bm64",
+                        "q4k_gemm_prefill_bm64_ora",
+                        "q4k_gemm_prefill_bm64_regreuse",
+                        "q4k_gemm_prefill_bm64_ora_regreuse",
+                    ]))?;
                     MetalContext::dispatch_2d(
                         enc,
                         pso,
@@ -11891,7 +12224,12 @@ impl GlimmerDFlashDrafter {
                         (128, 1, 1),
                     );
                 } else {
-                    let pso = ctx.pipeline("q4k_gemm_prefill")?;
+                    let pso = ctx.pipeline(select_q4k_mma_kernel([
+                        "q4k_gemm_prefill",
+                        "q4k_gemm_prefill_ora",
+                        "q4k_gemm_prefill_regreuse",
+                        "q4k_gemm_prefill_ora_regreuse",
+                    ]))?;
                     MetalContext::dispatch_2d(
                         enc,
                         pso,
@@ -12696,8 +13034,41 @@ impl GlimmerDFlashDrafter {
         let out_w = target.output_weight_slice();
         let out_dtype = target.output_weight_dtype();
 
-        // 4. Quantized LM head: pruned draft vocab (`vocab.bin`), 49k-tile shortlist, or full 202K vocab
-        if let Some(dv) = draft_vocab {
+        // 4. Quantized LM head: opt-in 2-bit Lloyd-Max (`GLIMMER_DRAFT_LMQ_BITS=2`),
+        //    pruned draft vocab (`vocab.bin`), 49k-tile shortlist, or full 202K vocab
+        if let Some(lmq2) = target.draft_lmq2() {
+            if n_slots * self.vocab_size * 4 > ring.draft_logits.len() {
+                bail!(
+                    "ring.draft_logits ({} B) too small for lmq2 n_slots={n_slots} x vocab={}",
+                    ring.draft_logits.len(),
+                    self.vocab_size
+                );
+            }
+            let lmq_p = GlimmerLmq2Params {
+                m: self.vocab_size as u32,
+                n: self.hidden as u32,
+                b: n_slots as u32,
+                fmt: 0,
+                logit_scale: 0.0,
+                softcap: 0.0,
+                pad0: 0,
+                pad1: 0,
+            };
+            let pso_lmq2 = ctx.pipeline("glimmer_lmq2_lm_head_batch")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso_lmq2,
+                &[
+                    (ring.x_norm.raw(), proposal_hs_off),
+                    (lmq2.q_codes.raw(), 0),
+                    (lmq2.scales.raw(), 0),
+                    (ring.draft_logits.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&lmq_p))],
+                (self.vocab_size.div_ceil(32), 1, 1),
+                (32, 1, 1),
+            );
+        } else if let Some(dv) = draft_vocab {
             let n_active = dv.padded_len();
             if n_slots * n_active * 4 > ring.draft_logits.len() {
                 bail!(
@@ -12760,7 +13131,12 @@ impl GlimmerDFlashDrafter {
                 pad1: 0,
             };
             if out_dtype == GgmlType::Q4_K {
-                let pso_lm_short = ctx.pipeline("q4k_lm_head_shortlist")?;
+                let pso_lm_short = ctx.pipeline(select_q4k_mma_kernel([
+                    "q4k_lm_head_shortlist",
+                    "q4k_lm_head_shortlist_ora",
+                    "q4k_lm_head_shortlist_regreuse",
+                    "q4k_lm_head_shortlist_ora_regreuse",
+                ]))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso_lm_short,
@@ -12776,7 +13152,9 @@ impl GlimmerDFlashDrafter {
                 );
             } else {
                 let prefix = iq_kernel_prefix(out_dtype)?;
-                let pso_lm_short = ctx.pipeline(&format!("iq_{prefix}_lm_head_shortlist"))?;
+                let ora_mma = iq_ora_suffix(out_dtype, true);
+                let pso_lm_short =
+                    ctx.pipeline(&format!("iq_{prefix}_lm_head_shortlist{ora_mma}"))?;
                 MetalContext::dispatch_1d(
                     enc,
                     pso_lm_short,
@@ -12805,9 +13183,19 @@ impl GlimmerDFlashDrafter {
             };
             if out_dtype == GgmlType::Q4_K {
                 let pso_lm = if n_slots <= 8 {
-                    ctx.pipeline("q4k_lm_head_batch_b8")?
+                    ctx.pipeline(select_q4k_mma_kernel([
+                        "q4k_lm_head_batch_b8",
+                        "q4k_lm_head_batch_b8_ora",
+                        "q4k_lm_head_batch_b8_regreuse",
+                        "q4k_lm_head_batch_b8_ora_regreuse",
+                    ]))?
                 } else {
-                    ctx.pipeline("q4k_lm_head_batch")?
+                    ctx.pipeline(select_q4k_mma_kernel([
+                        "q4k_lm_head_batch",
+                        "q4k_lm_head_batch_ora",
+                        "q4k_lm_head_batch_regreuse",
+                        "q4k_lm_head_batch_ora_regreuse",
+                    ]))?
                 };
                 MetalContext::dispatch_1d(
                     enc,
@@ -12823,10 +13211,13 @@ impl GlimmerDFlashDrafter {
                 );
             } else {
                 let prefix = iq_kernel_prefix(out_dtype)?;
+                let ora_t14 = iq_ora_suffix(out_dtype, false);
+                let ora_mma = iq_ora_suffix(out_dtype, true);
                 let verify_b24 = glimmer_verify_b24_enabled();
                 if verify_b24 && (2..=4).contains(&n_slots) {
                     let (rows_tg, tgs) = iq_t24_rows_tgs(out_dtype);
-                    let pso_lm = ctx.pipeline(&format!("iq_{prefix}_lm_head_t{n_slots}"))?;
+                    let pso_lm =
+                        ctx.pipeline(&format!("iq_{prefix}_lm_head_t{n_slots}{ora_t14}"))?;
                     MetalContext::dispatch_1d(
                         enc,
                         pso_lm,
@@ -12842,7 +13233,8 @@ impl GlimmerDFlashDrafter {
                     );
                 } else if verify_b24 && n_slots <= 8 {
                     let (sb_rows, sb_tgs) = iq_smallb_rows_tgs(out_dtype);
-                    let pso_lm = ctx.pipeline(&format!("iq_{prefix}_lm_head_batch_b8"))?;
+                    let pso_lm =
+                        ctx.pipeline(&format!("iq_{prefix}_lm_head_batch_b8{ora_mma}"))?;
                     MetalContext::dispatch_1d(
                         enc,
                         pso_lm,
@@ -12858,7 +13250,7 @@ impl GlimmerDFlashDrafter {
                     );
                 } else {
                     let (sb_rows, sb_tgs) = iq_smallb_rows_tgs(out_dtype);
-                    let pso_lm = ctx.pipeline(&format!("iq_{prefix}_lm_head_batch"))?;
+                    let pso_lm = ctx.pipeline(&format!("iq_{prefix}_lm_head_batch{ora_mma}"))?;
                     MetalContext::dispatch_1d(
                         enc,
                         pso_lm,
@@ -12878,7 +13270,9 @@ impl GlimmerDFlashDrafter {
         MetalContext::barrier_all(enc);
 
         // 5 & 6 CONCURRENTLY: top-16 reduction || selector_hidden projection
-        let (v_short, map_tiles, map_buf_raw) = if let Some(dv) = draft_vocab {
+        let (v_short, map_tiles, map_buf_raw) = if target.draft_lmq2().is_some() {
+            (self.vocab_size as u32, 0u32, shortlist.buffer().raw())
+        } else if let Some(dv) = draft_vocab {
             (dv.padded_len() as u32, 2u32, dv.buffer().raw())
         } else if self.use_shortlist {
             ((m_active * 16) as u32, 1u32, shortlist.buffer().raw())
@@ -13513,18 +13907,27 @@ impl GlimmerRuntime {
                     Some(ref p) => Some(MuseNeuralTreeSelector::load(p)?),
                     None => None,
                 };
-                let dv_gpu = match cfg.draft_vocab_path {
-                    Some(ref p) => {
-                        let pv = PrunedDraftVocab::load(p, engine.hp.vocab_size)?;
-                        Some(GlimmerDraftVocabGpu::new(&engine.ctx.device, pv)?)
+                let dv_gpu = if engine.draft_lmq2().is_some() {
+                    None
+                } else {
+                    match cfg.draft_vocab_path {
+                        Some(ref p) => {
+                            let pv = PrunedDraftVocab::load(p, engine.hp.vocab_size)?;
+                            Some(GlimmerDraftVocabGpu::new(&engine.ctx.device, pv)?)
+                        }
+                        None => None,
                     }
-                    None => None,
+                };
+                let draft_logits_override = if engine.draft_lmq2().is_some() {
+                    Some(engine.hp.vocab_size)
+                } else {
+                    dv_gpu.as_ref().map(|dv| dv.max_padded_len())
                 };
                 let ring = GlimmerDFlashRingState::new_with_draft_vocab(
                     &engine.ctx.device,
                     &dr,
                     GLIMMER_DFLASH_DEFAULT_MAX_CHUNK,
-                    dv_gpu.as_ref().map(|dv| dv.max_padded_len()),
+                    draft_logits_override,
                 )?;
                 let sl = GlimmerDFlashShortlist::new(&engine.ctx.device, engine.hp.vocab_size)?;
                 (Some(dr), Some(ring), Some(sl), neural_sel, dv_gpu)
@@ -13657,7 +14060,9 @@ impl GlimmerRuntime {
                         Some(sl) => format!(", layers={}/5(skip=D{sl})", dr.active_layers.len()),
                         None => String::new(),
                     };
-                    let vocab_tag = if let Some(ref dv) = rt.draft_vocab {
+                    let vocab_tag = if let Some(lmq2) = rt.engine.draft_lmq2() {
+                        format!("lmq2-full202k({:.0}ms)", lmq2.quantize_ms)
+                    } else if let Some(ref dv) = rt.draft_vocab {
                         format!("pruned({})", dv.base_len())
                     } else if dr.use_shortlist {
                         "shortlist".to_string()
@@ -22400,6 +22805,1021 @@ mod tests {
                     (ld - lc).abs() < 1e-5,
                     "Winning logit mismatch for {dtype:?}: dense={ld}, cauchy={lc}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn glimmer_ora_iq_opt_and_q4k_reg_reuse_gpu_parity() {
+        // 1. Pure suffix & kernel-selector routing checks
+        assert_eq!(
+            select_q4k_mma_kernel(["a", "b", "c", "d"]),
+            if glimmer_ora_iq_opt_enabled() && glimmer_q4k_reg_reuse_enabled() {
+                "d"
+            } else if glimmer_q4k_reg_reuse_enabled() {
+                "c"
+            } else if glimmer_ora_iq_opt_enabled() {
+                "b"
+            } else {
+                "a"
+            }
+        );
+
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        ctx.compile_library(
+            &[
+                ("q4k_gemv", include_str!("../shaders/q4k_gemv.metal")),
+                ("iq_gemv", include_str!("../shaders/iq_gemv.metal")),
+            ],
+            None,
+        )
+        .expect("compile q4k_gemv + iq_gemv");
+
+        let iq_tables = MtlBuffer::from_slice(&ctx.device, &build_iq_tables_gpu_bytes()).unwrap();
+        let m = 128usize;
+        let n = 512usize;
+        let n_sb = n / 256;
+        let mut rng = Rng64::new(0xA20A_0104_4B33_0001u64);
+
+        let make_blocks = |blk_bytes: usize, d_off: usize, dm_off: Option<usize>, rng: &mut Rng64| -> Vec<u8> {
+            let mut raw = vec![0u8; m * n_sb * blk_bytes];
+            for bi in 0..(m * n_sb) {
+                let blk = &mut raw[bi * blk_bytes..(bi + 1) * blk_bytes];
+                for byte in blk.iter_mut() {
+                    *byte = (rng.next_u64() & 0xFF) as u8;
+                }
+                let d_bits = f16::from_f32(0.002 + rng.next_f32() * 0.004).to_bits();
+                blk[d_off..d_off + 2].copy_from_slice(&d_bits.to_le_bytes());
+                if let Some(dmo) = dm_off {
+                    let dm_bits = f16::from_f32(0.001 + rng.next_f32() * 0.002).to_bits();
+                    blk[dmo..dmo + 2].copy_from_slice(&dm_bits.to_le_bytes());
+                }
+            }
+            raw
+        };
+
+        let w_q4k = MtlBuffer::from_slice(&ctx.device, &make_blocks(144, 0, Some(2), &mut rng)).unwrap();
+        let w_q5k = MtlBuffer::from_slice(&ctx.device, &make_blocks(176, 0, Some(2), &mut rng)).unwrap();
+        let w_q6k = MtlBuffer::from_slice(&ctx.device, &make_blocks(210, 208, None, &mut rng)).unwrap();
+        let w_iq4xs = MtlBuffer::from_slice(&ctx.device, &make_blocks(136, 0, None, &mut rng)).unwrap();
+        let w_iq3xxs = MtlBuffer::from_slice(&ctx.device, &make_blocks(98, 0, None, &mut rng)).unwrap();
+        let w_iq3s = MtlBuffer::from_slice(&ctx.device, &make_blocks(110, 0, None, &mut rng)).unwrap();
+        let w_iq2xs = MtlBuffer::from_slice(&ctx.device, &make_blocks(74, 0, None, &mut rng)).unwrap();
+        let w_iq2s = MtlBuffer::from_slice(&ctx.device, &make_blocks(82, 0, None, &mut rng)).unwrap();
+
+        let max_b = 70usize;
+        let x_bf16: Vec<u16> = (0..max_b * n)
+            .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 0.6))
+            .collect();
+        let x_buf = MtlBuffer::from_slice(&ctx.device, &x_bf16).unwrap();
+
+        // 2. Q4_K header/nibble register reuse + UZU 0x5400 high-nibble: 0-ULP bit-exact across ALL 4 variants!
+        let q4k_suffixes = ["_ora", "_regreuse", "_ora_regreuse"];
+        let q4k_cases: &[(&str, usize, bool, (usize, usize, usize), (usize, usize, usize))] = &[
+            ("q4k_gemv_smallb_b8", 6, false, (m.div_ceil(16), 1, 1), (32, 1, 1)),
+            ("q4k_gemv_smallb", 12, false, (m.div_ceil(32), 1, 1), (32, 1, 1)),
+            ("q4k_gemm_prefill", 37, false, (m.div_ceil(64), 37usize.div_ceil(32), 1), (128, 1, 1)),
+            ("q4k_gemm_prefill_bm64", 70, false, (m.div_ceil(32), 70usize.div_ceil(64), 1), (128, 1, 1)),
+            ("q4k_lm_head_batch_b8", 6, true, (m.div_ceil(32), 1, 1), (32, 1, 1)),
+            ("q4k_lm_head_batch", 12, true, (m.div_ceil(32), 1, 1), (32, 1, 1)),
+        ];
+        for &(base_name, b, is_lm, grid, tg) in q4k_cases {
+            let elem_bytes = if is_lm { 4 } else { 2 };
+            let y_base = MtlBuffer::alloc(&ctx.device, b * m * elem_bytes).unwrap();
+            let y_vars: Vec<MtlBuffer> = q4k_suffixes
+                .iter()
+                .map(|_| MtlBuffer::alloc(&ctx.device, b * m * elem_bytes).unwrap())
+                .collect();
+            let p = Q4kGemvParams {
+                m: m as u32,
+                n: n as u32,
+                b: b as u32,
+                out_f32: u32::from(is_lm),
+                logit_scale: if is_lm { 0.25 } else { 0.0 },
+                softcap: if is_lm { 20.0 } else { 0.0 },
+                pad0: 0,
+                pad1: u32::from(b > 16),
+            };
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            let pso_base = ctx.pipeline(base_name).unwrap();
+            if grid.1 > 1 {
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_base,
+                    &[(x_buf.raw(), 0), (w_q4k.raw(), 0), (y_base.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    grid,
+                    tg,
+                );
+            } else {
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_base,
+                    &[(x_buf.raw(), 0), (w_q4k.raw(), 0), (y_base.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    grid,
+                    tg,
+                );
+            }
+            for (suf, y_var) in q4k_suffixes.iter().zip(y_vars.iter()) {
+                let pso_v = ctx.pipeline(&format!("{base_name}{suf}")).unwrap();
+                if grid.1 > 1 {
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_v,
+                        &[(x_buf.raw(), 0), (w_q4k.raw(), 0), (y_var.raw(), 0)],
+                        &[(3, bytemuck::bytes_of(&p))],
+                        grid,
+                        tg,
+                    );
+                } else {
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        pso_v,
+                        &[(x_buf.raw(), 0), (w_q4k.raw(), 0), (y_var.raw(), 0)],
+                        &[(3, bytemuck::bytes_of(&p))],
+                        grid,
+                        tg,
+                    );
+                }
+            }
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error in {base_name}: {:?}", cb.error());
+
+            for (suf, y_var) in q4k_suffixes.iter().zip(y_vars.iter()) {
+                if is_lm {
+                    assert_eq!(
+                        y_var.as_slice::<u32>(b * m),
+                        y_base.as_slice::<u32>(b * m),
+                        "{base_name}{suf} must be 0-ULP bit-exact with {base_name}"
+                    );
+                } else {
+                    assert_eq!(
+                        y_var.as_slice::<u16>(b * m),
+                        y_base.as_slice::<u16>(b * m),
+                        "{base_name}{suf} must be 0-ULP bit-exact with {base_name}"
+                    );
+                }
+            }
+        }
+
+        // Q4_K shortlist 0-ULP bit-exact across all 4 variants
+        {
+            let b = 12usize;
+            let tile_ids: Vec<u32> = vec![0, 2, 3, 5, 6, 7];
+            let m_active = tile_ids.len();
+            let tiles_buf = MtlBuffer::from_slice(&ctx.device, &tile_ids).unwrap();
+            let sl_p = Q4kShortlistParams {
+                b: b as u32,
+                n: n as u32,
+                m_active: m_active as u32,
+                valid_vocab: m as u32,
+                logit_scale: 0.25,
+                softcap: 20.0,
+                pad0: 0,
+                pad1: 0,
+            };
+            let out_elems = b * m_active * 16;
+            let y_base = MtlBuffer::alloc(&ctx.device, out_elems * 4).unwrap();
+            let y_vars: Vec<MtlBuffer> = q4k_suffixes
+                .iter()
+                .map(|_| MtlBuffer::alloc(&ctx.device, out_elems * 4).unwrap())
+                .collect();
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_1d(
+                &enc,
+                ctx.pipeline("q4k_lm_head_shortlist").unwrap(),
+                &[
+                    (x_buf.raw(), 0),
+                    (w_q4k.raw(), 0),
+                    (tiles_buf.raw(), 0),
+                    (y_base.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&sl_p))],
+                ((m_active * 16).div_ceil(32), 1, 1),
+                (32, 1, 1),
+            );
+            for (suf, y_var) in q4k_suffixes.iter().zip(y_vars.iter()) {
+                MetalContext::dispatch_1d(
+                    &enc,
+                    ctx.pipeline(&format!("q4k_lm_head_shortlist{suf}")).unwrap(),
+                    &[
+                        (x_buf.raw(), 0),
+                        (w_q4k.raw(), 0),
+                        (tiles_buf.raw(), 0),
+                        (y_var.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&sl_p))],
+                    ((m_active * 16).div_ceil(32), 1, 1),
+                    (32, 1, 1),
+                );
+            }
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error in q4k_lm_head_shortlist: {:?}", cb.error());
+            for (suf, y_var) in q4k_suffixes.iter().zip(y_vars.iter()) {
+                assert_eq!(
+                    y_var.as_slice::<u32>(out_elems),
+                    y_base.as_slice::<u32>(out_elems),
+                    "q4k_lm_head_shortlist{suf} must be 0-ULP bit-exact"
+                );
+            }
+        }
+
+        // 3. IQ4_XS register-only LUT (T=1, T=4, T=4_xt, lm_head_t1, smallb_b8, smallb, prefill, bm64): 0-ULP bit-exact!
+        {
+            let xt_buf = MtlBuffer::alloc(&ctx.device, n * 8).unwrap();
+            let k_u32 = n as u32;
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_1d(
+                &enc,
+                ctx.pipeline("iq_transpose_x4").unwrap(),
+                &[(x_buf.raw(), 0), (xt_buf.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&k_u32))],
+                (n.div_ceil(256), 1, 1),
+                (256, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none());
+
+            let iq4xs_cases: &[(&str, usize, bool, bool, (usize, usize, usize), (usize, usize, usize))] = &[
+                ("iq_iq4xs_gemv_t1", 1, false, false, (m.div_ceil(16), 1, 1), (64, 1, 1)),
+                ("iq_iq4xs_gemv_t4", 4, false, false, (m.div_ceil(8), 1, 1), (64, 1, 1)),
+                ("iq_iq4xs_gemv_t4_xt", 4, false, true, (m.div_ceil(8), 1, 1), (64, 1, 1)),
+                ("iq_iq4xs_lm_head_t1", 1, true, false, (m.div_ceil(16), 1, 1), (64, 1, 1)),
+                ("iq_iq4xs_gemv_smallb_b8", 6, false, false, (m.div_ceil(64), 1, 1), (128, 1, 1)),
+                ("iq_iq4xs_gemv_smallb", 12, false, false, (m.div_ceil(64), 1, 1), (128, 1, 1)),
+                ("iq_iq4xs_gemm_prefill", 37, false, false, (m.div_ceil(64), 37usize.div_ceil(32), 1), (128, 1, 1)),
+                ("iq_iq4xs_gemm_prefill_bm64", 70, false, false, (m.div_ceil(32), 70usize.div_ceil(64), 1), (128, 1, 1)),
+            ];
+            for &(base_name, b, is_lm, use_xt, grid, tg) in iq4xs_cases {
+                let elem_bytes = if is_lm { 4 } else { 2 };
+                let y_ref = MtlBuffer::alloc(&ctx.device, b * m * elem_bytes).unwrap();
+                let y_ora = MtlBuffer::alloc(&ctx.device, b * m * elem_bytes).unwrap();
+                let p = Q4kGemvParams {
+                    m: m as u32,
+                    n: n as u32,
+                    b: b as u32,
+                    out_f32: u32::from(is_lm),
+                    logit_scale: if is_lm { 0.25 } else { 0.0 },
+                    softcap: if is_lm { 20.0 } else { 0.0 },
+                    pad0: 0,
+                    pad1: u32::from(b > 16),
+                };
+                let x_in = if use_xt { xt_buf.raw() } else { x_buf.raw() };
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                for (name, out) in [
+                    (base_name.to_string(), &y_ref),
+                    (format!("{base_name}_ora"), &y_ora),
+                ] {
+                    let pso = ctx.pipeline(&name).unwrap();
+                    let bufs = [
+                        (x_in, 0),
+                        (w_iq4xs.raw(), 0),
+                        (out.raw(), 0),
+                        (iq_tables.raw(), 0),
+                    ];
+                    if grid.1 > 1 {
+                        MetalContext::dispatch_2d(
+                            &enc,
+                            pso,
+                            &bufs,
+                            &[(4, bytemuck::bytes_of(&p))],
+                            grid,
+                            tg,
+                        );
+                    } else {
+                        MetalContext::dispatch_1d(
+                            &enc,
+                            pso,
+                            &bufs,
+                            &[(4, bytemuck::bytes_of(&p))],
+                            grid,
+                            tg,
+                        );
+                    }
+                }
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                assert!(cb.error().is_none(), "Metal error in {base_name}_ora: {:?}", cb.error());
+                if is_lm {
+                    // Under `-ffast-math`, `as_type<half2>(...) - 1152.0h` can contract with
+                    // downstream FP32 FMA by a few f32 ULPs (~2e-6); verify tight FP32 parity.
+                    let got = y_ora.as_slice::<f32>(b * m);
+                    let exp = y_ref.as_slice::<f32>(b * m);
+                    let max_abs = got
+                        .iter()
+                        .zip(exp.iter())
+                        .map(|(&a, &b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_abs <= 1e-5,
+                        "{base_name}_ora register-LUT f32 max_abs={max_abs:.3e} > 1e-5"
+                    );
+                } else {
+                    assert_eq!(
+                        y_ora.as_slice::<u16>(b * m),
+                        y_ref.as_slice::<u16>(b * m),
+                        "{base_name}_ora register-LUT must be 0-ULP bit-exact"
+                    );
+                }
+            }
+        }
+
+        // 4. Q5_K & Q6_K UZU 0x5400/0x6400 unpack (0-ULP bit-exact) + IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S
+        //    3-op 0x6400 FP16-magic scaled unpack + odd_scale (tight FP16 parity)
+        let iq_formats: &[(&str, &MtlBuffer, usize, usize, bool)] = &[
+            ("q5k", &w_q5k, 64, 128, true),
+            ("q6k", &w_q6k, 64, 128, true),
+            ("iq2xs", &w_iq2xs, 32, 32, false),
+            ("iq2s", &w_iq2s, 64, 128, false),
+            ("iq3xxs", &w_iq3xxs, 64, 128, false),
+            ("iq3s", &w_iq3s, 64, 128, false),
+        ];
+        for &(prefix, w_buf, sb_rows, sb_tgs, expect_exact) in iq_formats {
+            let sub_cases: &[(&str, usize, (usize, usize, usize), (usize, usize, usize))] = &[
+                ("gemv_smallb_b8", 6, (m.div_ceil(sb_rows), 1, 1), (sb_tgs, 1, 1)),
+                ("gemv_smallb", 12, (m.div_ceil(sb_rows), 1, 1), (sb_tgs, 1, 1)),
+                ("gemm_prefill", 37, (m.div_ceil(64), 37usize.div_ceil(32), 1), (128, 1, 1)),
+            ];
+            for &(op, b, grid, tg) in sub_cases {
+                let y_ref = MtlBuffer::alloc(&ctx.device, b * m * 2).unwrap();
+                let y_ora = MtlBuffer::alloc(&ctx.device, b * m * 2).unwrap();
+                let p = Q4kGemvParams {
+                    m: m as u32,
+                    n: n as u32,
+                    b: b as u32,
+                    out_f32: 0,
+                    logit_scale: 0.0,
+                    softcap: 0.0,
+                    pad0: 0,
+                    pad1: u32::from(b > 16),
+                };
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                for (name, out) in [
+                    (format!("iq_{prefix}_{op}"), &y_ref),
+                    (format!("iq_{prefix}_{op}_ora"), &y_ora),
+                ] {
+                    let pso = ctx.pipeline(&name).unwrap();
+                    let bufs = [
+                        (x_buf.raw(), 0),
+                        (w_buf.raw(), 0),
+                        (out.raw(), 0),
+                        (iq_tables.raw(), 0),
+                    ];
+                    if grid.1 > 1 {
+                        MetalContext::dispatch_2d(
+                            &enc,
+                            pso,
+                            &bufs,
+                            &[(4, bytemuck::bytes_of(&p))],
+                            grid,
+                            tg,
+                        );
+                    } else {
+                        MetalContext::dispatch_1d(
+                            &enc,
+                            pso,
+                            &bufs,
+                            &[(4, bytemuck::bytes_of(&p))],
+                            grid,
+                            tg,
+                        );
+                    }
+                }
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                assert!(cb.error().is_none(), "Metal error in iq_{prefix}_{op}_ora: {:?}", cb.error());
+
+                let ref_u = y_ref.as_slice::<u16>(b * m);
+                let ora_u = y_ora.as_slice::<u16>(b * m);
+                if expect_exact {
+                    assert_eq!(
+                        ora_u, ref_u,
+                        "iq_{prefix}_{op}_ora must be 0-ULP bit-exact with baseline"
+                    );
+                } else {
+                    let mut sum_sq_err = 0.0f64;
+                    let mut sum_sq_ref = 0.0f64;
+                    let mut max_diff = 0.0f32;
+                    let mut max_bf16_ulp = 0u32;
+                    for i in 0..(b * m) {
+                        let a = bf16_to_f32(ref_u[i]);
+                        let c = bf16_to_f32(ora_u[i]);
+                        assert!(a.is_finite() && c.is_finite(), "Non-finite in iq_{prefix}_{op}_ora");
+                        let d = (a - c).abs();
+                        if d > max_diff {
+                            max_diff = d;
+                        }
+                        if ref_u[i] != ora_u[i] {
+                            let ulp = if (ref_u[i] ^ ora_u[i]) & 0x8000 == 0 {
+                                ref_u[i].abs_diff(ora_u[i]) as u32
+                            } else {
+                                ((ref_u[i] & 0x7FFF) as u32) + ((ora_u[i] & 0x7FFF) as u32)
+                            };
+                            if ulp > max_bf16_ulp {
+                                max_bf16_ulp = ulp;
+                            }
+                        }
+                        sum_sq_err += (d as f64) * (d as f64);
+                        sum_sq_ref += (a as f64) * (a as f64);
+                    }
+                    assert!(sum_sq_ref > 1e-6, "Zero reference output in iq_{prefix}_{op}");
+                    let rel_l2 = (sum_sq_err / sum_sq_ref).sqrt();
+                    let ref_rms = (sum_sq_ref / (b * m) as f64).sqrt() as f32;
+                    let max_rel_rms = max_diff / ref_rms.max(1.0);
+                    assert!(
+                        rel_l2 < 2e-3 && max_rel_rms < 2.5e-2,
+                        "iq_{prefix}_{op}_ora parity mismatch: rel_l2={rel_l2:.3e}, max_diff={max_diff:.3e}, ref_rms={ref_rms:.3e}, max_rel_rms={max_rel_rms:.3e}, max_bf16_ulp={max_bf16_ulp}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glimmer_swa_half_splitk_and_lloydmax_lmq_parity() {
+        // 1. Pure SWA half Split-K selection checks (39 SWA layers halved & <= 16; 13 global untouched)
+        assert_eq!(choose_glimmer_attn_splits_for_layer(1, 2048, false, true), 12);
+        assert_eq!(choose_glimmer_attn_splits_for_layer(1, 2048, true, false), 12);
+        assert_eq!(choose_glimmer_attn_splits_for_layer(1, 2048, true, true), 6);
+        assert_eq!(choose_glimmer_attn_splits_for_layer(1, 16_384, true, true), 14);
+        assert_eq!(choose_glimmer_r2_splits_for_layer(4, 2048, false, true), 8);
+        assert_eq!(choose_glimmer_r2_splits_for_layer(4, 2048, true, false), 8);
+        assert_eq!(choose_glimmer_r2_splits_for_layer(4, 2048, true, true), 4);
+        assert_eq!(choose_glimmer_r2_splits_for_layer(8, 2048, true, true), 3);
+        assert_eq!(choose_glimmer_r2_splits_for_layer(16, 2048, true, true), 2);
+        assert_eq!(choose_glimmer_r2_splits_for_layer(4, 256, true, true), 1);
+
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        ctx.compile_library(&[("glimmer", include_str!("../shaders/glimmer.metal"))], None)
+            .expect("compile glimmer.metal");
+
+        let iq_tables = MtlBuffer::from_slice(&ctx.device, &build_iq_tables_gpu_bytes()).unwrap();
+        let mut rng = Rng64::new(0xE3B3_57A0_1107_0002u64);
+
+        // 2. GPU SWA half Split-K + `s_qs` TG SRAM scale offload parity across Q8 & K8V4 attention
+        {
+            let n_q = 32usize;
+            let n_kv = 2usize;
+            let d = 128usize;
+            let scale = 1.0f32 / (d as f32).sqrt();
+            let k_cap = 2560usize;
+            let window = 2048u32;
+            let pos0 = 2040usize;
+            let t_len = 6usize;
+
+            let q_bf16: Vec<u16> = (0..t_len * n_q * d)
+                .map(|i| {
+                    let trend = ((i % d) as f32 * 0.13).sin() * 0.55;
+                    f32_to_bf16_rne(trend + (rng.next_f32() * 2.0 - 1.0) * 0.85)
+                })
+                .collect();
+            let g_bf16: Vec<u16> = (0..t_len * n_q * d)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 1.2))
+                .collect();
+            let k_q: Vec<i8> = (0..n_kv * k_cap * d)
+                .map(|i| {
+                    let trend = ((i % d) as f32 * 0.13).sin() * 42.0;
+                    (trend + (rng.next_f32() * 2.0 - 1.0) * 70.0)
+                        .round()
+                        .clamp(-125.0, 125.0) as i8
+                })
+                .collect();
+            let v_q: Vec<i8> = (0..n_kv * k_cap * d)
+                .map(|i| {
+                    let trend = ((i % d) as f32 * 0.09).cos() * 48.0;
+                    (trend + (rng.next_f32() * 2.0 - 1.0) * 60.0)
+                        .round()
+                        .clamp(-125.0, 125.0) as i8
+                })
+                .collect();
+            let v_q4: Vec<u8> = (0..n_kv * k_cap * (d / 2))
+                .map(|_| (rng.next_u64() & 0xFF) as u8)
+                .collect();
+            let k_s: Vec<u16> = (0..n_kv * k_cap * 4)
+                .map(|_| f16::from_f32(0.008 + rng.next_f32() * 0.010).to_bits())
+                .collect();
+            let v_s: Vec<u16> = (0..n_kv * k_cap * 4)
+                .map(|_| f16::from_f32(0.005 + rng.next_f32() * 0.006).to_bits())
+                .collect();
+
+            let q_buf = MtlBuffer::from_slice(&ctx.device, &q_bf16).unwrap();
+            let g_buf = MtlBuffer::from_slice(&ctx.device, &g_bf16).unwrap();
+            let kq_buf = MtlBuffer::from_slice(&ctx.device, &k_q).unwrap();
+            let ks_buf = MtlBuffer::from_slice(&ctx.device, &k_s).unwrap();
+            let vq_buf = MtlBuffer::from_slice(&ctx.device, &v_q).unwrap();
+            let vq4_buf = MtlBuffer::from_slice(&ctx.device, &v_q4).unwrap();
+            let vs_buf = MtlBuffer::from_slice(&ctx.device, &v_s).unwrap();
+
+            let n_elem = t_len * n_q * d;
+            let out_r2_full = MtlBuffer::alloc(&ctx.device, n_elem * 2).unwrap();
+            let out_r2_half = MtlBuffer::alloc(&ctx.device, n_elem * 2).unwrap();
+            let out_1p_reg = MtlBuffer::alloc(&ctx.device, n_elem * 2).unwrap();
+            let out_1p_sqs = MtlBuffer::alloc(&ctx.device, n_elem * 2).unwrap();
+            let out_k8v4_reg = MtlBuffer::alloc(&ctx.device, n_elem * 2).unwrap();
+            let out_k8v4_sqs = MtlBuffer::alloc(&ctx.device, n_elem * 2).unwrap();
+            let out_p1_full = MtlBuffer::alloc(&ctx.device, n_q * d * 2).unwrap();
+            let out_p1_half = MtlBuffer::alloc(&ctx.device, n_q * d * 2).unwrap();
+
+            let max_sp = 12usize;
+            let part_o = MtlBuffer::alloc(&ctx.device, n_q * t_len * max_sp * d * 4).unwrap();
+            let part_m = MtlBuffer::alloc(&ctx.device, n_q * t_len * max_sp * 4).unwrap();
+            let part_l = MtlBuffer::alloc(&ctx.device, n_q * t_len * max_sp * 4).unwrap();
+
+            let base_ap = GlimmerGqaAttnParams {
+                t: t_len as u32,
+                pos0: pos0 as u32,
+                k_cap: k_cap as u32,
+                window,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                splits: 1,
+                has_gate: 1,
+                scale,
+                is_tree: 0,
+                pad1: 0,
+                pad2: 0,
+                tree_depths: [0; 4],
+                tree_anc_mask: [0; 8],
+            };
+            let ap_r2_full = GlimmerGqaAttnParams { splits: 6, pad1: 1, ..base_ap };
+            let ap_r2_half = GlimmerGqaAttnParams { splits: 3, pad1: 0, ..base_ap };
+            let ap_1p_reg = GlimmerGqaAttnParams { splits: 1, pad1: 1, ..base_ap };
+            let ap_1p_sqs = GlimmerGqaAttnParams { splits: 1, pad1: 0, ..base_ap };
+            let ap_p1_full = GlimmerGqaAttnParams { t: 1, splits: 12, pad1: 1, ..base_ap };
+            let ap_p1_half = GlimmerGqaAttnParams { t: 1, splits: 6, pad1: 0, ..base_ap };
+            let q_pairs = t_len.div_ceil(2);
+
+            let pso_r2_p1 = ctx.pipeline("glimmer_gqa_attn_gated_r2_p1").unwrap();
+            let pso_p1 = ctx.pipeline("glimmer_gqa_attn_gated_p1").unwrap();
+            let pso_p2 = ctx.pipeline("glimmer_gqa_attn_gated_p2").unwrap();
+            let pso_1p = ctx.pipeline("glimmer_gqa_attn_gated_1pass").unwrap();
+            let pso_k8v4_1p = ctx.pipeline("glimmer_gqa_attn_gated_k8v4_1pass").unwrap();
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            // R=2 full splits (6, reg qs) vs half splits (3, s_qs)
+            for (ap, out) in [(ap_r2_full, &out_r2_full), (ap_r2_half, &out_r2_half)] {
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_r2_p1,
+                    &[
+                        (q_buf.raw(), 0),
+                        (kq_buf.raw(), 0),
+                        (ks_buf.raw(), 0),
+                        (vq_buf.raw(), 0),
+                        (vs_buf.raw(), 0),
+                        (g_buf.raw(), 0),
+                        (out.raw(), 0),
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                    ],
+                    &[(10, bytemuck::bytes_of(&ap))],
+                    (1, n_kv, q_pairs * ap.splits as usize),
+                    (32, 4, 1),
+                );
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_p2,
+                    &[
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                        (g_buf.raw(), 0),
+                        (out.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&ap))],
+                    (1, n_q, t_len),
+                    (32, 1, 1),
+                );
+            }
+            // p1 T=1 full splits (12, reg qs) vs half splits (6, s_qs)
+            for (ap, out) in [(ap_p1_full, &out_p1_full), (ap_p1_half, &out_p1_half)] {
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_p1,
+                    &[
+                        (q_buf.raw(), 0),
+                        (kq_buf.raw(), 0),
+                        (ks_buf.raw(), 0),
+                        (vq_buf.raw(), 0),
+                        (vs_buf.raw(), 0),
+                        (g_buf.raw(), 0),
+                        (out.raw(), 0),
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                    ],
+                    &[(10, bytemuck::bytes_of(&ap))],
+                    (1, n_kv, ap.splits as usize),
+                    (32, 4, 1),
+                );
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_p2,
+                    &[
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                        (g_buf.raw(), 0),
+                        (out.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&ap))],
+                    (1, n_q, 1),
+                    (32, 1, 1),
+                );
+            }
+            // 1pass Q8 and K8V4: s_qs (pad1=0) vs reg qs (pad1=1) must be 0-ULP bit-exact!
+            for (ap, out) in [(ap_1p_reg, &out_1p_reg), (ap_1p_sqs, &out_1p_sqs)] {
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_1p,
+                    &[
+                        (q_buf.raw(), 0),
+                        (kq_buf.raw(), 0),
+                        (ks_buf.raw(), 0),
+                        (vq_buf.raw(), 0),
+                        (vs_buf.raw(), 0),
+                        (g_buf.raw(), 0),
+                        (out.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&ap))],
+                    (1, n_kv, t_len),
+                    (32, 4, 1),
+                );
+            }
+            for (ap, out) in [(ap_1p_reg, &out_k8v4_reg), (ap_1p_sqs, &out_k8v4_sqs)] {
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_k8v4_1p,
+                    &[
+                        (q_buf.raw(), 0),
+                        (kq_buf.raw(), 0),
+                        (ks_buf.raw(), 0),
+                        (vq4_buf.raw(), 0),
+                        (vs_buf.raw(), 0),
+                        (g_buf.raw(), 0),
+                        (out.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&ap))],
+                    (1, n_kv, t_len),
+                    (32, 4, 1),
+                );
+            }
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error in SWA half Split-K test: {:?}", cb.error());
+
+            // 1pass s_qs vs reg qs: 0-ULP bit-exact!
+            assert_eq!(
+                out_1p_sqs.as_slice::<u16>(n_elem),
+                out_1p_reg.as_slice::<u16>(n_elem),
+                "glimmer_gqa_attn_gated_1pass s_qs offload must be 0-ULP bit-exact"
+            );
+            assert_eq!(
+                out_k8v4_sqs.as_slice::<u16>(n_elem),
+                out_k8v4_reg.as_slice::<u16>(n_elem),
+                "glimmer_gqa_attn_gated_k8v4_1pass s_qs offload must be 0-ULP bit-exact"
+            );
+
+            // R=2 and p1 full splits vs SWA half splits: exact Split-K parity
+            for (tag, a_u, b_u) in [
+                (
+                    "r2_p1_half_vs_full",
+                    out_r2_full.as_slice::<u16>(n_elem),
+                    out_r2_half.as_slice::<u16>(n_elem),
+                ),
+                (
+                    "p1_t1_half_vs_full",
+                    out_p1_full.as_slice::<u16>(n_q * d),
+                    out_p1_half.as_slice::<u16>(n_q * d),
+                ),
+            ] {
+                let mut sum_sq_err = 0.0f64;
+                let mut sum_sq_ref = 0.0f64;
+                let mut max_diff = 0.0f32;
+                for (&au, &bu) in a_u.iter().zip(b_u.iter()) {
+                    let a = bf16_to_f32(au);
+                    let b = bf16_to_f32(bu);
+                    assert!(a.is_finite() && b.is_finite(), "Non-finite in {tag}");
+                    let diff = (a - b).abs();
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                    sum_sq_err += (diff as f64) * (diff as f64);
+                    sum_sq_ref += (a as f64) * (a as f64);
+                }
+                let rel_l2 = (sum_sq_err / sum_sq_ref.max(1e-12)).sqrt();
+                assert!(
+                    rel_l2 < 1e-3 && max_diff < 5e-3,
+                    "SWA half Split-K ({tag}) mismatch: rel_l2={rel_l2:.3e}, max_diff={max_diff:.3e}"
+                );
+            }
+        }
+
+        // 3. 2-bit Gaussian Lloyd-Max GPU quantization cosine similarity (> 0.92) & GPU matvec accuracy
+        {
+            let m = 128usize;
+            let n = 512usize;
+            let n_grp = n / 32;
+            let n_sb = n / 256;
+
+            // Box-Muller Gaussian weights W ~ N(0, 0.04^2)
+            let mut w_f32 = vec![0.0f32; m * n];
+            for chunk in w_f32.chunks_exact_mut(2) {
+                let u1 = rng.next_f32().clamp(1e-6, 1.0 - 1e-6);
+                let u2 = rng.next_f32();
+                let r = (-2.0 * u1.ln()).sqrt() * 0.04;
+                let theta = std::f32::consts::TAU * u2;
+                chunk[0] = r * theta.cos();
+                chunk[1] = r * theta.sin();
+            }
+            let w_f32_buf = MtlBuffer::from_slice(&ctx.device, &w_f32).unwrap();
+            let qc_buf = MtlBuffer::alloc(&ctx.device, m * n_grp * 8).unwrap();
+            let sc_buf = MtlBuffer::alloc(&ctx.device, m * n_grp * 2).unwrap();
+
+            // Also verify direct Q4_K and IQ4_XS startup GPU quantizers
+            let mut raw_q4k = vec![0u8; m * n_sb * 144];
+            for bi in 0..(m * n_sb) {
+                let blk = &mut raw_q4k[bi * 144..(bi + 1) * 144];
+                for byte in blk.iter_mut() {
+                    *byte = (rng.next_u64() & 0xFF) as u8;
+                }
+                let d_bits = f16::from_f32(0.002 + rng.next_f32() * 0.003).to_bits();
+                let dm_bits = f16::from_f32(0.001 + rng.next_f32() * 0.002).to_bits();
+                blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+            }
+            let w_q4k_buf = MtlBuffer::from_slice(&ctx.device, &raw_q4k).unwrap();
+            let qc_q4k = MtlBuffer::alloc(&ctx.device, m * n_grp * 8).unwrap();
+            let sc_q4k = MtlBuffer::alloc(&ctx.device, m * n_grp * 2).unwrap();
+
+            let mut raw_iq4xs = vec![0u8; m * n_sb * 136];
+            for bi in 0..(m * n_sb) {
+                let blk = &mut raw_iq4xs[bi * 136..(bi + 1) * 136];
+                for byte in blk.iter_mut() {
+                    *byte = (rng.next_u64() & 0xFF) as u8;
+                }
+                let d_bits = f16::from_f32(0.002 + rng.next_f32() * 0.003).to_bits();
+                blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+            }
+            let w_iq4xs_buf = MtlBuffer::from_slice(&ctx.device, &raw_iq4xs).unwrap();
+            let qc_iq4xs = MtlBuffer::alloc(&ctx.device, m * n_grp * 8).unwrap();
+            let sc_iq4xs = MtlBuffer::alloc(&ctx.device, m * n_grp * 2).unwrap();
+
+            let qp_f32 = GlimmerLmq2Params {
+                m: m as u32,
+                n: n as u32,
+                b: 0,
+                fmt: 0,
+                logit_scale: 0.0,
+                softcap: 0.0,
+                pad0: 0,
+                pad1: 0,
+            };
+            let qp_iq4xs = GlimmerLmq2Params {
+                fmt: glimmer_idx_fmt_for_dtype(GgmlType::IQ4_XS).unwrap(),
+                ..qp_f32
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                ctx.pipeline("glimmer_lmq2_quantize_f32").unwrap(),
+                &[(w_f32_buf.raw(), 0), (qc_buf.raw(), 0), (sc_buf.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&qp_f32))],
+                (m, n_sb, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                ctx.pipeline("glimmer_lmq2_quantize_q4k").unwrap(),
+                &[(w_q4k_buf.raw(), 0), (qc_q4k.raw(), 0), (sc_q4k.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&qp_f32))],
+                (m, n_sb, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                ctx.pipeline("glimmer_lmq2_quantize_iq").unwrap(),
+                &[
+                    (w_iq4xs_buf.raw(), 0),
+                    (iq_tables.raw(), 0),
+                    (qc_iq4xs.raw(), 0),
+                    (sc_iq4xs.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&qp_iq4xs))],
+                (m, n_sb, 1),
+                (256, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error in lmq2 quantizers: {:?}", cb.error());
+
+            let dequant_lmq2 = |qc_u32: &[u32], sc_u16: &[u16]| -> Vec<f32> {
+                const CENTS: [f32; 4] = [-107.0 / 128.0, -32.0 / 128.0, 32.0 / 128.0, 107.0 / 128.0];
+                let mut out = vec![0.0f32; m * n];
+                for g in 0..(m * n_grp) {
+                    let s = f16::from_bits(sc_u16[g]).to_f32();
+                    let w_lo = qc_u32[g * 2];
+                    let w_hi = qc_u32[g * 2 + 1];
+                    for i in 0..16 {
+                        let c0 = ((w_lo >> (i * 2)) & 3) as usize;
+                        let c1 = ((w_hi >> (i * 2)) & 3) as usize;
+                        out[g * 32 + i] = s * CENTS[c0];
+                        out[g * 32 + 16 + i] = s * CENTS[c1];
+                    }
+                }
+                out
+            };
+            let cosine_sim = |a: &[f32], b: &[f32]| -> f64 {
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    dot += (x as f64) * (y as f64);
+                    na += (x as f64) * (x as f64);
+                    nb += (y as f64) * (y as f64);
+                }
+                dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+            };
+
+            // Weight cosine similarity > 0.92 for FP32, Q4_K, and IQ4_XS!
+            let w_deq = dequant_lmq2(qc_buf.as_slice::<u32>(m * n_grp * 2), sc_buf.as_slice::<u16>(m * n_grp));
+            let cos_f32 = cosine_sim(&w_f32, &w_deq);
+            assert!(
+                cos_f32 > 0.92,
+                "2-bit Lloyd-Max FP32 weight cosine similarity too low: {cos_f32:.4} (expected > 0.92)"
+            );
+
+            let mut w_q4k_ref = vec![0.0f32; m * n];
+            let q4k_row_b = n_sb * 144;
+            for r in 0..m {
+                dequant_row_f32(
+                    GgmlType::Q4_K,
+                    &raw_q4k[r * q4k_row_b..(r + 1) * q4k_row_b],
+                    &mut w_q4k_ref[r * n..(r + 1) * n],
+                )
+                .unwrap();
+            }
+            let w_q4k_deq = dequant_lmq2(
+                qc_q4k.as_slice::<u32>(m * n_grp * 2),
+                sc_q4k.as_slice::<u16>(m * n_grp),
+            );
+            let cos_q4k = cosine_sim(&w_q4k_ref, &w_q4k_deq);
+            assert!(
+                cos_q4k > 0.92,
+                "2-bit Lloyd-Max Q4_K weight cosine similarity too low: {cos_q4k:.4} (expected > 0.92)"
+            );
+
+            let mut w_iq4xs_ref = vec![0.0f32; m * n];
+            let iq4xs_row_b = n_sb * 136;
+            for r in 0..m {
+                dequant_row_f32(
+                    GgmlType::IQ4_XS,
+                    &raw_iq4xs[r * iq4xs_row_b..(r + 1) * iq4xs_row_b],
+                    &mut w_iq4xs_ref[r * n..(r + 1) * n],
+                )
+                .unwrap();
+            }
+            let w_iq4xs_deq = dequant_lmq2(
+                qc_iq4xs.as_slice::<u32>(m * n_grp * 2),
+                sc_iq4xs.as_slice::<u16>(m * n_grp),
+            );
+            let cos_iq4xs = cosine_sim(&w_iq4xs_ref, &w_iq4xs_deq);
+            assert!(
+                cos_iq4xs > 0.92,
+                "2-bit Lloyd-Max IQ4_XS weight cosine similarity too low: {cos_iq4xs:.4} (expected > 0.92)"
+            );
+
+            // GPU matvec accuracy (`glimmer_lmq2_lm_head_batch`) for BOTH B=6 (<=8) and B=12 (>8)
+            for b in [6usize, 12] {
+                let x_bf16: Vec<u16> = (0..b * n)
+                    .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 0.8))
+                    .collect();
+                let x_f32: Vec<f32> = x_bf16.iter().map(|&u| bf16_to_f32(u)).collect();
+                let x_buf = MtlBuffer::from_slice(&ctx.device, &x_bf16).unwrap();
+                let out_raw = MtlBuffer::alloc(&ctx.device, b * m * 4).unwrap();
+                let out_post = MtlBuffer::alloc(&ctx.device, b * m * 4).unwrap();
+
+                let p_raw = GlimmerLmq2Params {
+                    m: m as u32,
+                    n: n as u32,
+                    b: b as u32,
+                    fmt: 0,
+                    logit_scale: 0.0,
+                    softcap: 0.0,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                let p_post = GlimmerLmq2Params {
+                    logit_scale: 0.25,
+                    softcap: 20.0,
+                    ..p_raw
+                };
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                let pso_lmq = ctx.pipeline("glimmer_lmq2_lm_head_batch").unwrap();
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_lmq,
+                    &[
+                        (x_buf.raw(), 0),
+                        (qc_buf.raw(), 0),
+                        (sc_buf.raw(), 0),
+                        (out_raw.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&p_raw))],
+                    (m.div_ceil(32), 1, 1),
+                    (32, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_lmq,
+                    &[
+                        (x_buf.raw(), 0),
+                        (qc_buf.raw(), 0),
+                        (sc_buf.raw(), 0),
+                        (out_post.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(&p_post))],
+                    (m.div_ceil(32), 1, 1),
+                    (32, 1, 1),
+                );
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                assert!(cb.error().is_none(), "Metal error in lmq2_lm_head_batch B={b}: {:?}", cb.error());
+
+                let got_raw = out_raw.as_slice::<f32>(b * m);
+                let got_post = out_post.as_slice::<f32>(b * m);
+                for row_b in 0..b {
+                    let xr = &x_f32[row_b * n..(row_b + 1) * n];
+                    let mut ref_deq = vec![0.0f32; m];
+                    let mut ref_fp32 = vec![0.0f32; m];
+                    for r in 0..m {
+                        let mut acc_deq = 0.0f32;
+                        let mut acc_f32 = 0.0f32;
+                        for c in 0..n {
+                            acc_deq += w_deq[r * n + c] * xr[c];
+                            acc_f32 += w_f32[r * n + c] * xr[c];
+                        }
+                        ref_deq[r] = acc_deq;
+                        ref_fp32[r] = acc_f32;
+                    }
+                    let got_r = &got_raw[row_b * m..(row_b + 1) * m];
+                    let got_p = &got_post[row_b * m..(row_b + 1) * m];
+                    let mut sum_sq_err = 0.0f64;
+                    let mut sum_sq_ref = 0.0f64;
+                    let mut max_diff = 0.0f32;
+                    for r in 0..m {
+                        assert!(got_r[r].is_finite() && got_p[r].is_finite());
+                        let d = (got_r[r] - ref_deq[r]).abs();
+                        if d > max_diff {
+                            max_diff = d;
+                        }
+                        sum_sq_err += (d as f64) * (d as f64);
+                        sum_sq_ref += (ref_deq[r] as f64) * (ref_deq[r] as f64);
+                        let expected_post = 20.0 * ((ref_deq[r] * 0.25) / 20.0).clamp(-20.0, 20.0).tanh();
+                        assert!(
+                            (got_p[r] - expected_post).abs() < 2e-2,
+                            "lmq2 post-op mismatch B={b} row={row_b} col={r}: got={}, exp={}",
+                            got_p[r],
+                            expected_post
+                        );
+                    }
+                    let rel_l2 = (sum_sq_err / sum_sq_ref.max(1e-12)).sqrt();
+                    assert!(
+                        rel_l2 < 5e-3 && max_diff < 5e-2,
+                        "lmq2 GPU matvec vs dequant ref mismatch B={b} row={row_b}: rel_l2={rel_l2:.3e}, max_diff={max_diff:.3e}"
+                    );
+                    let matvec_cos = cosine_sim(&ref_fp32, got_r);
+                    assert!(
+                        matvec_cos > 0.90,
+                        "lmq2 GPU matvec vs FP32 ref cosine too low B={b} row={row_b}: {matvec_cos:.4}"
+                    );
+                }
             }
         }
     }

@@ -53,7 +53,7 @@ pub enum PresetId {
     /// Muse Glimmer 1.5-30B 8 GiB NVMe layer streaming + DFlash-2 (~11.1 GB Metal / 0.9 GB Phys, ~6.9 tok/s mean / 11.3 math)
     #[value(name = "glimmer-low-ram", alias = "glimmer_low_ram")]
     GlimmerLowRam,
-    /// Inkling-2-Mini 26.4B GSQ-RCO-IQ2_S native Metal + Hybrid ANE prefill (~8.5 GB Metal / 0.15 GB Phys, ~18.2 tok/s on M1 Pro)
+    /// Inkling-2-Mini 26.4B GSQ-RCO-IQ2_S native Metal + Hybrid ANE prefill (~8.5 GB Metal / 0.15 GB Phys, ~19.8 tok/s on M1 Pro)
     #[value(name = "inkling-fast", alias = "inkling_fast")]
     InklingFast,
     /// Neutrino-2 26.4B k4v2 + EAGLE-3 Tree16, 32K ctx (~5.5 GB RAM, ~27-30 tok/s on M1 Pro)

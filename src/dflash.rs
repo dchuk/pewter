@@ -227,6 +227,176 @@ pub fn resolve_shortlist_base_tiles(override_tiles: Option<usize>, max_tile_id: 
     requested.clamp(lower, upper)
 }
 
+// =============================================================================
+// 98K Contiguous Vocab Prefix Guard (`PUPS_DRAFT_PREFIX_ROWS`, `antirez/ds4`)
+// =============================================================================
+
+/// Default contiguous draft LM-head vocabulary prefix rows (`98,304` = `6,144` 16-row tiles,
+/// ~60.4% less draft `lm_head` bandwidth vs full `248,320` vocab; per `antirez/ds4` `QWEN4_35B.md`).
+pub const DEFAULT_DRAFT_PREFIX_ROWS: usize = 98_304;
+/// Rolling window length of committed non-delimiter target tokens tracked by [`VocabPrefixGuard`].
+pub const VOCAB_PREFIX_WINDOW: usize = 32;
+/// OOV threshold inside the 32-token rolling window: `>= 2` OOV tokens trigger automatic revert
+/// to full vocabulary; `< 2` OOV tokens keep the contiguous prefix active.
+pub const VOCAB_PREFIX_OOV_LIMIT: usize = 2;
+/// First Qwen4 special / chat / thinking control delimiter token ID (`248,044..`).
+pub const QWEN4_SPECIAL_DELIMITER_MIN: u32 = 248_044;
+
+/// Parse `PUPS_DRAFT_PREFIX_ROWS` (`"0"|"false"|"off"|"no"` -> `Some(0)` disabled; `"true"|"on"|"yes"` -> `Some(DEFAULT_DRAFT_PREFIX_ROWS)`; positive integer -> `Some(n)`).
+pub fn parse_draft_prefix_rows_env(raw: &str) -> Option<usize> {
+    let t = raw.trim().to_ascii_lowercase();
+    if matches!(t.as_str(), "0" | "false" | "off" | "no") {
+        return Some(0);
+    }
+    if matches!(t.as_str(), "true" | "on" | "yes") {
+        return Some(DEFAULT_DRAFT_PREFIX_ROWS);
+    }
+    t.parse::<usize>().ok()
+}
+
+/// Configured contiguous draft prefix row budget (`PUPS_DRAFT_PREFIX_ROWS`, default `0` opt-in
+/// on M1 Pro because S=16 Cauchy-Schwarz pruning already skips ~55% of rows; set `=98304` to enable).
+pub fn draft_prefix_rows_from_env() -> usize {
+    std::env::var("PUPS_DRAFT_PREFIX_ROWS")
+        .ok()
+        .and_then(|v| parse_draft_prefix_rows_env(&v))
+        .unwrap_or(0)
+}
+
+/// 32-token rolling-window guard (`antirez/ds4` `QWEN4_35B.md`) enabling lossless contiguous
+/// `[0..prefix_rows)` draft `lm_head` scoring (`98,304` default, `PUPS_DRAFT_PREFIX_ROWS=0` disables).
+///
+/// Tracks the last `32` committed non-delimiter target tokens:
+/// - Whenever `< 2` of the last 32 tokens fall outside `[0..prefix_rows)`, [`Self::is_prefix_active`]
+///   is `true` and [`Self::effective_rows`] returns `prefix_rows` (~60% less dense draft `lm_head` BW,
+///   zero indirection, 100% lossless because the target model ALWAYS verifies full 248,320 vocab).
+/// - Whenever `>= 2` of the last 32 tokens are OOV (`tok >= prefix_rows`), automatically reverts to
+///   `full_vocab`, and automatically recovers once the rolling window slides back to `< 2` OOV!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VocabPrefixGuard {
+    full_vocab: usize,
+    prefix_rows: usize,
+    window: [bool; VOCAB_PREFIX_WINDOW],
+    cursor: usize,
+    filled: usize,
+    oov_count: usize,
+}
+
+impl VocabPrefixGuard {
+    /// Construct a guard with explicit `full_vocab` and `prefix_rows` (`0` disables prefix mode).
+    pub fn new(full_vocab: usize, prefix_rows: usize) -> Self {
+        let clamped_prefix = if prefix_rows == 0 || prefix_rows >= full_vocab {
+            0
+        } else {
+            prefix_rows
+        };
+        Self {
+            full_vocab,
+            prefix_rows: clamped_prefix,
+            window: [false; VOCAB_PREFIX_WINDOW],
+            cursor: 0,
+            filled: 0,
+            oov_count: 0,
+        }
+    }
+
+    /// Construct a guard configured by `PUPS_DRAFT_PREFIX_ROWS` (default `98,304`, `=0` disables).
+    pub fn from_env(full_vocab: usize) -> Self {
+        Self::new(full_vocab, draft_prefix_rows_from_env())
+    }
+
+    /// Reset rolling window state for a new sequence.
+    pub fn reset(&mut self) {
+        self.window = [false; VOCAB_PREFIX_WINDOW];
+        self.cursor = 0;
+        self.filled = 0;
+        self.oov_count = 0;
+    }
+
+    /// Returns `true` for Qwen4 special/control/chat/think delimiter token IDs that should be
+    /// skipped by the OOV window so chat turns or `<think>`/`</think>` fences never falsely
+    /// trigger full-vocab fallback.
+    #[inline]
+    pub fn is_special_delimiter(tok: u32) -> bool {
+        tok >= QWEN4_SPECIAL_DELIMITER_MIN || tok == DFLASH_MASK_TOKEN_ID
+    }
+
+    /// Observe one committed target token ID, skipping built-in special/control delimiters.
+    #[inline]
+    pub fn observe_token(&mut self, tok: u32) {
+        self.observe_token_checked(tok, false);
+    }
+
+    /// Observe one committed target token ID with an explicit caller-supplied delimiter flag
+    /// (e.g. whitespace/punctuation delimiters from a tokenizer) in addition to special delimiters.
+    #[inline]
+    pub fn observe_token_checked(&mut self, tok: u32, is_delimiter: bool) {
+        if self.prefix_rows == 0 || is_delimiter || Self::is_special_delimiter(tok) {
+            return;
+        }
+        let is_oov = (tok as usize) >= self.prefix_rows;
+        if self.filled == VOCAB_PREFIX_WINDOW {
+            if self.window[self.cursor] {
+                self.oov_count = self.oov_count.saturating_sub(1);
+            }
+        } else {
+            self.filled += 1;
+        }
+        self.window[self.cursor] = is_oov;
+        if is_oov {
+            self.oov_count += 1;
+        }
+        self.cursor = (self.cursor + 1) % VOCAB_PREFIX_WINDOW;
+    }
+
+    /// Observe a slice of committed target token IDs (skipping built-in special delimiters).
+    pub fn observe_tokens(&mut self, ids: &[u32]) {
+        for &tok in ids {
+            self.observe_token(tok);
+        }
+    }
+
+    /// Returns `true` when contiguous `[0..prefix_rows)` draft scoring is active (`< 2` OOV in
+    /// the last 32 non-delimiter tokens and `0 < prefix_rows < full_vocab`).
+    #[inline]
+    pub fn is_prefix_active(&self) -> bool {
+        self.prefix_rows > 0
+            && self.prefix_rows < self.full_vocab
+            && self.oov_count < VOCAB_PREFIX_OOV_LIMIT
+    }
+
+    /// Effective number of contiguous vocabulary rows to score on the draft `lm_head`:
+    /// `prefix_rows` when [`Self::is_prefix_active`], otherwise `full_vocab`.
+    #[inline]
+    pub fn effective_rows(&self) -> usize {
+        if self.is_prefix_active() {
+            self.prefix_rows
+        } else {
+            self.full_vocab
+        }
+    }
+
+    #[inline]
+    pub fn oov_count(&self) -> usize {
+        self.oov_count
+    }
+
+    #[inline]
+    pub fn window_len(&self) -> usize {
+        self.filled
+    }
+
+    #[inline]
+    pub fn prefix_rows(&self) -> usize {
+        self.prefix_rows
+    }
+
+    #[inline]
+    pub fn full_vocab(&self) -> usize {
+        self.full_vocab
+    }
+}
+
 /// Maintains a sorted list of active 16-row LM-head tiles (`0..base_tiles`, mandatory special tiles,
 /// and any tail tiles observed in the prompt or generated output), lazily synced to a GPU buffer.
 pub struct DFlashShortlist {
@@ -237,11 +407,12 @@ pub struct DFlashShortlist {
     max_tile_id: u32,
     valid_vocab: usize,
     dirty: bool,
+    prefix_guard: VocabPrefixGuard,
 }
 
 impl DFlashShortlist {
     /// Construct a shortlist pre-populated with base tiles `0..base_tiles` plus mandatory special
-    /// tiles. Defaults to [`SHORTLIST_BASE_TILES`] (`1,280` = `20,480` tokens) unless overridden
+    /// tiles. Defaults to [`SHORTLIST_BASE_TILES`] (`3,072` = `49,152` tokens) unless overridden
     /// via the `PUPS_DFLASH_SHORTLIST_TILES` environment variable.
     pub fn new(device: &ProtocolObject<dyn MTLDevice>, valid_vocab: usize) -> Result<Self> {
         let env_tiles = std::env::var("PUPS_DFLASH_SHORTLIST_TILES")
@@ -270,10 +441,29 @@ impl DFlashShortlist {
             max_tile_id,
             valid_vocab,
             dirty: true,
+            prefix_guard: VocabPrefixGuard::from_env(valid_vocab),
         };
         sl.populate_defaults();
         sl.sync();
         Ok(sl)
+    }
+
+    /// Inspect the embedded 32-token [`VocabPrefixGuard`] (`PUPS_DRAFT_PREFIX_ROWS`).
+    #[inline]
+    pub fn prefix_guard(&self) -> &VocabPrefixGuard {
+        &self.prefix_guard
+    }
+
+    /// Mutably access the embedded [`VocabPrefixGuard`].
+    #[inline]
+    pub fn prefix_guard_mut(&mut self) -> &mut VocabPrefixGuard {
+        &mut self.prefix_guard
+    }
+
+    /// Effective contiguous draft vocabulary row budget from [`VocabPrefixGuard`].
+    #[inline]
+    pub fn effective_prefix_rows(&self) -> usize {
+        self.prefix_guard.effective_rows()
     }
 
     /// Configured base tile count (`base_tiles * 16` base vocab rows).
@@ -331,14 +521,25 @@ impl DFlashShortlist {
 
     /// Reset shortlist back to the base `0..base_tiles` + mandatory special tiles for a new sequence.
     pub fn reset(&mut self) {
+        self.prefix_guard.reset();
         self.populate_defaults();
     }
 
-    /// Observe prompt or generated token IDs; any unseen tile is added lazily.
+    /// Observe prompt or generated token IDs; updates [`VocabPrefixGuard`] and lazily adds unseen
+    /// shortlist tiles (filtering sporadic 1-of-32 OOV non-delimiter tail tiles above `prefix_rows`
+    /// while prefix guard is active, then admitting full-vocab tail tiles whenever `>= 2` of the
+    /// last 32 tokens fall outside `[0..prefix_rows)`).
     pub fn observe_tokens(&mut self, ids: &[u32]) {
         let mut added = false;
         for &tok in ids {
+            self.prefix_guard.observe_token(tok);
             if (tok as usize) >= self.valid_vocab {
+                continue;
+            }
+            if self.prefix_guard.is_prefix_active()
+                && !VocabPrefixGuard::is_special_delimiter(tok)
+                && (tok as usize) >= self.prefix_guard.prefix_rows()
+            {
                 continue;
             }
             let tile = tok / 16;
@@ -1056,7 +1257,7 @@ impl SsdSelectorTable {
                 let acc = (s4[0] + s4[1]) + (s4[2] + s4[3]);
                 let total_score = cand_logits[slot_off + c] + acc;
 
-                if c == 0 || total_score > best_sc {
+                if total_score.is_finite() && (best_sc == f32::NEG_INFINITY || total_score > best_sc) {
                     best_sc = total_score;
                     best_c = c;
                 }
@@ -2885,6 +3086,39 @@ impl PupDraftTree {
         }
         sel
     }
+}
+
+/// Audited Gumbel noise term for speculative tree / draft candidate selection
+/// (`trymirai/uzu` PR #1513):
+/// - When `!temperature.is_finite() || temperature <= 0.0` (greedy mode), returns strictly `0.0`
+///   without multiplying `0.0 * inf`, completely eliminating `0.0 * inf = NaN` hazards even for
+///   boundary `u01 in {0.0, 1.0}` or non-finite RNG inputs.
+/// - When `temperature > 0.0`, clamps `u01` strictly inside `[1e-12, 1.0 - 1e-12]` so the returned
+///   `temperature * (-(-u.ln()).ln())` is always finite.
+#[inline]
+pub fn gumbel_noise_for_temperature(u01: f64, temperature: f32) -> f64 {
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return 0.0;
+    }
+    if !u01.is_finite() {
+        return 0.0;
+    }
+    let u = u01.clamp(1e-12, 1.0 - 1e-12);
+    let g = -(-u.ln()).ln();
+    (temperature as f64) * g
+}
+
+/// Apply audited temperature-scaled Gumbel noise to a candidate `logit`:
+/// returns `logit` bit-identically when `temperature <= 0.0` (zero `0.0 * inf = NaN` risk).
+#[inline]
+pub fn apply_temperature_gumbel_score(logit: f32, u01: f64, temperature: f32) -> f32 {
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return logit;
+    }
+    if !logit.is_finite() {
+        return logit;
+    }
+    ((logit as f64) + gumbel_noise_for_temperature(u01, temperature)) as f32
 }
 
 /// Outcome of lossless greedy verification walking a [`PupDraftTree`] against target argmax IDs.
@@ -5876,5 +6110,127 @@ mod tests {
         assert!(!parse_pups_tree_gdn_env("false"));
         assert!(parse_pups_tree_gdn_env("1"));
         assert!(parse_pups_tree_gdn_env("true"));
+    }
+
+    #[test]
+    fn vocab_prefix_guard_two_of_32_oov_delimiter_skip_and_auto_recovery() {
+        // Env parsing: 0/false/off disables, valid integers parse cleanly.
+        assert_eq!(parse_draft_prefix_rows_env("0"), Some(0));
+        assert_eq!(parse_draft_prefix_rows_env("false"), Some(0));
+        assert_eq!(parse_draft_prefix_rows_env("off"), Some(0));
+        assert_eq!(parse_draft_prefix_rows_env("98304"), Some(98_304));
+        assert_eq!(parse_draft_prefix_rows_env("65536"), Some(65_536));
+        assert_eq!(parse_draft_prefix_rows_env("not_a_num"), None);
+
+        let full_vocab = 248_320usize;
+        let prefix = DEFAULT_DRAFT_PREFIX_ROWS; // 98_304
+
+        // Disabled mode (`prefix_rows == 0`) always scores full vocab.
+        let mut disabled = VocabPrefixGuard::new(full_vocab, 0);
+        assert!(!disabled.is_prefix_active());
+        assert_eq!(disabled.effective_rows(), full_vocab);
+        disabled.observe_tokens(&[10, 20, 30]);
+        assert_eq!(disabled.effective_rows(), full_vocab);
+
+        // Enabled mode starts active at 98,304 rows.
+        let mut g = VocabPrefixGuard::new(full_vocab, prefix);
+        assert!(g.is_prefix_active());
+        assert_eq!(g.effective_rows(), prefix);
+        assert_eq!(g.oov_count(), 0);
+
+        // Built-in special/chat/think delimiters (>= 248_044) & caller delimiters MUST be skipped!
+        for _ in 0..10 {
+            g.observe_token(QWEN4_THINK_OPEN_ID);
+            g.observe_token(QWEN4_THINK_CLOSE_ID);
+            g.observe_token(DFLASH_MASK_TOKEN_ID);
+            g.observe_token(248_044);
+            g.observe_token_checked(150_000, true); // explicit delimiter skip
+        }
+        assert_eq!(g.window_len(), 0, "delimiters must not advance the 32-token OOV window");
+        assert_eq!(g.oov_count(), 0);
+        assert!(g.is_prefix_active());
+        assert_eq!(g.effective_rows(), prefix);
+
+        // 1 OOV token out of 32 keeps prefix active (< 2 threshold).
+        g.observe_token(120_000);
+        assert_eq!(g.oov_count(), 1);
+        assert!(g.is_prefix_active());
+        assert_eq!(g.effective_rows(), prefix);
+
+        // Feed 30 in-vocab tokens: still 1 OOV in 31-token window -> active.
+        for i in 0..30u32 {
+            g.observe_token(100 + i);
+        }
+        assert_eq!(g.window_len(), 31);
+        assert_eq!(g.oov_count(), 1);
+        assert!(g.is_prefix_active());
+
+        // 2nd OOV token at position 32 triggers automatic fallback to full 248,320 vocab!
+        g.observe_token(180_000);
+        assert_eq!(g.window_len(), 32);
+        assert_eq!(g.oov_count(), 2);
+        assert!(!g.is_prefix_active());
+        assert_eq!(g.effective_rows(), full_vocab);
+
+        // 1 more in-vocab token evicts the 1st OOV (from slot 0) -> oov_count drops to 1 -> auto-recovers!
+        g.observe_token(42);
+        assert_eq!(g.oov_count(), 1);
+        assert!(g.is_prefix_active());
+        assert_eq!(g.effective_rows(), prefix);
+
+        // Feed 31 more in-vocab tokens -> evicts 2nd OOV -> oov_count == 0.
+        for i in 0..31u32 {
+            g.observe_token(500 + i);
+        }
+        assert_eq!(g.oov_count(), 0);
+        assert!(g.is_prefix_active());
+
+        // Reset clears window cleanly.
+        g.observe_tokens(&[110_000, 120_000]);
+        assert!(!g.is_prefix_active());
+        g.reset();
+        assert_eq!(g.oov_count(), 0);
+        assert_eq!(g.window_len(), 0);
+        assert!(g.is_prefix_active());
+    }
+
+    #[test]
+    fn greedy_tree_rng_zero_temp_never_produces_nan_or_noise() {
+        let bad_temps = [0.0f32, -0.0, -1.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY];
+        let edge_u = [0.0f64, 1.0, -0.0, -1.0, 2.0, 0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+
+        for &temp in &bad_temps {
+            for &u in &edge_u {
+                let noise = gumbel_noise_for_temperature(u, temp);
+                assert_eq!(noise, 0.0, "temp={temp} u={u} produced non-zero noise {noise}");
+                assert!(!noise.is_nan());
+
+                let score = apply_temperature_gumbel_score(3.25f32, u, temp);
+                assert_eq!(score.to_bits(), 3.25f32.to_bits());
+            }
+        }
+
+        // Positive finite temperature with boundary u in {0.0, 1.0} must remain finite (no inf/NaN).
+        for &u in &edge_u {
+            let noise = gumbel_noise_for_temperature(u, 0.7);
+            assert!(noise.is_finite(), "temp=0.7 u={u} produced non-finite noise {noise}");
+            let score = apply_temperature_gumbel_score(2.5f32, u, 0.7);
+            assert!(score.is_finite(), "temp=0.7 u={u} produced non-finite score {score}");
+        }
+
+        // Spine-first tree builder remains safe even when candidate logits contain NaN / +/-inf.
+        let spine = [10u32, 20, 30, 40, 50, 60, 70];
+        let mut cand_ids = [[0u32; DFLASH_SELECTOR_TOPK]; DFLASH_NUM_PROPOSALS];
+        let mut cand_logits = [[f32::NAN; DFLASH_SELECTOR_TOPK]; DFLASH_NUM_PROPOSALS];
+        for s in 0..DFLASH_NUM_PROPOSALS {
+            cand_ids[s][0] = spine[s];
+            cand_logits[s][0] = f32::INFINITY;
+            cand_ids[s][1] = 100 + s as u32;
+            cand_logits[s][1] = f32::NEG_INFINITY;
+        }
+        let tree = PupDraftTree::build_spine_first(1, &spine, &cand_ids, &cand_logits, 10, 248_077);
+        assert!(tree.len >= 8);
+        assert_eq!(tree.tokens[0], 1);
+        assert_eq!(&tree.tokens[1..8], &spine);
     }
 }

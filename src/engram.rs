@@ -3,8 +3,10 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use half::f16;
@@ -616,7 +618,157 @@ struct EngramNgramParams {
     offsets: [i64; 16],
 }
 
-type PrefetchWorkerShared = (Mutex<PrefetchState>, Condvar);
+/// Slow-read latency threshold in microseconds (`2 ms = 2,000 µs`; `gufo-org/gufo` PR #2767).
+pub const ENGRAM_SLOW_READ_THRESHOLD_US: u64 = 2_000;
+
+/// Rolling ring size for recent `pread` latency telemetry samples.
+const ENGRAM_IO_ROLLING_WINDOW: usize = 64;
+
+/// Point-in-time snapshot of [`EngramIoTelemetry`] counters and latency statistics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngramIoTelemetrySnapshot {
+    pub total_reads: u64,
+    pub slow_read_count: u64,
+    pub rolling_slow_read_count: usize,
+    pub rolling_window_samples: usize,
+    pub max_read_us: u64,
+    pub mean_read_us: f64,
+    pub rolling_max_us: u64,
+    pub rolling_mean_us: f64,
+    pub slow_threshold_us: u64,
+    pub prefetch_yields: u64,
+}
+
+/// Lock-free slow-Engram `pread` latency telemetry & non-blocking read-ahead yield tracker
+/// (pure-MIT `gufo-org/gufo` PR #2767 & #2770).
+///
+/// Tracks total & rolling slow reads (`> 2 ms` by default), max/mean `pread` duration in
+/// microseconds, and the number of times background anchor prefetch yielded immediately
+/// because foreground decode arrived.
+pub struct EngramIoTelemetry {
+    slow_threshold_us: u64,
+    total_reads: AtomicU64,
+    total_read_us: AtomicU64,
+    max_read_us: AtomicU64,
+    slow_read_count: AtomicU64,
+    prefetch_yields: AtomicU64,
+    ring_pos: AtomicU64,
+    ring_us: [AtomicU64; ENGRAM_IO_ROLLING_WINDOW],
+}
+
+impl Default for EngramIoTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngramIoTelemetry {
+    pub fn new() -> Self {
+        Self::with_threshold_us(ENGRAM_SLOW_READ_THRESHOLD_US)
+    }
+
+    pub fn with_threshold_us(slow_threshold_us: u64) -> Self {
+        Self {
+            slow_threshold_us,
+            total_reads: AtomicU64::new(0),
+            total_read_us: AtomicU64::new(0),
+            max_read_us: AtomicU64::new(0),
+            slow_read_count: AtomicU64::new(0),
+            prefetch_yields: AtomicU64::new(0),
+            ring_pos: AtomicU64::new(0),
+            ring_us: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    /// Record one `pread` duration in microseconds (lock-free, safe from Rayon workers).
+    #[inline]
+    pub fn record_pread_us(&self, elapsed_us: u64) {
+        let pos = self.ring_pos.fetch_add(1, Ordering::Relaxed);
+        self.ring_us[(pos as usize) % ENGRAM_IO_ROLLING_WINDOW]
+            .store(elapsed_us, Ordering::Relaxed);
+        self.total_reads.fetch_add(1, Ordering::Relaxed);
+        self.total_read_us.fetch_add(elapsed_us, Ordering::Relaxed);
+        self.max_read_us.fetch_max(elapsed_us, Ordering::Relaxed);
+        if elapsed_us > self.slow_threshold_us {
+            self.slow_read_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Record that a background anchor read-ahead job yielded immediately for foreground decode.
+    #[inline]
+    pub fn record_prefetch_yield(&self) {
+        self.prefetch_yields.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Take a consistent telemetry snapshot including rolling slow-read count and max/mean µs.
+    pub fn snapshot(&self) -> EngramIoTelemetrySnapshot {
+        let total_reads = self.total_reads.load(Ordering::Relaxed);
+        let total_us = self.total_read_us.load(Ordering::Relaxed);
+        let max_read_us = self.max_read_us.load(Ordering::Relaxed);
+        let slow_read_count = self.slow_read_count.load(Ordering::Relaxed);
+        let prefetch_yields = self.prefetch_yields.load(Ordering::Relaxed);
+        let mean_read_us = if total_reads == 0 {
+            0.0
+        } else {
+            total_us as f64 / total_reads as f64
+        };
+
+        let samples = (self.ring_pos.load(Ordering::Relaxed) as usize).min(ENGRAM_IO_ROLLING_WINDOW);
+        let mut rolling_slow = 0usize;
+        let mut rolling_sum = 0u64;
+        let mut rolling_max = 0u64;
+        for slot in &self.ring_us[..samples] {
+            let v = slot.load(Ordering::Relaxed);
+            rolling_sum = rolling_sum.saturating_add(v);
+            if v > rolling_max {
+                rolling_max = v;
+            }
+            if v > self.slow_threshold_us {
+                rolling_slow += 1;
+            }
+        }
+        let rolling_mean_us = if samples == 0 {
+            0.0
+        } else {
+            rolling_sum as f64 / samples as f64
+        };
+
+        EngramIoTelemetrySnapshot {
+            total_reads,
+            slow_read_count,
+            rolling_slow_read_count: rolling_slow,
+            rolling_window_samples: samples,
+            max_read_us,
+            mean_read_us,
+            rolling_max_us: rolling_max,
+            rolling_mean_us,
+            slow_threshold_us: self.slow_threshold_us,
+            prefetch_yields,
+        }
+    }
+
+    /// Reset all counters and rolling window samples to zero.
+    pub fn reset(&self) {
+        self.total_reads.store(0, Ordering::Relaxed);
+        self.total_read_us.store(0, Ordering::Relaxed);
+        self.max_read_us.store(0, Ordering::Relaxed);
+        self.slow_read_count.store(0, Ordering::Relaxed);
+        self.prefetch_yields.store(0, Ordering::Relaxed);
+        self.ring_pos.store(0, Ordering::Relaxed);
+        for slot in &self.ring_us {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+struct PrefetchWorkerShared {
+    state: Mutex<PrefetchState>,
+    cv: Condvar,
+    /// Set to `true` by foreground decode when waiting for/queuing `Full` gather so background
+    /// `AnchorWarmup` read-ahead jobs yield immediately instead of delaying foreground decode.
+    fg_waiting: AtomicBool,
+    io_telemetry: Arc<EngramIoTelemetry>,
+}
 
 /// Layer-2 ternary Engram lookup table (`128` shards x `[rows_per_shard, 128]`).
 pub struct EngramTable {
@@ -630,6 +782,7 @@ pub struct EngramTable {
     hot_row_cache: Mutex<HotRowCache>,
     ngram_params: OnceLock<EngramNgramParams>,
     prefetch_worker: Mutex<Option<Weak<PrefetchWorkerShared>>>,
+    io_telemetry: Arc<EngramIoTelemetry>,
 }
 
 impl EngramTable {
@@ -782,7 +935,18 @@ impl EngramTable {
             hot_row_cache: Mutex::new(hot_row_cache),
             ngram_params: OnceLock::new(),
             prefetch_worker: Mutex::new(None),
+            io_telemetry: Arc::new(EngramIoTelemetry::new()),
         })
+    }
+
+    /// Snapshot slow-Engram `pread` latency telemetry & background prefetch yield counters.
+    pub fn io_telemetry(&self) -> EngramIoTelemetrySnapshot {
+        self.io_telemetry.snapshot()
+    }
+
+    /// Reset slow-Engram `pread` latency telemetry counters.
+    pub fn reset_io_telemetry(&self) {
+        self.io_telemetry.reset();
     }
 
     /// Return `(hits, misses)` counters from the `SsdStream` bounded hot-row RAM cache.
@@ -1323,9 +1487,19 @@ impl EngramTable {
                         let d0 = e0 - b0 * 5;
                         let n_bytes = (d0 + 128 + 4) / 5;
                         let mut raw_buf = [0u8; 32];
-                        pread_exact(fd, &mut raw_buf[..n_bytes], b0 as libc::off_t)?;
+                        pread_exact_timed(
+                            fd,
+                            &mut raw_buf[..n_bytes],
+                            b0 as libc::off_t,
+                            &self.io_telemetry,
+                        )?;
                         let mut sc_buf = [0u8; 2];
-                        pread_exact(fd, &mut sc_buf, (trits_bps + rw * 2) as libc::off_t)?;
+                        pread_exact_timed(
+                            fd,
+                            &mut sc_buf,
+                            (trits_bps + rw * 2) as libc::off_t,
+                            &self.io_telemetry,
+                        )?;
                         let sc = f16::from_le_bytes(sc_buf).to_f32();
                         decode_row(&raw_buf[..n_bytes], d0, sc, dst);
                         Ok(pack_engram_row(&raw_buf[..n_bytes], d0, sc_buf))
@@ -1429,16 +1603,22 @@ impl EngramTable {
                                         let b0 = e0 / 5;
                                         let d0 = e0 - b0 * 5;
                                         let n_bytes = (d0 + 128 + 4) / 5;
-                                        pread_exact(fd, &mut raw_buf[..n_bytes], b0 as libc::off_t)?;
+                                        pread_exact_timed(
+                                            fd,
+                                            &mut raw_buf[..n_bytes],
+                                            b0 as libc::off_t,
+                                            &self.io_telemetry,
+                                        )?;
 
                                         let sc_abs = trits_bps + rw * 2;
                                         let page_base = (sc_abs & !4095usize) as isize;
                                         if page_base != sc_page_off {
                                             let avail = (shard_end_sc - page_base as usize).min(4098);
-                                            pread_exact(
+                                            pread_exact_timed(
                                                 fd,
                                                 &mut sc_page[..avail],
                                                 page_base as libc::off_t,
+                                                &self.io_telemetry,
                                             )?;
                                             sc_page_off = page_base;
                                         }
@@ -1489,16 +1669,22 @@ impl EngramTable {
                                         let b0 = e0 / 5;
                                         let d0 = e0 - b0 * 5;
                                         let n_bytes = (d0 + 128 + 4) / 5;
-                                        pread_exact(fd, &mut raw_buf[..n_bytes], b0 as libc::off_t)?;
+                                        pread_exact_timed(
+                                            fd,
+                                            &mut raw_buf[..n_bytes],
+                                            b0 as libc::off_t,
+                                            &self.io_telemetry,
+                                        )?;
 
                                         let sc_abs = trits_bps + rw * 2;
                                         let page_base = (sc_abs & !4095usize) as isize;
                                         if page_base != sc_page_off {
                                             let avail = (shard_end_sc - page_base as usize).min(4098);
-                                            pread_exact(
+                                            pread_exact_timed(
                                                 fd,
                                                 &mut sc_page[..avail],
                                                 page_base as libc::off_t,
+                                                &self.io_telemetry,
                                             )?;
                                             sc_page_off = page_base;
                                         }
@@ -1615,11 +1801,156 @@ impl EngramTable {
 
         Ok(())
     }
+
+    /// Cooperative interruptible gather used by background `AnchorWarmup` read-ahead jobs
+    /// (`gufo-org/gufo` PR #2770): checks `yield_flag` before every row so if foreground decode
+    /// arrives, read-ahead yields immediately and returns `Ok(false)` without blocking the hot path.
+    pub(crate) fn gather_cpu_bf16_interruptible(
+        &self,
+        indices: &[u32],
+        out_bf16: &mut [u16],
+        yield_flag: &AtomicBool,
+    ) -> Result<bool> {
+        if indices.is_empty() {
+            return Ok(true);
+        }
+        let needed = indices.len() * self.width;
+        if out_bf16.len() < needed {
+            bail!(
+                "out_bf16 slice too small: len {} < required {needed}",
+                out_bf16.len()
+            );
+        }
+        let lut = base3_lut_i8();
+        let rows_per_shard = self.rows_per_shard;
+        let trits_bps = self.trits_bytes_per_shard;
+
+        let decode_row = |raw_bytes: &[u8], d0: usize, sc_f32: f32, dst: &mut [u16]| {
+            let sc = sc_f32.max(1e-8);
+            let val_tbl = [f32_to_bf16_rne(-sc), 0u16, f32_to_bf16_rne(sc)];
+            let mut written = 0usize;
+            let mut start_d = d0;
+            for &b in raw_bytes {
+                let trits = &lut[b as usize];
+                for &t in &trits[start_d..5] {
+                    dst[written] = val_tbl[(t + 1) as usize];
+                    written += 1;
+                    if written == 128 {
+                        return;
+                    }
+                }
+                start_d = 0;
+            }
+        };
+
+        for (i, &idx) in indices.iter().enumerate() {
+            if yield_flag.load(Ordering::Acquire) {
+                self.io_telemetry.record_prefetch_yield();
+                return Ok(false);
+            }
+            let dst = &mut out_bf16[i * 128..(i + 1) * 128];
+            let sh = (idx as usize) / rows_per_shard;
+            let rw = (idx as usize) - sh * rows_per_shard;
+            let e0 = rw * 128;
+            let b0 = e0 / 5;
+            let d0 = e0 - b0 * 5;
+            let n_bytes = (d0 + 128 + 4) / 5;
+
+            match &self.backing {
+                EngramBacking::CpuMmap { mmaps, .. } => {
+                    if sh >= mmaps.len() {
+                        bail!("Engram index {idx} out of bounds (shard {sh})");
+                    }
+                    let mm = &mmaps[sh];
+                    let sc_off = trits_bps + rw * 2;
+                    let sc = f16::from_le_bytes([mm[sc_off], mm[sc_off + 1]]).to_f32();
+                    decode_row(&mm[b0..b0 + n_bytes], d0, sc, dst);
+                }
+                EngramBacking::SsdStream(guard) => {
+                    let fds = &guard.fds;
+                    if sh >= fds.len() {
+                        bail!("Engram index {idx} out of bounds (shard {sh})");
+                    }
+                    let mut packed = [0u8; ENGRAM_PACKED_ROW_BYTES];
+                    let hit = self
+                        .hot_row_cache
+                        .try_lock()
+                        .ok()
+                        .is_some_and(|mut c| c.is_enabled() && c.get(idx, &mut packed));
+                    if hit {
+                        decode_packed_engram_row(&packed, &decode_row, dst);
+                    } else {
+                        if yield_flag.load(Ordering::Acquire) {
+                            self.io_telemetry.record_prefetch_yield();
+                            return Ok(false);
+                        }
+                        let fd = fds[sh];
+                        let mut raw_buf = [0u8; 32];
+                        pread_exact_timed(
+                            fd,
+                            &mut raw_buf[..n_bytes],
+                            b0 as libc::off_t,
+                            &self.io_telemetry,
+                        )?;
+                        let mut sc_buf = [0u8; 2];
+                        pread_exact_timed(
+                            fd,
+                            &mut sc_buf,
+                            (trits_bps + rw * 2) as libc::off_t,
+                            &self.io_telemetry,
+                        )?;
+                        let sc = f16::from_le_bytes(sc_buf).to_f32();
+                        decode_row(&raw_buf[..n_bytes], d0, sc, dst);
+                        if let Ok(mut c) = self.hot_row_cache.try_lock()
+                            && c.is_enabled()
+                        {
+                            let p = pack_engram_row(&raw_buf[..n_bytes], d0, sc_buf);
+                            c.insert(idx, &p);
+                        }
+                    }
+                }
+                EngramBacking::MetalNocopy {
+                    trits_lo,
+                    trits_hi,
+                    scales_f16,
+                } => {
+                    if sh >= ENGRAM_NUM_SHARDS {
+                        bail!("Engram index {idx} out of bounds (shard {sh})");
+                    }
+                    let lo = trits_lo.as_slice::<u8>(64 * trits_bps);
+                    let hi = trits_hi.as_slice::<u8>(64 * trits_bps);
+                    let sc_all =
+                        scales_f16.as_slice::<u8>(ENGRAM_NUM_SHARDS * self.scale_bytes_per_shard);
+                    let shard_trits = if sh < 64 {
+                        &lo[sh * trits_bps..(sh + 1) * trits_bps]
+                    } else {
+                        &hi[(sh - 64) * trits_bps..(sh - 63) * trits_bps]
+                    };
+                    let sc_off = (sh * rows_per_shard + rw) * 2;
+                    let sc = f16::from_le_bytes([sc_all[sc_off], sc_all[sc_off + 1]]).to_f32();
+                    decode_row(&shard_trits[b0..b0 + n_bytes], d0, sc, dst);
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[inline]
 fn pread_chunk_len(remaining: usize) -> usize {
     remaining.min(MAX_PREAD_CHUNK_BYTES)
+}
+
+fn pread_exact_timed(
+    fd: libc::c_int,
+    buf: &mut [u8],
+    offset: libc::off_t,
+    telemetry: &EngramIoTelemetry,
+) -> Result<()> {
+    let t0 = Instant::now();
+    let res = pread_exact(fd, buf, offset);
+    telemetry.record_pread_us(t0.elapsed().as_micros() as u64);
+    res
 }
 
 fn pread_exact(fd: libc::c_int, mut buf: &mut [u8], mut offset: libc::off_t) -> Result<()> {
@@ -1682,8 +2013,14 @@ struct PrefetchState {
 }
 
 fn enqueue_anchor_warmup(shared: &PrefetchWorkerShared, indices: [u32; 16]) -> bool {
-    let (lock, cv) = shared;
-    let Ok(mut st) = lock.lock() else {
+    // Non-blocking read-ahead guard (`gufo-org/gufo` PR #2770): immediately yield if foreground
+    // decode is waiting or mutex is contended so anchor warmup NEVER stalls foreground decode.
+    if shared.fg_waiting.load(Ordering::Acquire) {
+        shared.io_telemetry.record_prefetch_yield();
+        return false;
+    }
+    let Ok(mut st) = shared.state.try_lock() else {
+        shared.io_telemetry.record_prefetch_yield();
         return false;
     };
     if st.shutdown || st.in_flight || st.pending.is_some() {
@@ -1694,8 +2031,16 @@ fn enqueue_anchor_warmup(shared: &PrefetchWorkerShared, indices: [u32; 16]) -> b
     }
     st.in_flight = true;
     st.pending = Some(PrefetchWork::AnchorWarmup { indices });
-    cv.notify_one();
+    shared.cv.notify_one();
     true
+}
+
+struct FgWaitGuard<'a>(&'a AtomicBool);
+
+impl Drop for FgWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Persistent background worker thread that overlaps CPU/NVMe Engram gathering
@@ -1708,8 +2053,8 @@ pub struct AsyncEngramPrefetch {
 impl AsyncEngramPrefetch {
     /// Spawn the persistent background prefetch worker bound to `table`.
     pub fn start(table: Arc<EngramTable>) -> Self {
-        let shared = Arc::new((
-            Mutex::new(PrefetchState {
+        let shared = Arc::new(PrefetchWorkerShared {
+            state: Mutex::new(PrefetchState {
                 pending: None,
                 recycled_indices: Vec::with_capacity(128),
                 anchor_cache: None,
@@ -1719,14 +2064,17 @@ impl AsyncEngramPrefetch {
                 last_error: None,
                 shutdown: false,
             }),
-            Condvar::new(),
-        ));
+            cv: Condvar::new(),
+            fg_waiting: AtomicBool::new(false),
+            io_telemetry: Arc::clone(&table.io_telemetry),
+        });
         table.attach_prefetch_worker(Arc::downgrade(&shared));
         let worker_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("pup-engram-prefetch".to_string())
             .spawn(move || {
-                let (lock, cv) = &*worker_shared;
+                let lock = &worker_shared.state;
+                let cv = &worker_shared.cv;
                 loop {
                     let (work, cached_anchor, warmup_box) = {
                         let mut st = lock.lock().unwrap();
@@ -1806,12 +2154,17 @@ impl AsyncEngramPrefetch {
                                     bf16: [0u16; 16 * ENGRAM_DEFAULT_WIDTH],
                                 })
                             });
-                            let res = table.gather_cpu_bf16(&indices, &mut slot.bf16);
+                            let completed = table.gather_cpu_bf16_interruptible(
+                                &indices,
+                                &mut slot.bf16,
+                                &worker_shared.fg_waiting,
+                            );
                             let mut st = lock.lock().unwrap();
-                            if res.is_ok() {
+                            if matches!(completed, Ok(true)) {
                                 slot.indices = indices;
                                 st.anchor_cache = Some(slot);
                             } else {
+                                // Yielded for foreground decode or hit I/O error -> never publish partial slot.
                                 st.recycled_anchor_box = Some(slot);
                             }
                             st.in_flight = false;
@@ -1829,23 +2182,49 @@ impl AsyncEngramPrefetch {
     }
 
     /// Enqueue a best-effort non-blocking 16-head anchor-token warmup job into the worker.
-    /// Returns `true` if queued or already cached.
+    /// Returns `true` if queued or already cached; returns `false` immediately if foreground
+    /// decode is waiting.
     pub fn prefetch_anchor_indices(&self, indices: [u32; 16]) -> bool {
         enqueue_anchor_warmup(&self.shared, indices)
+    }
+
+    /// Explicitly mark whether foreground decode is currently waiting (used by decode loops
+    /// and tests to ensure background read-ahead yields immediately).
+    #[inline]
+    pub fn set_foreground_waiting(&self, waiting: bool) {
+        self.shared.fg_waiting.store(waiting, Ordering::Release);
+    }
+
+    /// Returns `true` when foreground decode is currently signaled as waiting.
+    #[inline]
+    pub fn is_foreground_waiting(&self) -> bool {
+        self.shared.fg_waiting.load(Ordering::Acquire)
+    }
+
+    /// Lifetime count of background anchor read-ahead yields triggered by foreground decode.
+    #[inline]
+    pub fn prefetch_yields(&self) -> u64 {
+        self.shared.io_telemetry.snapshot().prefetch_yields
     }
 
     /// Lifetime count of full-gather calls whose token-0 rows were served directly from the
     /// overlapped anchor warmup cache.
     pub fn anchor_cache_hits(&self) -> u64 {
-        self.shared.0.lock().unwrap().anchor_cache_hits
+        self.shared.state.lock().unwrap().anchor_cache_hits
     }
 
     /// Kick off an asynchronous Engram gather directly into `out_buf` (at `out_offset_u16` BF16 elements).
     pub fn prefetch(&self, indices: Vec<u32>, out_buf: MtlBuffer, out_offset_u16: usize) {
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        self.shared.fg_waiting.store(true, Ordering::Release);
+        let fg_guard = FgWaitGuard(&self.shared.fg_waiting);
+        let mut st = self.shared.state.lock().unwrap();
+        if matches!(st.pending, Some(PrefetchWork::AnchorWarmup { .. })) {
+            st.pending = None;
+            st.in_flight = false;
+            self.shared.io_telemetry.record_prefetch_yield();
+        }
         while st.in_flight {
-            st = cv.wait(st).unwrap();
+            st = self.shared.cv.wait(st).unwrap();
         }
         st.last_error = None;
         st.in_flight = true;
@@ -1854,7 +2233,8 @@ impl AsyncEngramPrefetch {
             out_buf,
             out_offset_u16,
         });
-        cv.notify_one();
+        drop(fg_guard);
+        self.shared.cv.notify_one();
     }
 
     /// Zero-allocation decode/verify hot path: computes n-gram indices into the worker's
@@ -1871,10 +2251,16 @@ impl AsyncEngramPrefetch {
         out_buf: MtlBuffer,
         out_offset_u16: usize,
     ) {
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        self.shared.fg_waiting.store(true, Ordering::Release);
+        let fg_guard = FgWaitGuard(&self.shared.fg_waiting);
+        let mut st = self.shared.state.lock().unwrap();
+        if matches!(st.pending, Some(PrefetchWork::AnchorWarmup { .. })) {
+            st.pending = None;
+            st.in_flight = false;
+            self.shared.io_telemetry.record_prefetch_yield();
+        }
         while st.in_flight {
-            st = cv.wait(st).unwrap();
+            st = self.shared.cv.wait(st).unwrap();
         }
         let mut indices = std::mem::take(&mut st.recycled_indices);
         let n_idx = token_ids.len() * 16;
@@ -1894,7 +2280,8 @@ impl AsyncEngramPrefetch {
             out_buf,
             out_offset_u16,
         });
-        cv.notify_one();
+        drop(fg_guard);
+        self.shared.cv.notify_one();
     }
 
     /// Zero-allocation tree-speculative variant of [`Self::prefetch_tokens`]: computes exact
@@ -1911,10 +2298,16 @@ impl AsyncEngramPrefetch {
         out_buf: MtlBuffer,
         out_offset_u16: usize,
     ) {
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        self.shared.fg_waiting.store(true, Ordering::Release);
+        let fg_guard = FgWaitGuard(&self.shared.fg_waiting);
+        let mut st = self.shared.state.lock().unwrap();
+        if matches!(st.pending, Some(PrefetchWork::AnchorWarmup { .. })) {
+            st.pending = None;
+            st.in_flight = false;
+            self.shared.io_telemetry.record_prefetch_yield();
+        }
         while st.in_flight {
-            st = cv.wait(st).unwrap();
+            st = self.shared.cv.wait(st).unwrap();
         }
         let mut indices = std::mem::take(&mut st.recycled_indices);
         let n_idx = tree_tokens.len() * 16;
@@ -1935,15 +2328,15 @@ impl AsyncEngramPrefetch {
             out_buf,
             out_offset_u16,
         });
-        cv.notify_one();
+        drop(fg_guard);
+        self.shared.cv.notify_one();
     }
 
     /// Block until the active prefetch finishes and return any I/O error.
     pub fn wait(&self) -> Result<()> {
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let mut st = self.shared.state.lock().unwrap();
         while st.in_flight {
-            st = cv.wait(st).unwrap();
+            st = self.shared.cv.wait(st).unwrap();
         }
         if let Some(err) = st.last_error.take() {
             bail!("AsyncEngramPrefetch failed: {err}");
@@ -1955,10 +2348,10 @@ impl AsyncEngramPrefetch {
 impl Drop for AsyncEngramPrefetch {
     fn drop(&mut self) {
         {
-            let (lock, cv) = &*self.shared;
-            let mut st = lock.lock().unwrap();
+            self.shared.fg_waiting.store(true, Ordering::Release);
+            let mut st = self.shared.state.lock().unwrap();
             st.shutdown = true;
-            cv.notify_all();
+            self.shared.cv.notify_all();
         }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -2604,5 +2997,103 @@ mod tests {
             .gather_cpu_bf16(&big_batch, &mut out_disabled)
             .unwrap();
         assert_eq!(out_disabled, expected_big);
+    }
+
+    #[test]
+    fn slow_engram_io_telemetry_and_non_blocking_readahead_yield() {
+        // 1. EngramIoTelemetry tracks rolling slow reads (> 2 ms), max/mean us, and yields.
+        let tel = EngramIoTelemetry::new();
+        assert_eq!(tel.snapshot().total_reads, 0);
+        assert_eq!(tel.snapshot().slow_threshold_us, ENGRAM_SLOW_READ_THRESHOLD_US);
+
+        tel.record_pread_us(150);
+        tel.record_pread_us(450);
+        tel.record_pread_us(2_000); // boundary (not strictly > 2 ms)
+        tel.record_pread_us(2_500); // slow #1
+        tel.record_pread_us(4_900); // slow #2
+        tel.record_prefetch_yield();
+
+        let snap = tel.snapshot();
+        assert_eq!(snap.total_reads, 5);
+        assert_eq!(snap.slow_read_count, 2);
+        assert_eq!(snap.rolling_slow_read_count, 2);
+        assert_eq!(snap.rolling_window_samples, 5);
+        assert_eq!(snap.max_read_us, 4_900);
+        assert_eq!(snap.rolling_max_us, 4_900);
+        assert!((snap.mean_read_us - 2_000.0).abs() < 1e-6);
+        assert!((snap.rolling_mean_us - 2_000.0).abs() < 1e-6);
+        assert_eq!(snap.prefetch_yields, 1);
+
+        // Push 64 fast reads -> rolling slow-read count decays back to 0 while lifetime total stays 2!
+        for _ in 0..ENGRAM_IO_ROLLING_WINDOW {
+            tel.record_pread_us(100);
+        }
+        let snap2 = tel.snapshot();
+        assert_eq!(snap2.total_reads, 5 + ENGRAM_IO_ROLLING_WINDOW as u64);
+        assert_eq!(snap2.slow_read_count, 2);
+        assert_eq!(snap2.rolling_slow_read_count, 0);
+        assert_eq!(snap2.rolling_max_us, 100);
+        assert!((snap2.rolling_mean_us - 100.0).abs() < 1e-6);
+        assert_eq!(snap2.max_read_us, 4_900);
+
+        // 2. Non-blocking read-ahead guard: synthetic SsdStream table records real `pread`
+        //    telemetry and yields immediately when `fg_waiting` is signaled!
+        let rows_per_shard = 32usize;
+        let width = ENGRAM_DEFAULT_WIDTH;
+        let trits_bps = (rows_per_shard * width).div_ceil(5);
+        let scale_bps = rows_per_shard * 2;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("scratch")
+            .join(format!("engram_telemetry_yield_{}", std::process::id()));
+        let lookup_dir = dir.join("lookup");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&lookup_dir).unwrap();
+        let _guard = ScratchDirGuard(dir.clone());
+
+        let mut shard_buf = vec![0u8; trits_bps + scale_bps];
+        for (j, b) in shard_buf[..trits_bps].iter_mut().enumerate() {
+            *b = ((j * 13 + 5) % 243) as u8;
+        }
+        for s in 0..ENGRAM_NUM_SHARDS {
+            std::fs::write(lookup_dir.join(format!("{s:03}.tern")), &shard_buf).unwrap();
+        }
+
+        let ssd_tbl = Arc::new(
+            EngramTable::open(&dir, rows_per_shard, width, EngramMode::SsdStream, None)
+                .expect("open SsdStream"),
+        );
+        ssd_tbl.set_hot_row_cache_mib(0);
+        let mut out = vec![0u16; 16 * width];
+        let batch: [u32; 16] = std::array::from_fn(|i| (i * rows_per_shard) as u32);
+        ssd_tbl.gather_cpu_bf16(&batch, &mut out).unwrap();
+        assert!(
+            ssd_tbl.io_telemetry().total_reads >= 16,
+            "SsdStream gather must record pread telemetry"
+        );
+
+        // Interruptible gather yields immediately before reading any row when cancel flag is set.
+        let cancel = AtomicBool::new(true);
+        let yields_before = ssd_tbl.io_telemetry().prefetch_yields;
+        let completed = ssd_tbl
+            .gather_cpu_bf16_interruptible(&batch, &mut out, &cancel)
+            .unwrap();
+        assert!(!completed, "must yield immediately when foreground is waiting");
+        assert_eq!(ssd_tbl.io_telemetry().prefetch_yields, yields_before + 1);
+
+        // AsyncEngramPrefetch refuses anchor warmup non-blockingly while foreground is waiting.
+        let prefetcher = AsyncEngramPrefetch::start(Arc::clone(&ssd_tbl));
+        prefetcher.set_foreground_waiting(true);
+        assert!(prefetcher.is_foreground_waiting());
+        assert!(
+            !prefetcher.prefetch_anchor_indices(batch),
+            "anchor warmup must yield immediately when foreground decode is waiting"
+        );
+        assert!(prefetcher.prefetch_yields() >= yields_before + 2);
+        prefetcher.set_foreground_waiting(false);
+        assert!(!prefetcher.is_foreground_waiting());
+        assert!(prefetcher.prefetch_anchor_indices(batch));
+        prefetcher.wait().unwrap();
     }
 }

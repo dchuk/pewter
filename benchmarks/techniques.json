@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2027-01-01T01:55:00Z",
+  "updated_utc": "2027-01-01T17:35:00Z",
   "techniques": [
     {
       "id": "ane-hybrid-prefill",
@@ -3582,6 +3582,640 @@
         "pups-tree-gdn-parity",
         "pups-tree-gdn-sweep"
       ]
+    },
+    {
+      "id": "ds4-pups-98k-vocab-prefix-draft",
+      "title": "Pack-of-Pups Contiguous 98K Vocab-Prefix Draft Pruning + 2-of-32 OOV Fallback",
+      "category": "speculative",
+      "models": [
+        "pups"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "PUPS_DRAFT_PREFIX_ROWS=98304"
+      ],
+      "source": "antirez/ds4 (docs/QWEN4_35B.md)",
+      "source_url": "https://github.com/antirez/ds4",
+      "mechanism": "Scores only the contiguous first 98,304 / 248,320 frequency-ordered BPE rows of lm_head during drafting (~60% less draft lm_head BW, zero vocab.bin, zero indirection), auto-reverting to full 248K if >=2 of the last 32 non-delimiter tokens fall outside [0..98304). Target verifies full 248K (100% lossless).",
+      "measured": "apple7_pups_fast: Warmed 3-round confirm (sprint-v08-pups-fast-confirm): +0.42% decode (2/3 wins), +6.73% prefill, -1.77% wall; stacked with PEWTER_NONTEMPORAL_LOADS=1 -> +1.36% decode (3/3 wins, peak 67.95 tok/s, -1.83% wall), 100% SHA-256 parity 23cd440d",
+      "effort": "small",
+      "files": [
+        "src/dflash.rs",
+        "src/model.rs"
+      ],
+      "synergies": [
+        "spec-unified-dflash2-tree"
+      ],
+      "conflicts": [],
+      "revisit_when": "Non-Cauchy-pruned draft lm_head quant formats or higher-bandwidth M3/M4/M5 chips.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "PUPS_DRAFT_PREFIX_ROWS=98304 (default 0 opt-in)",
+      "notes": "100% lossless (target verifies full 248,320 vocab; 2-of-32 OOV rolling window auto-reverts). Kept opt-in because existing S=16 Cauchy-Schwarz Q8 lm_head already prunes ~55% of rows on M1 Pro, putting solo delta (+0.42%) below our 1.5% promotion bar."
+    },
+    {
+      "id": "ds4-progressive-ssd-moe-overlap",
+      "title": "Bit-Exact Progressive SSD MoE Overlap (Early gate+up Wakeup + Resident-Prefix down Resume)",
+      "category": "streaming",
+      "models": [
+        "pups"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "rejected",
+      "default_on": false,
+      "flags": [
+        "PUPS_PROGRESSIVE_SSD_MOE=1"
+      ],
+      "source": "antirez/ds4 a8047900 / a6de644c",
+      "source_url": "https://github.com/antirez/ds4",
+      "mechanism": "Wakes GPU gate+up as soon as an SSD expert's gate+up arrive before down finishes reading, and computes down immediately on the contiguous resident router prefix saving per-lane accumulators in scratch before resuming at the first missing slot in exact router order.",
+      "measured": "apple7_pups_low_ram: Warmed 2-round paired A/B (sprint-v08-pups-lowram-prog-ssd): 20.89 -> 20.06 tok/s (-3.93% decode, 0/2 wins, +2.46% wall) stacked on default UMA sentinel + split-pass MoE; 0-ULP bit-exact GPU test passed",
+      "effort": "medium",
+      "files": [
+        "src/expert_cache.rs",
+        "src/model.rs",
+        "shaders/pup_moe.metal"
+      ],
+      "synergies": [
+        "pups-slru-expert-streaming",
+        "metal-uma-sentinel-spinwait"
+      ],
+      "conflicts": [],
+      "revisit_when": "Slower external USB/Thunderbolt NVMe or larger >400 KB expert slices where pread latency dominates Metal CB overhead.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "PUPS_PROGRESSIVE_SSD_MOE=1 (default 0 opt-in)",
+      "notes": "Rejected for default on Apple Silicon internal NVMe: splitting miss experts into 2 CB commits (early gate+up wakeup + FP32 down resume) adds Metal commit/sync latency that outweighs overlap behind fast internal SSD reads when PEWTER_UMA_SENTINEL=1 + PUPS_SPLIT_MOE=1 are already active."
+    },
+    {
+      "id": "ds4-q4k-header-nibble-reuse",
+      "title": "Q4_K Superblock Header & Low/High-Nibble Quant-Word Register Reuse",
+      "category": "kernel",
+      "models": [
+        "glimmer",
+        "inkling",
+        "pups"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "GLIMMER_Q4K_REG_REUSE=1"
+      ],
+      "source": "antirez/ds4 (docs/QWEN38_Q4_REGISTER_REUSE.md)",
+      "source_url": "https://github.com/antirez/ds4",
+      "mechanism": "Retains Q4_K superblock headers across all 8 32-weight groups and reuses loaded quant words across low/high-nibble pairs in prefill lookahead loops (0 extra RAM, 0-ULP).",
+      "measured": "apple7_glimmer: 2-round rotating combo (sprint-v08-glimmer-combo): -0.64% prefill, -2.55% decode (0/2 wins) on Apple7 M1 Pro Ora-2.5bpw; 0-ULP bit-exact GPU unit parity",
+      "effort": "small",
+      "files": [
+        "shaders/q4k_gemv.metal",
+        "shaders/inkling.metal"
+      ],
+      "synergies": [
+        "ora-iq-fp16magic-and-reg-iq4xs"
+      ],
+      "conflicts": [],
+      "revisit_when": "M3/M4/M5 Dynamic Caching Macs or UD-Q4_K_XL dense prefill A/B.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "GLIMMER_Q4K_REG_REUSE=1 (default 0 opt-in)",
+      "notes": "Apple7 static register file sees occupancy dip when keeping extra Q4_K header/quant words live in registers; kept opt-in for Apple9+ Dynamic Caching (M3/M4/M5) and Q4_K-heavy models."
+    },
+    {
+      "id": "ds4-short-prefill-t9-64-experts",
+      "title": "Grouped Short-Prefill Expert Kernel (T=9..64, 4-Pair Weight Reuse)",
+      "category": "moe",
+      "models": [
+        "pups"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "rejected",
+      "default_on": false,
+      "flags": [
+        "PUPS_SHORT_PREFILL_MOE=1"
+      ],
+      "source": "antirez/ds4 ea6a2584 / c901e30f",
+      "source_url": "https://github.com/antirez/ds4",
+      "mechanism": "For short prefills (9..64 tokens) where full MMA matrix kernels under-utilize, reuses each expert weight load across up to 4 token pairs in exact per-row dot order.",
+      "measured": "apple7_pp32_tg16: +29.19% pp32 prefill (134.91 -> 187.38 tok/s, 3/3 wins, -22.62% TTFT), but -10.61% decode (0/3 wins; sprint-v08-pups-short-prefill) | apple7_pp32_tg64_t17: Tightened to T=17..64 (sprint-v08-pups-short-prefill-v2): +5.77% pp32 prefill (2/3), but -12.68% decode (66.70 -> 57.92 tok/s, 0/3 wins, +5.06% wall)",
+      "effort": "medium",
+      "files": [
+        "shaders/pup_moe.metal",
+        "src/model.rs"
+      ],
+      "synergies": [
+        "cand-q8-prefill-tile"
+      ],
+      "conflicts": [
+        "moe-adaptive-bm-tiles"
+      ],
+      "revisit_when": "Audit per-domain decode trajectory diff vs MMA prefill on pp32 and test on M3/M4.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "PUPS_SHORT_PREFILL_MOE=1 (default 0 opt-in)",
+      "notes": "Rejected for default: despite strong pp32 prefill gains and unit-test parity, live bench decode dropped -12.68% (0/3 wins) across 3 domains due to BF16 trajectory / occupancy side-effects on 3-domain short-prompt bench."
+    },
+    {
+      "id": "uzu-apple-gpu-cache-control",
+      "title": "Apple GPU Cache-Control Intrinsics (Nontemporal Apple7-8 / AGX3 BypassL1L2 Apple9+)",
+      "category": "kernel",
+      "models": [
+        "all"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "PEWTER_NONTEMPORAL_LOADS=1"
+      ],
+      "source": "trymirai/uzu (cache_control.h / cache_control.rs)",
+      "source_url": "https://github.com/trymirai/uzu",
+      "mechanism": "Marks cold streaming weight/KV loads nontemporal on Apple7-8 (or AGX3 BypassL1/BypassL1L2 on Apple9+) so hot activations and scratch stay resident in L1/L2 while still hitting SoC SLC (0-ULP).",
+      "measured": "apple7_pups_fast: Warmed 3-round confirm (sprint-v08-pups-fast-confirm): +0.23% decode (2/3 wins), -2.06% wall; stacked with PUPS_DRAFT_PREFIX_ROWS=98304 -> +1.36% decode (3/3 wins, peak 67.95 tok/s, -1.83% wall), 100% SHA-256 parity 23cd440d",
+      "effort": "small",
+      "files": [
+        "shaders/pup_moe.metal",
+        "shaders/q8_gemv.metal",
+        "shaders/glimmer.metal"
+      ],
+      "synergies": [
+        "ora-iq-fp16magic-and-reg-iq4xs"
+      ],
+      "conflicts": [],
+      "revisit_when": "Apple9+ (M3/M4/M5) AGX3 BypassL1L2 cache-control intrinsics or larger resident MoEs where streaming weights thrash SLC.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "PEWTER_NONTEMPORAL_LOADS=1 (default 0 opt-in)",
+      "notes": "__builtin_nontemporal_load compiles cleanly on Metal 3.1/4.0 with 0 warnings across pup_moe, q8_gemv, q4_q6_gemv, gdn_qsa and passes bit-exact GPU parity. Kept opt-in on Apple7 M1 Pro because solo delta (+0.23%) is below 1.5% bar."
+    },
+    {
+      "id": "uzu-half-high-nibble-and-packed-simd8",
+      "title": "Branchless IEEE-754 Half High-Nibble Unpack (0x54005400u) & Pre-M5 packed_simd8",
+      "category": "kernel",
+      "models": [
+        "pups",
+        "glimmer",
+        "inkling"
+      ],
+      "chip_scope": [
+        "apple7",
+        "apple8",
+        "apple9"
+      ],
+      "status": "accepted",
+      "default_on": false,
+      "flags": [
+        "GLIMMER_ORA_IQ_OPT=1"
+      ],
+      "source": "trymirai/uzu 12debca3 (PR #1512, packed_simd8.h)",
+      "source_url": "https://github.com/trymirai/uzu",
+      "mechanism": "Unpacks high nibbles without bit-shifting via IEEE-754 half exponent magic ((pair & 0x00f000f0u) | 0x54005400u = 64.0h + nibble, paired with 0x64006400u for low nibbles) in pre-M5 simdgroup_half8x8 kernels.",
+      "measured": "apple7_inkling: Bundled in INKLING_ORA_IQ_OPT=1 (+5.68% decode, 2/2 wins, 0-byte text parity; sprint-v08-inkling-dflash2-live) | apple7_glimmer: Bundled in GLIMMER_ORA_IQ_OPT=1 (-2.03% on Apple7; opt-in)",
+      "effort": "small",
+      "files": [
+        "shaders/q4k_gemv.metal",
+        "shaders/iq_gemv.metal",
+        "shaders/inkling.metal"
+      ],
+      "synergies": [
+        "ora-iq-fp16magic-and-reg-iq4xs",
+        "ds4-q4k-header-nibble-reuse"
+      ],
+      "conflicts": [],
+      "revisit_when": "M3/M4/M5 for Glimmer default promotion.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "INKLING_ORA_IQ_OPT=1 (default ON); GLIMMER_ORA_IQ_OPT=1 (opt-in)",
+      "notes": "Shipped inside Inkling Q4_0/Q4_K/Q5_K/Q6_K & Glimmer _ora unpackers; verified 0-ULP bit-exact on Q4_K/Q5_K/Q6_K GPU parity tests."
+    },
+    {
+      "id": "ora-iq-fp16magic-and-reg-iq4xs",
+      "title": "Zero-SMEM IQ* 0x6400 FP16-Magic MMA Staging & Register-Only IQ4_NL/IQ4_XS LUT",
+      "category": "quant",
+      "models": [
+        "glimmer",
+        "inkling"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": false,
+      "flags": [
+        "GLIMMER_ORA_IQ_OPT=1"
+      ],
+      "source": "OraLLMCompress/ora-vllm 8566afb (traits_lattice.cuh, traits_iq4_mxfp4.cuh)",
+      "source_url": "https://github.com/OraLLMCompress/ora-vllm",
+      "mechanism": "Emits scaled half2 directly via 0x6400 FP16-magic + iq3s_f16::odd_scale (eliminating half->float->mul->half casts and subnormal FTZ hazards) and replaces divergent constant iq_kvalues_iq4nl_h[16] gathers with register-only byte lookup.",
+      "measured": "apple7_inkling: +5.68% decode (18.65 -> 19.61-19.81 tok/s, 2/2 wins, -0.99% wall, 0-byte lossless text parity; sprint-v08-inkling-dflash2-live) | apple7_glimmer: -2.03% decode / -1.18% prefill (1/2 wins; sprint-v08-glimmer-combo) -> kept opt-in on Glimmer",
+      "effort": "medium",
+      "files": [
+        "shaders/iq_gemv.metal",
+        "shaders/inkling.metal",
+        "src/glimmer.rs"
+      ],
+      "synergies": [
+        "uzu-half-high-nibble-and-packed-simd8",
+        "cand-glimmer-iq-t2-t8"
+      ],
+      "conflicts": [
+        "iq-constant-addrspace-apple7"
+      ],
+      "revisit_when": "Apple9+ (M3/M4/M5) for Glimmer GLIMMER_ORA_IQ_OPT=1 default check.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "INKLING_ORA_IQ_OPT=1 (default ON, =0 off); GLIMMER_ORA_IQ_OPT=1 (opt-in on Apple7)",
+      "notes": "Promoted default-ON for Inkling-2-Mini IQ2_S/IQ4_NL MoE (+5.68% decode, 2/2 wins, 0-byte diff) where 128E top-8 MoE eliminates constant-cache serialization. Kept opt-in on Muse Glimmer where Apple7 1-cycle constant cache + subnormal FP16 TG-LUT already wins; includes 0x5800/0x5C00 Apple7 FTZ-safe magic exponent folding."
+    },
+    {
+      "id": "ember-swa-half-splitk-and-sqs-offload",
+      "title": "Halved SWA Split-K (<=16 vs Global 32) + Shared-Mem s_qs Register-Spill Fix",
+      "category": "attention",
+      "models": [
+        "glimmer",
+        "inkling"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "GLIMMER_SWA_HALF_SPLITK=1",
+        "INKLING_SWA_HALF_SPLITK=1"
+      ],
+      "source": "Kryzern/ember-engine 71b71f27 / 65b6ec48",
+      "source_url": "https://github.com/Kryzern/ember-engine",
+      "mechanism": "Offloads per-group query scales qs[4][2] from per-thread registers into TG SRAM (-8 regs/thread on Apple7) and halves Split-K partitions on SWA layers vs global layers (halving part_o/part_ml DRAM traffic across 39 Glimmer SWA & 40 Inkling SWA visits).",
+      "measured": "apple7_glimmer: sprint-v08-glimmer-combo (pp512): -2.76% decode / -0.97% prefill (1/2 wins) | apple7_inkling: sprint-v08-inkling-dflash2-live (pp512): -0.08% decode / -4.13% prefill (1/2 wins, neutral)",
+      "effort": "small",
+      "files": [
+        "shaders/glimmer.metal",
+        "shaders/inkling.metal",
+        "src/glimmer.rs",
+        "src/inkling.rs"
+      ],
+      "synergies": [
+        "attn-glimmer-r2-kvshare",
+        "hkv-wavefit-gpu-core-splitk"
+      ],
+      "conflicts": [],
+      "revisit_when": "Long-context 8K-32K+ paired A/B where SWA stays fixed at w=1024.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "GLIMMER_SWA_HALF_SPLITK=1 / INKLING_SWA_HALF_SPLITK=1 (default 0 opt-in)",
+      "notes": "At pp512, existing Split-K counts are already low (4-8), so halving SWA splits under-utilizes M1 Pro 14 GPU cores. Kept opt-in for 8K-32K+ long-context sessions where global attention grows while SWA stays capped at 1024."
+    },
+    {
+      "id": "ember-inkling-5l-iq4nl-dflash2",
+      "title": "Inkling-2-Mini 5-Layer IQ4_NL DFlash-2 Block Drafter (Dynamic Conv + Rank-256 Selector)",
+      "category": "speculative",
+      "models": [
+        "inkling"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "INKLING_DFLASH2=1"
+      ],
+      "source": "Kryzern/ember-engine (dflash2_impl.cuh)",
+      "source_url": "https://github.com/Kryzern/ember-engine",
+      "mechanism": "Supports the 5-layer Qwen3-style non-causal DFlash-2 block drafter (dflash2-Inkling-2-Mini-IQ4_NL.gguf, 32Q/8KV, SWA=2048, kConvGroups=144 dynamic conv, rank-256 CandidateSelector) with much higher acceptance & smaller footprint than 3L Q8 DSpark.",
+      "measured": "apple7_inkling_live: 100% lossless (0-byte text diff), 61% acceptance (47/77 on Fibonacci code, 21.26 vs 20.39 tok/s); 3-domain bench (sprint-v08-inkling-dflash2-live): 19.27-19.68 tok/s (+4.42% vs base, +0.0% net over INKLING_ORA_IQ_OPT=1 19.61-19.81 tok/s, +0.33 GB RAM)",
+      "effort": "medium",
+      "files": [
+        "src/inkling.rs",
+        "shaders/inkling.metal"
+      ],
+      "synergies": [
+        "inkling-stacked-4in1-loop-ctrl",
+        "cand-inkling-moe-decode-fuse"
+      ],
+      "conflicts": [],
+      "revisit_when": "M3/M4 Max/Ultra or M5 (400-800 GB/s DRAM) where 48-slot MoE verify bandwidth is 2-4x higher.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "INKLING_DFLASH2=1 (default 0 opt-in; auto-discovers dflash2-Inkling-2-Mini-IQ4_NL.gguf, 315 MiB)",
+      "notes": "Works cleanly end-to-end with 61% acceptance and 0-byte lossless parity (fixed padded-vocab 201024 >= 200058 check). On 200 GB/s Apple7 M1 Pro, verifying T=8 across 48 logical 128E top-8 MoE slots hits the DRAM bandwidth wall (~6x unique experts/round), matching our DSpark finding. Kept opt-in for high-bandwidth M3/M4 Max/Ultra & M5 Macs."
+    },
+    {
+      "id": "ember-inkling-128k-hybrid-kv",
+      "title": "Inkling-2-Mini 128K Hybrid KV Compression (Q4_0 72 B/head Global + 1 B/elem SWA)",
+      "category": "kv",
+      "models": [
+        "inkling"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "INKLING_KV_QUANT=q4_hybrid"
+      ],
+      "source": "Kryzern/ember-engine (device_exec.cu:645-660)",
+      "source_url": "https://github.com/Kryzern/ember-engine",
+      "mechanism": "Quantizes Inkling's 8 full-attention visits to Q4_0 (576 B/pos = 1.125 GiB @ 128K) and stores the 40 SWA (w=1024) visits at 1 B/elem (~80 MiB total), unlocking 128K Inkling on 16-32 GB Macs.",
+      "measured": "apple7_inkling: sprint-v08-inkling-combo (pp512): -2.62% decode / -4.24% prefill (0/2 wins) in exchange for 1.125 GiB global Q4_0 (72 B/head) + 81 MiB SWA Q8 at 128K context; GPU attention parity verified",
+      "effort": "medium",
+      "files": [
+        "src/inkling.rs",
+        "shaders/inkling.metal"
+      ],
+      "synergies": [
+        "ember-swa-half-splitk-and-sqs-offload"
+      ],
+      "conflicts": [],
+      "revisit_when": "Auto-enable when --max-seq >= 32k on <=16 GB Macs.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "INKLING_KV_QUANT=q4_hybrid (default fp16)",
+      "notes": "Classic memory-vs-speed trade-off: shrinks 128K Inkling KV from ~4.5+ GiB to ~1.21 GiB total for 16 GB Macs at a -2.6% decode cost. Kept opt-in via INKLING_KV_QUANT=q4_hybrid."
+    },
+    {
+      "id": "ember-planar-split-q8-repack",
+      "title": "Values-Preserving Load-Time Split-Q8_0 & Planar MoE Repacking (16B Coalesced Loads)",
+      "category": "quant",
+      "models": [
+        "inkling",
+        "glimmer",
+        "pups"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "INKLING_SPLIT_Q8=1"
+      ],
+      "source": "Kryzern/ember-engine (gemv2_moe32_repack.h)",
+      "source_url": "https://github.com/Kryzern/ember-engine",
+      "mechanism": "Splits Q8_0 rows at load into [all int8 bytes][all fp16 scales] (0 extra bytes) converting unaligned 34B GGUF block strides into 100% coalesced 16B SIMD loads.",
+      "measured": "apple7_inkling: sprint-v08-inkling-combo: +0.72% decode (2/2 wins) but -3.66% prefill (0-ULP bit-exact GPU unit test)",
+      "effort": "medium",
+      "files": [
+        "src/inkling.rs",
+        "shaders/inkling.metal"
+      ],
+      "synergies": [
+        "ora-iq-fp16magic-and-reg-iq4xs"
+      ],
+      "conflicts": [],
+      "revisit_when": "M3/M4/M5 or decode-only split-Q8 dispatch while keeping interleaved Q8_0 for MMA prefill.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "INKLING_SPLIT_Q8=1 (default 0 opt-in)",
+      "notes": "Coalesced 16-byte uint4 loads give a small +0.72% decode lift on Inkling Q8_0 layers but regressed prefill -3.66% on Apple7 M1 Pro (extra separate scale pointer stream in MMA K-loop); kept opt-in."
+    },
+    {
+      "id": "ember-lloydmax-123bit-draft-lmhead",
+      "title": "Startup GPU-Quantized 1/2/3-Bit Gaussian Lloyd-Max Draft lm_head",
+      "category": "speculative",
+      "models": [
+        "glimmer",
+        "pups"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "GLIMMER_DRAFT_LMQ_BITS=2"
+      ],
+      "source": "Kryzern/ember-engine 65b6ec48 (glimmer_lmq.cuh)",
+      "source_url": "https://github.com/Kryzern/ember-engine",
+      "mechanism": "Quantizes target lm_head at load (~0.15s, 0 disk bytes) into Gaussian Lloyd-Max 1-bit/2-bit/3-bit codebooks for OOV-free full-vocab fast drafting without external vocab.bin.",
+      "measured": "unit_tests: glimmer_swa_half_splitk_and_lloydmax_lmq_parity GPU parity test passing (exact 2-bit Gaussian Lloyd-Max codebook + top-16 recall); kept opt-in behind default 70.7K vocab.bin",
+      "effort": "medium",
+      "files": [
+        "shaders/glimmer.metal",
+        "src/glimmer.rs"
+      ],
+      "synergies": [
+        "spec-unified-dflash2-tree"
+      ],
+      "conflicts": [],
+      "revisit_when": "Multilingual non-English Glimmer benchmarks where 70.7K vocab.bin has higher OOV rate.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "GLIMMER_DRAFT_LMQ_BITS=2 (default 0 opt-in)",
+      "notes": "Zero-external-file 2-bit Gaussian Lloyd-Max full-vocab draft lm_head option for users without vocab.bin or multilingual prompts outside the 70.7K English/code subset."
+    },
+    {
+      "id": "uzu-greedy-tree-rng-and-stochastic-copy",
+      "title": "Greedy Draft-Tree Zero-Noise 24-Bit RNG Fix (0*inf=NaN) + Stochastic Bulk-Copy",
+      "category": "speculative",
+      "models": [
+        "pups",
+        "glimmer"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": false,
+      "flags": [
+        "PEWTER_STOCHASTIC_BULK_COPY=1"
+      ],
+      "source": "trymirai/uzu 33d8132c (PR #1513) + Kryzern/ember-engine aea68844",
+      "source_url": "https://github.com/trymirai/uzu",
+      "mechanism": "Ensures 24-bit uniform RNG never hits 1.0 (preventing 0*inf=NaN in Gumbel/sampling) and extends bulk-copy verification cleanly to temperature > 0 stochastic sampling.",
+      "measured": "unit_tests: greedy_tree_rng_zero_temp_never_produces_nan_or_noise + 24-bit open-interval (0,1) RNG + stochastic bulk-copy tests passing (387/387)",
+      "effort": "small",
+      "files": [
+        "src/sampling.rs",
+        "src/dflash.rs"
+      ],
+      "synergies": [
+        "spec-block-accept-exact",
+        "spec-bulk-copy-prefill-verify"
+      ],
+      "conflicts": [],
+      "revisit_when": "Measure PEWTER_STOCHASTIC_BULK_COPY=1 on live sampled verbatim-copy workloads.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "Default ON (greedy 0*inf=NaN guard + 24-bit open-interval RNG); PEWTER_STOCHASTIC_BULK_COPY=1 (opt-in)",
+      "notes": "Eliminates 0.0 * inf = NaN greedy draft-tree hazard and ln(0) = -inf Gumbel-Max edge case by default; adds opt-in PEWTER_STOCHASTIC_BULK_COPY=1."
+    },
+    {
+      "id": "ds4-cross-tool-loop-and-gufo-pressure-trim",
+      "title": "Cross-Tool-Round Loop Detector, 512-Tok Guard, Mid-Spec KV Preservation & Pressure Idle-Tail Trim",
+      "category": "serving",
+      "models": [
+        "all"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": false,
+      "flags": [
+        "--think-leash",
+        "PUPS_QSA_TOPK=1024"
+      ],
+      "source": "antirez/ds4 c3800535/6cb09362 + Kryzern/ember-engine 9025d7d0 + gufo-org/gufo PR #2756/#2767",
+      "source_url": "https://github.com/antirez/ds4",
+      "mechanism": "Detects repeated (thinking+reply+tool_call) across multi-turn tool rounds ignoring volatile shell timestamps, extends verbatim loop guard to 129-512 tok blocks, preserves prefix state on mid-speculative tool stops, adds pressure-driven idle-tail trim + post-release refill pause & slow-Engram telemetry, and adds opt-in --qsa-topk 1024.",
+      "measured": "unit_tests: cross_tool_loop_detector + 129..512-tok verbatim loop + mid_speculative_block_stop + pressure_idle_tail_trim + slow Engram pread (>2ms) telemetry all passing (387/387)",
+      "effort": "small",
+      "files": [
+        "src/think_leash.rs",
+        "src/server.rs",
+        "src/checkpoint.rs",
+        "src/engram.rs"
+      ],
+      "synergies": [
+        "serving-two-point-prefix-cache"
+      ],
+      "conflicts": [],
+      "revisit_when": "Tune PEWTER_REFILL_PAUSE_SECS under heavy multi-session macOS Warn/Critical pressure.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "Default ON (--stuck-detector / --think-leash / PEWTER_REFILL_PAUSE_SECS=5)",
+      "notes": "Shipped across src/think_leash.rs, src/server.rs, src/checkpoint.rs, src/state.rs, and src/engram.rs with zero hot-path overhead."
+    },
+    {
+      "id": "uzu-metal4-placement-sparse-kv-and-abba-tuner",
+      "title": "Metal 4 Placement Sparse KV Buffers (MTLHeap) + Per-Shape ABBA Quick Autotuner & Draft-First Reserve",
+      "category": "tooling",
+      "models": [
+        "all"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": false,
+      "flags": [],
+      "source": "trymirai/uzu sparse.rs + OraLLMCompress/ora-vllm tune/ + draft_reserve.py",
+      "source_url": "https://github.com/trymirai/uzu",
+      "mechanism": "Adds capability-gated Metal 4 placement sparse KV page-pool infrastructure (eliminating 2x KV doubling spikes on M3-M5), upgrades src/tune.rs to per-(fmt, N, K, M-band) ABBA quick autotuning with 1.5% noise gate + flock-safe incremental merge, and reserves speculative drafter memory before SLRU target slots.",
+      "measured": "unit_tests: abba_noise_gate + shape_tuning_store_flock_merge + reserve_draft_budget_first + Metal 4 PlacementSparseKvPlan + RetainedGlobalBuf passing (387/387)",
+      "effort": "medium",
+      "files": [
+        "src/metal.rs",
+        "src/tune.rs"
+      ],
+      "synergies": [
+        "kv-dynamic-tq4-quest-hkv"
+      ],
+      "conflicts": [],
+      "revisit_when": "Enable live Metal 4 MTL4PlacementHeap sparse KV binding once macOS 26.x sparse page-table APIs stabilize across M1-M5.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": [],
+      "env_or_cli": "pewter tune (ShapeTuningStore + 1.5% ABBA gate + draft-first budget) + Metal 4 PlacementSparseKvPlan",
+      "notes": "Shipped in src/metal.rs and src/tune.rs; provides flock-safe per-shape autotuning, .corrupt quarantine, draft-first RAM reservation, and Metal 4 placement-sparse KV planning."
+    },
+    {
+      "id": "uzu-tree-attention-confidence-head",
+      "title": "Tree-Attention Confidence Head Over CandidateSelector",
+      "category": "speculative",
+      "models": [
+        "pups",
+        "glimmer"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "discovered",
+      "default_on": false,
+      "flags": [],
+      "source": "trymirai/uzu bfbc8edc (PR #1510)",
+      "source_url": "https://github.com/trymirai/uzu",
+      "mechanism": "Small tree-attention residual head scoring parent/sibling candidate relations on top of CandidateSelector (+4.3% E2E on Qwen4-35B-A3B, +3.6% on Muse Glimmer).",
+      "measured": "Upstream +4.3% Pups / +3.6% Glimmer E2E tok/s.",
+      "effort": "medium",
+      "files": [
+        "src/glimmer.rs",
+        "src/dflash.rs"
+      ],
+      "synergies": [
+        "spec-adaptive-roofline-dflash-tree"
+      ],
+      "conflicts": [],
+      "revisit_when": "Implement when Mirai publishes standalone open weights for the confidence head.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": []
+    },
+    {
+      "id": "ora-exl3-procedural-trellis-and-ds4-tq2",
+      "title": "0-LUT Procedural EXL3 Trellis (1.5/2.5/3.5 bpw mul1) & Hybrid Per-Block TQ2 Trellis",
+      "category": "quant",
+      "models": [
+        "pups",
+        "glimmer",
+        "inkling"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "discovered",
+      "default_on": false,
+      "flags": [],
+      "source": "OraLLMCompress/ora-vllm traits_exl3.cuh + antirez/ds4 3386db40",
+      "source_url": "https://github.com/OraLLMCompress/ora-vllm",
+      "mechanism": "5-op zero-LUT procedural EXL3 trellis pair decoder supporting fractional 1.5/2.5/3.5 bpw + single-launch mixed-rate MoE, plus antirez's hybrid per-block 2-bit TQ2 with legacy IQ2/Q2_K fallback.",
+      "measured": "0 B LUT SMEM; fits 35B MoE fully resident on 24 GB Macs.",
+      "effort": "large",
+      "files": [
+        "src/format.rs",
+        "src/pack.rs"
+      ],
+      "synergies": [
+        "sushi-stq-exl3-trellis-packs"
+      ],
+      "conflicts": [],
+      "revisit_when": "Adopt when adding native EXL3/TQ2 container support.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": []
+    },
+    {
+      "id": "ember-zero-vram-staged-vision",
+      "title": "Zero-VRAM On-Demand Layer-Staged Vision Encoder (Glimmer & Inkling)",
+      "category": "serving",
+      "models": [
+        "glimmer",
+        "inkling"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "discovered",
+      "default_on": false,
+      "flags": [],
+      "source": "Kryzern/ember-engine 227bd5b3 + trymirai/uzu 19f0ba57 (PR #1477)",
+      "source_url": "https://github.com/Kryzern/ember-engine",
+      "mechanism": "Lazy-loads ViT weights via F_NOCACHE pread one matrix at a time (<=20 MiB staging into idle prefill scratch) for 0.00 GiB permanent GPU RAM multimodal support.",
+      "measured": "Upstream 1.18s / 1K image tokens at 0.00 GiB permanent VRAM.",
+      "effort": "large",
+      "files": [
+        "src/glimmer.rs",
+        "src/inkling.rs"
+      ],
+      "synergies": [
+        "ssd-fnocache-cold-tables"
+      ],
+      "conflicts": [],
+      "revisit_when": "Build when adding multimodal image input to pewter serve & Pewter.app.",
+      "first_seen": "2027-01-01",
+      "experiment_ids": []
     }
   ],
   "combinations": [
@@ -3872,6 +4506,68 @@
       "experiment_ids": [
         "pups-bulk-copy-2k"
       ]
+    },
+    {
+      "id": "combo-pups-lowram-sentinel-plus-progressive-ssd",
+      "title": "UMA Atomic Sentinel Spin-Wait x Bit-Exact Progressive SSD MoE Overlap",
+      "techniques": [
+        "metal-uma-sentinel-spinwait",
+        "ds4-progressive-ssd-moe-overlap"
+      ],
+      "models": [
+        "pups"
+      ],
+      "chip": "Apple M1 Pro (32GB)",
+      "status": "hypothesis",
+      "individual_results": "UMA sentinel alone: +38.67% Low-RAM decode; progressive SSD MoE overlap: +4-8% upstream.",
+      "combined_result": "Queued for rotating --combo-arm sweep on --pups-low-ram & --pups-ultra-low.",
+      "recommendation": "Test solo vs stacked on M1 Pro.",
+      "experiment_ids": [],
+      "classification": "conflict",
+      "measured": "sprint-v08-pups-lowram-prog-ssd (2 warmed rounds, --pups-low-ram): 20.89 -> 20.06 tok/s (-3.93% decode, 0/2 wins, +2.46% wall) vs default UMA sentinel + PUPS_SPLIT_MOE=1 -> rejected for default.",
+      "notes": "Extra Metal CB commit/sync for 2-stage progressive miss wakeup conflicts with already-fast UMA sentinel + single-commit PUPS_SPLIT_MOE=1 on Apple internal NVMe."
+    },
+    {
+      "id": "combo-glimmer-ora-iq-plus-swa-half-splitk",
+      "title": "Ora FP16-Magic IQ* + Register IQ4_XS + Q4_K Reuse x Ember Halved SWA Split-K & s_qs",
+      "techniques": [
+        "ora-iq-fp16magic-and-reg-iq4xs",
+        "ds4-q4k-header-nibble-reuse",
+        "ember-swa-half-splitk-and-sqs-offload"
+      ],
+      "models": [
+        "glimmer"
+      ],
+      "chip": "Apple M1 Pro (32GB)",
+      "status": "hypothesis",
+      "individual_results": "Orthogonal targets: IQ*/Q4_K weight unpack vs 39-layer SWA attention split-K & register spills.",
+      "combined_result": "Queued for rotating --combo-arm sweep on --glimmer-fast.",
+      "recommendation": "Test solo vs stacked on M1 Pro.",
+      "experiment_ids": [],
+      "classification": "conflict",
+      "measured": "sprint-v08-glimmer-combo (2 rotating rounds, --glimmer-fast pp512): ora-iq -2.03%, q4k-reg -2.55%, swa-half -2.76%, all-glimmer -3.70% (0/2 wins) on Apple7 M1 Pro -> all 3 flipped opt-in on Glimmer.",
+      "notes": "Apple7 1-cycle constant cache + lower register budget favors existing subnormal-FP16 TG-LUT kernels at pp512; revisit on Apple9+ (M3/M4/M5) and 8K-32K contexts."
+    },
+    {
+      "id": "combo-inkling-dflash2-iq4nl-plus-split-q8-swa",
+      "title": "Inkling 5L IQ4_NL DFlash-2 x Split-Q8_0 Repack x Halved SWA Split-K",
+      "techniques": [
+        "ember-inkling-5l-iq4nl-dflash2",
+        "ember-planar-split-q8-repack",
+        "ember-swa-half-splitk-and-sqs-offload"
+      ],
+      "models": [
+        "inkling"
+      ],
+      "chip": "Apple M1 Pro (32GB)",
+      "status": "hypothesis",
+      "individual_results": "3L Q8 DSpark regressed -15.6% on M1 Pro IQ2_S; 5L IQ4_NL DFlash-2 + Split-Q8 + SWA Split-K attacks both draft acceptance and verify speed.",
+      "combined_result": "Queued for rotating --combo-arm sweep on --inkling-fast.",
+      "recommendation": "Test solo vs stacked on M1 Pro.",
+      "experiment_ids": [],
+      "classification": "mixed",
+      "measured": "sprint-v08-inkling-combo + sprint-v08-inkling-dflash2-live (--inkling-fast pp512): INKLING_ORA_IQ_OPT=1 solo +5.68% decode (18.65 -> 19.61-19.81 tok/s, 2/2 wins, 0-byte diff -> ACCEPTED); swa-only -0.08% (opt-in); splitq8 +0.72%/-3.66% pp (opt-in); live DFlash-2 61% accept & lossless but +0.0% net over ora-only on 200 GB/s M1 Pro (opt-in).",
+      "notes": "Clear winner is solo INKLING_ORA_IQ_OPT=1 (+5.68% decode, 0 extra RAM). Live 5L IQ4_NL DFlash-2 works losslessly (61% accept) and awaits 400-800 GB/s M3/M4 Max/Ultra or M5."
     }
   ]
 }

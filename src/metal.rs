@@ -1457,6 +1457,501 @@ impl MtlBuffer {
     }
 }
 
+// =============================================================================
+// Lightweight Retained Global Buffer RAII Helper (`trymirai/uzu` PR #1500)
+// =============================================================================
+
+/// Lightweight RAII wrapper around a long-lived global [`MtlBuffer`] (`trymirai/uzu` PR #1500).
+///
+/// Retains the underlying `MTLBuffer` once at construction and caches its raw protocol pointer,
+/// shared-memory host pointer, and byte capacities so hot-path decode dispatches and slice views
+/// incur zero Objective-C ARC retain/release traffic and zero `objc_msgSend` overhead.
+pub struct RetainedGlobalBuf {
+    buf: MtlBuffer,
+    raw_ptr: NonNull<ProtocolObject<dyn MTLBuffer>>,
+    contents: *mut c_void,
+    byte_len: usize,
+    alloc_len: usize,
+}
+
+// Safety: `RetainedGlobalBuf` owns `MtlBuffer` (which is `Send + Sync`) and exposes only
+// pointers derived from that owned immutable Metal allocation for the lifetime of `self`.
+unsafe impl Send for RetainedGlobalBuf {}
+unsafe impl Sync for RetainedGlobalBuf {}
+
+impl RetainedGlobalBuf {
+    /// Wrap an existing [`MtlBuffer`], pinning its raw handle and host pointer once.
+    pub fn new(buf: MtlBuffer) -> Self {
+        let raw_ptr = NonNull::from(buf.raw());
+        let contents = buf.contents_ptr();
+        let byte_len = buf.len();
+        let alloc_len = buf.raw().length();
+        Self {
+            buf,
+            raw_ptr,
+            contents,
+            byte_len,
+            alloc_len,
+        }
+    }
+
+    /// Allocate a new shared-memory global Metal buffer and pin it in a [`RetainedGlobalBuf`].
+    pub fn alloc(device: &ProtocolObject<dyn MTLDevice>, len_bytes: usize) -> Result<Self> {
+        Ok(Self::new(MtlBuffer::alloc(device, len_bytes)?))
+    }
+
+    /// Borrow the underlying `MTLBuffer` protocol object with zero ARC retain/release traffic.
+    #[inline]
+    pub fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        // SAFETY: `self.buf` keeps the `MTLBuffer` retained for at least `&self`'s lifetime.
+        unsafe { self.raw_ptr.as_ref() }
+    }
+
+    /// Cached shared-memory host pointer (zero `objc_msgSend`).
+    #[inline]
+    pub fn contents_ptr(&self) -> *mut c_void {
+        self.contents
+    }
+
+    /// Logical byte length requested when allocating this buffer.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Backing Metal allocation length in bytes.
+    #[inline]
+    pub fn alloc_len(&self) -> usize {
+        self.alloc_len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.byte_len == 0
+    }
+
+    /// View the first `count` elements of `T` in unified shared memory without `objc_msgSend`.
+    #[inline]
+    pub fn as_slice<T: Pod>(&self, count: usize) -> &[T] {
+        let needed = count
+            .checked_mul(std::mem::size_of::<T>())
+            .expect("RetainedGlobalBuf::as_slice byte size overflow");
+        assert!(
+            needed <= self.alloc_len,
+            "RetainedGlobalBuf::as_slice out of bounds: need {needed} bytes, buffer has {} bytes",
+            self.alloc_len
+        );
+        if count == 0 {
+            return &[];
+        }
+        let ptr = self.contents as *const T;
+        assert!(
+            (ptr as usize).is_multiple_of(std::mem::align_of::<T>()),
+            "RetainedGlobalBuf pointer {:p} not aligned for {}",
+            ptr,
+            std::any::type_name::<T>()
+        );
+        unsafe { std::slice::from_raw_parts(ptr, count) }
+    }
+
+    /// Mutably view the first `count` elements of `T` in unified shared memory without `objc_msgSend`.
+    #[inline]
+    pub fn as_mut_slice<T: Pod>(&self, count: usize) -> &mut [T] {
+        let needed = count
+            .checked_mul(std::mem::size_of::<T>())
+            .expect("RetainedGlobalBuf::as_mut_slice byte size overflow");
+        assert!(
+            needed <= self.alloc_len,
+            "RetainedGlobalBuf::as_mut_slice out of bounds: need {needed} bytes, buffer has {} bytes",
+            self.alloc_len
+        );
+        if count == 0 {
+            return &mut [];
+        }
+        let ptr = self.contents as *mut T;
+        assert!(
+            (ptr as usize).is_multiple_of(std::mem::align_of::<T>()),
+            "RetainedGlobalBuf pointer {:p} not aligned for {}",
+            ptr,
+            std::any::type_name::<T>()
+        );
+        unsafe { std::slice::from_raw_parts_mut(ptr, count) }
+    }
+
+    /// Borrow the underlying [`MtlBuffer`] without cloning or incrementing retain count.
+    #[inline]
+    pub fn as_mtl_buffer(&self) -> &MtlBuffer {
+        &self.buf
+    }
+
+    /// Consume the RAII guard and return the owned [`MtlBuffer`].
+    #[inline]
+    pub fn into_inner(self) -> MtlBuffer {
+        self.buf
+    }
+}
+
+impl From<MtlBuffer> for RetainedGlobalBuf {
+    #[inline]
+    fn from(buf: MtlBuffer) -> Self {
+        Self::new(buf)
+    }
+}
+
+impl std::ops::Deref for RetainedGlobalBuf {
+    type Target = MtlBuffer;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.buf
+    }
+}
+
+// =============================================================================
+// Metal 4 Placement Sparse KV Page Pool Infrastructure (`trymirai/uzu` `sparse.rs`)
+// =============================================================================
+
+/// Minimum Apple Silicon GPU architecture generation supporting Metal 4 Placement Sparse KV
+/// page pools (`Apple9` / M3 = `15`, M4 = `16`, M5 = `17`).
+pub const PLACEMENT_SPARSE_KV_MIN_ARCH_GEN: u32 = 15;
+
+/// Fine-grained `64 KiB` sparse KV physical page size.
+pub const SPARSE_KV_PAGE_SIZE_64K: usize = 64 * 1024;
+
+/// Coarse-grained `256 KiB` sparse KV physical page size (reduces page-table churn at long context).
+pub const SPARSE_KV_PAGE_SIZE_256K: usize = 256 * 1024;
+
+/// Pure capability gate for Metal 4 Placement Sparse KV page pools:
+/// requires Metal 4 support, Apple9+ (`arch_gen >= 15`), and Metal 4 not demoted to Metal 3.
+#[inline]
+pub const fn supports_placement_sparse_kv_caps(
+    metal4_supported: bool,
+    arch_gen: u32,
+    metal4_demoted: bool,
+) -> bool {
+    metal4_supported && arch_gen >= PLACEMENT_SPARSE_KV_MIN_ARCH_GEN && !metal4_demoted
+}
+
+/// Active physical backing strategy chosen by [`PlacementSparseKvPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvAllocationStrategy {
+    /// Metal 4 / Apple9+ placement sparse heap: upfront virtual reservation + incremental
+    /// `64 KiB` / `256 KiB` physical page commitment and tail page decommit.
+    PlacementSparse,
+    /// Metal 3 / Apple7–8 automatic fallback: geometric doubling contiguous allocation.
+    DoublingFallback,
+}
+
+/// Supported physical page granularities for [`PlacementSparseKvPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SparseKvPageSize {
+    KiB64 = SPARSE_KV_PAGE_SIZE_64K as isize,
+    KiB256 = SPARSE_KV_PAGE_SIZE_256K as isize,
+}
+
+impl SparseKvPageSize {
+    #[inline]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::KiB64 => SPARSE_KV_PAGE_SIZE_64K,
+            Self::KiB256 => SPARSE_KV_PAGE_SIZE_256K,
+        }
+    }
+
+    /// Recommend `64 KiB` pages for reservations `<= 64 MiB` and `256 KiB` pages above `64 MiB`.
+    #[inline]
+    pub const fn recommended_for_reservation(virtual_bytes: usize) -> Self {
+        if virtual_bytes <= 64 * 1024 * 1024 {
+            Self::KiB64
+        } else {
+            Self::KiB256
+        }
+    }
+}
+
+/// Capability-gated Metal 4 Placement Sparse KV Page Pool planner (`trymirai/uzu` `sparse.rs`).
+///
+/// - On Metal 4 + Apple9+ (`arch_gen >= 15`), reserves the full virtual KV address space up front
+///   and tracks exact incremental `64 KiB` / `256 KiB` physical page commitments and tail
+///   decommits via a compact bitset.
+/// - On Metal 3 / Apple7–8 (or after Metal 4 demotion), falls back automatically to geometric
+///   doubling allocation bounded by `virtual_reserve_bytes`.
+#[derive(Debug, Clone)]
+pub struct PlacementSparseKvPlan {
+    strategy: KvAllocationStrategy,
+    page_size: SparseKvPageSize,
+    virtual_reserve_bytes: usize,
+    total_pages: usize,
+    committed_bitmap: Vec<u64>,
+    committed_pages: usize,
+    fallback_capacity_bytes: usize,
+    bytes_in_use: usize,
+    commit_ops: u64,
+    decommit_ops: u64,
+}
+
+impl PlacementSparseKvPlan {
+    /// Construct a placement sparse KV plan for `virtual_reserve_bytes` with `page_size`.
+    /// Automatically selects [`KvAllocationStrategy::PlacementSparse`] when
+    /// `placement_sparse_supported` is `true`, otherwise [`KvAllocationStrategy::DoublingFallback`].
+    pub fn new(
+        virtual_reserve_bytes: usize,
+        page_size: SparseKvPageSize,
+        placement_sparse_supported: bool,
+    ) -> Self {
+        let ps = page_size.bytes();
+        let aligned_reserve = if virtual_reserve_bytes == 0 {
+            0
+        } else {
+            virtual_reserve_bytes.div_ceil(ps).saturating_mul(ps)
+        };
+        let total_pages = aligned_reserve / ps;
+        let strategy = if placement_sparse_supported {
+            KvAllocationStrategy::PlacementSparse
+        } else {
+            KvAllocationStrategy::DoublingFallback
+        };
+        let bitmap_words = if strategy == KvAllocationStrategy::PlacementSparse {
+            total_pages.div_ceil(64)
+        } else {
+            0
+        };
+        Self {
+            strategy,
+            page_size,
+            virtual_reserve_bytes: aligned_reserve,
+            total_pages,
+            committed_bitmap: vec![0u64; bitmap_words],
+            committed_pages: 0,
+            fallback_capacity_bytes: 0,
+            bytes_in_use: 0,
+            commit_ops: 0,
+            decommit_ops: 0,
+        }
+    }
+
+    /// Construct a capability-gated plan directly from an active [`MetalContext`].
+    pub fn for_context(
+        ctx: &MetalContext,
+        virtual_reserve_bytes: usize,
+        page_size: SparseKvPageSize,
+    ) -> Self {
+        Self::new(
+            virtual_reserve_bytes,
+            page_size,
+            ctx.supports_placement_sparse_kv(),
+        )
+    }
+
+    #[inline]
+    pub fn strategy(&self) -> KvAllocationStrategy {
+        self.strategy
+    }
+
+    #[inline]
+    pub fn page_size(&self) -> SparseKvPageSize {
+        self.page_size
+    }
+
+    #[inline]
+    pub fn page_size_bytes(&self) -> usize {
+        self.page_size.bytes()
+    }
+
+    #[inline]
+    pub fn virtual_reserve_bytes(&self) -> usize {
+        self.virtual_reserve_bytes
+    }
+
+    #[inline]
+    pub fn total_pages(&self) -> usize {
+        self.total_pages
+    }
+
+    #[inline]
+    pub fn committed_pages(&self) -> usize {
+        match self.strategy {
+            KvAllocationStrategy::PlacementSparse => self.committed_pages,
+            KvAllocationStrategy::DoublingFallback => {
+                self.fallback_capacity_bytes.div_ceil(self.page_size.bytes())
+            }
+        }
+    }
+
+    /// Total physical bytes currently committed (`committed_pages * page_size` in sparse mode,
+    /// or current geometric doubling allocation in fallback mode).
+    #[inline]
+    pub fn committed_bytes(&self) -> usize {
+        match self.strategy {
+            KvAllocationStrategy::PlacementSparse => {
+                self.committed_pages.saturating_mul(self.page_size.bytes())
+            }
+            KvAllocationStrategy::DoublingFallback => self.fallback_capacity_bytes,
+        }
+    }
+
+    #[inline]
+    pub fn bytes_in_use(&self) -> usize {
+        self.bytes_in_use
+    }
+
+    #[inline]
+    pub fn commit_ops(&self) -> u64 {
+        self.commit_ops
+    }
+
+    #[inline]
+    pub fn decommit_ops(&self) -> u64 {
+        self.decommit_ops
+    }
+
+    /// Check whether virtual page `page_idx` is currently physically committed.
+    #[inline]
+    pub fn is_page_committed(&self, page_idx: usize) -> bool {
+        if page_idx >= self.total_pages {
+            return false;
+        }
+        match self.strategy {
+            KvAllocationStrategy::PlacementSparse => {
+                let word = page_idx / 64;
+                let bit = page_idx % 64;
+                (self.committed_bitmap[word] & (1u64 << bit)) != 0
+            }
+            KvAllocationStrategy::DoublingFallback => {
+                (page_idx + 1).saturating_mul(self.page_size.bytes()) <= self.fallback_capacity_bytes
+            }
+        }
+    }
+
+    /// Ensure physical backing is committed for `[byte_offset .. byte_offset + byte_len)`.
+    /// Returns the number of newly committed physical bytes (`0` if already committed).
+    pub fn ensure_committed_range(
+        &mut self,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<usize> {
+        let Some(end_byte) = byte_offset.checked_add(byte_len) else {
+            bail!("PlacementSparseKvPlan range overflow: {byte_offset} + {byte_len}");
+        };
+        if end_byte > self.virtual_reserve_bytes {
+            bail!(
+                "PlacementSparseKvPlan range [{}..{}) exceeds virtual reservation {} bytes",
+                byte_offset,
+                end_byte,
+                self.virtual_reserve_bytes
+            );
+        }
+        if byte_len == 0 {
+            return Ok(0);
+        }
+
+        let ps = self.page_size.bytes();
+        self.bytes_in_use = self.bytes_in_use.max(end_byte);
+
+        match self.strategy {
+            KvAllocationStrategy::PlacementSparse => {
+                let start_page = byte_offset / ps;
+                let end_page = end_byte.div_ceil(ps);
+                let mut newly_committed_pages = 0usize;
+                for page in start_page..end_page {
+                    let word = page / 64;
+                    let mask = 1u64 << (page % 64);
+                    if (self.committed_bitmap[word] & mask) == 0 {
+                        self.committed_bitmap[word] |= mask;
+                        newly_committed_pages += 1;
+                    }
+                }
+                if newly_committed_pages > 0 {
+                    self.committed_pages += newly_committed_pages;
+                    self.commit_ops += 1;
+                }
+                Ok(newly_committed_pages.saturating_mul(ps))
+            }
+            KvAllocationStrategy::DoublingFallback => {
+                if end_byte <= self.fallback_capacity_bytes {
+                    return Ok(0);
+                }
+                let mut cap = if self.fallback_capacity_bytes == 0 {
+                    ps
+                } else {
+                    self.fallback_capacity_bytes
+                };
+                while cap < end_byte {
+                    let next = cap.saturating_mul(2);
+                    if next == cap {
+                        cap = self.virtual_reserve_bytes;
+                        break;
+                    }
+                    cap = next;
+                }
+                cap = cap.min(self.virtual_reserve_bytes);
+                let added = cap.saturating_sub(self.fallback_capacity_bytes);
+                if added > 0 {
+                    self.fallback_capacity_bytes = cap;
+                    self.commit_ops += 1;
+                }
+                Ok(added)
+            }
+        }
+    }
+
+    /// Convenience helper ensuring `[0..required_bytes)` is physically committed.
+    #[inline]
+    pub fn ensure_committed_bytes(&mut self, required_bytes: usize) -> Result<usize> {
+        self.ensure_committed_range(0, required_bytes)
+    }
+
+    /// Decommit physical tail pages strictly above `keep_bytes` (e.g. after speculative rollback
+    /// or session trim). Returns physical bytes reclaimed (`0` on `DoublingFallback` except on
+    /// full `reset()`).
+    pub fn decommit_tail_above(&mut self, keep_bytes: usize) -> usize {
+        self.bytes_in_use = self.bytes_in_use.min(keep_bytes);
+        match self.strategy {
+            KvAllocationStrategy::PlacementSparse => {
+                let ps = self.page_size.bytes();
+                let keep_pages = keep_bytes.div_ceil(ps).min(self.total_pages);
+                let mut reclaimed_pages = 0usize;
+                for page in keep_pages..self.total_pages {
+                    let word = page / 64;
+                    let mask = 1u64 << (page % 64);
+                    if (self.committed_bitmap[word] & mask) != 0 {
+                        self.committed_bitmap[word] &= !mask;
+                        reclaimed_pages += 1;
+                    }
+                }
+                if reclaimed_pages > 0 {
+                    self.committed_pages = self.committed_pages.saturating_sub(reclaimed_pages);
+                    self.decommit_ops += 1;
+                }
+                reclaimed_pages.saturating_mul(ps)
+            }
+            KvAllocationStrategy::DoublingFallback => 0,
+        }
+    }
+
+    /// Release all committed pages / reset fallback capacity to `0`.
+    pub fn reset(&mut self) {
+        if self.committed_bytes() > 0 {
+            self.decommit_ops += 1;
+        }
+        for w in &mut self.committed_bitmap {
+            *w = 0;
+        }
+        self.committed_pages = 0;
+        self.fallback_capacity_bytes = 0;
+        self.bytes_in_use = 0;
+    }
+
+    /// Fraction of virtual reservation saved (`0.0..=1.0`, higher = less physical RAM committed).
+    #[inline]
+    pub fn savings_vs_virtual_ratio(&self) -> f64 {
+        if self.virtual_reserve_bytes == 0 {
+            return 0.0;
+        }
+        1.0 - (self.committed_bytes() as f64 / self.virtual_reserve_bytes as f64)
+    }
+}
+
 /// Accounting metadata for one `MTLResidencySet` partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PartitionAccounting {
@@ -1906,6 +2401,17 @@ impl MetalContext {
     #[inline]
     pub fn supports_apple10_int8_prefill(&self) -> bool {
         self.metal_arch_gen() >= 16
+    }
+
+    /// Whether this GPU supports Metal 4 Placement Sparse KV Page Pools
+    /// (requires Metal 4 + Apple9+ / `arch_gen >= 15` and Metal 4 not demoted; `trymirai/uzu` `sparse.rs`).
+    #[inline]
+    pub fn supports_placement_sparse_kv(&self) -> bool {
+        supports_placement_sparse_kv_caps(
+            self.metal4_supported,
+            self.arch_gen,
+            is_metal4_demoted(),
+        )
     }
 
     /// Compile the built-in `shaders/int8_prefill.metal` kernel library into `self.pipelines`.
@@ -2981,6 +3487,109 @@ mod tests {
             assert!(!sentinel.spin_wait_value(8, 2));
             sentinel.reset();
             assert_eq!(sentinel.load(), 0);
+        }
+    }
+
+    #[test]
+    fn placement_sparse_kv_plan_gates_metal4_apple9_and_falls_back_on_apple7() {
+        // 1. Pure capability gate: requires Metal 4 + Apple9+ (arch_gen >= 15) + not demoted.
+        assert!(!supports_placement_sparse_kv_caps(false, 13, false)); // Metal 3 / Apple7 (M1)
+        assert!(!supports_placement_sparse_kv_caps(true, 13, false)); // Apple7 even if Metal 4 flag set
+        assert!(!supports_placement_sparse_kv_caps(true, 14, false)); // Apple8 (M2)
+        assert!(!supports_placement_sparse_kv_caps(false, 15, false)); // Apple9 without Metal 4
+        assert!(supports_placement_sparse_kv_caps(true, 15, false)); // Apple9 (M3) + Metal 4
+        assert!(supports_placement_sparse_kv_caps(true, 16, false)); // Apple9/M4 + Metal 4
+        assert!(supports_placement_sparse_kv_caps(true, 17, false)); // Apple10/M5 + Metal 4
+        assert!(!supports_placement_sparse_kv_caps(true, 16, true)); // Demoted Metal 4 -> fallback
+
+        // 2. Metal 4 / Apple9+ PlacementSparse mode with 64 KiB incremental page commitment & tail decommit.
+        let reserve = 16 * 1024 * 1024; // 16 MiB virtual reservation (256 x 64 KiB pages)
+        let mut sparse = PlacementSparseKvPlan::new(reserve, SparseKvPageSize::KiB64, true);
+        assert_eq!(sparse.strategy(), KvAllocationStrategy::PlacementSparse);
+        assert_eq!(sparse.virtual_reserve_bytes(), reserve);
+        assert_eq!(sparse.total_pages(), 256);
+        assert_eq!(sparse.committed_pages(), 0);
+        assert_eq!(sparse.committed_bytes(), 0);
+
+        // Commit 100 KiB -> commits exactly 2 pages (128 KiB), NOT 16 MiB!
+        let added1 = sparse.ensure_committed_bytes(100 * 1024).unwrap();
+        assert_eq!(added1, 128 * 1024);
+        assert_eq!(sparse.committed_pages(), 2);
+        assert_eq!(sparse.committed_bytes(), 128 * 1024);
+        assert!(sparse.is_page_committed(0));
+        assert!(sparse.is_page_committed(1));
+        assert!(!sparse.is_page_committed(2));
+        assert!(sparse.savings_vs_virtual_ratio() > 0.99);
+
+        // Re-requesting inside already committed range commits 0 new bytes.
+        assert_eq!(sparse.ensure_committed_bytes(120 * 1024).unwrap(), 0);
+        assert_eq!(sparse.commit_ops(), 1);
+
+        // Non-contiguous sparse range commit at offset 1 MiB (page 16): commits only 1 page!
+        let added_sparse = sparse
+            .ensure_committed_range(1024 * 1024, 32 * 1024)
+            .unwrap();
+        assert_eq!(added_sparse, 64 * 1024);
+        assert_eq!(sparse.committed_pages(), 3);
+        assert!(sparse.is_page_committed(16));
+        assert!(!sparse.is_page_committed(15));
+
+        // Decommit tail above 64 KiB -> frees page 1 and page 16 (128 KiB reclaimed)!
+        let reclaimed = sparse.decommit_tail_above(64 * 1024);
+        assert_eq!(reclaimed, 128 * 1024);
+        assert_eq!(sparse.committed_pages(), 1);
+        assert!(sparse.is_page_committed(0));
+        assert!(!sparse.is_page_committed(1));
+        assert!(!sparse.is_page_committed(16));
+
+        // Out-of-reservation range returns Err cleanly.
+        assert!(sparse.ensure_committed_bytes(reserve + 1).is_err());
+
+        // 3. 256 KiB page recommendation for > 64 MiB virtual reservations.
+        assert_eq!(
+            SparseKvPageSize::recommended_for_reservation(32 * 1024 * 1024),
+            SparseKvPageSize::KiB64
+        );
+        assert_eq!(
+            SparseKvPageSize::recommended_for_reservation(128 * 1024 * 1024),
+            SparseKvPageSize::KiB256
+        );
+        let mut sparse256 =
+            PlacementSparseKvPlan::new(4 * 1024 * 1024, SparseKvPageSize::KiB256, true);
+        assert_eq!(
+            sparse256.ensure_committed_bytes(300 * 1024).unwrap(),
+            512 * 1024
+        );
+        assert_eq!(sparse256.committed_pages(), 2);
+
+        // 4. Metal 3 / Apple7 automatic fallback uses geometric doubling allocation.
+        let mut fb = PlacementSparseKvPlan::new(1024 * 1024, SparseKvPageSize::KiB64, false);
+        assert_eq!(fb.strategy(), KvAllocationStrategy::DoublingFallback);
+        assert_eq!(fb.ensure_committed_bytes(10 * 1024).unwrap(), 64 * 1024); // 64 KiB
+        assert_eq!(fb.ensure_committed_bytes(70 * 1024).unwrap(), 64 * 1024); // doubles to 128 KiB
+        assert_eq!(fb.committed_bytes(), 128 * 1024);
+        assert_eq!(fb.ensure_committed_bytes(300 * 1024).unwrap(), 384 * 1024); // doubles to 512 KiB
+        assert_eq!(fb.committed_bytes(), 512 * 1024);
+        fb.reset();
+        assert_eq!(fb.committed_bytes(), 0);
+
+        // 5. RetainedGlobalBuf smoke test + live MetalContext capability parity.
+        if let Ok(ctx) = MetalContext::new() {
+            assert_eq!(
+                ctx.supports_placement_sparse_kv(),
+                supports_placement_sparse_kv_caps(
+                    ctx.metal4_supported,
+                    ctx.arch_gen,
+                    is_metal4_demoted()
+                )
+            );
+            let gbuf = RetainedGlobalBuf::alloc(&ctx.device, 4096).expect("RetainedGlobalBuf::alloc");
+            assert_eq!(gbuf.len(), 4096);
+            assert!(!gbuf.is_empty());
+            assert!(gbuf.alloc_len() >= 4096);
+            gbuf.as_mut_slice::<u32>(4).copy_from_slice(&[11, 22, 33, 44]);
+            assert_eq!(gbuf.as_slice::<u32>(4), &[11, 22, 33, 44]);
+            assert_eq!(gbuf.contents_ptr(), gbuf.as_mtl_buffer().contents_ptr());
         }
     }
 }

@@ -1338,13 +1338,14 @@ kernel void glimmer_gqa_attn_gated_p1(
     const uint sg_d = sg & 1u; // 0 -> dims 0..63,  1 -> dims 64..127
 
     // 8.3 KB TG SRAM (down from 11.4 KB -> 3 TGs/core on 32 KB TG SRAM!):
-    // Loop-only scratch (kv_s + s_sg + p_s + diag_m + row_rs = 7,440 B) aliases epilogue out_s (8,192 B).
+    // Loop-only scratch (kv_s + s_sg + p_s + diag_m + s_qs + row_rs = 7,568 B) aliases epilogue out_s (8,192 B).
     alignas(16) threadgroup union {
         struct {
             alignas(16) half  kv_s[16 * D_PAD];      // 4,352 B
             alignas(16) float s_sg[4 * 8 * BK];      // 2,048 B
             alignas(16) half  p_s[GQA * BK];         //   512 B
             alignas(16) float diag_m[2 * 64];        //   512 B
+            alignas(16) half  s_qs[BK * 4];          //   128 B (`ember-engine` 65b6ec48 TG SRAM scale offload)
             alignas(8)  uchar row_rs[GQA];           //    16 B (zero atomics!)
         } loop;
         alignas(16) float out_s[GQA * D];            // 8,192 B
@@ -1353,10 +1354,12 @@ kernel void glimmer_gqa_attn_gated_p1(
     threadgroup float* s_sg   = smem.loop.s_sg;
     threadgroup half*  p_s    = smem.loop.p_s;
     threadgroup float* diag_m = smem.loop.diag_m;
+    threadgroup half*  s_qs   = smem.loop.s_qs;
     threadgroup uchar* row_rs = smem.loop.row_rs;
     threadgroup float* out_s  = smem.out_s;
     threadgroup float row_m[GQA];                    //    64 B
     threadgroup float row_l[GQA];                    //    64 B
+    const bool use_sqs = (p.pad1 & 1u) == 0u;
 
     diag_m[tid] = 0.0f;
     if (tid < GQA) {
@@ -1431,8 +1434,16 @@ kernel void glimmer_gqa_attn_gated_p1(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Cooperative Q8 K unpack: 1x 128-bit load + 4x half4 scale muls (32-bit uint intra-head offset)
+        if (use_sqs) {
+            if (u_valid && u_ch < 4u) {
+                s_qs[u_tok * 4u + u_ch] = ks_head[u_slot * 4u + u_ch];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if (u_valid) {
-            const half4 sk4 = half4(ks_head[u_slot * 4u + u_grp]);
+            const half4 sk4 = use_sqs
+                ? half4(s_qs[u_tok * 4u + u_grp])
+                : half4(ks_head[u_slot * 4u + u_grp]);
             const uint4 qv  = *reinterpret_cast<const device uint4*>(
                 kq_head + u_slot * D + u_ch * 16u);
             u_dst4[0] = half4(as_type<char4>(qv.x)) * sk4;
@@ -1521,8 +1532,16 @@ kernel void glimmer_gqa_attn_gated_p1(
         }
 
         // Cooperative Q8 V unpack into kv_s[16, D_PAD] (32-bit uint intra-head offset)
+        if (use_sqs) {
+            if (u_valid && u_ch < 4u) {
+                s_qs[u_tok * 4u + u_ch] = vs_head[u_slot * 4u + u_ch];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if (u_valid) {
-            const half4 sv4 = half4(vs_head[u_slot * 4u + u_grp]);
+            const half4 sv4 = use_sqs
+                ? half4(s_qs[u_tok * 4u + u_grp])
+                : half4(vs_head[u_slot * 4u + u_grp]);
             const uint4 qv  = *reinterpret_cast<const device uint4*>(
                 vq_head + u_slot * D + u_ch * 16u);
             u_dst4[0] = half4(as_type<char4>(qv.x)) * sv4;
@@ -1736,6 +1755,7 @@ kernel void glimmer_gqa_attn_gated_r2_p1(
             alignas(16) float s_sg[4 * 64];       // 1,024 B (private 8x8 S tile per SG)
             alignas(16) half  p_s[4 * 64];        //   512 B (private 8x8 P tile per SG)
             alignas(16) float diag_m[4 * 64];     // 1,024 B (private 8x8 diag alpha per SG)
+            alignas(16) half  s_qs[2 * BK * 4];   //   128 B (`ember-engine` 65b6ec48 TG SRAM scale offload)
         } loop;
         alignas(16) float out_s[4 * 8 * 64];      // 8,192 B (private 8x64 half-D epilogue per SG)
     } smem;
@@ -1745,8 +1765,10 @@ kernel void glimmer_gqa_attn_gated_r2_p1(
     threadgroup float* s_sg   = smem.loop.s_sg;
     threadgroup half*  p_s    = smem.loop.p_s;
     threadgroup float* diag_m = smem.loop.diag_m;
+    threadgroup half*  s_qs   = smem.loop.s_qs;
     threadgroup float row_m[32];
     threadgroup float row_l[32];
+    const bool use_sqs = (p.pad1 & 1u) == 0u;
 
     diag_m[tid]        = 0.0f;
     diag_m[tid + 128u] = 0.0f;
@@ -1870,8 +1892,17 @@ kernel void glimmer_gqa_attn_gated_r2_p1(
         // Barrier 1: wait for previous iteration's PV MMA reads of v_s_tg before overwriting K+V
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        const uint qs_base = (load_v ? (BK * 4u) : 0u) + u_tok * 4u;
+        if (use_sqs) {
+            if (u_valid && u_ch < 4u) {
+                s_qs[qs_base + u_ch] = src_s[u_slot * 4u + u_ch];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if (u_valid) {
-            const half4 s4 = half4(src_s[u_slot * 4u + u_grp]);
+            const half4 s4 = use_sqs
+                ? half4(s_qs[qs_base + u_grp])
+                : half4(src_s[u_slot * 4u + u_grp]);
             const uint4 qv = *reinterpret_cast<const device uint4*>(
                 src_q + u_slot * D + u_ch * 16u);
             u_dst4[0] = half4(as_type<char4>(qv.x)) * s4;
@@ -2104,13 +2135,14 @@ kernel void glimmer_gqa_attn_gated_1pass(
     const uint sg_q = sg >> 1; // 0 -> Q rows 0..7, 1 -> Q rows 8..15
     const uint sg_d = sg & 1u; // 0 -> dims 0..63,  1 -> dims 64..127
 
-    // 14.0 KB TG SRAM: loop scratch aliases epilogue out_s (8,192 B).
+    // 14.3 KB TG SRAM: loop scratch aliases epilogue out_s (8,192 B).
     alignas(16) threadgroup union {
         struct {
             alignas(16) half  kv_s[BK * D_PAD];      // 8,704 B
             alignas(16) float s_sg[4 * 8 * BK];      // 4,096 B
             alignas(16) half  p_s[GQA * BK];         // 1,024 B
             alignas(16) float diag_m[2 * 64];        //   512 B
+            alignas(16) half  s_qs[BK * 4];          //   256 B (`ember-engine` 65b6ec48 TG SRAM scale offload)
             alignas(8)  uchar row_rs[GQA];           //    16 B
         } loop;
         alignas(16) float out_s[GQA * D];            // 8,192 B
@@ -2119,10 +2151,12 @@ kernel void glimmer_gqa_attn_gated_1pass(
     threadgroup float* s_sg   = smem.loop.s_sg;
     threadgroup half*  p_s    = smem.loop.p_s;
     threadgroup float* diag_m = smem.loop.diag_m;
+    threadgroup half*  s_qs   = smem.loop.s_qs;
     threadgroup uchar* row_rs = smem.loop.row_rs;
     threadgroup float* out_s  = smem.out_s;
     threadgroup float row_m[GQA];
     threadgroup float row_l[GQA];
+    const bool use_sqs = (p.pad1 & 1u) == 0u;
 
     diag_m[tid] = 0.0f;
     if (tid < GQA) {
@@ -2189,7 +2223,17 @@ kernel void glimmer_gqa_attn_gated_1pass(
 
         // Cooperative Q8 K unpack for 32 tokens (2x 128-bit loads/thread, 32-bit uint intra-head offset)
         {
-            const half4 sk0 = half4(ks_head[s0_slot * 4u + u_grp]);
+            if (use_sqs) {
+                if (u_ch < 4u) {
+                    s_qs[u_tok * 4u + u_ch] = ks_head[s0_slot * 4u + u_ch];
+                } else {
+                    s_qs[(u_tok + 16u) * 4u + (u_ch - 4u)] = ks_head[s1_slot * 4u + (u_ch - 4u)];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const half4 sk0 = use_sqs
+                ? half4(s_qs[u_tok * 4u + u_grp])
+                : half4(ks_head[s0_slot * 4u + u_grp]);
             const uint4 qv0 = *reinterpret_cast<const device uint4*>(
                 kq_head + s0_slot * D + u_ch * 16u);
             u_dst4_0[0] = half4(as_type<char4>(qv0.x)) * sk0;
@@ -2197,7 +2241,9 @@ kernel void glimmer_gqa_attn_gated_1pass(
             u_dst4_0[2] = half4(as_type<char4>(qv0.z)) * sk0;
             u_dst4_0[3] = half4(as_type<char4>(qv0.w)) * sk0;
 
-            const half4 sk1 = half4(ks_head[s1_slot * 4u + u_grp]);
+            const half4 sk1 = use_sqs
+                ? half4(s_qs[(u_tok + 16u) * 4u + u_grp])
+                : half4(ks_head[s1_slot * 4u + u_grp]);
             const uint4 qv1 = *reinterpret_cast<const device uint4*>(
                 kq_head + s1_slot * D + u_ch * 16u);
             u_dst4_1[0] = half4(as_type<char4>(qv1.x)) * sk1;
@@ -2272,7 +2318,17 @@ kernel void glimmer_gqa_attn_gated_1pass(
 
         // Cooperative Q8 V unpack for 32 tokens (32-bit uint intra-head offset)
         {
-            const half4 sv0 = half4(vs_head[s0_slot * 4u + u_grp]);
+            if (use_sqs) {
+                if (u_ch < 4u) {
+                    s_qs[u_tok * 4u + u_ch] = vs_head[s0_slot * 4u + u_ch];
+                } else {
+                    s_qs[(u_tok + 16u) * 4u + (u_ch - 4u)] = vs_head[s1_slot * 4u + (u_ch - 4u)];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const half4 sv0 = use_sqs
+                ? half4(s_qs[u_tok * 4u + u_grp])
+                : half4(vs_head[s0_slot * 4u + u_grp]);
             const uint4 qv0 = *reinterpret_cast<const device uint4*>(
                 vq_head + s0_slot * D + u_ch * 16u);
             u_dst4_0[0] = half4(as_type<char4>(qv0.x)) * sv0;
@@ -2280,7 +2336,9 @@ kernel void glimmer_gqa_attn_gated_1pass(
             u_dst4_0[2] = half4(as_type<char4>(qv0.z)) * sv0;
             u_dst4_0[3] = half4(as_type<char4>(qv0.w)) * sv0;
 
-            const half4 sv1 = half4(vs_head[s1_slot * 4u + u_grp]);
+            const half4 sv1 = use_sqs
+                ? half4(s_qs[(u_tok + 16u) * 4u + u_grp])
+                : half4(vs_head[s1_slot * 4u + u_grp]);
             const uint4 qv1 = *reinterpret_cast<const device uint4*>(
                 vq_head + s1_slot * D + u_ch * 16u);
             u_dst4_1[0] = half4(as_type<char4>(qv1.x)) * sv1;
@@ -2353,8 +2411,22 @@ kernel void glimmer_gqa_attn_gated_1pass(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        if (use_sqs) {
+            if (u_ch < 4u) {
+                if (u0_valid) {
+                    s_qs[u_tok * 4u + u_ch] = ks_head[s0_slot * 4u + u_ch];
+                }
+            } else {
+                if (u1_valid) {
+                    s_qs[(u_tok + 16u) * 4u + (u_ch - 4u)] = ks_head[s1_slot * 4u + (u_ch - 4u)];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if (u0_valid) {
-            const half4 sk0 = half4(ks_head[s0_slot * 4u + u_grp]);
+            const half4 sk0 = use_sqs
+                ? half4(s_qs[u_tok * 4u + u_grp])
+                : half4(ks_head[s0_slot * 4u + u_grp]);
             const uint4 qv0 = *reinterpret_cast<const device uint4*>(
                 kq_head + s0_slot * D + u_ch * 16u);
             u_dst4_0[0] = half4(as_type<char4>(qv0.x)) * sk0;
@@ -2368,7 +2440,9 @@ kernel void glimmer_gqa_attn_gated_1pass(
             u_dst4_0[3] = half4(0.0h);
         }
         if (u1_valid) {
-            const half4 sk1 = half4(ks_head[s1_slot * 4u + u_grp]);
+            const half4 sk1 = use_sqs
+                ? half4(s_qs[(u_tok + 16u) * 4u + u_grp])
+                : half4(ks_head[s1_slot * 4u + u_grp]);
             const uint4 qv1 = *reinterpret_cast<const device uint4*>(
                 kq_head + s1_slot * D + u_ch * 16u);
             u_dst4_1[0] = half4(as_type<char4>(qv1.x)) * sk1;
@@ -2455,8 +2529,22 @@ kernel void glimmer_gqa_attn_gated_1pass(
             }
         }
 
+        if (use_sqs) {
+            if (u_ch < 4u) {
+                if (u0_valid) {
+                    s_qs[u_tok * 4u + u_ch] = vs_head[s0_slot * 4u + u_ch];
+                }
+            } else {
+                if (u1_valid) {
+                    s_qs[(u_tok + 16u) * 4u + (u_ch - 4u)] = vs_head[s1_slot * 4u + (u_ch - 4u)];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if (u0_valid) {
-            const half4 sv0 = half4(vs_head[s0_slot * 4u + u_grp]);
+            const half4 sv0 = use_sqs
+                ? half4(s_qs[u_tok * 4u + u_grp])
+                : half4(vs_head[s0_slot * 4u + u_grp]);
             const uint4 qv0 = *reinterpret_cast<const device uint4*>(
                 vq_head + s0_slot * D + u_ch * 16u);
             u_dst4_0[0] = half4(as_type<char4>(qv0.x)) * sv0;
@@ -2470,7 +2558,9 @@ kernel void glimmer_gqa_attn_gated_1pass(
             u_dst4_0[3] = half4(0.0h);
         }
         if (u1_valid) {
-            const half4 sv1 = half4(vs_head[s1_slot * 4u + u_grp]);
+            const half4 sv1 = use_sqs
+                ? half4(s_qs[(u_tok + 16u) * 4u + u_grp])
+                : half4(vs_head[s1_slot * 4u + u_grp]);
             const uint4 qv1 = *reinterpret_cast<const device uint4*>(
                 vq_head + s1_slot * D + u_ch * 16u);
             u_dst4_1[0] = half4(as_type<char4>(qv1.x)) * sv1;
@@ -3029,6 +3119,7 @@ kernel void glimmer_gqa_attn_gated_k8v4_p1(
             alignas(16) float s_sg[4 * 8 * BK];
             alignas(16) half  p_s[GQA * BK];
             alignas(16) float diag_m[2 * 64];
+            alignas(16) half  s_qs[BK * 4];
             alignas(8)  uchar row_rs[GQA];
         } loop;
         alignas(16) float out_s[GQA * D];
@@ -3037,10 +3128,12 @@ kernel void glimmer_gqa_attn_gated_k8v4_p1(
     threadgroup float* s_sg   = smem.loop.s_sg;
     threadgroup half*  p_s    = smem.loop.p_s;
     threadgroup float* diag_m = smem.loop.diag_m;
+    threadgroup half*  s_qs   = smem.loop.s_qs;
     threadgroup uchar* row_rs = smem.loop.row_rs;
     threadgroup float* out_s  = smem.out_s;
     threadgroup float row_m[GQA];
     threadgroup float row_l[GQA];
+    const bool use_sqs = (p.pad1 & 1u) == 0u;
 
     diag_m[tid] = 0.0f;
     if (tid < GQA) {
@@ -3111,8 +3204,16 @@ kernel void glimmer_gqa_attn_gated_k8v4_p1(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Cooperative Q8_0 K unpack (identical to Q8)
+        if (use_sqs) {
+            if (u_valid && u_ch < 4u) {
+                s_qs[u_tok * 4u + u_ch] = ks_head[u_slot * 4u + u_ch];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if (u_valid) {
-            const half4 sk4 = half4(ks_head[u_slot * 4u + u_grp]);
+            const half4 sk4 = use_sqs
+                ? half4(s_qs[u_tok * 4u + u_grp])
+                : half4(ks_head[u_slot * 4u + u_grp]);
             const uint4 qv  = *reinterpret_cast<const device uint4*>(
                 kq_head + u_slot * D + u_ch * 16u);
             u_dst4[0] = half4(as_type<char4>(qv.x)) * sk4;
@@ -3199,8 +3300,16 @@ kernel void glimmer_gqa_attn_gated_k8v4_p1(
         }
 
         // Cooperative signed int4 V unpack into kv_s[16, D_PAD] (8 B = 16 nibbles/thread!)
+        if (use_sqs) {
+            if (u_valid && u_ch < 4u) {
+                s_qs[u_tok * 4u + u_ch] = vs_head[u_slot * 4u + u_ch];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if (u_valid) {
-            const half4 sv4 = half4(vs_head[u_slot * 4u + u_grp]);
+            const half4 sv4 = use_sqs
+                ? half4(s_qs[u_tok * 4u + u_grp])
+                : half4(vs_head[u_slot * 4u + u_grp]);
             const uint2 pv  = *reinterpret_cast<const device uint2*>(
                 vq_head + u_slot * 64u + u_ch * 8u);
             u_dst4[0] = glimmer_unpack_v4_lo4(pv.x, sv4);
@@ -3321,6 +3430,7 @@ kernel void glimmer_gqa_attn_gated_k8v4_1pass(
             alignas(16) float s_sg[4 * 8 * BK];
             alignas(16) half  p_s[GQA * BK];
             alignas(16) float diag_m[2 * 64];
+            alignas(16) half  s_qs[BK * 4];
             alignas(8)  uchar row_rs[GQA];
         } loop;
         alignas(16) float out_s[GQA * D];
@@ -3329,10 +3439,12 @@ kernel void glimmer_gqa_attn_gated_k8v4_1pass(
     threadgroup float* s_sg   = smem.loop.s_sg;
     threadgroup half*  p_s    = smem.loop.p_s;
     threadgroup float* diag_m = smem.loop.diag_m;
+    threadgroup half*  s_qs   = smem.loop.s_qs;
     threadgroup uchar* row_rs = smem.loop.row_rs;
     threadgroup float* out_s  = smem.out_s;
     threadgroup float row_m[GQA];
     threadgroup float row_l[GQA];
+    const bool use_sqs = (p.pad1 & 1u) == 0u;
 
     diag_m[tid] = 0.0f;
     if (tid < GQA) {
@@ -3398,7 +3510,17 @@ kernel void glimmer_gqa_attn_gated_k8v4_1pass(
 
         // Cooperative Q8_0 K unpack for 32 tokens
         {
-            const half4 sk0 = half4(ks_head[s0_slot * 4u + u_grp]);
+            if (use_sqs) {
+                if (u_ch < 4u) {
+                    s_qs[u_tok * 4u + u_ch] = ks_head[s0_slot * 4u + u_ch];
+                } else {
+                    s_qs[(u_tok + 16u) * 4u + (u_ch - 4u)] = ks_head[s1_slot * 4u + (u_ch - 4u)];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const half4 sk0 = use_sqs
+                ? half4(s_qs[u_tok * 4u + u_grp])
+                : half4(ks_head[s0_slot * 4u + u_grp]);
             const uint4 qv0 = *reinterpret_cast<const device uint4*>(
                 kq_head + s0_slot * D + u_ch * 16u);
             u_dst4_0[0] = half4(as_type<char4>(qv0.x)) * sk0;
@@ -3406,7 +3528,9 @@ kernel void glimmer_gqa_attn_gated_k8v4_1pass(
             u_dst4_0[2] = half4(as_type<char4>(qv0.z)) * sk0;
             u_dst4_0[3] = half4(as_type<char4>(qv0.w)) * sk0;
 
-            const half4 sk1 = half4(ks_head[s1_slot * 4u + u_grp]);
+            const half4 sk1 = use_sqs
+                ? half4(s_qs[(u_tok + 16u) * 4u + u_grp])
+                : half4(ks_head[s1_slot * 4u + u_grp]);
             const uint4 qv1 = *reinterpret_cast<const device uint4*>(
                 kq_head + s1_slot * D + u_ch * 16u);
             u_dst4_1[0] = half4(as_type<char4>(qv1.x)) * sk1;
@@ -3479,7 +3603,17 @@ kernel void glimmer_gqa_attn_gated_k8v4_1pass(
 
         // Cooperative signed int4 V unpack for 32 tokens
         {
-            const half4 sv0 = half4(vs_head[s0_slot * 4u + u_grp]);
+            if (use_sqs) {
+                if (u_ch < 4u) {
+                    s_qs[u_tok * 4u + u_ch] = vs_head[s0_slot * 4u + u_ch];
+                } else {
+                    s_qs[(u_tok + 16u) * 4u + (u_ch - 4u)] = vs_head[s1_slot * 4u + (u_ch - 4u)];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const half4 sv0 = use_sqs
+                ? half4(s_qs[u_tok * 4u + u_grp])
+                : half4(vs_head[s0_slot * 4u + u_grp]);
             const uint2 pv0 = *reinterpret_cast<const device uint2*>(
                 vq_head + s0_slot * 64u + u_ch * 8u);
             u_dst4_0[0] = glimmer_unpack_v4_lo4(pv0.x, sv0);
@@ -3487,7 +3621,9 @@ kernel void glimmer_gqa_attn_gated_k8v4_1pass(
             u_dst4_0[2] = glimmer_unpack_v4_lo4(pv0.y, sv0);
             u_dst4_0[3] = glimmer_unpack_v4_hi4(pv0.y, sv0);
 
-            const half4 sv1 = half4(vs_head[s1_slot * 4u + u_grp]);
+            const half4 sv1 = use_sqs
+                ? half4(s_qs[(u_tok + 16u) * 4u + u_grp])
+                : half4(vs_head[s1_slot * 4u + u_grp]);
             const uint2 pv1 = *reinterpret_cast<const device uint2*>(
                 vq_head + s1_slot * 64u + u_ch * 8u);
             u_dst4_1[0] = glimmer_unpack_v4_lo4(pv1.x, sv1);
@@ -3559,8 +3695,22 @@ kernel void glimmer_gqa_attn_gated_k8v4_1pass(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        if (use_sqs) {
+            if (u_ch < 4u) {
+                if (u0_valid) {
+                    s_qs[u_tok * 4u + u_ch] = ks_head[s0_slot * 4u + u_ch];
+                }
+            } else {
+                if (u1_valid) {
+                    s_qs[(u_tok + 16u) * 4u + (u_ch - 4u)] = ks_head[s1_slot * 4u + (u_ch - 4u)];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if (u0_valid) {
-            const half4 sk0 = half4(ks_head[s0_slot * 4u + u_grp]);
+            const half4 sk0 = use_sqs
+                ? half4(s_qs[u_tok * 4u + u_grp])
+                : half4(ks_head[s0_slot * 4u + u_grp]);
             const uint4 qv0 = *reinterpret_cast<const device uint4*>(
                 kq_head + s0_slot * D + u_ch * 16u);
             u_dst4_0[0] = half4(as_type<char4>(qv0.x)) * sk0;
@@ -3574,7 +3724,9 @@ kernel void glimmer_gqa_attn_gated_k8v4_1pass(
             u_dst4_0[3] = half4(0.0h);
         }
         if (u1_valid) {
-            const half4 sk1 = half4(ks_head[s1_slot * 4u + u_grp]);
+            const half4 sk1 = use_sqs
+                ? half4(s_qs[(u_tok + 16u) * 4u + u_grp])
+                : half4(ks_head[s1_slot * 4u + u_grp]);
             const uint4 qv1 = *reinterpret_cast<const device uint4*>(
                 kq_head + s1_slot * D + u_ch * 16u);
             u_dst4_1[0] = half4(as_type<char4>(qv1.x)) * sk1;
@@ -3661,8 +3813,22 @@ kernel void glimmer_gqa_attn_gated_k8v4_1pass(
             }
         }
 
+        if (use_sqs) {
+            if (u_ch < 4u) {
+                if (u0_valid) {
+                    s_qs[u_tok * 4u + u_ch] = vs_head[s0_slot * 4u + u_ch];
+                }
+            } else {
+                if (u1_valid) {
+                    s_qs[(u_tok + 16u) * 4u + (u_ch - 4u)] = vs_head[s1_slot * 4u + (u_ch - 4u)];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if (u0_valid) {
-            const half4 sv0 = half4(vs_head[s0_slot * 4u + u_grp]);
+            const half4 sv0 = use_sqs
+                ? half4(s_qs[u_tok * 4u + u_grp])
+                : half4(vs_head[s0_slot * 4u + u_grp]);
             const uint2 pv0 = *reinterpret_cast<const device uint2*>(
                 vq_head + s0_slot * 64u + u_ch * 8u);
             u_dst4_0[0] = glimmer_unpack_v4_lo4(pv0.x, sv0);
@@ -3676,7 +3842,9 @@ kernel void glimmer_gqa_attn_gated_k8v4_1pass(
             u_dst4_0[3] = half4(0.0h);
         }
         if (u1_valid) {
-            const half4 sv1 = half4(vs_head[s1_slot * 4u + u_grp]);
+            const half4 sv1 = use_sqs
+                ? half4(s_qs[(u_tok + 16u) * 4u + u_grp])
+                : half4(vs_head[s1_slot * 4u + u_grp]);
             const uint2 pv1 = *reinterpret_cast<const device uint2*>(
                 vq_head + s1_slot * 64u + u_ch * 8u);
             u_dst4_1[0] = glimmer_unpack_v4_lo4(pv1.x, sv1);
@@ -7789,6 +7957,388 @@ kernel void glimmer_cauchy_lm_head_q6k_p2(
         logits[row] = glimmer_idx_apply_logit_post(acc, p.logit_scale, p.softcap);
         if (glimmer_is_finite_f32(acc) && acc > tau) {
             atomic_fetch_max_explicit(tau_atomic, glimmer_float_to_ordered_uint(acc), memory_order_relaxed);
+        }
+    }
+}
+
+// =============================================================================
+// 14. Startup GPU-Quantized 2-Bit Gaussian Lloyd-Max Draft LM Head
+//     (`Kryzern/ember-engine` 65b6ec48 `glimmer_lmq.cuh`, `GLIMMER_DRAFT_LMQ_BITS=2`)
+//     - Centroids: `{-107, -32, +32, +107}` scaled by `1/128` -> `{-0.8359375h, -0.25h, +0.25h, +0.8359375h}`
+//       per 32-weight group (10 bytes / 32 weights = 2.5 bpw, ~1/4 of Q8 BW, 0 disk bytes, 0 OOV!).
+//     - Quantizers (`TG=256`, 8 SGs = 1 superblock of 256 weights):
+//         * `glimmer_lmq2_quantize_q4k`: direct Q4_K -> 2-bit Lloyd-Max (~0.10-0.15s for 202K x 6656!)
+//         * `glimmer_lmq2_quantize_iq`:  all 9 GGML IQ / Q5_K / Q6_K formats -> 2-bit Lloyd-Max
+//         * `glimmer_lmq2_quantize_f32`: FP32 -> 2-bit Lloyd-Max (reference & unit tests)
+//     - Draft LM Head MMA kernel (`glimmer_lmq2_lm_head_batch`, 1-SG, TG=32, BN=32, BK=32):
+//       zero `threadgroup_barrier`, zero LUT reads, zero per-weight multiplies (2 branchless `select`s).
+// =============================================================================
+
+struct GlimmerLmq2Params {
+    uint  M;           // vocab rows (e.g. 202048)
+    uint  N;           // hidden dim (multiple of 256, e.g. 6656)
+    uint  B;           // batch / draft slots (1..16)
+    uint  fmt;         // GLIMMER_IDX_FMT_* (0..8) for `glimmer_lmq2_quantize_iq`
+    float logit_scale; // applied when != 0.0f && != 1.0f
+    float softcap;     // applied when > 0.0f
+    uint  pad0;
+    uint  pad1;
+};
+
+static inline half glimmer_lmq2_decode1(uint c, half s_out, half s_in) {
+    // c = 0 -> -s_out, c = 1 -> -s_in, c = 2 -> +s_in, c = 3 -> +s_out
+    const half mag = metal::select(s_out, s_in, ((c ^ (c >> 1u)) & 1u) != 0u);
+    return metal::select(-mag, mag, (c & 2u) != 0u);
+}
+
+static inline void glimmer_lmq2_unpack16_col(
+    uint qc_word, half s_out, half s_in, threadgroup half* dst, uint stride)
+{
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {
+        dst[i * stride] = glimmer_lmq2_decode1((qc_word >> (i * 2u)) & 3u, s_out, s_in);
+    }
+}
+
+// Quantize 32 FP32 weights (1 per SG lane) into 2-bit Gaussian Lloyd-Max `{-107, -32, +32, +107}`.
+static inline void glimmer_lmq2_quantize_sg32(
+    float w,
+    uint lane,
+    device uint2* q_codes,
+    device half*  scales,
+    ulong         g_idx)
+{
+    // Exact RMS & Lloyd-Max threshold tau = 0.9815988 * sigma for N(0, sigma^2)
+    const float ss    = metal::simd_sum(w * w);
+    const float sigma = metal::sqrt(ss * 0.03125f);
+    const float tau   = sigma * 0.9815988f;
+
+    uint  c;
+    float q;
+    if (w < -tau) {
+        c = 0u;
+        q = -107.0f;
+    } else if (w < 0.0f) {
+        c = 1u;
+        q = -32.0f;
+    } else if (w < tau) {
+        c = 2u;
+        q = 32.0f;
+    } else {
+        c = 3u;
+        q = 107.0f;
+    }
+
+    // Closed-form least-squares scale: s_opt = sum(w * q) / sum(q * q), stored * 128 in normal FP16.
+    const float wq = metal::simd_sum(w * q);
+    const float qq = metal::simd_sum(q * q);
+    const float s_scaled = (qq > 0.0f) ? ((wq / qq) * 128.0f) : 0.0f;
+    const half  scale_h  = half(metal::clamp(s_scaled, -65504.0f, 65504.0f));
+
+    // Pack 32 x 2-bit codes LSB-first into uint2 (disjoint 2-bit fields -> simd_sum == bitwise OR)
+    const uint lo_part = (lane < 16u)  ? (c << (lane * 2u))         : 0u;
+    const uint hi_part = (lane >= 16u) ? (c << ((lane - 16u) * 2u)) : 0u;
+    const uint w_lo    = metal::simd_sum(lo_part);
+    const uint w_hi    = metal::simd_sum(hi_part);
+    if (lane == 0u) {
+        q_codes[g_idx] = uint2(w_lo, w_hi);
+        scales[g_idx]  = scale_h;
+    }
+}
+
+// Startup quantizer for Q4_K `output.weight` -> 2-bit Lloyd-Max.
+// Grid: (M, N >> 8, 1), TG: (256, 1, 1) (8 SGs = 1 superblock of 256 weights).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void glimmer_lmq2_quantize_q4k(
+    const device uchar*        w_q4k   [[buffer(0)]],
+    device uint2*              q_codes [[buffer(1)]], // [M, N / 32]
+    device half*               scales  [[buffer(2)]], // [M, N / 32]
+    constant GlimmerLmq2Params& p      [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]], // 0..7 (32-weight group within superblock)
+    uint  lane [[thread_index_in_simdgroup]])      // 0..31
+{
+    const uint row      = tgid.x;
+    const uint blk      = tgid.y;
+    const uint n_blocks = p.N >> 8u;
+    if (row >= p.M || blk >= n_blocks) {
+        return;
+    }
+
+    const ulong row_u4 = ulong(n_blocks) * 9ul;
+    const device uint4* bp = reinterpret_cast<const device uint4*>(w_q4k)
+        + ulong(row) * row_u4 + ulong(blk) * 9ul;
+    const uint4 hdr = bp[0];
+    const half2 dm  = as_type<half2>(hdr.x);
+    const float d     =  float(dm.x);
+    const float ndmin = -float(dm.y);
+
+    const uint j     = sg >> 1u;  // 0..3 (64-weight chunk)
+    const uint is_hi = sg & 1u;   // 0=lo nibble, 1=hi nibble
+    const uint s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+    const uint sc_w = (j >= 2u)
+        ? ((s2 & 0x0F0F0F0Fu) | ((s0 & 0xC0C0C0C0u) >> 2u))
+        : (s0 & 0x3F3F3F3Fu);
+    const uint m_w  = (j >= 2u)
+        ? (((s2 >> 4u) & 0x0F0F0F0Fu) | ((s1 & 0xC0C0C0C0u) >> 2u))
+        : (s1 & 0x3F3F3F3Fu);
+    const uint sh  = ((j & 1u) * 16u) + is_hi * 8u;
+    const float sc = d     * float((sc_w >> sh) & 0xFFu);
+    const float mn = ndmin * float((m_w  >> sh) & 0xFFu);
+
+    const device uchar* qs = reinterpret_cast<const device uchar*>(bp + 1u) + j * 32u;
+    const uint qb = uint(qs[lane]);
+    const uint qn = (is_hi != 0u) ? (qb >> 4u) : (qb & 0xFu);
+    const float w = metal::fma(sc, float(qn), mn);
+
+    const ulong n_grp = ulong(p.N >> 5u);
+    const ulong g_idx = ulong(row) * n_grp + ulong(blk * 8u + sg);
+    glimmer_lmq2_quantize_sg32(w, lane, q_codes, scales, g_idx);
+}
+
+// Startup quantizer for all 9 GGML IQ / Q5_K / Q6_K `output.weight` formats -> 2-bit Lloyd-Max.
+// Grid: (M, N >> 8, 1), TG: (256, 1, 1) (512 B TG SRAM staging for 256 weights).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void glimmer_lmq2_quantize_iq(
+    const device uchar*              w_iq    [[buffer(0)]],
+    const device GlimmerIdxIqTables* tbl     [[buffer(1)]],
+    device uint2*                    q_codes [[buffer(2)]], // [M, N / 32]
+    device half*                     scales  [[buffer(3)]], // [M, N / 32]
+    constant GlimmerLmq2Params&      p       [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint row      = tgid.x;
+    const uint blk      = tgid.y;
+    const uint n_blocks = p.N >> 8u;
+    if (row >= p.M || blk >= n_blocks) {
+        return;
+    }
+
+    alignas(16) threadgroup half sb_w[256];
+    if (tid < 16u) {
+        const uint blk_u = glimmer_idx_iq_block_bytes(p.fmt);
+        const device uchar* bp = w_iq + (ulong(row) * ulong(n_blocks) + ulong(blk)) * ulong(blk_u);
+        const uint sub_l = tid >> 1u;
+        const uint hlf   = tid & 1u;
+        threadgroup half* dst = sb_w + tid * 16u;
+        switch (p.fmt) {
+            case GLIMMER_IDX_FMT_Q5K:    glimmer_idx_dequant16_col_dev<GLIMMER_IDX_FMT_Q5K>(bp, sub_l, hlf, tbl, dst, 1u); break;
+            case GLIMMER_IDX_FMT_IQ4XS:  glimmer_idx_dequant16_col_dev<GLIMMER_IDX_FMT_IQ4XS>(bp, sub_l, hlf, tbl, dst, 1u); break;
+            case GLIMMER_IDX_FMT_IQ3S:   glimmer_idx_dequant16_col_dev<GLIMMER_IDX_FMT_IQ3S>(bp, sub_l, hlf, tbl, dst, 1u); break;
+            case GLIMMER_IDX_FMT_IQ3XXS: glimmer_idx_dequant16_col_dev<GLIMMER_IDX_FMT_IQ3XXS>(bp, sub_l, hlf, tbl, dst, 1u); break;
+            case GLIMMER_IDX_FMT_IQ2S:   glimmer_idx_dequant16_col_dev<GLIMMER_IDX_FMT_IQ2S>(bp, sub_l, hlf, tbl, dst, 1u); break;
+            case GLIMMER_IDX_FMT_IQ2XS:  glimmer_idx_dequant16_col_dev<GLIMMER_IDX_FMT_IQ2XS>(bp, sub_l, hlf, tbl, dst, 1u); break;
+            case GLIMMER_IDX_FMT_IQ2XXS: glimmer_idx_dequant16_col_dev<GLIMMER_IDX_FMT_IQ2XXS>(bp, sub_l, hlf, tbl, dst, 1u); break;
+            case GLIMMER_IDX_FMT_IQ1M:   glimmer_idx_dequant16_col_dev<GLIMMER_IDX_FMT_IQ1M>(bp, sub_l, hlf, tbl, dst, 1u); break;
+            default:                     glimmer_idx_dequant16_col_dev<GLIMMER_IDX_FMT_Q6K>(bp, sub_l, hlf, tbl, dst, 1u); break;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float w = float(sb_w[sg * 32u + lane]);
+    const ulong n_grp = ulong(p.N >> 5u);
+    const ulong g_idx = ulong(row) * n_grp + ulong(blk * 8u + sg);
+    glimmer_lmq2_quantize_sg32(w, lane, q_codes, scales, g_idx);
+}
+
+// Startup / test quantizer for FP32 weights -> 2-bit Lloyd-Max.
+// Grid: (M, N >> 8, 1), TG: (256, 1, 1).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void glimmer_lmq2_quantize_f32(
+    const device float*        w_f32   [[buffer(0)]],
+    device uint2*              q_codes [[buffer(1)]], // [M, N / 32]
+    device half*               scales  [[buffer(2)]], // [M, N / 32]
+    constant GlimmerLmq2Params& p      [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint row      = tgid.x;
+    const uint blk      = tgid.y;
+    const uint n_blocks = p.N >> 8u;
+    if (row >= p.M || blk >= n_blocks) {
+        return;
+    }
+
+    const ulong col   = ulong(blk * 256u + sg * 32u + lane);
+    const float w     = w_f32[ulong(row) * ulong(p.N) + col];
+    const ulong n_grp = ulong(p.N >> 5u);
+    const ulong g_idx = ulong(row) * n_grp + ulong(blk * 8u + sg);
+    glimmer_lmq2_quantize_sg32(w, lane, q_codes, scales, g_idx);
+}
+
+// 2-Bit Lloyd-Max Draft LM Head Batch MMA -> FP32 Logits (1-SG, TG=32, BN=32, BK=32)
+// Grid: ((M + 31) / 32, 1, 1), TG: (32, 1, 1)
+[[max_total_threads_per_threadgroup(32)]]
+kernel void glimmer_lmq2_lm_head_batch(
+    const device bfloat*       x       [[buffer(0)]], // [B, N]
+    const device uint2*        q_codes [[buffer(1)]], // [M, N / 32]
+    const device half*         scales  [[buffer(2)]], // [M, N / 32]
+    device float*              logits  [[buffer(3)]], // [B, M]
+    constant GlimmerLmq2Params& p      [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint B  = p.B;
+    const uint r0 = tg_id * 32u;
+    if (B == 0u || r0 >= p.M) {
+        return;
+    }
+
+    alignas(16) threadgroup union {
+        struct {
+            alignas(16) half sX[16 * 36]; // 1,152 B
+            alignas(16) half sW[32 * 36]; // 2,304 B -> 3,456 B (9 TGs/core!)
+        } tiles;
+        alignas(16) float c_out[8 * 32];  // 1,024 B (disjoint epilogue staging)
+    } smem;
+    threadgroup half* sX = smem.tiles.sX;
+    threadgroup half* sW = smem.tiles.sW;
+
+    const uint  n_grp    = p.N >> 5u;
+    const ulong x_row_u4 = ulong(p.N >> 3u);
+    const device uint4* x4 = reinterpret_cast<const device uint4*>(x);
+
+    const uint w_row = metal::min(r0 + lane, p.M - 1u);
+    const device uint2* qc_row = q_codes + ulong(w_row) * ulong(n_grp);
+    const device half*  sc_row = scales  + ulong(w_row) * ulong(n_grp);
+    threadgroup half* sw_col = sW + lane;
+
+    const uint xb = lane >> 2u; // 0..7
+    const uint xk = lane & 3u;  // 0..3 (8 bfloats each = 32 K)
+    threadgroup half4* sx_lo = reinterpret_cast<threadgroup half4*>(sX + xb * 36u + xk * 8u);
+    threadgroup half4* sx_hi = reinterpret_cast<threadgroup half4*>(sX + (8u + xb) * 36u + xk * 8u);
+
+    if (B <= 8u) {
+        const device uint4* x4_lo = x4 + ulong(metal::min(xb, B - 1u)) * x_row_u4 + ulong(xk);
+        simdgroup_float8x8 C0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 C1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 C2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 C3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        for (uint g = 0u; g < n_grp; ++g) {
+            const uint4 xv = x4_lo[g * 4u];
+            sx_lo[0] = glimmer_bf4_u2_to_h4_fast(xv.xy);
+            sx_lo[1] = glimmer_bf4_u2_to_h4_fast(xv.zw);
+
+            const uint2 qc = qc_row[g];
+            const half  sc = sc_row[g];
+            const half  s_out = sc * 0.8359375h;
+            const half  s_in  = sc * 0.25h;
+            glimmer_lmq2_unpack16_col(qc.x, s_out, s_in, sw_col +  0u * 36u, 36u);
+            glimmer_lmq2_unpack16_col(qc.y, s_out, s_in, sw_col + 16u * 36u, 36u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                simdgroup_half8x8 A0, B0, B1, B2, B3;
+                simdgroup_load(A0, sX + ks, 36ul);
+                simdgroup_load(B0, sW + ks * 36u +  0u, 36ul);
+                simdgroup_load(B1, sW + ks * 36u +  8u, 36ul);
+                simdgroup_load(B2, sW + ks * 36u + 16u, 36ul);
+                simdgroup_load(B3, sW + ks * 36u + 24u, 36ul);
+                simdgroup_multiply_accumulate(C0, A0, B0, C0);
+                simdgroup_multiply_accumulate(C1, A0, B1, C1);
+                simdgroup_multiply_accumulate(C2, A0, B2, C2);
+                simdgroup_multiply_accumulate(C3, A0, B3, C3);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* myC = smem.c_out;
+        simdgroup_store(C0, myC +  0u, 32ul);
+        simdgroup_store(C1, myC +  8u, 32ul);
+        simdgroup_store(C2, myC + 16u, 32ul);
+        simdgroup_store(C3, myC + 24u, 32ul);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0u; r < 8u; ++r) {
+            if (r < B && (r0 + lane) < p.M) {
+                logits[ulong(r) * ulong(p.M) + ulong(r0 + lane)] =
+                    glimmer_idx_apply_logit_post(myC[r * 32u + lane], p.logit_scale, p.softcap);
+            }
+        }
+        return;
+    }
+
+    for (uint b0 = 0u; b0 < B; b0 += 16u) {
+        const uint nb = metal::min(16u, B - b0);
+        const device uint4* x4_lo = x4 + ulong(b0 + metal::min(xb, nb - 1u)) * x_row_u4 + ulong(xk);
+        const device uint4* x4_hi = x4 + ulong(b0 + metal::min(8u + xb, nb - 1u)) * x_row_u4 + ulong(xk);
+        simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 C02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 C03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 C12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 C13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        for (uint g = 0u; g < n_grp; ++g) {
+            const uint4 x0 = x4_lo[g * 4u];
+            const uint4 x1 = x4_hi[g * 4u];
+            sx_lo[0] = glimmer_bf4_u2_to_h4_fast(x0.xy);
+            sx_lo[1] = glimmer_bf4_u2_to_h4_fast(x0.zw);
+            sx_hi[0] = glimmer_bf4_u2_to_h4_fast(x1.xy);
+            sx_hi[1] = glimmer_bf4_u2_to_h4_fast(x1.zw);
+
+            const uint2 qc = qc_row[g];
+            const half  sc = sc_row[g];
+            const half  s_out = sc * 0.8359375h;
+            const half  s_in  = sc * 0.25h;
+            glimmer_lmq2_unpack16_col(qc.x, s_out, s_in, sw_col +  0u * 36u, 36u);
+            glimmer_lmq2_unpack16_col(qc.y, s_out, s_in, sw_col + 16u * 36u, 36u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                simdgroup_half8x8 A0, A1, B0, B1;
+                simdgroup_load(A0, sX + 0u * 36u + ks, 36ul);
+                simdgroup_load(A1, sX + 8u * 36u + ks, 36ul);
+                simdgroup_load(B0, sW + ks * 36u +  0u, 36ul);
+                simdgroup_load(B1, sW + ks * 36u +  8u, 36ul);
+                simdgroup_multiply_accumulate(C00, A0, B0, C00);
+                simdgroup_multiply_accumulate(C01, A0, B1, C01);
+                simdgroup_multiply_accumulate(C10, A1, B0, C10);
+                simdgroup_multiply_accumulate(C11, A1, B1, C11);
+                simdgroup_load(B0, sW + ks * 36u + 16u, 36ul);
+                simdgroup_load(B1, sW + ks * 36u + 24u, 36ul);
+                simdgroup_multiply_accumulate(C02, A0, B0, C02);
+                simdgroup_multiply_accumulate(C03, A0, B1, C03);
+                simdgroup_multiply_accumulate(C12, A1, B0, C12);
+                simdgroup_multiply_accumulate(C13, A1, B1, C13);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* myC = smem.c_out;
+        simdgroup_store(C00, myC +  0u, 32ul);
+        simdgroup_store(C01, myC +  8u, 32ul);
+        simdgroup_store(C02, myC + 16u, 32ul);
+        simdgroup_store(C03, myC + 24u, 32ul);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0u; r < 8u; ++r) {
+            if (r < nb && (r0 + lane) < p.M) {
+                logits[ulong(b0 + r) * ulong(p.M) + ulong(r0 + lane)] =
+                    glimmer_idx_apply_logit_post(myC[r * 32u + lane], p.logit_scale, p.softcap);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(C10, myC +  0u, 32ul);
+        simdgroup_store(C11, myC +  8u, 32ul);
+        simdgroup_store(C12, myC + 16u, 32ul);
+        simdgroup_store(C13, myC + 24u, 32ul);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0u; r < 8u; ++r) {
+            if ((8u + r) < nb && (r0 + lane) < p.M) {
+                logits[ulong(b0 + 8u + r) * ulong(p.M) + ulong(r0 + lane)] =
+                    glimmer_idx_apply_logit_post(myC[r * 32u + lane], p.logit_scale, p.softcap);
+            }
+        }
+        if (b0 + 16u < B) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }

@@ -22,7 +22,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, compiler_fence};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Default number of cached hybrid prefix checkpoints in CPU RAM (0 disables checkpointing).
 pub const DEFAULT_PREFIX_CACHE_SLOTS: usize = 4;
@@ -53,6 +53,91 @@ pub const DEFAULT_SHALLOW_PREFIX_TOKENS: usize = 2048;
 /// Minimum prompt length multiplier relative to the shallow boundary before capturing a shallow
 /// checkpoint alongside the deep end-of-prompt checkpoint (`prompt_len >= shallow_boundary * 2`).
 pub const SHALLOW_PREFIX_MIN_PROMPT_MULT: usize = 2;
+
+/// Default post-release background refill cooldown window in seconds (`PEWTER_REFILL_PAUSE_SECS`;
+/// pure-MIT `gufo-org/gufo` PR #2756 & #2757) so macOS does not immediately re-thrash memory
+/// after pressure-driven idle-tail checkpoint eviction.
+pub const DEFAULT_REFILL_PAUSE_SECS: u64 = 5;
+
+/// Parse `PEWTER_REFILL_PAUSE_SECS` (`0` disables post-release refill pause; default `5` s).
+pub fn parse_refill_pause_secs(raw: Option<&str>) -> u64 {
+    match raw {
+        Some(v) => v.trim().parse::<u64>().unwrap_or(DEFAULT_REFILL_PAUSE_SECS),
+        None => DEFAULT_REFILL_PAUSE_SECS,
+    }
+}
+
+/// Read `PEWTER_REFILL_PAUSE_SECS` from environment (default `5` s; `0` disables).
+pub fn refill_pause_secs_from_env() -> u64 {
+    let raw = std::env::var("PEWTER_REFILL_PAUSE_SECS").ok();
+    parse_refill_pause_secs(raw.as_deref())
+}
+
+/// Planned commit & rollback boundary when a stop token or tool-call terminator occurs inside
+/// a speculative verify block (`antirez/ds4` `6cb09362`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MidBlockStopCommitPlan {
+    /// Prompt/prefix token length committed prior to this speculative verify block.
+    pub base_prefix_len: usize,
+    /// Number of tokens inside the verified block valid to commit into the Session Bank.
+    pub valid_block_tokens: usize,
+    /// Total valid prefix length (`base_prefix_len + valid_block_tokens`).
+    pub committed_total_tokens: usize,
+    /// Trailing speculative tokens beyond the stop boundary to roll back from KV/GDN state.
+    pub rollback_tokens: usize,
+    /// `true` iff a stop token or string/tool stop boundary fired inside the verified block.
+    pub stop_in_block: bool,
+    /// Always `true`: preserves existing Session Bank entries rather than invalidating them.
+    pub preserve_existing_entry: bool,
+}
+
+/// Compute the exact commit & rollback boundaries when stopping inside a speculative verify block
+/// (`antirez/ds4` `6cb09362`).
+///
+/// - `stop_token_ids`: token IDs that end generation (e.g., EOS, `<|im_end|>`).
+/// - `stop_boundary_tokens`: optional token count inside `verified_block_tokens` where a decoded
+///   string stop sequence or `</tool_call>` boundary completed.
+/// - `include_stop_token`: when `true`, includes a matched `stop_token_ids` token in the committed
+///   prefix; when `false`, commits strictly up to the token preceding it.
+pub fn plan_mid_spec_block_stop_commit(
+    base_prefix_len: usize,
+    verified_block_tokens: &[u32],
+    stop_token_ids: &[u32],
+    stop_boundary_tokens: Option<usize>,
+    include_stop_token: bool,
+) -> MidBlockStopCommitPlan {
+    let block_len = verified_block_tokens.len();
+    let mut best_valid = block_len;
+    let mut stop_in_block = false;
+
+    if let Some(pos) = verified_block_tokens
+        .iter()
+        .position(|tok| stop_token_ids.contains(tok))
+    {
+        let cut = if include_stop_token { pos + 1 } else { pos };
+        if cut <= best_valid {
+            best_valid = cut;
+            stop_in_block = true;
+        }
+    }
+
+    if let Some(bound) = stop_boundary_tokens {
+        let clamped = bound.min(block_len);
+        if clamped <= best_valid {
+            best_valid = clamped;
+            stop_in_block = true;
+        }
+    }
+
+    MidBlockStopCommitPlan {
+        base_prefix_len,
+        valid_block_tokens: best_valid,
+        committed_total_tokens: base_prefix_len.saturating_add(best_valid),
+        rollback_tokens: block_len.saturating_sub(best_valid),
+        stop_in_block,
+        preserve_existing_entry: true,
+    }
+}
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -2092,6 +2177,20 @@ pub struct PrefixCheckpointBank {
     shallow_captures: u64,
     /// Total restores served from a shallow (`is_shallow == true`) checkpoint.
     shallow_hits: u64,
+    /// Hash & token length of the active live frontier session preserved during idle-tail pressure trims
+    /// (pure-MIT `gufo-org/gufo` PR #2756 & #2757).
+    live_frontier_hash: Option<u64>,
+    live_frontier_len: usize,
+    /// Post-release cooldown deadline during which background refills pause to prevent OS re-thrash.
+    refill_paused_until: Option<Instant>,
+    /// Optional explicit override for `PEWTER_REFILL_PAUSE_SECS`.
+    refill_pause_secs_override: Option<u64>,
+    /// Total idle non-frontier checkpoints evicted by pressure-driven idle-tail trims.
+    idle_tail_trims: u64,
+    /// Total background refill/warmup captures skipped during post-release refill pause.
+    refill_pause_skips: u64,
+    /// Total mid-speculative-block stop prefixes preserved cleanly without invalidating Session Bank.
+    mid_spec_block_preservations: u64,
 }
 
 impl Drop for PrefixCheckpointBank {
@@ -2250,6 +2349,13 @@ impl PrefixCheckpointBank {
             shallow_prefix_tokens_override: None,
             shallow_captures: 0,
             shallow_hits: 0,
+            live_frontier_hash: None,
+            live_frontier_len: 0,
+            refill_paused_until: None,
+            refill_pause_secs_override: None,
+            idle_tail_trims: 0,
+            refill_pause_skips: 0,
+            mid_spec_block_preservations: 0,
         }
     }
 
@@ -2993,19 +3099,135 @@ impl PrefixCheckpointBank {
         self.slots.iter().filter(|s| s.completed_turn).count()
     }
 
+    #[inline]
+    fn slot_is_live_frontier(&self, slot: &PrefixCheckpoint) -> bool {
+        self.live_frontier_hash == Some(slot.tokens_hash)
+            && slot.tokens.len() == self.live_frontier_len
+    }
+
+    /// Mark `tokens` as the active live frontier session preserved during pressure-driven
+    /// idle-tail cache trims (`gufo-org/gufo` PR #2756 & #2757).
+    pub fn mark_live_frontier(&mut self, tokens: &[u32]) {
+        if tokens.is_empty() {
+            self.clear_live_frontier();
+            return;
+        }
+        let h = fnv1a_tokens(tokens);
+        self.live_frontier_hash = Some(h);
+        self.live_frontier_len = tokens.len();
+        self.tick += 1;
+        if let Some(slot) = self.slots.iter_mut().find(|s| {
+            s.tokens.len() == tokens.len() && s.tokens_hash == h && s.tokens.as_slice() == tokens
+        }) {
+            slot.last_used_tick = self.tick;
+        }
+    }
+
+    /// Clear the active live frontier marker.
+    pub fn clear_live_frontier(&mut self) {
+        self.live_frontier_hash = None;
+        self.live_frontier_len = 0;
+    }
+
+    /// Returns `true` if `tokens` matches the currently tracked active live frontier session.
+    pub fn is_live_frontier(&self, tokens: &[u32]) -> bool {
+        !tokens.is_empty()
+            && self.live_frontier_len == tokens.len()
+            && self.live_frontier_hash == Some(fnv1a_tokens(tokens))
+    }
+
+    /// Configured post-release refill pause duration in seconds (`PEWTER_REFILL_PAUSE_SECS`, default `5` s).
+    pub fn refill_pause_secs(&self) -> u64 {
+        self.refill_pause_secs_override
+            .unwrap_or_else(refill_pause_secs_from_env)
+    }
+
+    /// Override `PEWTER_REFILL_PAUSE_SECS` for this bank instance (`0` disables pause).
+    pub fn set_refill_pause_secs(&mut self, secs: u64) {
+        self.refill_pause_secs_override = Some(secs);
+    }
+
+    /// Returns `true` while background cache refills are paused after a pressure-driven trim.
+    pub fn is_refill_paused(&self) -> bool {
+        self.is_refill_paused_at(Instant::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::is_refill_paused`].
+    pub fn is_refill_paused_at(&self, now: Instant) -> bool {
+        self.refill_paused_until.is_some_and(|until| now < until)
+    }
+
+    /// Start (or extend) the post-release refill pause window (`PEWTER_REFILL_PAUSE_SECS`).
+    pub fn trigger_refill_pause(&mut self) {
+        self.trigger_refill_pause_at(Instant::now());
+    }
+
+    /// Deterministic clock-injected variant of [`Self::trigger_refill_pause`].
+    pub fn trigger_refill_pause_at(&mut self, now: Instant) {
+        let secs = self.refill_pause_secs();
+        if secs > 0 {
+            let until = now + Duration::from_secs(secs);
+            self.refill_paused_until = Some(match self.refill_paused_until {
+                Some(prev) if prev > until => prev,
+                _ => until,
+            });
+        }
+    }
+
+    /// Clear any active post-release refill pause window.
+    pub fn clear_refill_pause(&mut self) {
+        self.refill_paused_until = None;
+    }
+
+    /// Check whether background refills/warmups are allowed at `now`; if currently paused,
+    /// increments `refill_pause_skips` and returns `false`.
+    pub fn allow_background_refill_at(&mut self, now: Instant) -> bool {
+        if self.is_refill_paused_at(now) {
+            self.refill_pause_skips += 1;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Check whether background refills/warmups are currently allowed.
+    pub fn allow_background_refill(&mut self) -> bool {
+        self.allow_background_refill_at(Instant::now())
+    }
+
+    pub fn idle_tail_trims(&self) -> u64 {
+        self.idle_tail_trims
+    }
+
+    pub fn refill_pause_skips(&self) -> u64 {
+        self.refill_pause_skips
+    }
+
+    pub fn mid_spec_block_preservations(&self) -> u64 {
+        self.mid_spec_block_preservations
+    }
+
     /// Select the preferred unpinned eviction victim.
     ///
+    /// Preserves any active live frontier slot while non-frontier unpinned candidates exist.
     /// When `PEWTER_PROTECT_RECENT_TURNS` is enabled and at least one unpinned slot is a
     /// completed multi-turn conversation, prefer evicting shorter unmarked/auxiliary slots
     /// (`!completed_turn && tokens.len() < max_completed_len`, ordered by LRU then shortest
     /// token length) before evicting a longer recent completed turn.
     /// Returns `(slot_index, protected_older_completed_turn)`.
     fn select_unpinned_eviction_victim(&self) -> Option<(usize, bool)> {
+        let has_non_frontier_unpinned = self
+            .slots
+            .iter()
+            .any(|s| !s.pinned && !self.slot_is_live_frontier(s));
+
         let pure_lru = self
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.pinned)
+            .filter(|(_, s)| {
+                !s.pinned && (!has_non_frontier_unpinned || !self.slot_is_live_frontier(s))
+            })
             .min_by_key(|(_, s)| s.last_used_tick);
         let (lru_idx, lru_slot) = pure_lru?;
 
@@ -3024,6 +3246,7 @@ impl PrefixCheckpointBank {
                     .enumerate()
                     .filter(|(_, s)| {
                         !s.pinned
+                            && !self.slot_is_live_frontier(s)
                             && !s.completed_turn
                             && !(s.is_shallow && s.hits > 0)
                             && s.tokens.len() < max_completed_len
@@ -3040,25 +3263,64 @@ impl PrefixCheckpointBank {
         Some((lru_idx, false))
     }
 
+    /// Select the oldest idle non-frontier slot (preferring unpinned before pinned non-frontier).
+    fn select_idle_tail_victim(&self) -> Option<usize> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !self.slot_is_live_frontier(s))
+            .min_by_key(|(_, s)| (s.pinned, s.last_used_tick, s.tokens.len()))
+            .map(|(i, _)| i)
+    }
+
     /// Proactively trim in-RAM Session Bank checkpoints when macOS signals memory pressure
-    /// (`Warn` -> keep at most 1 pinned/hottest slot; `Critical` -> clear all RAM slots),
-    /// parking evicted entries to NVMe first when disk parking is enabled and immediately
-    /// returning freed heap pages to the OS via `malloc_zone_pressure_relief`.
+    /// (`Warn` -> trim idle non-frontier tail and keep at most 1 live frontier / hottest slot;
+    /// `Critical` -> trim idle non-frontier slots first, then drain all RAM slots), parking
+    /// eligible evicted entries to NVMe first, returning freed heap pages to the OS via
+    /// `malloc_zone_pressure_relief`, and starting the post-release refill pause cooldown
+    /// (`PEWTER_REFILL_PAUSE_SECS`, default `5` s).
     /// Returns `(evicted_slots, freed_bytes)`.
     pub fn trim_for_memory_pressure(&mut self, critical: bool) -> (usize, usize) {
+        self.trim_idle_tail_for_pressure_at(critical, Instant::now())
+    }
+
+    /// Pressure-driven idle-tail trim + post-release refill pause & live-frontier preservation
+    /// (`gufo-org/gufo` PR #2756 & #2757).
+    pub fn trim_idle_tail_for_pressure(&mut self, critical: bool) -> (usize, usize) {
+        self.trim_idle_tail_for_pressure_at(critical, Instant::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::trim_idle_tail_for_pressure`].
+    pub fn trim_idle_tail_for_pressure_at(
+        &mut self,
+        critical: bool,
+        now: Instant,
+    ) -> (usize, usize) {
         let target_len = if critical { 0 } else { 1 };
+        let has_live_frontier = self.slots.iter().any(|s| self.slot_is_live_frontier(s));
         let mut evicted = 0usize;
         let mut freed_bytes = 0usize;
+
         while self.slots.len() > target_len {
             let (victim_idx, protected) = if critical {
-                match self
+                // Evict idle non-frontier slots FIRST before ever touching the live frontier.
+                if let Some(idle_idx) = self.select_idle_tail_victim() {
+                    (idle_idx, false)
+                } else if let Some(i) = self
                     .slots
                     .iter()
                     .enumerate()
                     .min_by_key(|(_, s)| s.last_used_tick)
                     .map(|(i, _)| i)
                 {
-                    Some(i) => (i, false),
+                    (i, false)
+                } else {
+                    break;
+                }
+            } else if has_live_frontier {
+                // Preserve live frontier unconditionally under non-critical pressure; evict idle tail.
+                match self.select_idle_tail_victim() {
+                    Some(idle_idx) => (idle_idx, false),
                     None => break,
                 }
             } else {
@@ -3067,6 +3329,7 @@ impl PrefixCheckpointBank {
                     None => break,
                 }
             };
+
             if protected {
                 self.protected_turn_eviction_saves += 1;
             }
@@ -3080,6 +3343,32 @@ impl PrefixCheckpointBank {
             evicted += 1;
         }
         if evicted > 0 {
+            self.idle_tail_trims += evicted as u64;
+            self.trigger_refill_pause_at(now);
+            let _ = crate::sysmon::release_free_host_memory();
+        }
+        (evicted, freed_bytes)
+    }
+
+    /// Evict ALL idle non-frontier RAM checkpoints while preserving the active live frontier
+    /// session intact, then activate the post-release refill pause cooldown window.
+    /// Returns `(evicted_slots, freed_bytes)`.
+    pub fn trim_idle_tail_preserving_frontier(&mut self, now: Instant) -> (usize, usize) {
+        let mut evicted = 0usize;
+        let mut freed_bytes = 0usize;
+        while let Some(victim_idx) = self.select_idle_tail_victim() {
+            let removed = self.slots.remove(victim_idx);
+            if self.session_dir.is_some() || removed.pinned || removed.hits >= 1 {
+                self.park_to_disk(&removed);
+            } else if self.disk_dir.is_some() && self.max_disk_bytes > 0 {
+                self.ssd_spills_skipped_cold += 1;
+            }
+            freed_bytes += removed.byte_size;
+            evicted += 1;
+        }
+        if evicted > 0 {
+            self.idle_tail_trims += evicted as u64;
+            self.trigger_refill_pause_at(now);
             let _ = crate::sysmon::release_free_host_memory();
         }
         (evicted, freed_bytes)
@@ -3428,6 +3717,9 @@ impl PrefixCheckpointBank {
         if self.max_slots == 0 || prefix_tokens.is_empty() {
             return false;
         }
+        if !self.allow_background_refill() {
+            return false;
+        }
         if self.has_prefix_hash(prefix_tokens) {
             // Touch existing RAM slot if present without reallocating.
             let h = fnv1a_tokens(prefix_tokens);
@@ -3557,6 +3849,78 @@ impl PrefixCheckpointBank {
         }
         self.insert_ram_slot(cp);
         true
+    }
+
+    /// Commit and preserve the valid prefix up to a stop/tool-call sequence discovered mid-block
+    /// during speculative verification (`antirez/ds4` `6cb09362`) without invalidating existing
+    /// Session Bank entries.
+    ///
+    /// Callers must roll `state` back to `base_tokens.len() + valid_block_tokens` prior to calling.
+    /// - When `valid_block_tokens == 0`, preserves and refreshes any existing `base_tokens` entry
+    ///   (or captures `base_tokens` cleanly) without invalidating it.
+    /// - When `valid_block_tokens > 0`, commits `[base_tokens, verified_block[..valid_block_tokens]]`
+    ///   and updates the live frontier marker so subsequent turns hit the exact post-stop prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_mid_spec_block_prefix(
+        &mut self,
+        base_tokens: &[u32],
+        verified_block_tokens: &[u32],
+        valid_block_tokens: usize,
+        pinned: bool,
+        completed_turn: bool,
+        state: &ModelState,
+        df_ring: Option<&DFlashRingState>,
+        df_shortlist: Option<&DFlashShortlist>,
+    ) -> bool {
+        let pressure_level = crate::sysmon::macos_memory_pressure_level();
+        self.commit_mid_spec_block_prefix_with_pressure_level(
+            base_tokens,
+            verified_block_tokens,
+            valid_block_tokens,
+            pinned,
+            completed_turn,
+            state,
+            df_ring,
+            df_shortlist,
+            pressure_level,
+        )
+    }
+
+    /// Deterministic testable variant of [`Self::commit_mid_spec_block_prefix`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_mid_spec_block_prefix_with_pressure_level(
+        &mut self,
+        base_tokens: &[u32],
+        verified_block_tokens: &[u32],
+        valid_block_tokens: usize,
+        pinned: bool,
+        completed_turn: bool,
+        state: &ModelState,
+        df_ring: Option<&DFlashRingState>,
+        df_shortlist: Option<&DFlashShortlist>,
+        pressure_level: u32,
+    ) -> bool {
+        let valid_n = valid_block_tokens.min(verified_block_tokens.len());
+        let mut committed = Vec::with_capacity(base_tokens.len() + valid_n);
+        committed.extend_from_slice(base_tokens);
+        committed.extend_from_slice(&verified_block_tokens[..valid_n]);
+        if committed.is_empty() {
+            return false;
+        }
+        let stored = self.capture_and_store_with_pressure_level(
+            &committed,
+            pinned,
+            completed_turn,
+            state,
+            df_ring,
+            df_shortlist,
+            pressure_level,
+        );
+        if stored {
+            self.mark_live_frontier(&committed);
+            self.mid_spec_block_preservations += 1;
+        }
+        stored
     }
 }
 
@@ -5069,5 +5433,167 @@ mod tests {
         assert_ne!(dir_fp_1, dir_fp_2, "shard-dir fingerprint must change on same-size shard mtime bump");
 
         let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn mid_speculative_block_stop_preserves_valid_prefix_without_invalidating_bank() {
+        // 1. Pure stop-boundary planner tests.
+        let block = [10u32, 20, 30, 999, 40, 50];
+        let plan_excl = plan_mid_spec_block_stop_commit(100, &block, &[999], None, false);
+        assert!(plan_excl.stop_in_block);
+        assert_eq!(plan_excl.valid_block_tokens, 3);
+        assert_eq!(plan_excl.committed_total_tokens, 103);
+        assert_eq!(plan_excl.rollback_tokens, 3);
+        assert!(plan_excl.preserve_existing_entry);
+
+        let plan_incl = plan_mid_spec_block_stop_commit(100, &block, &[999], None, true);
+        assert!(plan_incl.stop_in_block);
+        assert_eq!(plan_incl.valid_block_tokens, 4);
+        assert_eq!(plan_incl.committed_total_tokens, 104);
+        assert_eq!(plan_incl.rollback_tokens, 2);
+
+        // String/tool stop boundary earlier than token ID stop wins.
+        let plan_str = plan_mid_spec_block_stop_commit(100, &block, &[999], Some(2), true);
+        assert!(plan_str.stop_in_block);
+        assert_eq!(plan_str.valid_block_tokens, 2);
+        assert_eq!(plan_str.rollback_tokens, 4);
+
+        // No stop inside block -> commits full block with 0 rollback.
+        let plan_full = plan_mid_spec_block_stop_commit(100, &block, &[777], None, false);
+        assert!(!plan_full.stop_in_block);
+        assert_eq!(plan_full.valid_block_tokens, 6);
+        assert_eq!(plan_full.rollback_tokens, 0);
+
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state.seq_pos = 4;
+        state.gdn[0].ssm_state.as_mut_slice::<f32>(16)[0] = 3.5;
+
+        let mut bank = PrefixCheckpointBank::new(4);
+        bank.set_prefix_pressure_guard(false);
+
+        // Existing Session Bank entry for base prefix [1, 2, 3, 4].
+        let base = vec![1u32, 2, 3, 4];
+        assert!(bank.capture_and_store_with_pressure_level(&base, true, false, &state, None, None, 0));
+
+        // Stop fires at index 0 of speculative block -> existing base entry stays intact & preserved!
+        assert!(bank.commit_mid_spec_block_prefix_with_pressure_level(
+            &base,
+            &[999, 50, 60],
+            0,
+            false,
+            true,
+            &state,
+            None,
+            None,
+            0,
+        ));
+        assert!(bank.has_exact(&base));
+        assert!(bank.is_live_frontier(&base));
+        assert_eq!(bank.mid_spec_block_preservations(), 1);
+
+        // Stop fires mid-block after 3 valid tokens -> commits [1, 2, 3, 4, 10, 20, 30]
+        // while keeping the earlier base entry intact!
+        state.seq_pos = 7;
+        state.gdn[0].ssm_state.as_mut_slice::<f32>(16)[0] = 7.25;
+        assert!(bank.commit_mid_spec_block_prefix_with_pressure_level(
+            &base,
+            &block,
+            plan_excl.valid_block_tokens,
+            false,
+            true,
+            &state,
+            None,
+            None,
+            0,
+        ));
+        let expected_prefix = vec![1u32, 2, 3, 4, 10, 20, 30];
+        assert!(bank.has_exact(&base), "existing base Session Bank entry must stay intact");
+        assert!(bank.has_exact(&expected_prefix), "mid-block valid prefix must be committed");
+        assert!(bank.is_live_frontier(&expected_prefix));
+        assert_eq!(bank.mid_spec_block_preservations(), 2);
+
+        // Next turn extends [1, 2, 3, 4, 10, 20, 30, 88] -> restores the exact 7-token mid-block prefix!
+        let mut next_state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        let (restored, _) = bank
+            .restore_longest_prefix(&[1, 2, 3, 4, 10, 20, 30, 88], &mut next_state, None, None)
+            .expect("next turn must hit preserved mid-block checkpoint");
+        assert_eq!(restored, expected_prefix);
+        assert_eq!(next_state.seq_pos, 7);
+        assert_eq!(next_state.gdn[0].ssm_state.as_slice::<f32>(16)[0], 7.25);
+    }
+
+    #[test]
+    fn pressure_idle_tail_trim_preserves_live_frontier_and_pauses_refills() {
+        assert_eq!(parse_refill_pause_secs(None), DEFAULT_REFILL_PAUSE_SECS);
+        assert_eq!(parse_refill_pause_secs(Some("0")), 0);
+        assert_eq!(parse_refill_pause_secs(Some("12")), 12);
+        assert_eq!(parse_refill_pause_secs(Some("bad")), DEFAULT_REFILL_PAUSE_SECS);
+
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+
+        let mut bank = PrefixCheckpointBank::new(4);
+        bank.set_prefix_pressure_guard(false);
+        bank.set_refill_pause_secs(5);
+
+        let idle_a = vec![10u32, 11, 12, 13];
+        let frontier = vec![20u32, 21, 22, 23, 24, 25];
+        let idle_b = vec![30u32, 31, 32, 33];
+        let idle_c = vec![40u32, 41, 42, 43];
+
+        bank.capture_and_store_with_pressure_level(&idle_a, false, true, &state, None, None, 0);
+        bank.capture_and_store_with_pressure_level(&frontier, false, true, &state, None, None, 0);
+        bank.capture_and_store_with_pressure_level(&idle_b, false, false, &state, None, None, 0);
+        bank.capture_and_store_with_pressure_level(&idle_c, false, false, &state, None, None, 0);
+        // Mark `frontier` as the active live frontier session!
+        bank.mark_live_frontier(&frontier);
+        assert!(bank.is_live_frontier(&frontier));
+        assert_eq!(bank.len(), 4);
+
+        let t0 = Instant::now();
+        let (evicted, freed) = bank.trim_idle_tail_for_pressure_at(false, t0);
+        assert_eq!(evicted, 3, "all 3 idle non-frontier checkpoints must be trimmed");
+        assert!(freed > 0);
+        assert_eq!(bank.len(), 1);
+        assert!(bank.has_exact(&frontier), "active live frontier MUST survive idle-tail trim");
+        assert!(!bank.has_exact(&idle_a));
+        assert!(!bank.has_exact(&idle_b));
+        assert!(!bank.has_exact(&idle_c));
+        assert_eq!(bank.idle_tail_trims(), 3);
+
+        // Post-release refill pause is active for 5 s (`PEWTER_REFILL_PAUSE_SECS`)!
+        assert!(bank.is_refill_paused_at(t0));
+        assert!(bank.is_refill_paused_at(t0 + Duration::from_secs(4)));
+        assert!(!bank.allow_background_refill_at(t0 + Duration::from_secs(2)));
+        assert_eq!(bank.refill_pause_skips(), 1);
+
+        // Background shallow warmup skips cleanly during cooldown window.
+        assert!(!bank.capture_shallow_checkpoint_with_pressure_level(
+            &[90, 91, 92, 93],
+            &state,
+            None,
+            None,
+            0
+        ));
+        assert!(bank.refill_pause_skips() >= 2);
+
+        // After cooldown window elapses, background refills resume cleanly!
+        assert!(!bank.is_refill_paused_at(t0 + Duration::from_secs(5)));
+        assert!(bank.allow_background_refill_at(t0 + Duration::from_secs(5)));
+
+        // Explicit clear_refill_pause + trim_idle_tail_preserving_frontier also preserves frontier
+        // even when an idle checkpoint was pinned.
+        bank.clear_refill_pause();
+        bank.capture_and_store_with_pressure_level(&idle_a, true, false, &state, None, None, 0);
+        assert_eq!(bank.len(), 2);
+        let (ev2, _) = bank.trim_idle_tail_preserving_frontier(t0 + Duration::from_secs(10));
+        assert_eq!(ev2, 1);
+        assert!(bank.has_exact(&frontier));
+        assert!(!bank.has_exact(&idle_a));
     }
 }

@@ -251,6 +251,106 @@ static inline void iq_dequant4_u32_signed_col(
     dst[3u * stride] = half(float(w13.y) * scale_24);
 }
 
+// =============================================================================
+// ORA FP16-Magic + Register-Only IQ4_NL LUT + UZU High-Nibble Helpers
+//   - `OraLLMCompress/ora-vllm` 8566afb: 3-op `0x6400` FP16-magic unpack + `odd_scale`
+//   - Register-only `IQ4_NL` 16-entry LUT (zero constant-cache serialization on Apple7)
+//   - `trymirai/uzu` 12debca3: branchless `0x54005400u` high-nibble + `0x64006400u` low-nibble unpack
+// =============================================================================
+
+static inline uint iq4nl_u8_biased(uint q) {
+    // Biased by +128: {-127,-104,-83,-65, -49,-35,-22,-10, 1,13,25,38, 53,69,89,113} + 128
+    const uint w_lo = metal::select(0x3F2D1801u, 0x766A5D4Fu, (q & 4u) != 0u);
+    const uint w_hi = metal::select(0xA6998D81u, 0xF1D9C5B5u, (q & 4u) != 0u);
+    const uint w    = metal::select(w_lo, w_hi, (q & 8u) != 0u);
+    return (w >> ((q & 3u) << 3u)) & 0xFFu;
+}
+
+// Register-only 4-weight IQ4_NL LUT decode from 4 low-nibble bytes in `uint q4` (0-ULP bit-exact).
+static inline half4 iq4nl_reg_lut_h4(uint q4) {
+    const uint u0 = iq4nl_u8_biased( q4        & 0xFu);
+    const uint u1 = iq4nl_u8_biased((q4 >>  8u) & 0xFu);
+    const uint u2 = iq4nl_u8_biased((q4 >> 16u) & 0xFu);
+    const uint u3 = iq4nl_u8_biased( q4 >> 24u);
+    const half2 bias = half2(1152.0h); // 1024.0h + 128.0h
+    const half2 v02 = as_type<half2>(u0 | (u2 << 16u) | 0x64006400u) - bias;
+    const half2 v13 = as_type<half2>(u1 | (u3 << 16u) | 0x64006400u) - bias;
+    return half4(v02.x, v13.x, v02.y, v13.y);
+}
+
+// 3-op FP16-magic odd scale (`OraLLMCompress/ora-vllm` 8566afb `iq3s_f16::odd_scale`):
+// `s2 * 0x10001u + 0x64016401u - 1024.0h` -> exact `half2(1 + 2 * sc_nib)` for sc_nib in 0..15.
+static inline half2 iq_odd_scale_h2(uint sc_nib) {
+    const uint s2 = sc_nib << 1u;
+    return as_type<half2>(s2 * 0x10001u + 0x64016401u) - half2(1024.0h);
+}
+
+// 3-op `0x6400`/`0x5C00`/`0x5800` FP16-magic scaled unpack (`OraLLMCompress/ora-vllm` 8566afb):
+// Direct normal FP16 unpack -> sign XOR -> `half2` scale multiply (zero subnormal FTZ, zero FP32 roundtrip).
+// `SCALE_SHIFT`: 0 => *1.0h (0x6400, 1024h), 2 => *0.25h (0x5C00, 256h), 3 => *0.125h (0x5800, 128h).
+// Folding 0.25h/0.125h into the magic exponent removes one multiply AND prevents Apple7 FP16 FTZ on small `d`.
+template <uint SCALE_SHIFT = 0u>
+static inline void iq_dequant4_u32_signed_col_ora(
+    uint g, uint s4, half2 scale_h2, threadgroup half* dst, uint stride)
+{
+    const uint smx = ((s4 &  5u) * 0x20008000u) & 0x80008000u;
+    const uint smy = ((s4 & 10u) * 0x10004000u) & 0x80008000u;
+    const uint  magic = (SCALE_SHIFT == 3u) ? 0x58005800u : ((SCALE_SHIFT == 2u) ? 0x5C005C00u : 0x64006400u);
+    const half2 bias  = (SCALE_SHIFT == 3u) ? half2(128.0h) : ((SCALE_SHIFT == 2u) ? half2(256.0h) : half2(1024.0h));
+    const half2 u02 = as_type<half2>(( g        & 0x00FF00FFu) | magic) - bias;
+    const half2 u13 = as_type<half2>(((g >> 8u) & 0x00FF00FFu) | magic) - bias;
+    const half2 w02 = as_type<half2>(as_type<uint>(u02) ^ smx) * scale_h2;
+    const half2 w13 = as_type<half2>(as_type<uint>(u13) ^ smy) * scale_h2;
+    dst[0u * stride] = w02.x;
+    dst[1u * stride] = w13.x;
+    dst[2u * stride] = w02.y;
+    dst[3u * stride] = w13.y;
+}
+
+// Branchless UZU IEEE-754 half unpack for Q5_K (5-bit q in 0..31):
+// `hi_nib == false`: `0x64006400u` (`1024.0h + q`);
+// `hi_nib == true`:  `0x54005400u` (`64.0h + q_hi + 16*qh`, zero `>> 4` shift!).
+static inline void iq_q5k_dequant4_col_uzu(
+    uint ql, uint qh_sh, bool hi_nib, half2 dl2, half2 ml2, threadgroup half* dst, uint stride)
+{
+    half2 v02, v13;
+    if (hi_nib) {
+        const half2 bias = half2(64.0h);
+        v02 = metal::fma(as_type<half2>(( ql        & 0x00F000F0u) | (( qh_sh        & 0x00010001u) << 8u) | 0x54005400u) - bias, dl2, ml2);
+        v13 = metal::fma(as_type<half2>(((ql >> 8u) & 0x00F000F0u) | (((qh_sh >> 8u) & 0x00010001u) << 8u) | 0x54005400u) - bias, dl2, ml2);
+    } else {
+        const half2 bias = half2(1024.0h);
+        v02 = metal::fma(as_type<half2>(( ql        & 0x000F000Fu) | (( qh_sh        & 0x00010001u) << 4u) | 0x64006400u) - bias, dl2, ml2);
+        v13 = metal::fma(as_type<half2>(((ql >> 8u) & 0x000F000Fu) | (((qh_sh >> 8u) & 0x00010001u) << 4u) | 0x64006400u) - bias, dl2, ml2);
+    }
+    dst[0u * stride] = v02.x;
+    dst[1u * stride] = v13.x;
+    dst[2u * stride] = v02.y;
+    dst[3u * stride] = v13.y;
+}
+
+// Branchless UZU IEEE-754 half unpack for Q6_K (6-bit q in 0..63, fuses -32.0h bias!):
+// `hi_nib == false`: `0x64006400u - 1056.0h` = `q - 32.0h`;
+// `hi_nib == true`:  `0x54005400u - 96.0h`   = `q - 32.0h` (zero `>> 4` shift!).
+static inline void iq_q6k_dequant4_col_uzu(
+    uint ql, uint qh_sh, bool hi_nib, half2 dl2, threadgroup half* dst, uint stride)
+{
+    half2 v02, v13;
+    if (hi_nib) {
+        const half2 bias = half2(96.0h);
+        v02 = (as_type<half2>(( ql        & 0x00F000F0u) | (( qh_sh        & 0x00030003u) << 8u) | 0x54005400u) - bias) * dl2;
+        v13 = (as_type<half2>(((ql >> 8u) & 0x00F000F0u) | (((qh_sh >> 8u) & 0x00030003u) << 8u) | 0x54005400u) - bias) * dl2;
+    } else {
+        const half2 bias = half2(1056.0h);
+        v02 = (as_type<half2>(( ql        & 0x000F000Fu) | (( qh_sh        & 0x00030003u) << 4u) | 0x64006400u) - bias) * dl2;
+        v13 = (as_type<half2>(((ql >> 8u) & 0x000F000Fu) | (((qh_sh >> 8u) & 0x00030003u) << 4u) | 0x64006400u) - bias) * dl2;
+    }
+    dst[0u * stride] = v02.x;
+    dst[1u * stride] = v13.x;
+    dst[2u * stride] = v02.y;
+    dst[3u * stride] = v13.y;
+}
+
 static inline void iq_dequant8_iq1_col(
     ushort g16, float dl_24, float dl_bias, threadgroup half* dst, uint stride)
 {
@@ -372,7 +472,7 @@ static inline IqX16 iq_load_x16(const device bfloat* x, uint sb, uint l16) {
 // 1. Per-Format 16-Weight FP32 Dot Product (`ggml_fast16`, T=1)
 // =============================================================================
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline float iq_fast_dot16(
     const device uchar*     blk,
     uint                    l16,
@@ -490,6 +590,13 @@ static inline float iq_fast_dot16(
         const float dl = float(iq_ld_half(blk)) * float(int(ls) - 32);
         const uint sh = hi16 * 4u;
         const device uint* qs = reinterpret_cast<const device uint*>(blk + 8u + ib32 * 16u);
+        if (ORA_OPT) {
+            const half4 w0 = iq4nl_reg_lut_h4((qs[0] >> sh) & 0x0F0F0F0Fu);
+            const half4 w1 = iq4nl_reg_lut_h4((qs[1] >> sh) & 0x0F0F0F0Fu);
+            const half4 w2 = iq4nl_reg_lut_h4((qs[2] >> sh) & 0x0F0F0F0Fu);
+            const half4 w3 = iq4nl_reg_lut_h4((qs[3] >> sh) & 0x0F0F0F0Fu);
+            return dl * iq_dot4_h4f4(w0, xv.x0, w1, xv.x1, w2, xv.x2, w3, xv.x3);
+        }
         const uchar4 b0 = as_type<uchar4>((qs[0] >> sh) & 0x0F0F0F0Fu);
         const uchar4 b1 = as_type<uchar4>((qs[1] >> sh) & 0x0F0F0F0Fu);
         const uchar4 b2 = as_type<uchar4>((qs[2] >> sh) & 0x0F0F0F0Fu);
@@ -700,7 +807,7 @@ static inline IqW16Hdr iq_load_w16_hdr(const device uchar* blk, uint l16) {
     }
 }
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline half4 iq_hdr_w4_h(IqW16Hdr h, uint c, IqLutRef lut) {
     if (FMT == IQ_FMT_IQ3S) {
         const uint idx = ((h.q0 >> (c * 8u)) & 0xFFu) | ((h.qh << (8u - c)) & 256u);
@@ -720,7 +827,11 @@ static inline half4 iq_hdr_w4_h(IqW16Hdr h, uint c, IqLutRef lut) {
         return iq_iq1_h4(p, (c & 1u) * 8u, dm);
     }
     if (FMT == IQ_FMT_IQ4XS) {
-        const uchar4 b = as_type<uchar4>((c == 0u) ? h.q0 : ((c == 1u) ? h.q1 : ((c == 2u) ? h.sg : h.qh)));
+        const uint qw = (c == 0u) ? h.q0 : ((c == 1u) ? h.q1 : ((c == 2u) ? h.sg : h.qh));
+        if (ORA_OPT) {
+            return iq4nl_reg_lut_h4(qw);
+        }
+        const uchar4 b = as_type<uchar4>(qw);
         return half4(iq_kvalues_iq4nl_h[b.x], iq_kvalues_iq4nl_h[b.y], iq_kvalues_iq4nl_h[b.z], iq_kvalues_iq4nl_h[b.w]);
     }
     // IQ_FMT_Q5K and IQ_FMT_Q6K
@@ -754,7 +865,7 @@ static inline float4 iq_fma4_w4(float4 wf, float4 v0, float4 v1, float4 v2, floa
     return acc;
 }
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline void iq_stream_4rows_t2_xt(
     const device uchar* b0, const device uchar* b1,
     const device uchar* b2, const device uchar* b3,
@@ -777,10 +888,10 @@ static inline void iq_stream_4rows_t2_xt(
         const float2 v1 = float2(xt[kc + 1u]);
         const float2 v2 = float2(xt[kc + 2u]);
         const float2 v3 = float2(xt[kc + 3u]);
-        s0 = iq_fma2_w4(float4(iq_hdr_w4_h<FMT>(h0, c, lut)), v0, v1, v2, v3, s0);
-        s1 = iq_fma2_w4(float4(iq_hdr_w4_h<FMT>(h1, c, lut)), v0, v1, v2, v3, s1);
-        s2 = iq_fma2_w4(float4(iq_hdr_w4_h<FMT>(h2, c, lut)), v0, v1, v2, v3, s2);
-        s3 = iq_fma2_w4(float4(iq_hdr_w4_h<FMT>(h3, c, lut)), v0, v1, v2, v3, s3);
+        s0 = iq_fma2_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h0, c, lut)), v0, v1, v2, v3, s0);
+        s1 = iq_fma2_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h1, c, lut)), v0, v1, v2, v3, s1);
+        s2 = iq_fma2_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h2, c, lut)), v0, v1, v2, v3, s2);
+        s3 = iq_fma2_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h3, c, lut)), v0, v1, v2, v3, s3);
     }
     a0 = metal::fma(float2(h0.sc), s0, a0);
     a1 = metal::fma(float2(h1.sc), s1, a1);
@@ -788,7 +899,7 @@ static inline void iq_stream_4rows_t2_xt(
     a3 = metal::fma(float2(h3.sc), s3, a3);
 }
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline void iq_stream_4rows_t3_xt(
     const device uchar* b0, const device uchar* b1,
     const device uchar* b2, const device uchar* b3,
@@ -811,10 +922,10 @@ static inline void iq_stream_4rows_t3_xt(
         const float3 v1 = float3(xt[kc + 1u].xyz);
         const float3 v2 = float3(xt[kc + 2u].xyz);
         const float3 v3 = float3(xt[kc + 3u].xyz);
-        s0 = iq_fma3_w4(float4(iq_hdr_w4_h<FMT>(h0, c, lut)), v0, v1, v2, v3, s0);
-        s1 = iq_fma3_w4(float4(iq_hdr_w4_h<FMT>(h1, c, lut)), v0, v1, v2, v3, s1);
-        s2 = iq_fma3_w4(float4(iq_hdr_w4_h<FMT>(h2, c, lut)), v0, v1, v2, v3, s2);
-        s3 = iq_fma3_w4(float4(iq_hdr_w4_h<FMT>(h3, c, lut)), v0, v1, v2, v3, s3);
+        s0 = iq_fma3_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h0, c, lut)), v0, v1, v2, v3, s0);
+        s1 = iq_fma3_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h1, c, lut)), v0, v1, v2, v3, s1);
+        s2 = iq_fma3_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h2, c, lut)), v0, v1, v2, v3, s2);
+        s3 = iq_fma3_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h3, c, lut)), v0, v1, v2, v3, s3);
     }
     a0 = metal::fma(float3(h0.sc), s0, a0);
     a1 = metal::fma(float3(h1.sc), s1, a1);
@@ -822,7 +933,7 @@ static inline void iq_stream_4rows_t3_xt(
     a3 = metal::fma(float3(h3.sc), s3, a3);
 }
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline void iq_stream_4rows_t4_xt(
     const device uchar* b0, const device uchar* b1,
     const device uchar* b2, const device uchar* b3,
@@ -845,10 +956,10 @@ static inline void iq_stream_4rows_t4_xt(
         const float4 v1 = float4(xt[kc + 1u]);
         const float4 v2 = float4(xt[kc + 2u]);
         const float4 v3 = float4(xt[kc + 3u]);
-        s0 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT>(h0, c, lut)), v0, v1, v2, v3, s0);
-        s1 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT>(h1, c, lut)), v0, v1, v2, v3, s1);
-        s2 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT>(h2, c, lut)), v0, v1, v2, v3, s2);
-        s3 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT>(h3, c, lut)), v0, v1, v2, v3, s3);
+        s0 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h0, c, lut)), v0, v1, v2, v3, s0);
+        s1 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h1, c, lut)), v0, v1, v2, v3, s1);
+        s2 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h2, c, lut)), v0, v1, v2, v3, s2);
+        s3 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h3, c, lut)), v0, v1, v2, v3, s3);
     }
     a0 = metal::fma(float4(h0.sc), s0, a0);
     a1 = metal::fma(float4(h1.sc), s1, a1);
@@ -856,7 +967,7 @@ static inline void iq_stream_4rows_t4_xt(
     a3 = metal::fma(float4(h3.sc), s3, a3);
 }
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline void iq_stream_2rows_t2_xt(
     const device uchar* b0, const device uchar* b1,
     uint sb, uint l16,
@@ -880,8 +991,8 @@ static inline void iq_stream_2rows_t2_xt(
         if (FMT == IQ_FMT_Q5K || FMT == IQ_FMT_Q6K) {
             sx += (v0 + v1) + (v2 + v3);
         }
-        s0 = iq_fma2_w4(float4(iq_hdr_w4_h<FMT>(h0, c, lut)), v0, v1, v2, v3, s0);
-        s1 = iq_fma2_w4(float4(iq_hdr_w4_h<FMT>(h1, c, lut)), v0, v1, v2, v3, s1);
+        s0 = iq_fma2_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h0, c, lut)), v0, v1, v2, v3, s0);
+        s1 = iq_fma2_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h1, c, lut)), v0, v1, v2, v3, s1);
     }
     if (FMT == IQ_FMT_Q5K || FMT == IQ_FMT_Q6K) {
         a0 = metal::fma(float2(h0.sc), s0, metal::fma(float2(h0.m0), sx, a0));
@@ -892,7 +1003,7 @@ static inline void iq_stream_2rows_t2_xt(
     }
 }
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline void iq_stream_2rows_t3_xt(
     const device uchar* b0, const device uchar* b1,
     uint sb, uint l16,
@@ -916,8 +1027,8 @@ static inline void iq_stream_2rows_t3_xt(
         if (FMT == IQ_FMT_Q5K || FMT == IQ_FMT_Q6K) {
             sx += (v0 + v1) + (v2 + v3);
         }
-        s0 = iq_fma3_w4(float4(iq_hdr_w4_h<FMT>(h0, c, lut)), v0, v1, v2, v3, s0);
-        s1 = iq_fma3_w4(float4(iq_hdr_w4_h<FMT>(h1, c, lut)), v0, v1, v2, v3, s1);
+        s0 = iq_fma3_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h0, c, lut)), v0, v1, v2, v3, s0);
+        s1 = iq_fma3_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h1, c, lut)), v0, v1, v2, v3, s1);
     }
     if (FMT == IQ_FMT_Q5K || FMT == IQ_FMT_Q6K) {
         a0 = metal::fma(float3(h0.sc), s0, metal::fma(float3(h0.m0), sx, a0));
@@ -928,7 +1039,7 @@ static inline void iq_stream_2rows_t3_xt(
     }
 }
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline void iq_stream_2rows_t4_xt(
     const device uchar* b0, const device uchar* b1,
     uint sb, uint l16,
@@ -952,8 +1063,8 @@ static inline void iq_stream_2rows_t4_xt(
         if (FMT == IQ_FMT_Q5K || FMT == IQ_FMT_Q6K) {
             sx += (v0 + v1) + (v2 + v3);
         }
-        s0 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT>(h0, c, lut)), v0, v1, v2, v3, s0);
-        s1 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT>(h1, c, lut)), v0, v1, v2, v3, s1);
+        s0 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h0, c, lut)), v0, v1, v2, v3, s0);
+        s1 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h1, c, lut)), v0, v1, v2, v3, s1);
     }
     if (FMT == IQ_FMT_Q5K || FMT == IQ_FMT_Q6K) {
         a0 = metal::fma(float4(h0.sc), s0, metal::fma(float4(h0.m0), sx, a0));
@@ -964,7 +1075,7 @@ static inline void iq_stream_2rows_t4_xt(
     }
 }
 
-template <uint FMT, uint TC>
+template <uint FMT, uint TC, bool ORA_OPT = false>
 static inline void iq_stream_2rows_direct(
     const device uchar* b0, const device uchar* b1,
     uint sb, uint l16,
@@ -992,8 +1103,8 @@ static inline void iq_stream_2rows_direct(
         if (FMT == IQ_FMT_Q5K || FMT == IQ_FMT_Q6K) {
             sx += (v0 + v1) + (v2 + v3);
         }
-        s0 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT>(h0, c, lut)), v0, v1, v2, v3, s0);
-        s1 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT>(h1, c, lut)), v0, v1, v2, v3, s1);
+        s0 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h0, c, lut)), v0, v1, v2, v3, s0);
+        s1 = iq_fma4_w4(float4(iq_hdr_w4_h<FMT, ORA_OPT>(h1, c, lut)), v0, v1, v2, v3, s1);
     }
     if (FMT == IQ_FMT_Q5K || FMT == IQ_FMT_Q6K) {
         a0 = metal::fma(float4(h0.sc), s0, metal::fma(float4(h0.m0), sx, a0));
@@ -1012,7 +1123,7 @@ static inline void iq_stream_2rows_direct(
 //        (used by `gemm_prefill` so 4 TGs/core saturate Apple7 MMA pipes on pp512!)
 // =============================================================================
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline void iq_dequant16_col_tg(
     const device uchar* blk,
     uint                ib32,
@@ -1025,7 +1136,10 @@ static inline void iq_dequant16_col_tg(
 
     if (FMT == IQ_FMT_IQ3S) {
         const uint sc_b = uint(blk[106u + (ib32 >> 1u)]);
-        const half db_h = half(float(iq_ld_half(blk)) * float(1u + 2u * ((sc_b >> ((ib32 & 1u) * 4u)) & 0xFu)));
+        const uint sc_nib = (sc_b >> ((ib32 & 1u) * 4u)) & 0xFu;
+        const half db_h = ORA_OPT
+            ? (iq_odd_scale_h2(sc_nib).x * iq_ld_half(blk))
+            : half(float(iq_ld_half(blk)) * float(1u + 2u * sc_nib));
         const uint qh   = uint(blk[66u + ib32]) >> (hi16 * 4u);
         const uint q4   = iq_ld_u32_unaligned(blk + 2u + l16 * 4u);
         const uint sg   = uint(iq_ld_u16(blk + 74u + l16 * 2u));
@@ -1038,11 +1152,19 @@ static inline void iq_dequant16_col_tg(
 
     if (FMT == IQ_FMT_IQ3XXS) {
         const uint aux  = iq_ld_u32_unaligned(blk + 66u + ib32 * 4u);
-        const half db_h = half(float(iq_ld_half(blk)) * (0.5f + float(aux >> 28u)) * 0.5f);
         const uint q4   = iq_ld_u32_unaligned(blk + 2u + l16 * 4u);
         const uint a14  = aux >> (hi16 * 14u);
         const uint s0   = iq_parity_signs(a14 & 127u);
         const uint s1   = iq_parity_signs((a14 >> 7u) & 127u);
+        if (ORA_OPT) {
+            const half db_raw = iq_odd_scale_h2(aux >> 28u).x * iq_ld_half(blk);
+            iq_store4_h4_col((iq_sxor_h4(lut.h4[q4 & 0xFFu],          s0 & 0xFu, lut.sxor) * 0.25h) * db_raw, dst +  0u * stride, stride);
+            iq_store4_h4_col((iq_sxor_h4(lut.h4[(q4 >> 8u)  & 0xFFu], s0 >> 4u,  lut.sxor) * 0.25h) * db_raw, dst +  4u * stride, stride);
+            iq_store4_h4_col((iq_sxor_h4(lut.h4[(q4 >> 16u) & 0xFFu], s1 & 0xFu, lut.sxor) * 0.25h) * db_raw, dst +  8u * stride, stride);
+            iq_store4_h4_col((iq_sxor_h4(lut.h4[q4 >> 24u],           s1 >> 4u,  lut.sxor) * 0.25h) * db_raw, dst + 12u * stride, stride);
+            return;
+        }
+        const half db_h = half(float(iq_ld_half(blk)) * (0.5f + float(aux >> 28u)) * 0.5f);
         iq_store4_h4_col(iq_sxor_h4(lut.h4[q4 & 0xFFu],          s0 & 0xFu, lut.sxor) * db_h, dst +  0u * stride, stride);
         iq_store4_h4_col(iq_sxor_h4(lut.h4[(q4 >> 8u)  & 0xFFu], s0 >> 4u,  lut.sxor) * db_h, dst +  4u * stride, stride);
         iq_store4_h4_col(iq_sxor_h4(lut.h4[(q4 >> 16u) & 0xFFu], s1 & 0xFu, lut.sxor) * db_h, dst +  8u * stride, stride);
@@ -1052,7 +1174,7 @@ static inline void iq_dequant16_col_tg(
 
     if (FMT == IQ_FMT_IQ2XS) {
         const uint sc_b = uint(blk[66u + ib32]);
-        const half dl_h = half(float(iq_ld_half(blk)) * (0.5f + float((sc_b >> (hi16 * 4u)) & 0xFu)) * 0.25f);
+        const uint sc_nib = (sc_b >> (hi16 * 4u)) & 0xFu;
         const uint q32  = iq_ld_u32_unaligned(blk + 2u + l16 * 4u);
         const uint qa   = q32 & 0xFFFFu;
         const uint qb   = q32 >> 16u;
@@ -1060,6 +1182,15 @@ static inline void iq_dequant16_col_tg(
         const uint ib   = (qb & 511u) * 2u;
         const uint sa   = iq_parity_signs(qa >> 9u);
         const uint sb8  = iq_parity_signs(qb >> 9u);
+        if (ORA_OPT) {
+            const half dl_raw = iq_odd_scale_h2(sc_nib).x * iq_ld_half(blk);
+            iq_store4_h4_col((iq_sxor_h4(lut.h4[ia],      sa  & 0xFu, lut.sxor) * 0.125h) * dl_raw, dst +  0u * stride, stride);
+            iq_store4_h4_col((iq_sxor_h4(lut.h4[ia + 1u], sa  >> 4u,  lut.sxor) * 0.125h) * dl_raw, dst +  4u * stride, stride);
+            iq_store4_h4_col((iq_sxor_h4(lut.h4[ib],      sb8 & 0xFu, lut.sxor) * 0.125h) * dl_raw, dst +  8u * stride, stride);
+            iq_store4_h4_col((iq_sxor_h4(lut.h4[ib + 1u], sb8 >> 4u,  lut.sxor) * 0.125h) * dl_raw, dst + 12u * stride, stride);
+            return;
+        }
+        const half dl_h = half(float(iq_ld_half(blk)) * (0.5f + float(sc_nib)) * 0.25f);
         iq_store4_h4_col(iq_sxor_h4(lut.h4[ia],      sa  & 0xFu, lut.sxor) * dl_h, dst +  0u * stride, stride);
         iq_store4_h4_col(iq_sxor_h4(lut.h4[ia + 1u], sa  >> 4u,  lut.sxor) * dl_h, dst +  4u * stride, stride);
         iq_store4_h4_col(iq_sxor_h4(lut.h4[ib],      sb8 & 0xFu, lut.sxor) * dl_h, dst +  8u * stride, stride);
@@ -1069,13 +1200,21 @@ static inline void iq_dequant16_col_tg(
 
     if (FMT == IQ_FMT_IQ2XXS) {
         const uint aux  = iq_ld_u32_unaligned(blk + 6u + ib32 * 8u);
-        const half db_h = half(float(iq_ld_half(blk)) * (0.5f + float(aux >> 28u)) * 0.25f);
         const uint q16  = uint(iq_ld_u16(blk + 2u + ib32 * 8u + hi16 * 2u));
         const uint a14  = aux >> (hi16 * 14u);
         const uint sa   = iq_parity_signs(a14 & 127u);
         const uint sb8  = iq_parity_signs((a14 >> 7u) & 127u);
         const uint ia   = (q16 & 0xFFu) * 2u;
         const uint ib   = (q16 >> 8u) * 2u;
+        if (ORA_OPT) {
+            const half db_raw = iq_odd_scale_h2(aux >> 28u).x * iq_ld_half(blk);
+            iq_store4_h4_col((iq_sxor_h4(lut.h4[ia],      sa  & 0xFu, lut.sxor) * 0.125h) * db_raw, dst +  0u * stride, stride);
+            iq_store4_h4_col((iq_sxor_h4(lut.h4[ia + 1u], sa  >> 4u,  lut.sxor) * 0.125h) * db_raw, dst +  4u * stride, stride);
+            iq_store4_h4_col((iq_sxor_h4(lut.h4[ib],      sb8 & 0xFu, lut.sxor) * 0.125h) * db_raw, dst +  8u * stride, stride);
+            iq_store4_h4_col((iq_sxor_h4(lut.h4[ib + 1u], sb8 >> 4u,  lut.sxor) * 0.125h) * db_raw, dst + 12u * stride, stride);
+            return;
+        }
+        const half db_h = half(float(iq_ld_half(blk)) * (0.5f + float(aux >> 28u)) * 0.25f);
         iq_store4_h4_col(iq_sxor_h4(lut.h4[ia],      sa  & 0xFu, lut.sxor) * db_h, dst +  0u * stride, stride);
         iq_store4_h4_col(iq_sxor_h4(lut.h4[ia + 1u], sa  >> 4u,  lut.sxor) * db_h, dst +  4u * stride, stride);
         iq_store4_h4_col(iq_sxor_h4(lut.h4[ib],      sb8 & 0xFu, lut.sxor) * db_h, dst +  8u * stride, stride);
@@ -1086,12 +1225,21 @@ static inline void iq_dequant16_col_tg(
     if (FMT == IQ_FMT_IQ2S) {
         // MMA uses compact `threadgroup uint tg_lut[2048]` (8.3 KB -> 14 KB total = 2 TGs/core!).
         const uint sc_b = uint(blk[74u + ib32]);
-        const half dl_h = half(float(iq_ld_half(blk)) * (0.5f + float((sc_b >> (hi16 * 4u)) & 0xFu)) * 0.25f);
+        const uint sc_nib = (sc_b >> (hi16 * 4u)) & 0xFu;
         const uint qh   = uint(blk[66u + ib32]) >> (hi16 * 4u);
         const uint q16  = uint(iq_ld_u16(blk + 2u + l16 * 2u));
         const uint sg   = uint(iq_ld_u16(blk + 34u + l16 * 2u));
         const uint ia   = ((q16 & 0xFFu) | ((qh << 8u) & 0x300u)) * 2u;
         const uint ib   = ((q16 >> 8u)   | ((qh << 6u) & 0x300u)) * 2u;
+        if (ORA_OPT) {
+            const half2 dl_h2 = iq_odd_scale_h2(sc_nib) * half2(iq_ld_half(blk));
+            iq_dequant4_u32_signed_col_ora<3u>(lut.u32[ia],      sg,         dl_h2, dst +  0u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<3u>(lut.u32[ia + 1u], sg >> 4u,   dl_h2, dst +  4u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<3u>(lut.u32[ib],      sg >> 8u,   dl_h2, dst +  8u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<3u>(lut.u32[ib + 1u], sg >> 12u,  dl_h2, dst + 12u * stride, stride);
+            return;
+        }
+        const half dl_h = half(float(iq_ld_half(blk)) * (0.5f + float(sc_nib)) * 0.25f);
         iq_store4_h4_col(iq_sxor_h4(half4(as_type<uchar4>(lut.u32[ia])),      sg & 0xFu,         lut.sxor) * dl_h, dst +  0u * stride, stride);
         iq_store4_h4_col(iq_sxor_h4(half4(as_type<uchar4>(lut.u32[ia + 1u])), (sg >> 4u) & 0xFu, lut.sxor) * dl_h, dst +  4u * stride, stride);
         iq_store4_h4_col(iq_sxor_h4(half4(as_type<uchar4>(lut.u32[ib])),      (sg >> 8u) & 0xFu, lut.sxor) * dl_h, dst +  8u * stride, stride);
@@ -1132,10 +1280,15 @@ static inline void iq_dequant16_col_tg(
         const device uint* qs = reinterpret_cast<const device uint*>(blk + 8u + ib32 * 16u);
         #pragma unroll
         for (uint g = 0u; g < 4u; ++g) {
-            const uchar4 qb = as_type<uchar4>((qs[g] >> sh) & 0x0F0F0F0Fu);
-            const half4 w = half4(iq_kvalues_iq4nl_h[qb.x], iq_kvalues_iq4nl_h[qb.y],
-                                  iq_kvalues_iq4nl_h[qb.z], iq_kvalues_iq4nl_h[qb.w]) * dl;
-            iq_store4_h4_col(w, dst + (g * 4u) * stride, stride);
+            const uint qw = (qs[g] >> sh) & 0x0F0F0F0Fu;
+            if (ORA_OPT) {
+                iq_store4_h4_col(iq4nl_reg_lut_h4(qw) * dl, dst + (g * 4u) * stride, stride);
+            } else {
+                const uchar4 qb = as_type<uchar4>(qw);
+                const half4 w = half4(iq_kvalues_iq4nl_h[qb.x], iq_kvalues_iq4nl_h[qb.y],
+                                      iq_kvalues_iq4nl_h[qb.z], iq_kvalues_iq4nl_h[qb.w]) * dl;
+                iq_store4_h4_col(w, dst + (g * 4u) * stride, stride);
+            }
         }
         return;
     }
@@ -1151,12 +1304,24 @@ static inline void iq_dequant16_col_tg(
             sc = (uint(blk[8u + ib32]) & 0x0Fu) | ((uint(blk[ib32]) >> 6u) << 4u);
             mn = (uint(blk[8u + ib32]) >> 4u)   | ((uint(blk[4u + ib32]) >> 6u) << 4u);
         }
-        const half4 dl_h = half4(half(d * float(sc)));
-        const half4 ml_h = half4(half(-dmin * float(mn)));
+        const half dl_s = half(d * float(sc));
+        const half ml_s = half(-dmin * float(mn));
         const uint ql_sh = (ib32 & 1u) * 4u;
         const uint off   = hi16 * 16u;
         const device uint* qh4 = reinterpret_cast<const device uint*>(blk + 16u + off);
         const device uint* ql4 = reinterpret_cast<const device uint*>(blk + 48u + (ib32 >> 1u) * 32u + off);
+        if (ORA_OPT) {
+            const half2 dl2 = half2(dl_s);
+            const half2 ml2 = half2(ml_s);
+            const bool hi_nib = (ql_sh != 0u);
+            #pragma unroll
+            for (uint g = 0u; g < 4u; ++g) {
+                iq_q5k_dequant4_col_uzu(ql4[g], qh4[g] >> ib32, hi_nib, dl2, ml2, dst + (g * 4u) * stride, stride);
+            }
+            return;
+        }
+        const half4 dl_h = half4(dl_s);
+        const half4 ml_h = half4(ml_s);
         #pragma unroll
         for (uint g = 0u; g < 4u; ++g) {
             const uint q = ((ql4[g] >> ql_sh) & 0x0F0F0F0Fu) | (((qh4[g] >> ib32) & 0x01010101u) << 4u);
@@ -1176,6 +1341,19 @@ static inline void iq_dequant16_col_tg(
         const half dl = half(d * float(sc[hi16 + quad * 2u]));
         const uint ql_sh = (quad >= 2u) ? 4u : 0u;
         const uint qh_sh = quad * 2u;
+        if (ORA_OPT) {
+            const half2 dl2 = half2(dl);
+            const bool hi_nib = (ql_sh != 0u);
+            #pragma unroll
+            for (uint g = 0u; g < 4u; ++g) {
+                const uint b0 = g * 4u;
+                iq_q6k_dequant4_col_uzu(
+                    iq_ld_u32_unaligned(ql + b0),
+                    iq_ld_u32_unaligned(qh + b0) >> qh_sh,
+                    hi_nib, dl2, dst + b0 * stride, stride);
+            }
+            return;
+        }
         #pragma unroll
         for (uint g = 0u; g < 4u; ++g) {
             const uint b0 = g * 4u;
@@ -1186,7 +1364,7 @@ static inline void iq_dequant16_col_tg(
     }
 }
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline void iq_dequant16_col_dev(
     const device uchar*     blk,
     uint                    sub_l,
@@ -1207,8 +1385,8 @@ static inline void iq_dequant16_col_dev(
             sc = (blk[8u + sub_l] & 0x0Fu) | ((blk[sub_l] >> 6) << 4);
             mn = (blk[8u + sub_l] >> 4)    | ((blk[4u + sub_l] >> 6) << 4);
         }
-        const half4 dl_h = half4(half(d * float(sc)));
-        const half4 ml_h = half4(half(-dmin * float(mn)));
+        const half dl_s = half(d * float(sc));
+        const half ml_s = half(-dmin * float(mn));
         const uint j = sub_l >> 1;
         const uint ql_sh = (sub_l & 1u) * 4u;
         const uint qh_sh = sub_l;
@@ -1216,6 +1394,18 @@ static inline void iq_dequant16_col_dev(
         const device uint* qh4 = reinterpret_cast<const device uint*>(blk + 16u + off);
         const device uint* ql4 = reinterpret_cast<const device uint*>(blk + 48u + j * 32u + off);
 
+        if (ORA_OPT) {
+            const half2 dl2 = half2(dl_s);
+            const half2 ml2 = half2(ml_s);
+            const bool hi_nib = (ql_sh != 0u);
+            #pragma unroll
+            for (uint g = 0u; g < 4u; ++g) {
+                iq_q5k_dequant4_col_uzu(ql4[g], qh4[g] >> qh_sh, hi_nib, dl2, ml2, dst + (g * 4u) * stride, stride);
+            }
+            return;
+        }
+        const half4 dl_h = half4(dl_s);
+        const half4 ml_h = half4(ml_s);
         #pragma unroll
         for (uint g = 0u; g < 4u; ++g) {
             const uint q = ((ql4[g] >> ql_sh) & 0x0F0F0F0Fu)
@@ -1237,18 +1427,21 @@ static inline void iq_dequant16_col_dev(
 
         #pragma unroll
         for (uint g = 0u; g < 4u; ++g) {
-            const uchar4 qb = as_type<uchar4>((q4[g] >> sh) & 0x0F0F0F0Fu);
-            const half4 w = half4(iq_kvalues_iq4nl_h[qb.x], iq_kvalues_iq4nl_h[qb.y],
-                                  iq_kvalues_iq4nl_h[qb.z], iq_kvalues_iq4nl_h[qb.w]) * dl;
-            iq_store4_h4_col(w, dst + (g * 4u) * stride, stride);
+            const uint qw = (q4[g] >> sh) & 0x0F0F0F0Fu;
+            if (ORA_OPT) {
+                iq_store4_h4_col(iq4nl_reg_lut_h4(qw) * dl, dst + (g * 4u) * stride, stride);
+            } else {
+                const uchar4 qb = as_type<uchar4>(qw);
+                const half4 w = half4(iq_kvalues_iq4nl_h[qb.x], iq_kvalues_iq4nl_h[qb.y],
+                                      iq_kvalues_iq4nl_h[qb.z], iq_kvalues_iq4nl_h[qb.w]) * dl;
+                iq_store4_h4_col(w, dst + (g * 4u) * stride, stride);
+            }
         }
         return;
     }
 
     if (FMT == IQ_FMT_IQ3S) {
-        const float d = float(iq_ld_half(blk + 0u));
         const uint sc_nib = (uint(blk[106u + (sub_l >> 1)]) >> ((sub_l & 1u) * 4u)) & 0x0Fu;
-        const float db24 = (d * 16777216.0f) * float(1u + 2u * sc_nib);
         const uint qh_b = uint(blk[66u + sub_l]) >> (hlf * 4u);
         const ushort2 qs = iq_ld_u16x2(blk + 2u + sub_l * 8u + hlf * 4u);
         const ushort sg = iq_ld_u16(blk + 74u + sub_l * 4u + hlf * 2u);
@@ -1259,6 +1452,16 @@ static inline void iq_dequant16_col_dev(
         const uint g3 = tbl->iq3s_grid[(qs.y >> 8)    | (((qh_b >> 3) & 1u) << 8)];
         const uint s0 = uint(sg & 0xFFu);
         const uint s1 = uint(sg >> 8);
+        if (ORA_OPT) {
+            const half2 db_h2 = iq_odd_scale_h2(sc_nib) * half2(iq_ld_half(blk + 0u));
+            iq_dequant4_u32_signed_col_ora(g0, s0,      db_h2, dst +  0u * stride, stride);
+            iq_dequant4_u32_signed_col_ora(g1, s0 >> 4, db_h2, dst +  4u * stride, stride);
+            iq_dequant4_u32_signed_col_ora(g2, s1,      db_h2, dst +  8u * stride, stride);
+            iq_dequant4_u32_signed_col_ora(g3, s1 >> 4, db_h2, dst + 12u * stride, stride);
+            return;
+        }
+        const float d = float(iq_ld_half(blk + 0u));
+        const float db24 = (d * 16777216.0f) * float(1u + 2u * sc_nib);
         iq_dequant4_u32_signed_col(g0, s0,      db24, dst +  0u * stride, stride);
         iq_dequant4_u32_signed_col(g1, s0 >> 4, db24, dst +  4u * stride, stride);
         iq_dequant4_u32_signed_col(g2, s1,      db24, dst +  8u * stride, stride);
@@ -1267,9 +1470,7 @@ static inline void iq_dequant16_col_dev(
     }
 
     if (FMT == IQ_FMT_IQ3XXS) {
-        const float d = float(iq_ld_half(blk + 0u));
         const uint aux32 = iq_ld_u32_unaligned(blk + 66u + sub_l * 4u);
-        const float db24 = (d * 8388608.0f) * (0.5f + float(aux32 >> 28));
         const ushort2 qs = iq_ld_u16x2(blk + 2u + sub_l * 8u + hlf * 4u);
         const uint ash = hlf * 14u;
 
@@ -1279,6 +1480,16 @@ static inline void iq_dequant16_col_dev(
         const uint g3 = tbl->iq3xxs_grid[qs.y >> 8];
         const uint s0 = iq_parity_signs((aux32 >> ash) & 127u);
         const uint s1 = iq_parity_signs((aux32 >> (ash + 7u)) & 127u);
+        if (ORA_OPT) {
+            const half2 db_h2 = iq_odd_scale_h2(aux32 >> 28u) * half2(iq_ld_half(blk + 0u));
+            iq_dequant4_u32_signed_col_ora<2u>(g0, s0,      db_h2, dst +  0u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<2u>(g1, s0 >> 4, db_h2, dst +  4u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<2u>(g2, s1,      db_h2, dst +  8u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<2u>(g3, s1 >> 4, db_h2, dst + 12u * stride, stride);
+            return;
+        }
+        const float d = float(iq_ld_half(blk + 0u));
+        const float db24 = (d * 8388608.0f) * (0.5f + float(aux32 >> 28));
         iq_dequant4_u32_signed_col(g0, s0,      db24, dst +  0u * stride, stride);
         iq_dequant4_u32_signed_col(g1, s0 >> 4, db24, dst +  4u * stride, stride);
         iq_dequant4_u32_signed_col(g2, s1,      db24, dst +  8u * stride, stride);
@@ -1287,9 +1498,7 @@ static inline void iq_dequant16_col_dev(
     }
 
     if (FMT == IQ_FMT_IQ2S) {
-        const float d = float(iq_ld_half(blk + 0u));
         const uint sc_nib = (uint(blk[74u + sub_l]) >> (hlf * 4u)) & 0x0Fu;
-        const float dl24 = (d * 4194304.0f) * (0.5f + float(sc_nib));
         const uint qh_b = uint(blk[66u + sub_l]) >> (hlf * 4u);
         const ushort qs = iq_ld_u16(blk + 2u + sub_l * 4u + hlf * 2u);
         const ushort sg = iq_ld_u16(blk + 34u + sub_l * 4u + hlf * 2u);
@@ -1298,6 +1507,16 @@ static inline void iq_dequant16_col_dev(
         const uint2 g1 = tbl->iq2s_grid[(qs >> 8)    | (((qh_b >> 2) & 3u) << 8)];
         const uint s0  = uint(sg & 0xFFu);
         const uint s1  = uint(sg >> 8);
+        if (ORA_OPT) {
+            const half2 dl_h2 = iq_odd_scale_h2(sc_nib) * half2(iq_ld_half(blk + 0u));
+            iq_dequant4_u32_signed_col_ora<3u>(g0.x, s0,      dl_h2, dst +  0u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<3u>(g0.y, s0 >> 4, dl_h2, dst +  4u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<3u>(g1.x, s1,      dl_h2, dst +  8u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<3u>(g1.y, s1 >> 4, dl_h2, dst + 12u * stride, stride);
+            return;
+        }
+        const float d = float(iq_ld_half(blk + 0u));
+        const float dl24 = (d * 4194304.0f) * (0.5f + float(sc_nib));
         iq_dequant4_u32_signed_col(g0.x, s0,      dl24, dst +  0u * stride, stride);
         iq_dequant4_u32_signed_col(g0.y, s0 >> 4, dl24, dst +  4u * stride, stride);
         iq_dequant4_u32_signed_col(g1.x, s1,      dl24, dst +  8u * stride, stride);
@@ -1306,15 +1525,23 @@ static inline void iq_dequant16_col_dev(
     }
 
     if (FMT == IQ_FMT_IQ2XS) {
-        const float d = float(iq_ld_half(blk + 0u));
         const uint sc_nib = (uint(blk[66u + sub_l]) >> (hlf * 4u)) & 0x0Fu;
-        const float dl24 = (d * 4194304.0f) * (0.5f + float(sc_nib));
         const ushort2 qs = iq_ld_u16x2(blk + 2u + sub_l * 8u + hlf * 4u);
 
         const uint2 g0 = tbl->iq2xs_grid[qs.x & 511u];
         const uint2 g1 = tbl->iq2xs_grid[qs.y & 511u];
         const uint s0  = iq_parity_signs(uint(qs.x) >> 9);
         const uint s1  = iq_parity_signs(uint(qs.y) >> 9);
+        if (ORA_OPT) {
+            const half2 dl_h2 = iq_odd_scale_h2(sc_nib) * half2(iq_ld_half(blk + 0u));
+            iq_dequant4_u32_signed_col_ora<3u>(g0.x, s0,      dl_h2, dst +  0u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<3u>(g0.y, s0 >> 4, dl_h2, dst +  4u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<3u>(g1.x, s1,      dl_h2, dst +  8u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<3u>(g1.y, s1 >> 4, dl_h2, dst + 12u * stride, stride);
+            return;
+        }
+        const float d = float(iq_ld_half(blk + 0u));
+        const float dl24 = (d * 4194304.0f) * (0.5f + float(sc_nib));
         iq_dequant4_u32_signed_col(g0.x, s0,      dl24, dst +  0u * stride, stride);
         iq_dequant4_u32_signed_col(g0.y, s0 >> 4, dl24, dst +  4u * stride, stride);
         iq_dequant4_u32_signed_col(g1.x, s1,      dl24, dst +  8u * stride, stride);
@@ -1323,10 +1550,8 @@ static inline void iq_dequant16_col_dev(
     }
 
     if (FMT == IQ_FMT_IQ2XXS) {
-        const float d = float(iq_ld_half(blk + 0u));
         const device uchar* p8 = blk + 2u + sub_l * 8u;
         const uint aux1 = iq_ld_u32_unaligned(p8 + 4u);
-        const float db24 = (d * 4194304.0f) * (0.5f + float(aux1 >> 28));
         const ushort q2 = iq_ld_u16(p8 + hlf * 2u);
         const uint ash = hlf * 14u;
 
@@ -1334,6 +1559,16 @@ static inline void iq_dequant16_col_dev(
         const uint2 g1 = tbl->iq2xxs_grid[q2 >> 8];
         const uint s0  = iq_parity_signs((aux1 >> ash) & 127u);
         const uint s1  = iq_parity_signs((aux1 >> (ash + 7u)) & 127u);
+        if (ORA_OPT) {
+            const half2 db_h2 = iq_odd_scale_h2(aux1 >> 28u) * half2(iq_ld_half(blk + 0u));
+            iq_dequant4_u32_signed_col_ora<3u>(g0.x, s0,      db_h2, dst +  0u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<3u>(g0.y, s0 >> 4, db_h2, dst +  4u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<3u>(g1.x, s1,      db_h2, dst +  8u * stride, stride);
+            iq_dequant4_u32_signed_col_ora<3u>(g1.y, s1 >> 4, db_h2, dst + 12u * stride, stride);
+            return;
+        }
+        const float d = float(iq_ld_half(blk + 0u));
+        const float db24 = (d * 4194304.0f) * (0.5f + float(aux1 >> 28));
         iq_dequant4_u32_signed_col(g0.x, s0,      db24, dst +  0u * stride, stride);
         iq_dequant4_u32_signed_col(g0.y, s0 >> 4, db24, dst +  4u * stride, stride);
         iq_dequant4_u32_signed_col(g1.x, s1,      db24, dst +  8u * stride, stride);
@@ -1380,6 +1615,19 @@ static inline void iq_dequant16_col_dev(
         const uint qh_sh = quad * 2u;
         const half dl = half(d * float(sc[quad * 2u + hlf]));
 
+        if (ORA_OPT) {
+            const half2 dl2 = half2(dl);
+            const bool hi_nib = (ql_sh != 0u);
+            #pragma unroll
+            for (uint g = 0u; g < 4u; ++g) {
+                const uint b0 = g * 4u;
+                iq_q6k_dequant4_col_uzu(
+                    iq_ld_u32_unaligned(ql + b0),
+                    iq_ld_u32_unaligned(qh + b0) >> qh_sh,
+                    hi_nib, dl2, dst + b0 * stride, stride);
+            }
+            return;
+        }
         #pragma unroll
         for (uint g = 0u; g < 4u; ++g) {
             const uint b0 = g * 4u;
@@ -1397,7 +1645,7 @@ static inline void iq_dequant16_col_dev(
 //    - T=2..4:  NR = 2 rows / half-warp (4 rows/SG, half header + acc registers)
 // =============================================================================
 
-template <uint FMT, uint TGS, bool T1_SPLIT_SB, bool IS_LM_HEAD>
+template <uint FMT, uint TGS, bool T1_SPLIT_SB, bool IS_LM_HEAD, bool ORA_OPT = false>
 static inline void iq_gemv_t1_impl(
     const device bfloat*    x,
     const device uchar*     w,
@@ -1432,10 +1680,10 @@ static inline void iq_gemv_t1_impl(
         for (uint sb = sub_id; sb < n_sb; sb += 2u) {
             const IqX16 xv = iq_load_x16<FMT>(x, sb, l16);
             const uint boff = sb * blk_u;
-            a0 += iq_fast_dot16<FMT>(w0 + boff, l16, lut, tbl, xv);
-            a1 += iq_fast_dot16<FMT>(w1 + boff, l16, lut, tbl, xv);
-            a2 += iq_fast_dot16<FMT>(w2 + boff, l16, lut, tbl, xv);
-            a3 += iq_fast_dot16<FMT>(w3 + boff, l16, lut, tbl, xv);
+            a0 += iq_fast_dot16<FMT, ORA_OPT>(w0 + boff, l16, lut, tbl, xv);
+            a1 += iq_fast_dot16<FMT, ORA_OPT>(w1 + boff, l16, lut, tbl, xv);
+            a2 += iq_fast_dot16<FMT, ORA_OPT>(w2 + boff, l16, lut, tbl, xv);
+            a3 += iq_fast_dot16<FMT, ORA_OPT>(w3 + boff, l16, lut, tbl, xv);
         }
         a0 = metal::simd_sum(a0);
         a1 = metal::simd_sum(a1);
@@ -1445,10 +1693,10 @@ static inline void iq_gemv_t1_impl(
         for (uint sb = 0u; sb < n_sb; ++sb) {
             const IqX16 xv = iq_load_x16<FMT>(x, sb, l16);
             const uint boff = sb * blk_u;
-            a0 += iq_fast_dot16<FMT>(w0 + boff, l16, lut, tbl, xv);
-            a1 += iq_fast_dot16<FMT>(w1 + boff, l16, lut, tbl, xv);
-            a2 += iq_fast_dot16<FMT>(w2 + boff, l16, lut, tbl, xv);
-            a3 += iq_fast_dot16<FMT>(w3 + boff, l16, lut, tbl, xv);
+            a0 += iq_fast_dot16<FMT, ORA_OPT>(w0 + boff, l16, lut, tbl, xv);
+            a1 += iq_fast_dot16<FMT, ORA_OPT>(w1 + boff, l16, lut, tbl, xv);
+            a2 += iq_fast_dot16<FMT, ORA_OPT>(w2 + boff, l16, lut, tbl, xv);
+            a3 += iq_fast_dot16<FMT, ORA_OPT>(w3 + boff, l16, lut, tbl, xv);
         }
         a0 = iq_hw_sum(a0);
         a1 = iq_hw_sum(a1);
@@ -1473,7 +1721,7 @@ static inline void iq_gemv_t1_impl(
     }
 }
 
-template <uint FMT, uint TGS, bool T24_NR4, bool IS_LM_HEAD>
+template <uint FMT, uint TGS, bool T24_NR4, bool IS_LM_HEAD, bool ORA_OPT = false>
 static inline void iq_gemv_t2_xt_impl(
     const device half2*     xt,
     const device uchar*     w,
@@ -1501,7 +1749,7 @@ static inline void iq_gemv_t2_xt_impl(
         float2 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (uint sb = sub_id; sb < n_sb; sb += 2u) {
             const uint boff = sb * blk_u;
-            iq_stream_4rows_t2_xt<FMT>(w0 + boff, w1 + boff, w2 + boff, w3 + boff, sb, l16, xt, lut, a0, a1, a2, a3);
+            iq_stream_4rows_t2_xt<FMT, ORA_OPT>(w0 + boff, w1 + boff, w2 + boff, w3 + boff, sb, l16, xt, lut, a0, a1, a2, a3);
         }
         const float2 s[4] = {
             float2(metal::simd_sum(a0.x), metal::simd_sum(a0.y)),
@@ -1536,7 +1784,7 @@ static inline void iq_gemv_t2_xt_impl(
     float2 a0 = 0.0f, a1 = 0.0f;
     for (uint sb = 0u; sb < n_sb; ++sb) {
         const uint boff = sb * blk_u;
-        iq_stream_2rows_t2_xt<FMT>(w0 + boff, w1 + boff, sb, l16, xt, lut, a0, a1);
+        iq_stream_2rows_t2_xt<FMT, ORA_OPT>(w0 + boff, w1 + boff, sb, l16, xt, lut, a0, a1);
     }
     const float2 s0 = iq_hw_sum2(a0);
     const float2 s1 = iq_hw_sum2(a1);
@@ -1561,7 +1809,7 @@ static inline void iq_gemv_t2_xt_impl(
     }
 }
 
-template <uint FMT, uint TGS, bool T24_NR4, bool IS_LM_HEAD>
+template <uint FMT, uint TGS, bool T24_NR4, bool IS_LM_HEAD, bool ORA_OPT = false>
 static inline void iq_gemv_t3_xt_impl(
     const device half4*     xt,
     const device uchar*     w,
@@ -1589,7 +1837,7 @@ static inline void iq_gemv_t3_xt_impl(
         float3 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (uint sb = sub_id; sb < n_sb; sb += 2u) {
             const uint boff = sb * blk_u;
-            iq_stream_4rows_t3_xt<FMT>(w0 + boff, w1 + boff, w2 + boff, w3 + boff, sb, l16, xt, lut, a0, a1, a2, a3);
+            iq_stream_4rows_t3_xt<FMT, ORA_OPT>(w0 + boff, w1 + boff, w2 + boff, w3 + boff, sb, l16, xt, lut, a0, a1, a2, a3);
         }
         const float3 s[4] = {
             float3(metal::simd_sum(a0.x), metal::simd_sum(a0.y), metal::simd_sum(a0.z)),
@@ -1626,7 +1874,7 @@ static inline void iq_gemv_t3_xt_impl(
     float3 a0 = 0.0f, a1 = 0.0f;
     for (uint sb = 0u; sb < n_sb; ++sb) {
         const uint boff = sb * blk_u;
-        iq_stream_2rows_t3_xt<FMT>(w0 + boff, w1 + boff, sb, l16, xt, lut, a0, a1);
+        iq_stream_2rows_t3_xt<FMT, ORA_OPT>(w0 + boff, w1 + boff, sb, l16, xt, lut, a0, a1);
     }
     const float3 s0 = iq_hw_sum3(a0);
     const float3 s1 = iq_hw_sum3(a1);
@@ -1655,7 +1903,7 @@ static inline void iq_gemv_t3_xt_impl(
     }
 }
 
-template <uint FMT, uint TGS, bool T24_NR4, bool IS_LM_HEAD>
+template <uint FMT, uint TGS, bool T24_NR4, bool IS_LM_HEAD, bool ORA_OPT = false>
 static inline void iq_gemv_t4_xt_impl(
     const device half4*     xt,
     const device uchar*     w,
@@ -1683,7 +1931,7 @@ static inline void iq_gemv_t4_xt_impl(
         float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (uint sb = sub_id; sb < n_sb; sb += 2u) {
             const uint boff = sb * blk_u;
-            iq_stream_4rows_t4_xt<FMT>(w0 + boff, w1 + boff, w2 + boff, w3 + boff, sb, l16, xt, lut, a0, a1, a2, a3);
+            iq_stream_4rows_t4_xt<FMT, ORA_OPT>(w0 + boff, w1 + boff, w2 + boff, w3 + boff, sb, l16, xt, lut, a0, a1, a2, a3);
         }
         const float4 s[4] = {
             float4(metal::simd_sum(a0.x), metal::simd_sum(a0.y), metal::simd_sum(a0.z), metal::simd_sum(a0.w)),
@@ -1722,7 +1970,7 @@ static inline void iq_gemv_t4_xt_impl(
     float4 a0 = 0.0f, a1 = 0.0f;
     for (uint sb = 0u; sb < n_sb; ++sb) {
         const uint boff = sb * blk_u;
-        iq_stream_2rows_t4_xt<FMT>(w0 + boff, w1 + boff, sb, l16, xt, lut, a0, a1);
+        iq_stream_2rows_t4_xt<FMT, ORA_OPT>(w0 + boff, w1 + boff, sb, l16, xt, lut, a0, a1);
     }
     const float4 s0 = iq_hw_sum4(a0);
     const float4 s1 = iq_hw_sum4(a1);
@@ -1755,7 +2003,7 @@ static inline void iq_gemv_t4_xt_impl(
     }
 }
 
-template <uint FMT, uint TGS, uint TC, bool IS_LM_HEAD>
+template <uint FMT, uint TGS, uint TC, bool IS_LM_HEAD, bool ORA_OPT = false>
 static inline void iq_gemv_tc_direct_impl(
     const device bfloat*    x,
     const device uchar*     w,
@@ -1783,7 +2031,7 @@ static inline void iq_gemv_tc_direct_impl(
 
     for (uint sb = 0u; sb < n_sb; ++sb) {
         const uint boff = sb * blk_u;
-        iq_stream_2rows_direct<FMT, TC>(w0 + boff, w1 + boff, sb, l16, x, ks, lut, a0, a1);
+        iq_stream_2rows_direct<FMT, TC, ORA_OPT>(w0 + boff, w1 + boff, sb, l16, x, ks, lut, a0, a1);
     }
 
     const float4 s0 = float4(iq_hw_sum(a0.x), iq_hw_sum(a0.y), (TC > 2u) ? iq_hw_sum(a0.z) : 0.0f, (TC > 3u) ? iq_hw_sum(a0.w) : 0.0f);
@@ -1828,7 +2076,7 @@ static inline void iq_gemv_tc_direct_impl(
 //     Grid: ((M + 31) / 32, 1, 1), TG: (32, 1, 1)
 // =============================================================================
 
-template <uint FMT, bool IS_LM_HEAD>
+template <uint FMT, bool IS_LM_HEAD, bool ORA_OPT = false>
 static inline void iq_gemv_smallb_1sg_impl(
     const device bfloat*    x,
     const device uchar*     w,
@@ -1876,8 +2124,8 @@ static inline void iq_gemv_smallb_1sg_impl(
 
             const device uchar* blk = w_row_ptr + (sub >> 3u) * blk_u;
             const uint ib32 = sub & 7u;
-            iq_dequant16_col_dev<FMT>(blk, ib32, 0u, tbl, sw_col0, 36u);
-            iq_dequant16_col_dev<FMT>(blk, ib32, 1u, tbl, sw_col1, 36u);
+            iq_dequant16_col_dev<FMT, ORA_OPT>(blk, ib32, 0u, tbl, sw_col0, 36u);
+            iq_dequant16_col_dev<FMT, ORA_OPT>(blk, ib32, 1u, tbl, sw_col1, 36u);
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll
@@ -1942,8 +2190,8 @@ static inline void iq_gemv_smallb_1sg_impl(
 
             const device uchar* blk = w_row_ptr + (sub >> 3u) * blk_u;
             const uint ib32 = sub & 7u;
-            iq_dequant16_col_dev<FMT>(blk, ib32, 0u, tbl, sw_col0, 36u);
-            iq_dequant16_col_dev<FMT>(blk, ib32, 1u, tbl, sw_col1, 36u);
+            iq_dequant16_col_dev<FMT, ORA_OPT>(blk, ib32, 0u, tbl, sw_col0, 36u);
+            iq_dequant16_col_dev<FMT, ORA_OPT>(blk, ib32, 1u, tbl, sw_col1, 36u);
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll
@@ -2017,7 +2265,7 @@ static inline void iq_gemv_smallb_1sg_impl(
 //    Grid: ((M + 63) / 64, 1, 1), TG: (128, 1, 1)
 // =============================================================================
 
-template <uint FMT, bool IS_LM_HEAD>
+template <uint FMT, bool IS_LM_HEAD, bool ORA_OPT = false>
 static inline void iq_gemv_smallb_impl(
     const device bfloat*    x,
     const device uchar*     w,
@@ -2067,7 +2315,7 @@ static inline void iq_gemv_smallb_impl(
                 sx_dst4[0] = iq_bf4_u2_to_half4(xv.xy);
                 sx_dst4[1] = iq_bf4_u2_to_half4(xv.zw);
             }
-            iq_dequant16_col_tg<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
+            iq_dequant16_col_tg<FMT, ORA_OPT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll
@@ -2117,7 +2365,7 @@ static inline void iq_gemv_smallb_impl(
                 sx_dst4[0] = iq_bf4_u2_to_half4(xv.xy);
                 sx_dst4[1] = iq_bf4_u2_to_half4(xv.zw);
             }
-            iq_dequant16_col_tg<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
+            iq_dequant16_col_tg<FMT, ORA_OPT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll
@@ -2185,7 +2433,7 @@ static inline void iq_gemv_smallb_impl(
 //      Grid: ((M + 31) / 32, 1, 1), TG: (32, 1, 1)
 // =============================================================================
 
-template <uint FMT, bool IS_LM_HEAD>
+template <uint FMT, bool IS_LM_HEAD, bool ORA_OPT = false>
 static inline void iq_gemv_smallb_b8_1sg_impl(
     const device bfloat*    x,
     const device uchar*     w,
@@ -2232,8 +2480,8 @@ static inline void iq_gemv_smallb_b8_1sg_impl(
 
         const device uchar* blk = w_row_ptr + (sub >> 3u) * blk_u;
         const uint ib32 = sub & 7u;
-        iq_dequant16_col_dev<FMT>(blk, ib32, 0u, tbl, sw_col0, 36u);
-        iq_dequant16_col_dev<FMT>(blk, ib32, 1u, tbl, sw_col1, 36u);
+        iq_dequant16_col_dev<FMT, ORA_OPT>(blk, ib32, 0u, tbl, sw_col0, 36u);
+        iq_dequant16_col_dev<FMT, ORA_OPT>(blk, ib32, 1u, tbl, sw_col1, 36u);
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
@@ -2277,7 +2525,7 @@ static inline void iq_gemv_smallb_b8_1sg_impl(
 //     Grid: ((M + 63) / 64, 1, 1), TG: (128, 1, 1)
 // =============================================================================
 
-template <uint FMT, bool IS_LM_HEAD>
+template <uint FMT, bool IS_LM_HEAD, bool ORA_OPT = false>
 static inline void iq_gemv_smallb_b8_impl(
     const device bfloat*    x,
     const device uchar*     w,
@@ -2326,7 +2574,7 @@ static inline void iq_gemv_smallb_b8_impl(
             sx_dst4[0] = iq_bf4_u2_to_half4(xv.xy);
             sx_dst4[1] = iq_bf4_u2_to_half4(xv.zw);
         }
-        iq_dequant16_col_tg<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
+        iq_dequant16_col_tg<FMT, ORA_OPT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
@@ -2366,7 +2614,7 @@ static inline void iq_gemv_smallb_b8_impl(
 //    Grid: ((M + 63) / 64, (B + 31) / 32, 1), TG: (128, 1, 1)
 // =============================================================================
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline void iq_gemm_prefill_impl(
     const device bfloat*    x,
     const device uchar*     w,
@@ -2432,7 +2680,7 @@ static inline void iq_gemm_prefill_impl(
             sx_dst4[0] = iq_bf4_u2_to_half4(xv.xy);
             sx_dst4[1] = iq_bf4_u2_to_half4(xv.zw);
         }
-        iq_dequant16_col_dev<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, tbl, sw_col, 72u);
+        iq_dequant16_col_dev<FMT, ORA_OPT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, tbl, sw_col, 72u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
@@ -2489,7 +2737,7 @@ static inline void iq_gemm_prefill_impl(
 //     Grid: ((M + 31) / 32, (B + 63) / 64, 1), TG: (128, 1, 1)
 // =============================================================================
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline void iq_gemm_prefill_bm64_impl(
     const device bfloat*    x,
     const device uchar*     w,
@@ -2568,7 +2816,7 @@ static inline void iq_gemm_prefill_bm64_impl(
 
     for (uint sub = 0u; sub < n_sub32; ++sub) {
         if (sg < 2u) {
-            iq_dequant16_col_dev<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, tbl, sw_col, 36u);
+            iq_dequant16_col_dev<FMT, ORA_OPT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, tbl, sw_col, 36u);
         } else {
             const uint s_off = sub * 4u;
             if (!trim || x_loc < x_lim_lo) {
@@ -2644,7 +2892,7 @@ static inline void iq_gemm_prefill_bm64_impl(
 //    Grid: ((m_active * 16 + 63) / 64, 1, 1), TG: (128, 1, 1)
 // =============================================================================
 
-template <uint FMT>
+template <uint FMT, bool ORA_OPT = false>
 static inline void iq_lm_head_shortlist_impl(
     const device bfloat*         x,
     const device uchar*          w,
@@ -2706,7 +2954,7 @@ static inline void iq_lm_head_shortlist_impl(
                 sx_dst4[0] = iq_bf4_u2_to_half4(xv.xy);
                 sx_dst4[1] = iq_bf4_u2_to_half4(xv.zw);
             }
-            iq_dequant16_col_tg<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
+            iq_dequant16_col_tg<FMT, ORA_OPT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll
@@ -2751,7 +2999,7 @@ static inline void iq_lm_head_shortlist_impl(
                 sx_dst4[0] = iq_bf4_u2_to_half4(xv.xy);
                 sx_dst4[1] = iq_bf4_u2_to_half4(xv.zw);
             }
-            iq_dequant16_col_tg<FMT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
+            iq_dequant16_col_tg<FMT, ORA_OPT>(w_row_ptr + (sub >> 3u) * blk_u, sub & 7u, w_hlf, lut, sw_col, 72u);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll
@@ -2910,12 +3158,12 @@ static inline void iq_lm_head_shortlist_impl(
     IqLutRef lut = { nullptr, nullptr, tg_lut, nullptr, nullptr };
 
 // =============================================================================
-// 9. Macro Instantiation for All 9 GGML Superblock Formats
+// 9. Macro Instantiation for All 9 GGML Superblock Formats (+ ORA/UZU `_ora` A/B Variants)
 // =============================================================================
 
-#define DEFINE_IQ_SMALLB_4SG(NAME, FMT, LUT_MMA)                                  \
+#define DEFINE_IQ_SMALLB_4SG(NAME, SUF, FMT, LUT_MMA, ORA_OPT)                    \
 [[max_total_threads_per_threadgroup(128)]]                                        \
-kernel void iq_##NAME##_gemv_smallb_b8(                                           \
+kernel void iq_##NAME##_gemv_smallb_b8##SUF(                                      \
     const device bfloat*    x   [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -2934,11 +3182,11 @@ kernel void iq_##NAME##_gemv_smallb_b8(                                         
         } tiles;                                                                  \
         alignas(16) float c_out[4 * 128];                                         \
     } smem;                                                                       \
-    iq_gemv_smallb_b8_impl<FMT, false>(x, w, y, lut, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, tid, sg, lane); \
+    iq_gemv_smallb_b8_impl<FMT, false, ORA_OPT>(x, w, y, lut, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, tid, sg, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(128)]]                                        \
-kernel void iq_##NAME##_lm_head_batch_b8(                                         \
+kernel void iq_##NAME##_lm_head_batch_b8##SUF(                                    \
     const device bfloat*    x      [[buffer(0)]],                                 \
     const device uchar*     w      [[buffer(1)]],                                 \
     device float*           logits [[buffer(2)]],                                 \
@@ -2957,11 +3205,11 @@ kernel void iq_##NAME##_lm_head_batch_b8(                                       
         } tiles;                                                                  \
         alignas(16) float c_out[4 * 128];                                         \
     } smem;                                                                       \
-    iq_gemv_smallb_b8_impl<FMT, true>(x, w, logits, lut, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, tid, sg, lane); \
+    iq_gemv_smallb_b8_impl<FMT, true, ORA_OPT>(x, w, logits, lut, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, tid, sg, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(128)]]                                        \
-kernel void iq_##NAME##_gemv_smallb(                                              \
+kernel void iq_##NAME##_gemv_smallb##SUF(                                         \
     const device bfloat*    x   [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -2980,11 +3228,11 @@ kernel void iq_##NAME##_gemv_smallb(                                            
         } tiles;                                                                  \
         alignas(16) float c_out[4 * 128];                                         \
     } smem;                                                                       \
-    iq_gemv_smallb_impl<FMT, false>(x, w, y, lut, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, tid, sg, lane); \
+    iq_gemv_smallb_impl<FMT, false, ORA_OPT>(x, w, y, lut, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, tid, sg, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(128)]]                                        \
-kernel void iq_##NAME##_lm_head_batch(                                            \
+kernel void iq_##NAME##_lm_head_batch##SUF(                                       \
     const device bfloat*    x      [[buffer(0)]],                                 \
     const device uchar*     w      [[buffer(1)]],                                 \
     device float*           logits [[buffer(2)]],                                 \
@@ -3003,12 +3251,12 @@ kernel void iq_##NAME##_lm_head_batch(                                          
         } tiles;                                                                  \
         alignas(16) float c_out[4 * 128];                                         \
     } smem;                                                                       \
-    iq_gemv_smallb_impl<FMT, true>(x, w, logits, lut, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, tid, sg, lane); \
+    iq_gemv_smallb_impl<FMT, true, ORA_OPT>(x, w, logits, lut, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, tid, sg, lane); \
 }
 
-#define DEFINE_IQ_SMALLB_1SG(NAME, FMT, LUT_MMA)                                  \
+#define DEFINE_IQ_SMALLB_1SG(NAME, SUF, FMT, LUT_MMA, ORA_OPT)                    \
 [[max_total_threads_per_threadgroup(32)]]                                         \
-kernel void iq_##NAME##_gemv_smallb_b8(                                           \
+kernel void iq_##NAME##_gemv_smallb_b8##SUF(                                      \
     const device bfloat*    x   [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -3024,11 +3272,11 @@ kernel void iq_##NAME##_gemv_smallb_b8(                                         
         } tiles;                                                                  \
         alignas(16) float c_out[8 * 32];                                          \
     } smem;                                                                       \
-    iq_gemv_smallb_b8_1sg_impl<FMT, false>(x, w, y, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, lane); \
+    iq_gemv_smallb_b8_1sg_impl<FMT, false, ORA_OPT>(x, w, y, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(32)]]                                         \
-kernel void iq_##NAME##_lm_head_batch_b8(                                         \
+kernel void iq_##NAME##_lm_head_batch_b8##SUF(                                    \
     const device bfloat*    x      [[buffer(0)]],                                 \
     const device uchar*     w      [[buffer(1)]],                                 \
     device float*           logits [[buffer(2)]],                                 \
@@ -3044,11 +3292,11 @@ kernel void iq_##NAME##_lm_head_batch_b8(                                       
         } tiles;                                                                  \
         alignas(16) float c_out[8 * 32];                                          \
     } smem;                                                                       \
-    iq_gemv_smallb_b8_1sg_impl<FMT, true>(x, w, logits, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, lane); \
+    iq_gemv_smallb_b8_1sg_impl<FMT, true, ORA_OPT>(x, w, logits, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(32)]]                                         \
-kernel void iq_##NAME##_gemv_smallb(                                              \
+kernel void iq_##NAME##_gemv_smallb##SUF(                                         \
     const device bfloat*    x   [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -3064,11 +3312,11 @@ kernel void iq_##NAME##_gemv_smallb(                                            
         } tiles;                                                                  \
         alignas(16) float c_out[8 * 32];                                          \
     } smem;                                                                       \
-    iq_gemv_smallb_1sg_impl<FMT, false>(x, w, y, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, lane); \
+    iq_gemv_smallb_1sg_impl<FMT, false, ORA_OPT>(x, w, y, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(32)]]                                         \
-kernel void iq_##NAME##_lm_head_batch(                                            \
+kernel void iq_##NAME##_lm_head_batch##SUF(                                       \
     const device bfloat*    x      [[buffer(0)]],                                 \
     const device uchar*     w      [[buffer(1)]],                                 \
     device float*           logits [[buffer(2)]],                                 \
@@ -3084,12 +3332,12 @@ kernel void iq_##NAME##_lm_head_batch(                                          
         } tiles;                                                                  \
         alignas(16) float c_out[8 * 32];                                          \
     } smem;                                                                       \
-    iq_gemv_smallb_1sg_impl<FMT, true>(x, w, logits, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, lane); \
+    iq_gemv_smallb_1sg_impl<FMT, true, ORA_OPT>(x, w, logits, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, lane); \
 }
 
-#define DEFINE_IQ_KERNELS(NAME, FMT, T1_TGS, T1_SPLIT, T1_LUT, T24_TGS, T24_NR4, LUT_GEMV, LUT_MMA, SMALLB_MACRO) \
+#define DEFINE_IQ_T14_KERNELS(NAME, SUF, FMT, T1_TGS, T1_SPLIT, T1_LUT, T24_TGS, T24_NR4, LUT_GEMV, ORA_OPT) \
 [[max_total_threads_per_threadgroup(T1_TGS)]]                                     \
-kernel void iq_##NAME##_gemv_t1(                                                  \
+kernel void iq_##NAME##_gemv_t1##SUF(                                             \
     const device bfloat*    x   [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -3101,11 +3349,11 @@ kernel void iq_##NAME##_gemv_t1(                                                
     uint lane  [[thread_index_in_simdgroup]])                                     \
 {                                                                                 \
     T1_LUT(tid, T1_TGS, tbl);                                                     \
-    iq_gemv_t1_impl<FMT, T1_TGS, T1_SPLIT, false>(x, w, y, lut, tbl, p, tg_id, sg, lane); \
+    iq_gemv_t1_impl<FMT, T1_TGS, T1_SPLIT, false, ORA_OPT>(x, w, y, lut, tbl, p, tg_id, sg, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
-kernel void iq_##NAME##_gemv_t2(                                                  \
+kernel void iq_##NAME##_gemv_t2##SUF(                                             \
     const device bfloat*    x   [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -3117,11 +3365,11 @@ kernel void iq_##NAME##_gemv_t2(                                                
     uint lane  [[thread_index_in_simdgroup]])                                     \
 {                                                                                 \
     LUT_GEMV(tid, T24_TGS, tbl);                                                  \
-    iq_gemv_tc_direct_impl<FMT, T24_TGS, 2u, false>(x, w, y, lut, p, tg_id, sg, lane); \
+    iq_gemv_tc_direct_impl<FMT, T24_TGS, 2u, false, ORA_OPT>(x, w, y, lut, p, tg_id, sg, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
-kernel void iq_##NAME##_gemv_t3(                                                  \
+kernel void iq_##NAME##_gemv_t3##SUF(                                             \
     const device bfloat*    x   [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -3133,11 +3381,11 @@ kernel void iq_##NAME##_gemv_t3(                                                
     uint lane  [[thread_index_in_simdgroup]])                                     \
 {                                                                                 \
     LUT_GEMV(tid, T24_TGS, tbl);                                                  \
-    iq_gemv_tc_direct_impl<FMT, T24_TGS, 3u, false>(x, w, y, lut, p, tg_id, sg, lane); \
+    iq_gemv_tc_direct_impl<FMT, T24_TGS, 3u, false, ORA_OPT>(x, w, y, lut, p, tg_id, sg, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
-kernel void iq_##NAME##_gemv_t4(                                                  \
+kernel void iq_##NAME##_gemv_t4##SUF(                                             \
     const device bfloat*    x   [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -3149,11 +3397,11 @@ kernel void iq_##NAME##_gemv_t4(                                                
     uint lane  [[thread_index_in_simdgroup]])                                     \
 {                                                                                 \
     LUT_GEMV(tid, T24_TGS, tbl);                                                  \
-    iq_gemv_tc_direct_impl<FMT, T24_TGS, 4u, false>(x, w, y, lut, p, tg_id, sg, lane); \
+    iq_gemv_tc_direct_impl<FMT, T24_TGS, 4u, false, ORA_OPT>(x, w, y, lut, p, tg_id, sg, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
-kernel void iq_##NAME##_gemv_t2_xt(                                               \
+kernel void iq_##NAME##_gemv_t2_xt##SUF(                                          \
     const device half2*     xt  [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -3165,11 +3413,11 @@ kernel void iq_##NAME##_gemv_t2_xt(                                             
     uint lane  [[thread_index_in_simdgroup]])                                     \
 {                                                                                 \
     LUT_GEMV(tid, T24_TGS, tbl);                                                  \
-    iq_gemv_t2_xt_impl<FMT, T24_TGS, T24_NR4, false>(xt, w, y, lut, p, tg_id, sg, lane); \
+    iq_gemv_t2_xt_impl<FMT, T24_TGS, T24_NR4, false, ORA_OPT>(xt, w, y, lut, p, tg_id, sg, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
-kernel void iq_##NAME##_gemv_t3_xt(                                               \
+kernel void iq_##NAME##_gemv_t3_xt##SUF(                                          \
     const device half4*     xt  [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -3181,11 +3429,11 @@ kernel void iq_##NAME##_gemv_t3_xt(                                             
     uint lane  [[thread_index_in_simdgroup]])                                     \
 {                                                                                 \
     LUT_GEMV(tid, T24_TGS, tbl);                                                  \
-    iq_gemv_t3_xt_impl<FMT, T24_TGS, T24_NR4, false>(xt, w, y, lut, p, tg_id, sg, lane); \
+    iq_gemv_t3_xt_impl<FMT, T24_TGS, T24_NR4, false, ORA_OPT>(xt, w, y, lut, p, tg_id, sg, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
-kernel void iq_##NAME##_gemv_t4_xt(                                               \
+kernel void iq_##NAME##_gemv_t4_xt##SUF(                                          \
     const device half4*     xt  [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -3197,13 +3445,126 @@ kernel void iq_##NAME##_gemv_t4_xt(                                             
     uint lane  [[thread_index_in_simdgroup]])                                     \
 {                                                                                 \
     LUT_GEMV(tid, T24_TGS, tbl);                                                  \
-    iq_gemv_t4_xt_impl<FMT, T24_TGS, T24_NR4, false>(xt, w, y, lut, p, tg_id, sg, lane); \
+    iq_gemv_t4_xt_impl<FMT, T24_TGS, T24_NR4, false, ORA_OPT>(xt, w, y, lut, p, tg_id, sg, lane); \
 }                                                                                 \
                                                                                   \
-SMALLB_MACRO(NAME, FMT, LUT_MMA)                                                  \
+[[max_total_threads_per_threadgroup(T1_TGS)]]                                     \
+kernel void iq_##NAME##_lm_head_t1##SUF(                                          \
+    const device bfloat*    x      [[buffer(0)]],                                 \
+    const device uchar*     w      [[buffer(1)]],                                 \
+    device float*           logits [[buffer(2)]],                                 \
+    const device IqTables*  tbl    [[buffer(3)]],                                 \
+    constant IqGemvParams&  p      [[buffer(4)]],                                 \
+    uint tg_id [[threadgroup_position_in_grid]],                                  \
+    uint tid   [[thread_index_in_threadgroup]],                                   \
+    uint sg    [[simdgroup_index_in_threadgroup]],                                \
+    uint lane  [[thread_index_in_simdgroup]])                                     \
+{                                                                                 \
+    T1_LUT(tid, T1_TGS, tbl);                                                     \
+    iq_gemv_t1_impl<FMT, T1_TGS, T1_SPLIT, true, ORA_OPT>(x, w, logits, lut, tbl, p, tg_id, sg, lane); \
+}                                                                                 \
+                                                                                  \
+[[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
+kernel void iq_##NAME##_lm_head_t2##SUF(                                          \
+    const device bfloat*    x      [[buffer(0)]],                                 \
+    const device uchar*     w      [[buffer(1)]],                                 \
+    device float*           logits [[buffer(2)]],                                 \
+    const device IqTables*  tbl    [[buffer(3)]],                                 \
+    constant IqGemvParams&  p      [[buffer(4)]],                                 \
+    uint tg_id [[threadgroup_position_in_grid]],                                  \
+    uint tid   [[thread_index_in_threadgroup]],                                   \
+    uint sg    [[simdgroup_index_in_threadgroup]],                                \
+    uint lane  [[thread_index_in_simdgroup]])                                     \
+{                                                                                 \
+    LUT_GEMV(tid, T24_TGS, tbl);                                                  \
+    iq_gemv_tc_direct_impl<FMT, T24_TGS, 2u, true, ORA_OPT>(x, w, logits, lut, p, tg_id, sg, lane); \
+}                                                                                 \
+                                                                                  \
+[[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
+kernel void iq_##NAME##_lm_head_t3##SUF(                                          \
+    const device bfloat*    x      [[buffer(0)]],                                 \
+    const device uchar*     w      [[buffer(1)]],                                 \
+    device float*           logits [[buffer(2)]],                                 \
+    const device IqTables*  tbl    [[buffer(3)]],                                 \
+    constant IqGemvParams&  p      [[buffer(4)]],                                 \
+    uint tg_id [[threadgroup_position_in_grid]],                                  \
+    uint tid   [[thread_index_in_threadgroup]],                                   \
+    uint sg    [[simdgroup_index_in_threadgroup]],                                \
+    uint lane  [[thread_index_in_simdgroup]])                                     \
+{                                                                                 \
+    LUT_GEMV(tid, T24_TGS, tbl);                                                  \
+    iq_gemv_tc_direct_impl<FMT, T24_TGS, 3u, true, ORA_OPT>(x, w, logits, lut, p, tg_id, sg, lane); \
+}                                                                                 \
+                                                                                  \
+[[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
+kernel void iq_##NAME##_lm_head_t4##SUF(                                          \
+    const device bfloat*    x      [[buffer(0)]],                                 \
+    const device uchar*     w      [[buffer(1)]],                                 \
+    device float*           logits [[buffer(2)]],                                 \
+    const device IqTables*  tbl    [[buffer(3)]],                                 \
+    constant IqGemvParams&  p      [[buffer(4)]],                                 \
+    uint tg_id [[threadgroup_position_in_grid]],                                  \
+    uint tid   [[thread_index_in_threadgroup]],                                   \
+    uint sg    [[simdgroup_index_in_threadgroup]],                                \
+    uint lane  [[thread_index_in_simdgroup]])                                     \
+{                                                                                 \
+    LUT_GEMV(tid, T24_TGS, tbl);                                                  \
+    iq_gemv_tc_direct_impl<FMT, T24_TGS, 4u, true, ORA_OPT>(x, w, logits, lut, p, tg_id, sg, lane); \
+}                                                                                 \
+                                                                                  \
+[[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
+kernel void iq_##NAME##_lm_head_t2_xt##SUF(                                       \
+    const device half2*     xt     [[buffer(0)]],                                 \
+    const device uchar*     w      [[buffer(1)]],                                 \
+    device float*           logits [[buffer(2)]],                                 \
+    const device IqTables*  tbl    [[buffer(3)]],                                 \
+    constant IqGemvParams&  p      [[buffer(4)]],                                 \
+    uint tg_id [[threadgroup_position_in_grid]],                                  \
+    uint tid   [[thread_index_in_threadgroup]],                                   \
+    uint sg    [[simdgroup_index_in_threadgroup]],                                \
+    uint lane  [[thread_index_in_simdgroup]])                                     \
+{                                                                                 \
+    LUT_GEMV(tid, T24_TGS, tbl);                                                  \
+    iq_gemv_t2_xt_impl<FMT, T24_TGS, T24_NR4, true, ORA_OPT>(xt, w, logits, lut, p, tg_id, sg, lane); \
+}                                                                                 \
+                                                                                  \
+[[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
+kernel void iq_##NAME##_lm_head_t3_xt##SUF(                                       \
+    const device half4*     xt     [[buffer(0)]],                                 \
+    const device uchar*     w      [[buffer(1)]],                                 \
+    device float*           logits [[buffer(2)]],                                 \
+    const device IqTables*  tbl    [[buffer(3)]],                                 \
+    constant IqGemvParams&  p      [[buffer(4)]],                                 \
+    uint tg_id [[threadgroup_position_in_grid]],                                  \
+    uint tid   [[thread_index_in_threadgroup]],                                   \
+    uint sg    [[simdgroup_index_in_threadgroup]],                                \
+    uint lane  [[thread_index_in_simdgroup]])                                     \
+{                                                                                 \
+    LUT_GEMV(tid, T24_TGS, tbl);                                                  \
+    iq_gemv_t3_xt_impl<FMT, T24_TGS, T24_NR4, true, ORA_OPT>(xt, w, logits, lut, p, tg_id, sg, lane); \
+}                                                                                 \
+                                                                                  \
+[[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
+kernel void iq_##NAME##_lm_head_t4_xt##SUF(                                       \
+    const device half4*     xt     [[buffer(0)]],                                 \
+    const device uchar*     w      [[buffer(1)]],                                 \
+    device float*           logits [[buffer(2)]],                                 \
+    const device IqTables*  tbl    [[buffer(3)]],                                 \
+    constant IqGemvParams&  p      [[buffer(4)]],                                 \
+    uint tg_id [[threadgroup_position_in_grid]],                                  \
+    uint tid   [[thread_index_in_threadgroup]],                                   \
+    uint sg    [[simdgroup_index_in_threadgroup]],                                \
+    uint lane  [[thread_index_in_simdgroup]])                                     \
+{                                                                                 \
+    LUT_GEMV(tid, T24_TGS, tbl);                                                  \
+    iq_gemv_t4_xt_impl<FMT, T24_TGS, T24_NR4, true, ORA_OPT>(xt, w, logits, lut, p, tg_id, sg, lane); \
+}
+
+#define DEFINE_IQ_MMA_KERNELS(NAME, SUF, FMT, LUT_MMA, SMALLB_MACRO, ORA_OPT)     \
+SMALLB_MACRO(NAME, SUF, FMT, LUT_MMA, ORA_OPT)                                    \
                                                                                   \
 [[max_total_threads_per_threadgroup(128)]]                                        \
-kernel void iq_##NAME##_gemm_prefill(                                             \
+kernel void iq_##NAME##_gemm_prefill##SUF(                                        \
     const device bfloat*    x   [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -3222,11 +3583,11 @@ kernel void iq_##NAME##_gemm_prefill(                                           
         } tiles;                                                                  \
         alignas(16) float c_out[4 * 128];                                         \
     } smem;                                                                       \
-    iq_gemm_prefill_impl<FMT>(x, w, y, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tgid, ntg, tid, sg, lane); \
+    iq_gemm_prefill_impl<FMT, ORA_OPT>(x, w, y, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tgid, ntg, tid, sg, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(128)]]                                        \
-kernel void iq_##NAME##_gemm_prefill_bm64(                                        \
+kernel void iq_##NAME##_gemm_prefill_bm64##SUF(                                   \
     const device bfloat*    x   [[buffer(0)]],                                    \
     const device uchar*     w   [[buffer(1)]],                                    \
     device bfloat*          y   [[buffer(2)]],                                    \
@@ -3245,123 +3606,11 @@ kernel void iq_##NAME##_gemm_prefill_bm64(                                      
         } tiles;                                                                  \
         alignas(16) float c_out[4 * 128];                                         \
     } smem;                                                                       \
-    iq_gemm_prefill_bm64_impl<FMT>(x, w, y, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tgid, ntg, tid, sg, lane); \
-}                                                                                 \
-                                                                                  \
-[[max_total_threads_per_threadgroup(T1_TGS)]]                                     \
-kernel void iq_##NAME##_lm_head_t1(                                               \
-    const device bfloat*    x      [[buffer(0)]],                                 \
-    const device uchar*     w      [[buffer(1)]],                                 \
-    device float*           logits [[buffer(2)]],                                 \
-    const device IqTables*  tbl    [[buffer(3)]],                                 \
-    constant IqGemvParams&  p      [[buffer(4)]],                                 \
-    uint tg_id [[threadgroup_position_in_grid]],                                  \
-    uint tid   [[thread_index_in_threadgroup]],                                   \
-    uint sg    [[simdgroup_index_in_threadgroup]],                                \
-    uint lane  [[thread_index_in_simdgroup]])                                     \
-{                                                                                 \
-    T1_LUT(tid, T1_TGS, tbl);                                                     \
-    iq_gemv_t1_impl<FMT, T1_TGS, T1_SPLIT, true>(x, w, logits, lut, tbl, p, tg_id, sg, lane); \
-}                                                                                 \
-                                                                                  \
-[[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
-kernel void iq_##NAME##_lm_head_t2(                                               \
-    const device bfloat*    x      [[buffer(0)]],                                 \
-    const device uchar*     w      [[buffer(1)]],                                 \
-    device float*           logits [[buffer(2)]],                                 \
-    const device IqTables*  tbl    [[buffer(3)]],                                 \
-    constant IqGemvParams&  p      [[buffer(4)]],                                 \
-    uint tg_id [[threadgroup_position_in_grid]],                                  \
-    uint tid   [[thread_index_in_threadgroup]],                                   \
-    uint sg    [[simdgroup_index_in_threadgroup]],                                \
-    uint lane  [[thread_index_in_simdgroup]])                                     \
-{                                                                                 \
-    LUT_GEMV(tid, T24_TGS, tbl);                                                  \
-    iq_gemv_tc_direct_impl<FMT, T24_TGS, 2u, true>(x, w, logits, lut, p, tg_id, sg, lane); \
-}                                                                                 \
-                                                                                  \
-[[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
-kernel void iq_##NAME##_lm_head_t3(                                               \
-    const device bfloat*    x      [[buffer(0)]],                                 \
-    const device uchar*     w      [[buffer(1)]],                                 \
-    device float*           logits [[buffer(2)]],                                 \
-    const device IqTables*  tbl    [[buffer(3)]],                                 \
-    constant IqGemvParams&  p      [[buffer(4)]],                                 \
-    uint tg_id [[threadgroup_position_in_grid]],                                  \
-    uint tid   [[thread_index_in_threadgroup]],                                   \
-    uint sg    [[simdgroup_index_in_threadgroup]],                                \
-    uint lane  [[thread_index_in_simdgroup]])                                     \
-{                                                                                 \
-    LUT_GEMV(tid, T24_TGS, tbl);                                                  \
-    iq_gemv_tc_direct_impl<FMT, T24_TGS, 3u, true>(x, w, logits, lut, p, tg_id, sg, lane); \
-}                                                                                 \
-                                                                                  \
-[[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
-kernel void iq_##NAME##_lm_head_t4(                                               \
-    const device bfloat*    x      [[buffer(0)]],                                 \
-    const device uchar*     w      [[buffer(1)]],                                 \
-    device float*           logits [[buffer(2)]],                                 \
-    const device IqTables*  tbl    [[buffer(3)]],                                 \
-    constant IqGemvParams&  p      [[buffer(4)]],                                 \
-    uint tg_id [[threadgroup_position_in_grid]],                                  \
-    uint tid   [[thread_index_in_threadgroup]],                                   \
-    uint sg    [[simdgroup_index_in_threadgroup]],                                \
-    uint lane  [[thread_index_in_simdgroup]])                                     \
-{                                                                                 \
-    LUT_GEMV(tid, T24_TGS, tbl);                                                  \
-    iq_gemv_tc_direct_impl<FMT, T24_TGS, 4u, true>(x, w, logits, lut, p, tg_id, sg, lane); \
-}                                                                                 \
-                                                                                  \
-[[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
-kernel void iq_##NAME##_lm_head_t2_xt(                                            \
-    const device half2*     xt     [[buffer(0)]],                                 \
-    const device uchar*     w      [[buffer(1)]],                                 \
-    device float*           logits [[buffer(2)]],                                 \
-    const device IqTables*  tbl    [[buffer(3)]],                                 \
-    constant IqGemvParams&  p      [[buffer(4)]],                                 \
-    uint tg_id [[threadgroup_position_in_grid]],                                  \
-    uint tid   [[thread_index_in_threadgroup]],                                   \
-    uint sg    [[simdgroup_index_in_threadgroup]],                                \
-    uint lane  [[thread_index_in_simdgroup]])                                     \
-{                                                                                 \
-    LUT_GEMV(tid, T24_TGS, tbl);                                                  \
-    iq_gemv_t2_xt_impl<FMT, T24_TGS, T24_NR4, true>(xt, w, logits, lut, p, tg_id, sg, lane); \
-}                                                                                 \
-                                                                                  \
-[[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
-kernel void iq_##NAME##_lm_head_t3_xt(                                            \
-    const device half4*     xt     [[buffer(0)]],                                 \
-    const device uchar*     w      [[buffer(1)]],                                 \
-    device float*           logits [[buffer(2)]],                                 \
-    const device IqTables*  tbl    [[buffer(3)]],                                 \
-    constant IqGemvParams&  p      [[buffer(4)]],                                 \
-    uint tg_id [[threadgroup_position_in_grid]],                                  \
-    uint tid   [[thread_index_in_threadgroup]],                                   \
-    uint sg    [[simdgroup_index_in_threadgroup]],                                \
-    uint lane  [[thread_index_in_simdgroup]])                                     \
-{                                                                                 \
-    LUT_GEMV(tid, T24_TGS, tbl);                                                  \
-    iq_gemv_t3_xt_impl<FMT, T24_TGS, T24_NR4, true>(xt, w, logits, lut, p, tg_id, sg, lane); \
-}                                                                                 \
-                                                                                  \
-[[max_total_threads_per_threadgroup(T24_TGS)]]                                    \
-kernel void iq_##NAME##_lm_head_t4_xt(                                            \
-    const device half4*     xt     [[buffer(0)]],                                 \
-    const device uchar*     w      [[buffer(1)]],                                 \
-    device float*           logits [[buffer(2)]],                                 \
-    const device IqTables*  tbl    [[buffer(3)]],                                 \
-    constant IqGemvParams&  p      [[buffer(4)]],                                 \
-    uint tg_id [[threadgroup_position_in_grid]],                                  \
-    uint tid   [[thread_index_in_threadgroup]],                                   \
-    uint sg    [[simdgroup_index_in_threadgroup]],                                \
-    uint lane  [[thread_index_in_simdgroup]])                                     \
-{                                                                                 \
-    LUT_GEMV(tid, T24_TGS, tbl);                                                  \
-    iq_gemv_t4_xt_impl<FMT, T24_TGS, T24_NR4, true>(xt, w, logits, lut, p, tg_id, sg, lane); \
+    iq_gemm_prefill_bm64_impl<FMT, ORA_OPT>(x, w, y, tbl, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tgid, ntg, tid, sg, lane); \
 }                                                                                 \
                                                                                   \
 [[max_total_threads_per_threadgroup(128)]]                                        \
-kernel void iq_##NAME##_lm_head_shortlist(                                        \
+kernel void iq_##NAME##_lm_head_shortlist##SUF(                                   \
     const device bfloat*        x        [[buffer(0)]],                           \
     const device uchar*         w        [[buffer(1)]],                           \
     const device uint*          tile_ids [[buffer(2)]],                           \
@@ -3381,9 +3630,14 @@ kernel void iq_##NAME##_lm_head_shortlist(                                      
         } tiles;                                                                  \
         alignas(16) float c_out[4 * 128];                                         \
     } smem;                                                                       \
-    iq_lm_head_shortlist_impl<FMT>(x, w, tile_ids, out, lut, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, tid, sg, lane); \
+    iq_lm_head_shortlist_impl<FMT, ORA_OPT>(x, w, tile_ids, out, lut, p, smem.tiles.sX, smem.tiles.sW, smem.c_out, tg_id, tid, sg, lane); \
 }
 
+#define DEFINE_IQ_KERNELS(NAME, FMT, T1_TGS, T1_SPLIT, T1_LUT, T24_TGS, T24_NR4, LUT_GEMV, LUT_MMA, SMALLB_MACRO) \
+    DEFINE_IQ_T14_KERNELS(NAME, , FMT, T1_TGS, T1_SPLIT, T1_LUT, T24_TGS, T24_NR4, LUT_GEMV, false) \
+    DEFINE_IQ_MMA_KERNELS(NAME, , FMT, LUT_MMA, SMALLB_MACRO, false)
+
+// Baseline kernels (GLIMMER_ORA_IQ_OPT=0):
 //                NAME    FMT            T1_TG  T1_SPL T1_LUT                  T24_TG NR4    T24_LUT                 MMA_LUT                SMALLB
 DEFINE_IQ_KERNELS(q5k,    IQ_FMT_Q5K,     64,   false, IQ_LUT_SETUP_NONE,       64,   false, IQ_LUT_SETUP_NONE,      IQ_LUT_SETUP_NONE,     DEFINE_IQ_SMALLB_4SG)
 DEFINE_IQ_KERNELS(iq4xs,  IQ_FMT_IQ4XS,   64,   false, IQ_LUT_SETUP_NONE,       64,   false, IQ_LUT_SETUP_NONE,      IQ_LUT_SETUP_NONE,     DEFINE_IQ_SMALLB_4SG)
@@ -3395,7 +3649,23 @@ DEFINE_IQ_KERNELS(iq2xxs, IQ_FMT_IQ2XXS,  64,   false, IQ_LUT_SETUP_NONE,      1
 DEFINE_IQ_KERNELS(iq1m,   IQ_FMT_IQ1M,   128,   false, IQ_LUT_SETUP_IQ1M,      128,   false, IQ_LUT_SETUP_IQ1M,      IQ_LUT_SETUP_IQ1M,     DEFINE_IQ_SMALLB_1SG)
 DEFINE_IQ_KERNELS(q6k,    IQ_FMT_Q6K,     64,   false, IQ_LUT_SETUP_NONE,       64,   false, IQ_LUT_SETUP_NONE,      IQ_LUT_SETUP_NONE,     DEFINE_IQ_SMALLB_4SG)
 
+// ORA/UZU `_ora` kernels (GLIMMER_ORA_IQ_OPT=1):
+//   - IQ4_XS: register-only LUT across ALL decode (T=1..4) and MMA/prefill/shortlist kernels
+//   - IQ3_S/IQ3_XXS/IQ2_S/IQ2_XS/IQ2_XXS: 3-op 0x6400 FP16-magic scaled unpack + odd_scale
+//   - Q5_K/Q6_K: branchless UZU 0x5400/0x6400 half high/low-nibble unpack
+DEFINE_IQ_T14_KERNELS(iq4xs,  _ora, IQ_FMT_IQ4XS,   64, false, IQ_LUT_SETUP_NONE, 64, false, IQ_LUT_SETUP_NONE, true)
+DEFINE_IQ_MMA_KERNELS(iq4xs,  _ora, IQ_FMT_IQ4XS,   IQ_LUT_SETUP_NONE,     DEFINE_IQ_SMALLB_4SG, true)
+DEFINE_IQ_MMA_KERNELS(q5k,    _ora, IQ_FMT_Q5K,     IQ_LUT_SETUP_NONE,     DEFINE_IQ_SMALLB_4SG, true)
+DEFINE_IQ_MMA_KERNELS(iq3s,   _ora, IQ_FMT_IQ3S,    IQ_LUT_SETUP_IQ3S,     DEFINE_IQ_SMALLB_4SG, true)
+DEFINE_IQ_MMA_KERNELS(iq3xxs, _ora, IQ_FMT_IQ3XXS,  IQ_LUT_SETUP_IQ3XXS,   DEFINE_IQ_SMALLB_4SG, true)
+DEFINE_IQ_MMA_KERNELS(iq2s,   _ora, IQ_FMT_IQ2S,    IQ_LUT_SETUP_IQ2S_MMA, DEFINE_IQ_SMALLB_4SG, true)
+DEFINE_IQ_MMA_KERNELS(iq2xs,  _ora, IQ_FMT_IQ2XS,   IQ_LUT_SETUP_IQ2XS,    DEFINE_IQ_SMALLB_1SG, true)
+DEFINE_IQ_MMA_KERNELS(iq2xxs, _ora, IQ_FMT_IQ2XXS,  IQ_LUT_SETUP_IQ2XXS,   DEFINE_IQ_SMALLB_1SG, true)
+DEFINE_IQ_MMA_KERNELS(q6k,    _ora, IQ_FMT_Q6K,     IQ_LUT_SETUP_NONE,     DEFINE_IQ_SMALLB_4SG, true)
+
 #undef DEFINE_IQ_KERNELS
+#undef DEFINE_IQ_T14_KERNELS
+#undef DEFINE_IQ_MMA_KERNELS
 #undef DEFINE_IQ_SMALLB_4SG
 #undef DEFINE_IQ_SMALLB_1SG
 #undef IQ_LUT_SETUP_NONE

@@ -1185,6 +1185,58 @@ fn pread_expert(
     pread_expert_run(fd, experts_base_offset, layer, expert, 1, dst)
 }
 
+/// Byte size of the contiguous `gate_up` weight prefix (`gu_lo + gu_hi + gu_sc`) inside one
+/// `909,312`-byte `ExpertPacked` record (`524,288 + 65,536 + 16,384 = 606,208 B = 148 * 4096 B`).
+pub const EXPERT_GU_BYTES: usize = 606_208;
+
+/// Byte size of the contiguous `down_proj` weight suffix (`dn_lo + dn_hi + dn_sc`) inside one
+/// `909,312`-byte `ExpertPacked` record (`262,144 + 32,768 + 8,192 = 303,104 B = 74 * 4096 B`).
+pub const EXPERT_DN_BYTES: usize = EXPERT_STRIDE_BYTES - EXPERT_GU_BYTES;
+
+fn pread_expert_slice(
+    fd: libc::c_int,
+    experts_base_offset: u64,
+    layer: u16,
+    expert: u16,
+    slice_off: usize,
+    dst: &mut [u8],
+) -> Result<()> {
+    let total_bytes = dst.len();
+    debug_assert!(slice_off + total_bytes <= EXPERT_STRIDE_BYTES);
+    let file_off = experts_base_offset
+        + (layer as u64) * (LAYER_EXPERTS_BYTES as u64)
+        + (expert as u64) * (EXPERT_STRIDE_BYTES as u64)
+        + (slice_off as u64);
+    let mut done = 0usize;
+    while done < total_bytes {
+        let to_read = (total_bytes - done).min(MAX_PREAD_CHUNK_BYTES);
+        let n = unsafe {
+            libc::pread(
+                fd,
+                dst.as_mut_ptr().add(done) as *mut libc::c_void,
+                to_read,
+                (file_off as libc::off_t) + (done as libc::off_t),
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            bail!(
+                "pread slice failed for layer={layer} expert={expert} off={slice_off} len={total_bytes}: {err}"
+            );
+        }
+        if n == 0 {
+            bail!(
+                "Unexpected EOF on pread slice for layer={layer} expert={expert} off={slice_off} len={total_bytes}"
+            );
+        }
+        done += n as usize;
+    }
+    Ok(())
+}
+
 // =============================================================================
 // Shared Backing Handle for Direct-to-Slab Background I/O (Zero Extra RAM)
 // =============================================================================
@@ -3711,6 +3763,65 @@ pub struct ColdMissPlan {
     last_active_len: usize,
 }
 
+impl ColdMissPlan {
+    /// Returns `true` when there is at least one cold NVMe demand-load expert (`to_load`)
+    /// eligible for progressive `gate+up` early GPU wakeup (`PUPS_PROGRESSIVE_SSD_MOE`).
+    #[inline]
+    pub fn has_cold_to_load(&self) -> bool {
+        !self.to_load.is_empty()
+    }
+
+    /// Returns `true` when at least one missing expert is currently in-flight on a background
+    /// prefetch thread (`inflight_queue`).
+    #[inline]
+    pub fn has_inflight(&self) -> bool {
+        !self.inflight_queue.is_empty()
+    }
+
+    /// Build a slot map containing ONLY cold `to_load` experts (disjoint from Pass 1 hits and
+    /// `inflight_queue` entries) for early Pass 2a `gate+up` GPU submission.
+    pub fn slot_map_to_load(&self) -> [u32; 256] {
+        let mut map = [UNMAPPED_SLOT; 256];
+        for &(e, slot) in &self.to_load {
+            let eu = e as usize;
+            if eu < 256 {
+                map[eu] = slot;
+            }
+        }
+        map
+    }
+
+    /// Build a slot map containing ONLY `inflight_queue` experts (strictly complementary to
+    /// [`Self::slot_map_to_load`] inside `slot_map_miss`).
+    pub fn slot_map_inflight(&self) -> [u32; 256] {
+        let mut map = self.slot_map_miss;
+        for &(e, _) in &self.to_load {
+            let eu = e as usize;
+            if eu < 256 {
+                map[eu] = UNMAPPED_SLOT;
+            }
+        }
+        map
+    }
+}
+
+/// Continuation handle returned by [`BoundedExpertCache::load_split_misses_gu`] after reading
+/// the `606,208`-byte 4 KB-aligned `gate+up` prefix of all cold misses.
+///
+/// While GPU Pass 2a executes `gate+up` on `[0..EXPERT_GU_BYTES)`, [`BoundedExpertCache::load_split_misses_dn`]
+/// concurrently streams the strictly disjoint `[EXPERT_GU_BYTES..EXPERT_STRIDE_BYTES)` `down_proj`
+/// suffix and drains any in-flight prefetch transfers.
+pub struct ColdMissDnStage {
+    layer: u16,
+    to_load: Vec<(u16, u32)>,
+    inflight_queue: FifoTransferQueue<InflightTransfer>,
+    bank_idx: usize,
+    bank_base: usize,
+    last_top1: Option<u16>,
+    last_active_experts: [u16; 64],
+    last_active_len: usize,
+}
+
 /// Hard-bounded fixed-RAM Metal slab pool (`--expert-cache-mib`) with per-layer partitioned
 /// exact W-TinyLFU persistent slots, 96-slot ping-pong transient bypass banks, all-`T` `QD=4`
 /// direct-to-slab router lookahead + online `L -> L+1` co-activation prefetching, and
@@ -5174,6 +5285,220 @@ impl BoundedExpertCache {
         }
 
         // 7a. Record current layer state.
+        self.last_layer = Some(layer);
+        self.last_top1 = last_top1;
+        self.last_active_experts = last_active_experts;
+        self.last_active_len = last_active_len;
+        Ok(())
+    }
+
+    /// Progressive SSD MoE Stage 1 (`PUPS_PROGRESSIVE_SSD_MOE`, `antirez/ds4` `a8047900`):
+    /// reads ONLY the `606,208`-byte 4 KB-aligned `gate+up` prefix (`[0..EXPERT_GU_BYTES)`) for
+    /// every cold miss in `plan.to_load`, enabling immediate GPU Pass 2a `gate+up` wakeup while
+    /// [`Self::load_split_misses_dn`] streams the remaining `303,104`-byte `down_proj` suffix in
+    /// parallel!
+    pub fn load_split_misses_gu(&mut self, plan: ColdMissPlan) -> Result<ColdMissDnStage> {
+        let ColdMissPlan {
+            layer,
+            mut to_load,
+            inflight_queue,
+            bank_idx,
+            bank_base,
+            last_top1,
+            last_active_experts,
+            last_active_len,
+            ..
+        } = plan;
+        let base_ptr = self.slab_buf.contents_ptr() as *mut u8;
+
+        if !to_load.is_empty() {
+            let _demand_guard = DemandIoGuard::enter(&self.demand_io_active);
+            to_load.sort_unstable_by_key(|&(e, _)| e);
+            let fd = self.fd;
+            let experts_base = self.experts_base_offset;
+            let base_addr = base_ptr as usize;
+            if to_load.len() == 1 {
+                let (e, slot) = to_load[0];
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (base_addr + (slot as usize) * EXPERT_STRIDE_BYTES) as *mut u8,
+                        EXPERT_GU_BYTES,
+                    )
+                };
+                pread_expert_slice(fd, experts_base, layer, e, 0, dst)?;
+            } else {
+                self.demand_io_pool.install(|| {
+                    to_load
+                        .par_iter()
+                        .try_for_each(|&(e, slot)| -> Result<()> {
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (base_addr + (slot as usize) * EXPERT_STRIDE_BYTES) as *mut u8,
+                                    EXPERT_GU_BYTES,
+                                )
+                            };
+                            pread_expert_slice(fd, experts_base, layer, e, 0, dst)
+                        })
+                })?;
+            }
+        }
+
+        Ok(ColdMissDnStage {
+            layer,
+            to_load,
+            inflight_queue,
+            bank_idx,
+            bank_base,
+            last_top1,
+            last_active_experts,
+            last_active_len,
+        })
+    }
+
+    /// Progressive SSD MoE Stage 2 (`PUPS_PROGRESSIVE_SSD_MOE`, `antirez/ds4` `a8047900`):
+    /// concurrently streams the strictly disjoint `[EXPERT_GU_BYTES..EXPERT_STRIDE_BYTES)`
+    /// `down_proj` suffix (`303,104` bytes, 4 KB-aligned) for `stage.to_load` while GPU Pass 2a
+    /// runs `gate+up`, then drains any remaining `inflight_queue` prefetch transfers.
+    pub fn load_split_misses_dn(&mut self, stage: ColdMissDnStage) -> Result<()> {
+        let ColdMissDnStage {
+            layer,
+            to_load,
+            mut inflight_queue,
+            bank_idx,
+            bank_base,
+            last_top1,
+            last_active_experts,
+            last_active_len,
+        } = stage;
+        let base_ptr = self.slab_buf.contents_ptr() as *mut u8;
+
+        if !to_load.is_empty() {
+            let _demand_guard = DemandIoGuard::enter(&self.demand_io_active);
+            let fd = self.fd;
+            let experts_base = self.experts_base_offset;
+            let base_addr = base_ptr as usize;
+            if to_load.len() == 1 {
+                let (e, slot) = to_load[0];
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (base_addr + (slot as usize) * EXPERT_STRIDE_BYTES + EXPERT_GU_BYTES)
+                            as *mut u8,
+                        EXPERT_DN_BYTES,
+                    )
+                };
+                pread_expert_slice(fd, experts_base, layer, e, EXPERT_GU_BYTES, dst)?;
+            } else {
+                self.demand_io_pool.install(|| {
+                    to_load
+                        .par_iter()
+                        .try_for_each(|&(e, slot)| -> Result<()> {
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (base_addr
+                                        + (slot as usize) * EXPERT_STRIDE_BYTES
+                                        + EXPERT_GU_BYTES)
+                                        as *mut u8,
+                                    EXPERT_DN_BYTES,
+                                )
+                            };
+                            pread_expert_slice(fd, experts_base, layer, e, EXPERT_GU_BYTES, dst)
+                        })
+                })?;
+            }
+        }
+
+        if !inflight_queue.is_empty()
+            && let Some(ref pf) = self.prefetch
+        {
+            let mut post_copies: Vec<(usize, u32)> = Vec::new();
+            let mut fallback_loads: Vec<(u16, u32)> = Vec::new();
+            {
+                let bank = &pf.shared.banks[bank_idx];
+                let mut slots = bank.slots.lock().unwrap();
+                loop {
+                    inflight_queue.poll_completed_with(
+                        &mut *slots,
+                        |cur_slots, tx| {
+                            !matches!(cur_slots[tx.bank_slot()], BankSlotState::Loading(_))
+                        },
+                        |cur_slots, tx| match tx {
+                            InflightTransfer::Bypassed { expert, bank_slot } => {
+                                let key = pack_key(layer, expert);
+                                if cur_slots[bank_slot] == BankSlotState::Ready(key) {
+                                    cur_slots[bank_slot] = BankSlotState::Pinned(key);
+                                    self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+                                    if (bank.coact_mask.load(Ordering::Relaxed)
+                                        & (1u64 << bank_slot))
+                                        != 0
+                                    {
+                                        self.coact_hits.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    cur_slots[bank_slot] = BankSlotState::Pinned(key);
+                                    bank.coact_mask
+                                        .fetch_and(!(1u64 << bank_slot), Ordering::Relaxed);
+                                    fallback_loads.push((expert, (bank_base + bank_slot) as u32));
+                                }
+                            }
+                            InflightTransfer::Admitted {
+                                expert,
+                                bank_slot,
+                                persist_slot,
+                            } => {
+                                let key = pack_key(layer, expert);
+                                if cur_slots[bank_slot] == BankSlotState::Ready(key) {
+                                    cur_slots[bank_slot] = BankSlotState::Pinned(key);
+                                    post_copies.push((bank_slot, persist_slot));
+                                    self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+                                    if (bank.coact_mask.load(Ordering::Relaxed)
+                                        & (1u64 << bank_slot))
+                                        != 0
+                                    {
+                                        self.coact_hits.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    fallback_loads.push((expert, persist_slot));
+                                }
+                            }
+                        },
+                    );
+                    if inflight_queue.is_empty() {
+                        break;
+                    }
+                    slots = bank.cv.wait(slots).unwrap();
+                }
+            }
+
+            if !post_copies.is_empty() {
+                for &(s, p_slot) in &post_copies {
+                    unsafe {
+                        let src = base_ptr.add((bank_base + s) * EXPERT_STRIDE_BYTES);
+                        let dst = base_ptr.add((p_slot as usize) * EXPERT_STRIDE_BYTES);
+                        std::ptr::copy_nonoverlapping(src, dst, EXPERT_STRIDE_BYTES);
+                    }
+                }
+                let bank = &pf.shared.banks[bank_idx];
+                let mut slots = bank.slots.lock().unwrap();
+                for &(s, _) in &post_copies {
+                    slots[s] = BankSlotState::Empty;
+                    bank.coact_mask.fetch_and(!(1u64 << s), Ordering::Relaxed);
+                }
+            }
+
+            if !fallback_loads.is_empty() {
+                let _demand_guard = DemandIoGuard::enter(&self.demand_io_active);
+                for (e, dst_slot) in fallback_loads {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            base_ptr.add((dst_slot as usize) * EXPERT_STRIDE_BYTES),
+                            EXPERT_STRIDE_BYTES,
+                        )
+                    };
+                    pread_expert(self.fd, self.experts_base_offset, layer, e, dst)?;
+                }
+            }
+        }
+
         self.last_layer = Some(layer);
         self.last_top1 = last_top1;
         self.last_active_experts = last_active_experts;
@@ -7327,5 +7652,14 @@ mod tests {
         }
         assert_eq!(bias.sample_count(0), ROUTER_GAP_SAMPLE_CAP);
         assert!((bias.median_gap(0) - 1.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn progressive_split_gu_dn_alignment_and_disjoint_slices() {
+        assert_eq!(EXPERT_GU_BYTES, 606_208);
+        assert_eq!(EXPERT_DN_BYTES, 303_104);
+        assert_eq!(EXPERT_GU_BYTES + EXPERT_DN_BYTES, EXPERT_STRIDE_BYTES);
+        assert_eq!(EXPERT_GU_BYTES % 4096, 0, "GU prefix must be 4KB page aligned");
+        assert_eq!(EXPERT_DN_BYTES % 4096, 0, "DN suffix must be 4KB page aligned");
     }
 }

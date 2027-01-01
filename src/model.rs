@@ -356,6 +356,15 @@ struct PupMoeExecParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct PupMoeProgReduceParams {
+    prefix_len: u32,
+    do_inject: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct Wht128Params {
     rows: u32,
     dim: u32,
@@ -1174,6 +1183,10 @@ pub struct PupEngine {
     use_qsa_split_radix: bool,
     use_q8_prefill_opt: bool,
     use_wavefit_splitk: bool,
+    use_progressive_ssd_moe: bool,
+    use_short_prefill_moe: bool,
+    use_nontemporal_loads: bool,
+    qsa_topk: usize,
     ane_prefill: Option<PupAnePrefill>,
     ane_gdn: Option<PupAneGdn>,
     /// Precomputed `[valid_vocab, 16]` FP16 rounded-up Q8 `lm_head` segment L2 norms (~7.58 MB),
@@ -1182,6 +1195,9 @@ pub struct PupEngine {
     /// Lazily allocated `[16, 16, 2048]` u32 per-TG coarse histogram buffer (2 MiB) used only
     /// when `qsa_indexer_score_topk_split_p1` / `_merge` activates (`n_blks >= 2048, T <= 16`).
     qsa_split_hist_buf: Option<MtlBuffer>,
+    /// Lazily allocated extended `sel_blocks` scratch buffer used only when `PUPS_QSA_TOPK > 512`
+    /// (e.g. `1024`) exceeds `state.scratch.sel_blocks` capacity (`0` extra RAM at default `512`).
+    qsa_sel_blocks_ext: Option<MtlBuffer>,
     /// 32-byte shared buffer carrying the active layer's 256-bit SLRU residency mask when
     /// opt-in `PUPS_EXPERT_CACHE_BIAS > 0.0` is enabled.
     resident_mask_u64: MtlBuffer,
@@ -1193,6 +1209,11 @@ pub struct PupEngine {
     uma_sentinel_seq: u32,
     lazy_logits_tpl: Option<Arc<LazyFullLogitsTemplate>>,
     slot_map_pass2_u32: MtlBuffer,
+    slot_map_gu_pass2_u32: MtlBuffer,
+    slot_map_inflight_u32: MtlBuffer,
+    /// Tiny 8 KiB (`[2048]` f32) progressive SSD MoE prefix accumulator scratch buffer for
+    /// 0-ULP bit-exact `pup_moe_t1_reduce_prefix` -> `pup_moe_t1_reduce_resume_inject`.
+    moe_prog_acc_f32: MtlBuffer,
     /// Separate Pass-2 `gate_up` FP32 output buffer (`<= MAX_VERIFY_LEN * 8 * 1024 * 4 = 256 KiB`)
     /// so Pass 2 `pup_moe_gu` never aliases Pass 1's `state.scratch.moe_dn_out` (`pool_a`).
     moe_gu_pass2_f32: MtlBuffer,
@@ -1352,13 +1373,30 @@ impl PupEngine {
         let use_qsa_split_radix = env_flag_default_on("PUPS_QSA_SPLIT_RADIX");
         let use_q8_prefill_opt = env_flag_default_on("PUPS_Q8_PREFILL_OPT");
         let use_wavefit_splitk = env_flag_default_on("PUPS_WAVEFIT_SPLITK");
+        let use_progressive_ssd_moe = std::env::var("PUPS_PROGRESSIVE_SSD_MOE")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        let use_short_prefill_moe = std::env::var("PUPS_SHORT_PREFILL_MOE")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        let use_nontemporal_loads = std::env::var("PEWTER_NONTEMPORAL_LOADS")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        let qsa_topk = pups_qsa_topk_from_env();
         let lazy_logits_tpl = if use_cauchy_lm_head
             && manifest.lm_head_bits == 8
             && manifest.hidden_size == 2048
             && manifest.valid_vocab > 1024
         {
             let pso_lm_t1: Retained<ProtocolObject<dyn MTLComputePipelineState>> =
-                ctx.pipeline("q8_lm_head_t1_shortk")?.into();
+                ctx.pipeline(if use_nontemporal_loads {
+                    "q8_lm_head_t1_shortk_nt"
+                } else {
+                    "q8_lm_head_t1_shortk"
+                })?.into();
             Some(Arc::new(LazyFullLogitsTemplate {
                 queue: ctx.queue.clone(),
                 pso_lm_t1,
@@ -1380,6 +1418,7 @@ impl PupEngine {
         let ane_gdn = PupAneGdn::init(&mut ctx);
         let lm_head_norms_s16 = None;
         let qsa_split_hist_buf = None;
+        let qsa_sel_blocks_ext = None;
         let resident_mask_u64 = MtlBuffer::alloc(&ctx.device, 4 * 8)?;
         let uma_sentinel = if uma_sentinel_enabled() && !expert_store.is_resident() {
             Some(UmaSentinel::new(&ctx.device)?)
@@ -1387,6 +1426,11 @@ impl PupEngine {
             None
         };
         let slot_map_pass2_u32 = MtlBuffer::alloc(&ctx.device, 256 * 4)?;
+        let slot_map_aux_bytes = if expert_store.is_resident() { 16 } else { 256 * 4 };
+        let slot_map_gu_pass2_u32 = MtlBuffer::alloc(&ctx.device, slot_map_aux_bytes)?;
+        let slot_map_inflight_u32 = MtlBuffer::alloc(&ctx.device, slot_map_aux_bytes)?;
+        let moe_prog_acc_bytes = if expert_store.is_resident() { 16 } else { 2048 * 4 };
+        let moe_prog_acc_f32 = MtlBuffer::alloc(&ctx.device, moe_prog_acc_bytes)?;
         let moe_gu_pass2_bytes = if expert_store.is_resident() {
             16
         } else {
@@ -1418,16 +1462,24 @@ impl PupEngine {
             use_qsa_split_radix,
             use_q8_prefill_opt,
             use_wavefit_splitk,
+            use_progressive_ssd_moe,
+            use_short_prefill_moe,
+            use_nontemporal_loads,
+            qsa_topk,
             ane_prefill,
             ane_gdn,
             lm_head_norms_s16,
             qsa_split_hist_buf,
+            qsa_sel_blocks_ext,
             resident_mask_u64,
             router_bias_step: 0,
             uma_sentinel,
             uma_sentinel_seq: 0,
             lazy_logits_tpl,
             slot_map_pass2_u32,
+            slot_map_gu_pass2_u32,
+            slot_map_inflight_u32,
+            moe_prog_acc_f32,
             moe_gu_pass2_f32,
             shared,
             layers,
@@ -1475,6 +1527,11 @@ impl PupEngine {
             .as_ref()
             .map(|b| b.len())
             .unwrap_or(0);
+        let qsa_sel_ext_bytes = self
+            .qsa_sel_blocks_ext
+            .as_ref()
+            .map(|b| b.len())
+            .unwrap_or(0);
         let sentinel_bytes = self
             .uma_sentinel
             .as_ref()
@@ -1493,10 +1550,14 @@ impl PupEngine {
             + dflash_bytes
             + cauchy_norm_bytes
             + qsa_split_bytes
+            + qsa_sel_ext_bytes
             + sentinel_bytes
             + self.resident_mask_u64.len()
             + ane_scratch_bytes
             + self.slot_map_pass2_u32.len()
+            + self.slot_map_gu_pass2_u32.len()
+            + self.slot_map_inflight_u32.len()
+            + self.moe_prog_acc_f32.len()
             + self.moe_gu_pass2_f32.len()
             + state.resident_bytes()
     }
@@ -1713,10 +1774,61 @@ impl PupEngine {
         out_byte_off: usize,
         batch: usize,
     ) -> Result<()> {
-        if batch == 0 {
+        self.encode_lm_head_rows(
+            encoder,
+            x_buf,
+            x_byte_off,
+            out_logits_buf,
+            out_byte_off,
+            batch,
+            self.manifest.vocab_size,
+        )
+    }
+
+    /// Encode draft-path dense LM head guarded by [`crate::dflash::VocabPrefixGuard`]
+    /// (`PUPS_DRAFT_PREFIX_ROWS`, default `98,304`, `=0` disables): scores ONLY contiguous
+    /// `[0..prefix_rows)` when `< 2` of the last 32 committed non-delimiter tokens were OOV
+    /// (~60% less draft LM-head BW, zero indirection), automatically reverting to full `vocab_size`
+    /// on `>= 2` OOV while target verification always uses [`Self::encode_lm_head_full`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_lm_head_prefix_guarded(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &MtlBuffer,
+        x_byte_off: usize,
+        out_logits_buf: &MtlBuffer,
+        out_byte_off: usize,
+        batch: usize,
+        guard: &crate::dflash::VocabPrefixGuard,
+    ) -> Result<usize> {
+        let rows = guard.effective_rows().min(self.manifest.vocab_size);
+        self.encode_lm_head_rows(
+            encoder,
+            x_buf,
+            x_byte_off,
+            out_logits_buf,
+            out_byte_off,
+            batch,
+            rows,
+        )?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_lm_head_rows(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        x_buf: &MtlBuffer,
+        x_byte_off: usize,
+        out_logits_buf: &MtlBuffer,
+        out_byte_off: usize,
+        batch: usize,
+        vocab_rows: usize,
+    ) -> Result<()> {
+        if batch == 0 || vocab_rows == 0 {
             return Ok(());
         }
-        let m = self.manifest.vocab_size;
+        let m = vocab_rows.min(self.manifest.vocab_size);
         let n = self.manifest.hidden_size;
         let params = Q8GemvParams {
             m: m as u32,
@@ -1759,7 +1871,11 @@ impl PupEngine {
                 );
             }
         } else if batch == 1 {
-            let pso = self.ctx.pipeline("q8_lm_head_t1_shortk")?;
+            let pso = self.ctx.pipeline(if self.use_nontemporal_loads {
+                "q8_lm_head_t1_shortk_nt"
+            } else {
+                "q8_lm_head_t1_shortk"
+            })?;
             MetalContext::dispatch_1d(
                 encoder,
                 pso,
@@ -3990,9 +4106,23 @@ impl PupEngine {
             6 => {
                 if t_len == 1 {
                     let (kname, tg_x) = if n <= 2048 && m <= 2048 {
-                        ("q6_gemv_t1_shortk", 64)
+                        (
+                            if self.use_nontemporal_loads {
+                                "q6_gemv_t1_shortk_nt"
+                            } else {
+                                "q6_gemv_t1_shortk"
+                            },
+                            64,
+                        )
                     } else {
-                        ("q6_gemv_t1", 128)
+                        (
+                            if self.use_nontemporal_loads {
+                                "q6_gemv_t1_nt"
+                            } else {
+                                "q6_gemv_t1"
+                            },
+                            128,
+                        )
                     };
                     let pso = self.ctx.pipeline(kname)?;
                     MetalContext::dispatch_1d(
@@ -4061,7 +4191,11 @@ impl PupEngine {
             }
             4 => {
                 if t_len == 1 {
-                    let pso = self.ctx.pipeline("q4_gemv_t1_shortk")?;
+                    let pso = self.ctx.pipeline(if self.use_nontemporal_loads {
+                        "q4_gemv_t1_shortk_nt"
+                    } else {
+                        "q4_gemv_t1_shortk"
+                    })?;
                     MetalContext::dispatch_1d(
                         enc,
                         pso,
@@ -4125,7 +4259,11 @@ impl PupEngine {
             _ => {
                 if t_len == 1 {
                     if m <= 512 && n >= 2048 {
-                        let pso = self.ctx.pipeline("q8_gemv_t1_32l1r")?;
+                        let pso = self.ctx.pipeline(if self.use_nontemporal_loads {
+                            "q8_gemv_t1_32l1r_nt"
+                        } else {
+                            "q8_gemv_t1_32l1r"
+                        })?;
                         MetalContext::dispatch_1d(
                             enc,
                             pso,
@@ -4141,9 +4279,23 @@ impl PupEngine {
                         );
                     } else {
                         let (kname, tg_x) = if n <= 2048 {
-                            ("q8_gemv_t1_shortk", 32)
+                            (
+                                if self.use_nontemporal_loads {
+                                    "q8_gemv_t1_shortk_nt"
+                                } else {
+                                    "q8_gemv_t1_shortk"
+                                },
+                                32,
+                            )
                         } else {
-                            ("q8_gemv_t1", 128)
+                            (
+                                if self.use_nontemporal_loads {
+                                    "q8_gemv_t1_nt"
+                                } else {
+                                    "q8_gemv_t1"
+                                },
+                                128,
+                            )
                         };
                         let pso = self.ctx.pipeline(kname)?;
                         MetalContext::dispatch_1d(
@@ -5991,6 +6143,27 @@ impl PupEngine {
         Ok(())
     }
 
+    /// Ensure a `sel_blocks` buffer large enough for `t_len * k_sel` `i32` entries:
+    /// reuses `state.scratch.sel_blocks` with 0 extra RAM whenever `k_sel <= 512`, or lazily
+    /// allocates/grows `self.qsa_sel_blocks_ext` when `PUPS_QSA_TOPK > 512` (e.g. `1024`).
+    fn ensure_qsa_sel_blocks_ext(
+        &mut self,
+        state: &ModelState,
+        t_len: usize,
+        k_sel: usize,
+    ) -> Result<bool> {
+        let need_bytes = t_len.saturating_mul(k_sel).saturating_mul(4);
+        if need_bytes <= state.scratch.sel_blocks.len() {
+            return Ok(false);
+        }
+        let cur_len = self.qsa_sel_blocks_ext.as_ref().map_or(0, MtlBuffer::len);
+        if cur_len < need_bytes {
+            let alloc_bytes = need_bytes.max(16 * k_sel * 4);
+            self.qsa_sel_blocks_ext = Some(MtlBuffer::alloc(&self.ctx.device, alloc_bytes)?);
+        }
+        Ok(true)
+    }
+
     fn encode_qsa_layer_tree(
         &mut self,
         cb: Retained<ProtocolObject<dyn objc2_metal::MTLCommandBuffer>>,
@@ -6003,6 +6176,8 @@ impl PupEngine {
         Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
     )> {
         let t_len = tree.len;
+        let k_sel = self.qsa_topk;
+        let use_ext_sel = self.ensure_qsa_sel_blocks_ext(state, t_len, k_sel)?;
         let use_hadamard = self.manifest.dense_bits == 4 && self.manifest.hadamard_q4;
         let qkv_in = if use_hadamard {
             self.encode_wht128_bf16(
@@ -6116,7 +6291,15 @@ impl PupEngine {
         enc = MetalContext::new_concurrent_encoder(&cb);
 
         // 4. Optional Sparse Indexer block selection over committed history [0..qsa.n_pooled)
-        let has_sparse = qsa.n_pooled > QSA_K_SEL;
+        let sel_blocks_raw = if use_ext_sel {
+            self.qsa_sel_blocks_ext
+                .as_ref()
+                .expect("qsa_sel_blocks_ext initialized")
+                .raw()
+        } else {
+            state.scratch.sel_blocks.raw()
+        };
+        let has_sparse = qsa.n_pooled > k_sel;
         if has_sparse {
             let idx_q_p = QsaTreeIdxQParams {
                 t: t_len as u32,
@@ -6147,7 +6330,7 @@ impl PupEngine {
             let idx_p = QsaIdxScoreTopkParams {
                 t: t_len as u32,
                 n_blks: qsa.n_pooled as u32,
-                k_sel: QSA_K_SEL as u32,
+                k_sel: k_sel as u32,
                 pos0: (qsa.n_pooled * 4) as i32,
                 q_raw_stride: 640,
                 eps: NORM_EPS,
@@ -6175,7 +6358,7 @@ impl PupEngine {
                 pso_tk,
                 &[
                     (state.scratch.idx_scores.raw(), 0),
-                    (state.scratch.sel_blocks.raw(), 0),
+                    (sel_blocks_raw, 0),
                 ],
                 &[(2, bytemuck::bytes_of(&idx_p))],
                 (1, t_len, 1),
@@ -6192,13 +6375,13 @@ impl PupEngine {
                 qsa.k_scales.raw(),
                 qsa.v_codes.raw(),
                 qsa.v_scales.raw(),
-                state.scratch.sel_blocks.raw(),
+                sel_blocks_raw,
             ],
         );
 
         // 5. Tree-Masked Hadamard-Domain TQ4 GQA-8 Attention + Fused `sigmoid(gate)`
         let active_blks = if has_sparse {
-            QSA_K_SEL
+            k_sel
         } else {
             base_pos / 4
         };
@@ -6211,7 +6394,7 @@ impl PupEngine {
         let tree_attn_p = QsaTreeAttnParams {
             l_q: t_len as u32,
             k_cap: qsa.gpu_cap as u32,
-            k_sel: QSA_K_SEL as i32,
+            k_sel: k_sel as i32,
             past_len: base_pos as i32,
             splits,
             has_sparse: has_sparse as u32,
@@ -6229,7 +6412,7 @@ impl PupEngine {
                 (qsa.k_scales.raw(), 0),
                 (qsa.v_codes.raw(), 0),
                 (qsa.v_scales.raw(), 0),
-                (state.scratch.sel_blocks.raw(), 0),
+                (sel_blocks_raw, 0),
                 (state.scratch.qsa_gate.raw(), 0),
                 (state.scratch.attn_y.raw(), 0),
                 (state.scratch.qsa_part_o.raw(), 0),
@@ -6252,7 +6435,7 @@ impl PupEngine {
             let p2_p = QsaTq4AttnParams {
                 l_q: t_len as u32,
                 k_cap: qsa.gpu_cap as u32,
-                k_sel: QSA_K_SEL as i32,
+                k_sel: k_sel as i32,
                 past_len: base_pos as i32,
                 splits,
                 has_sparse: has_sparse as u32,
@@ -6322,6 +6505,8 @@ impl PupEngine {
         Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
     )> {
         // 1. Concurrent `in_proj_qkv [9216, 2048]` || `index_qk_proj [640, 2048]` BF16
+        let k_sel = self.qsa_topk;
+        let use_ext_sel = self.ensure_qsa_sel_blocks_ext(state, t_len, k_sel)?;
         let use_hadamard = self.manifest.dense_bits == 4 && self.manifest.hadamard_q4;
         let use_ane_qkv = self.ane_prefill.is_some()
             && self.manifest.dense_bits == 8
@@ -6641,14 +6826,14 @@ impl PupEngine {
             return Ok((cb, enc));
         }
 
-        // 4. Sparse Indexer Block Selection (activates automatically once `n_pooled > 512`)
-        let has_sparse = qsa.n_pooled > QSA_K_SEL;
+        // 4. Sparse Indexer Block Selection (activates automatically once `n_pooled > k_sel`)
+        let has_sparse = qsa.n_pooled > k_sel;
         if has_sparse {
             MetalContext::barrier_buffers(&enc, &[qsa.idx_pooled_k.raw()]);
             let idx_p = QsaIdxScoreTopkParams {
                 t: t_len as u32,
                 n_blks: qsa.n_pooled as u32,
-                k_sel: QSA_K_SEL as u32,
+                k_sel: k_sel as u32,
                 pos0: pos0 as i32,
                 q_raw_stride: 640,
                 eps: NORM_EPS,
@@ -6701,14 +6886,22 @@ impl PupEngine {
             }
             MetalContext::barrier_buffers(&enc, &[state.scratch.idx_scores.raw()]);
 
-            if qsa_indexer_use_sampled_floor(qsa.n_pooled, QSA_K_SEL) {
+            if qsa_indexer_use_sampled_floor(qsa.n_pooled, k_sel) {
+                let sel_raw = if use_ext_sel {
+                    self.qsa_sel_blocks_ext
+                        .as_ref()
+                        .expect("qsa_sel_blocks_ext initialized")
+                        .raw()
+                } else {
+                    state.scratch.sel_blocks.raw()
+                };
                 let pso_tk = self.ctx.pipeline("qsa_indexer_score_topk_sampled_floor")?;
                 MetalContext::dispatch_2d(
                     &enc,
                     pso_tk,
                     &[
                         (state.scratch.idx_scores.raw(), 0),
-                        (state.scratch.sel_blocks.raw(), 0),
+                        (sel_raw, 0),
                     ],
                     &[(2, bytemuck::bytes_of(&idx_p))],
                     (1, t_len, 1),
@@ -6717,7 +6910,7 @@ impl PupEngine {
             } else if qsa_indexer_use_split_radix(
                 qsa.n_pooled,
                 t_len,
-                QSA_K_SEL,
+                k_sel,
                 self.use_qsa_split_radix,
             ) {
                 // 16-TG Split Exact MSD Radix-Select (`PUPS_QSA_SPLIT_RADIX`, default ON):
@@ -6730,6 +6923,14 @@ impl PupEngine {
                     .qsa_split_hist_buf
                     .as_ref()
                     .expect("qsa_split_hist_buf initialized");
+                let sel_raw = if use_ext_sel {
+                    self.qsa_sel_blocks_ext
+                        .as_ref()
+                        .expect("qsa_sel_blocks_ext initialized")
+                        .raw()
+                } else {
+                    state.scratch.sel_blocks.raw()
+                };
                 let pso_p1 = self.ctx.pipeline("qsa_indexer_score_topk_split_p1")?;
                 MetalContext::dispatch_2d(
                     &enc,
@@ -6747,20 +6948,28 @@ impl PupEngine {
                     &[
                         (state.scratch.idx_scores.raw(), 0),
                         (hist_buf.raw(), 0),
-                        (state.scratch.sel_blocks.raw(), 0),
+                        (sel_raw, 0),
                     ],
                     &[(3, bytemuck::bytes_of(&idx_p))],
                     (1, t_len, 1),
                     (256, 1, 1),
                 );
             } else {
+                let sel_raw = if use_ext_sel {
+                    self.qsa_sel_blocks_ext
+                        .as_ref()
+                        .expect("qsa_sel_blocks_ext initialized")
+                        .raw()
+                } else {
+                    state.scratch.sel_blocks.raw()
+                };
                 let pso_tk = self.ctx.pipeline("qsa_indexer_score_topk")?;
                 MetalContext::dispatch_2d(
                     &enc,
                     pso_tk,
                     &[
                         (state.scratch.idx_scores.raw(), 0),
-                        (state.scratch.sel_blocks.raw(), 0),
+                        (sel_raw, 0),
                     ],
                     &[(2, bytemuck::bytes_of(&idx_p))],
                     (1, t_len, 1),
@@ -6768,6 +6977,15 @@ impl PupEngine {
                 );
             }
         }
+
+        let sel_blocks_raw = if use_ext_sel {
+            self.qsa_sel_blocks_ext
+                .as_ref()
+                .expect("qsa_sel_blocks_ext initialized")
+                .raw()
+        } else {
+            state.scratch.sel_blocks.raw()
+        };
 
         // Sync before attention reads Q, gate, TQ4 KV, and (if sparse) `sel_blocks`.
         MetalContext::barrier_buffers(
@@ -6779,14 +6997,14 @@ impl PupEngine {
                 qsa.k_scales.raw(),
                 qsa.v_codes.raw(),
                 qsa.v_scales.raw(),
-                state.scratch.sel_blocks.raw(),
+                sel_blocks_raw,
             ],
         );
 
         // 5. Hadamard-Domain TQ4 GQA-8 Attention + Fused `sigmoid(gate)` -> `attn_y [T, 4096]`
         if qsa_use_split_kv_decode(is_prefill, t_len, pos0, qsa.gpu_cap, qsa.max_seq) {
             let active_blks = if has_sparse {
-                QSA_K_SEL
+                k_sel
             } else {
                 (pos0 + t_len) / 4
             };
@@ -6808,7 +7026,7 @@ impl PupEngine {
             let attn_p = QsaTq4AttnParams {
                 l_q: t_len as u32,
                 k_cap: qsa.gpu_cap as u32,
-                k_sel: QSA_K_SEL as i32,
+                k_sel: k_sel as i32,
                 past_len: pos0 as i32,
                 splits,
                 has_sparse: has_sparse as u32,
@@ -6817,6 +7035,8 @@ impl PupEngine {
             };
             let (pso_dec, tg_dec) = if use_gqa8 {
                 (self.ctx.pipeline("qsa_tq4_attn_decode_gqa8")?, (32, 4, 1))
+            } else if self.use_nontemporal_loads {
+                (self.ctx.pipeline("qsa_tq4_attn_decode_nt")?, (32, 8, 1))
             } else {
                 (self.ctx.pipeline("qsa_tq4_attn_decode")?, (32, 8, 1))
             };
@@ -6829,7 +7049,7 @@ impl PupEngine {
                     (qsa.k_scales.raw(), 0),
                     (qsa.v_codes.raw(), 0),
                     (qsa.v_scales.raw(), 0),
-                    (state.scratch.sel_blocks.raw(), 0),
+                    (sel_blocks_raw, 0),
                     (state.scratch.qsa_gate.raw(), 0),
                     (state.scratch.attn_y.raw(), 0),
                     (state.scratch.qsa_part_o.raw(), 0),
@@ -6869,7 +7089,7 @@ impl PupEngine {
             let attn_p = QsaTq4AttnParams {
                 l_q: t_len as u32,
                 k_cap: qsa.gpu_cap as u32,
-                k_sel: QSA_K_SEL as i32,
+                k_sel: k_sel as i32,
                 past_len: pos0 as i32,
                 splits: 1,
                 has_sparse: has_sparse as u32,
@@ -6886,7 +7106,7 @@ impl PupEngine {
                     (qsa.k_scales.raw(), 0),
                     (qsa.v_codes.raw(), 0),
                     (qsa.v_scales.raw(), 0),
-                    (state.scratch.sel_blocks.raw(), 0),
+                    (sel_blocks_raw, 0),
                     (state.scratch.qsa_gate.raw(), 0),
                     (state.scratch.attn_y.raw(), 0),
                 ],
@@ -7129,18 +7349,23 @@ impl PupEngine {
             &state.scratch.x_mixed
         };
 
-        let (moe_gu_t1_name, moe_gu_t1_tg) = if self.use_moe_32row {
-            ("pup_moe_gu_t1_32row", (64, 1, 1))
-        } else {
-            ("pup_moe_gu_t1", (128, 1, 1))
+        let (moe_gu_t1_name, moe_gu_t1_tg) = match (self.use_moe_32row, self.use_nontemporal_loads)
+        {
+            (true, true) => ("pup_moe_gu_t1_32row_nt", (64, 1, 1)),
+            (true, false) => ("pup_moe_gu_t1_32row", (64, 1, 1)),
+            (false, true) => ("pup_moe_gu_t1_nt", (128, 1, 1)),
+            (false, false) => ("pup_moe_gu_t1", (128, 1, 1)),
         };
-        let (moe_dn_t1_name, moe_dn_t1_tg) = if self.use_moe_32row {
-            ("pup_moe_dn2d_t1_32row", (128, 1, 1))
-        } else {
-            ("pup_moe_dn2d_t1", (256, 1, 1))
+        let (moe_dn_t1_name, moe_dn_t1_tg) = match (self.use_moe_32row, self.use_nontemporal_loads)
+        {
+            (true, true) => ("pup_moe_dn2d_t1_32row_nt", (128, 1, 1)),
+            (true, false) => ("pup_moe_dn2d_t1_32row", (128, 1, 1)),
+            (false, true) => ("pup_moe_dn2d_t1_nt", (256, 1, 1)),
+            (false, false) => ("pup_moe_dn2d_t1", (256, 1, 1)),
         };
 
         if use_t1_fast {
+            let mut progressive_prefix_len: Option<usize> = None;
             // --- T == 1 Ultra-Fast Path (Shared Expert || Multi-TG Router GEMV || WHT512!) ---
             // Schedule `shared_expert` `gate`/`up` immediately on the concurrent compute encoder
             // alongside the MoE router GEMV (`ashhart/TensorFold` PR #12217).
@@ -7386,9 +7611,29 @@ impl PupEngine {
                             moe_dn_t1_tg,
                         );
                     } else {
-                        // Split-Pass Overlap: commit Pass 1 (`shared_expert` + resident/prefetched
-                        // hits if any) WITHOUT waiting, stream cold misses concurrently on CPU/NVMe
-                        // into disjoint slab slots, then run Pass 2 for cold misses on `cb`!
+                        // Split-Pass Overlap (+ Progressive SSD MoE Overlap when `PUPS_PROGRESSIVE_SSD_MOE=1`):
+                        // 1. Commit Pass 1 (`shared_expert` + resident/prefetched hits + progressive
+                        //    contiguous resident-prefix FP32 reduce into 8 KiB `moe_prog_acc_f32`)
+                        //    WITHOUT waiting!
+                        // 2. When `PUPS_PROGRESSIVE_SSD_MOE` is enabled and cold misses exist:
+                        //    Stage 1 NVMe reads ONLY 606 KB `gate+up`, wakes GPU Pass 2a (`gu` / `gu+mid`)
+                        //    immediately, while Stage 2 NVMe concurrently streams the disjoint 303 KB
+                        //    `down_proj` suffix!
+                        // 3. Pass 2b finishes `dn2d` on cold misses and resumes reduction at `prefix_len..8`
+                        //    in exact router order (0-ULP bit-exact!).
+                        let prefix_len = if self.use_progressive_ssd_moe {
+                            raw_ids
+                                .iter()
+                                .take_while(|&&id| {
+                                    let eu = id as usize;
+                                    eu < 256
+                                        && slot_map_hit[eu] != crate::expert_cache::UNMAPPED_SLOT
+                                })
+                                .count()
+                        } else {
+                            0
+                        };
+
                         if miss_plan.has_hits {
                             state
                                 .scratch
@@ -7506,10 +7751,44 @@ impl PupEngine {
                                 (8, 8, 1),
                                 moe_dn_t1_tg,
                             );
+                            if self.use_progressive_ssd_moe {
+                                MetalContext::barrier_buffers(
+                                    &enc_hit,
+                                    &[
+                                        state.scratch.moe_dn_out.raw(),
+                                        state.scratch.moe_sh_out.raw(),
+                                        state.scratch.moe_exp_w.raw(),
+                                        state.scratch.moe_sgate.raw(),
+                                    ],
+                                );
+                                let prog_p = PupMoeProgReduceParams {
+                                    prefix_len: prefix_len as u32,
+                                    do_inject: 0,
+                                    pad0: 0,
+                                    pad1: 0,
+                                };
+                                let pso_prog = self.ctx.pipeline("pup_moe_t1_reduce_prefix")?;
+                                MetalContext::dispatch_1d(
+                                    &enc_hit,
+                                    pso_prog,
+                                    &[
+                                        (state.scratch.moe_dn_out.raw(), 0),
+                                        (state.scratch.moe_exp_w.raw(), 0),
+                                        (state.scratch.moe_sh_out.raw(), 0),
+                                        (state.scratch.moe_sgate.raw(), 0),
+                                        (self.moe_prog_acc_f32.raw(), 0),
+                                    ],
+                                    &[(5, bytemuck::bytes_of(&prog_p))],
+                                    (8, 1, 1),
+                                    (256, 1, 1),
+                                );
+                                progressive_prefix_len = Some(prefix_len);
+                            }
                             enc_hit.endEncoding();
                             cb_hit.commit();
                         } else {
-                            // 0% hits: commit `shared_expert` only behind CPU/NVMe miss loads.
+                            // 0% hits: commit `shared_expert` (+ prefix_len=0 sh_out*s_gate init)
+                            // behind CPU/NVMe miss loads.
                             let cb_sh = self.ctx.new_command_buffer();
                             let enc_sh = MetalContext::new_concurrent_encoder(&cb_sh);
                             let pso_sh_act = self.ctx.pipeline("pup_swiglu_split")?;
@@ -7554,87 +7833,265 @@ impl PupEngine {
                                 512,
                                 1,
                             )?;
+                            if self.use_progressive_ssd_moe {
+                                MetalContext::barrier_buffers(
+                                    &enc_sh,
+                                    &[state.scratch.moe_sh_out.raw(), state.scratch.moe_sgate.raw()],
+                                );
+                                let prog_p = PupMoeProgReduceParams {
+                                    prefix_len: 0,
+                                    do_inject: 0,
+                                    pad0: 0,
+                                    pad1: 0,
+                                };
+                                let pso_prog = self.ctx.pipeline("pup_moe_t1_reduce_prefix")?;
+                                MetalContext::dispatch_1d(
+                                    &enc_sh,
+                                    pso_prog,
+                                    &[
+                                        (state.scratch.moe_dn_out.raw(), 0),
+                                        (state.scratch.moe_exp_w.raw(), 0),
+                                        (state.scratch.moe_sh_out.raw(), 0),
+                                        (state.scratch.moe_sgate.raw(), 0),
+                                        (self.moe_prog_acc_f32.raw(), 0),
+                                    ],
+                                    &[(5, bytemuck::bytes_of(&prog_p))],
+                                    (8, 1, 1),
+                                    (256, 1, 1),
+                                );
+                                progressive_prefix_len = Some(0);
+                            }
                             enc_sh.endEncoding();
                             cb_sh.commit();
                         }
 
-                        // Concurrently on CPU/NVMe: load cold/inflight misses + trigger L+1 lookahead.
+                        // Concurrently on CPU/NVMe: progressive 2-stage GU -> early GPU Pass 2a -> DN
+                        // when `PUPS_PROGRESSIVE_SSD_MOE=1` and cold `to_load` misses exist,
+                        // otherwise single-stage `load_split_misses`.
                         let slot_map_miss = miss_plan.slot_map_miss;
-                        {
-                            let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store else {
-                                unreachable!("use_slot_map is only true for BoundedSlru");
+                        if self.use_progressive_ssd_moe && miss_plan.has_cold_to_load() {
+                            let has_inflight = miss_plan.has_inflight();
+                            let slot_map_to_load = miss_plan.slot_map_to_load();
+                            let slot_map_inflight = miss_plan.slot_map_inflight();
+
+                            // Stage 1 NVMe: read ONLY 606 KB `gate+up` prefix per cold miss.
+                            let dn_stage = {
+                                let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store
+                                else {
+                                    unreachable!("use_slot_map is only true for BoundedSlru");
+                                };
+                                cache.load_split_misses_gu(miss_plan)?
                             };
-                            cache.load_split_misses(miss_plan)?;
-                            if let Some(next_layer) = self.layers.get(layer_idx + 1) {
-                                let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(2048);
-                                cache.trigger_router_lookahead_batch(
-                                    (layer_idx + 1) as u16,
-                                    x_bf16,
-                                    1,
-                                    &self.shared_buf,
-                                    next_layer.moe.router,
+
+                            // Pass 2a on serial queue (ordered after `cb_hit` / `cb_sh`):
+                            // wakes GPU immediately on cold-miss `gate+up` while CPU streams `dn`!
+                            self.slot_map_gu_pass2_u32
+                                .as_mut_slice::<u32>(256)
+                                .copy_from_slice(&slot_map_to_load);
+                            {
+                                let cb_gu2 = self.ctx.new_command_buffer();
+                                let enc_gu2 = MetalContext::new_concurrent_encoder(&cb_gu2);
+                                let experts_buf = self.layer_experts_buf(layer_idx);
+                                let pso_gu = self.ctx.pipeline(moe_gu_t1_name)?;
+                                MetalContext::dispatch_2d(
+                                    &enc_gu2,
+                                    pso_gu,
+                                    &[
+                                        (state.scratch.moe_x_rot.raw(), 0),
+                                        (state.scratch.moe_exp_ids.raw(), 0),
+                                        (experts_buf.raw(), 0),
+                                        (self.shared_buf.raw(), self.shared.lut_f16),
+                                        (self.slot_map_gu_pass2_u32.raw(), 0),
+                                        (self.moe_gu_pass2_f32.raw(), 0),
+                                    ],
+                                    &[(6, bytemuck::bytes_of(&exec_p))],
+                                    (8, 8, 1),
+                                    moe_gu_t1_tg,
+                                );
+                                if !has_inflight {
+                                    MetalContext::barrier_buffers(
+                                        &enc_gu2,
+                                        &[self.moe_gu_pass2_f32.raw()],
+                                    );
+                                    let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+                                    MetalContext::dispatch_1d(
+                                        &enc_gu2,
+                                        pso_mid,
+                                        &[
+                                            (self.moe_gu_pass2_f32.raw(), 0),
+                                            (self.shared_buf.raw(), self.shared.signs_512),
+                                            (state.scratch.moe_mid_rot.raw(), 0),
+                                        ],
+                                        &[(3, bytemuck::bytes_of(&mid_p))],
+                                        (8, 1, 1),
+                                        (32, 1, 1),
+                                    );
+                                }
+                                enc_gu2.endEncoding();
+                                cb_gu2.commit();
+                            }
+
+                            // Stage 2 NVMe concurrently: read disjoint 303 KB `dn` suffix + drain inflight.
+                            {
+                                let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store
+                                else {
+                                    unreachable!("use_slot_map is only true for BoundedSlru");
+                                };
+                                cache.load_split_misses_dn(dn_stage)?;
+                                if let Some(next_layer) = self.layers.get(layer_idx + 1) {
+                                    let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(2048);
+                                    cache.trigger_router_lookahead_batch(
+                                        (layer_idx + 1) as u16,
+                                        x_bf16,
+                                        1,
+                                        &self.shared_buf,
+                                        next_layer.moe.router,
+                                    );
+                                }
+                            }
+
+                            // Pass 2b on primary serial queue (strictly ordered after `cb_gu2`).
+                            self.slot_map_pass2_u32
+                                .as_mut_slice::<u32>(256)
+                                .copy_from_slice(&slot_map_miss);
+                            cb = self.ctx.new_command_buffer();
+                            enc = MetalContext::new_concurrent_encoder(&cb);
+                            let experts_buf = self.layer_experts_buf(layer_idx);
+
+                            if has_inflight {
+                                self.slot_map_inflight_u32
+                                    .as_mut_slice::<u32>(256)
+                                    .copy_from_slice(&slot_map_inflight);
+                                let pso_gu = self.ctx.pipeline(moe_gu_t1_name)?;
+                                MetalContext::dispatch_2d(
+                                    &enc,
+                                    pso_gu,
+                                    &[
+                                        (state.scratch.moe_x_rot.raw(), 0),
+                                        (state.scratch.moe_exp_ids.raw(), 0),
+                                        (experts_buf.raw(), 0),
+                                        (self.shared_buf.raw(), self.shared.lut_f16),
+                                        (self.slot_map_inflight_u32.raw(), 0),
+                                        (self.moe_gu_pass2_f32.raw(), 0),
+                                    ],
+                                    &[(6, bytemuck::bytes_of(&exec_p))],
+                                    (8, 8, 1),
+                                    moe_gu_t1_tg,
+                                );
+                                MetalContext::barrier_buffers(&enc, &[self.moe_gu_pass2_f32.raw()]);
+                                let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+                                MetalContext::dispatch_1d(
+                                    &enc,
+                                    pso_mid,
+                                    &[
+                                        (self.moe_gu_pass2_f32.raw(), 0),
+                                        (self.shared_buf.raw(), self.shared.signs_512),
+                                        (state.scratch.moe_mid_rot.raw(), 0),
+                                    ],
+                                    &[(3, bytemuck::bytes_of(&mid_p))],
+                                    (8, 1, 1),
+                                    (32, 1, 1),
+                                );
+                                MetalContext::barrier_buffers(
+                                    &enc,
+                                    &[state.scratch.moe_mid_rot.raw()],
                                 );
                             }
+
+                            let pso_dn = self.ctx.pipeline(moe_dn_t1_name)?;
+                            MetalContext::dispatch_2d(
+                                &enc,
+                                pso_dn,
+                                &[
+                                    (state.scratch.moe_mid_rot.raw(), 0),
+                                    (state.scratch.moe_exp_ids.raw(), 0),
+                                    (experts_buf.raw(), 0),
+                                    (self.shared_buf.raw(), self.shared.lut_f16),
+                                    (self.slot_map_pass2_u32.raw(), 0),
+                                    (state.scratch.moe_dn_out.raw(), 0),
+                                ],
+                                &[(6, bytemuck::bytes_of(&exec_p))],
+                                (8, 8, 1),
+                                moe_dn_t1_tg,
+                            );
+                        } else {
+                            {
+                                let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store
+                                else {
+                                    unreachable!("use_slot_map is only true for BoundedSlru");
+                                };
+                                cache.load_split_misses(miss_plan)?;
+                                if let Some(next_layer) = self.layers.get(layer_idx + 1) {
+                                    let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(2048);
+                                    cache.trigger_router_lookahead_batch(
+                                        (layer_idx + 1) as u16,
+                                        x_bf16,
+                                        1,
+                                        &self.shared_buf,
+                                        next_layer.moe.router,
+                                    );
+                                }
+                            }
+
+                            // Pass 2 on primary serial queue (strictly ordered after `cb_hit` / `cb_sh`):
+                            // writes `pup_moe_gu_t1` to separate `self.moe_gu_pass2_f32` so Pass 1's
+                            // `state.scratch.moe_dn_out` (`pool_a`) rows remain completely untouched!
+                            self.slot_map_pass2_u32
+                                .as_mut_slice::<u32>(256)
+                                .copy_from_slice(&slot_map_miss);
+                            cb = self.ctx.new_command_buffer();
+                            enc = MetalContext::new_concurrent_encoder(&cb);
+                            let experts_buf = self.layer_experts_buf(layer_idx);
+                            let pso_gu = self.ctx.pipeline(moe_gu_t1_name)?;
+                            MetalContext::dispatch_2d(
+                                &enc,
+                                pso_gu,
+                                &[
+                                    (state.scratch.moe_x_rot.raw(), 0),
+                                    (state.scratch.moe_exp_ids.raw(), 0),
+                                    (experts_buf.raw(), 0),
+                                    (self.shared_buf.raw(), self.shared.lut_f16),
+                                    (self.slot_map_pass2_u32.raw(), 0),
+                                    (self.moe_gu_pass2_f32.raw(), 0),
+                                ],
+                                &[(6, bytemuck::bytes_of(&exec_p))],
+                                (8, 8, 1),
+                                moe_gu_t1_tg,
+                            );
+                            MetalContext::barrier_buffers(&enc, &[self.moe_gu_pass2_f32.raw()]);
+
+                            let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+                            MetalContext::dispatch_1d(
+                                &enc,
+                                pso_mid,
+                                &[
+                                    (self.moe_gu_pass2_f32.raw(), 0),
+                                    (self.shared_buf.raw(), self.shared.signs_512),
+                                    (state.scratch.moe_mid_rot.raw(), 0),
+                                ],
+                                &[(3, bytemuck::bytes_of(&mid_p))],
+                                (8, 1, 1),
+                                (32, 1, 1),
+                            );
+                            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
+
+                            let pso_dn = self.ctx.pipeline(moe_dn_t1_name)?;
+                            MetalContext::dispatch_2d(
+                                &enc,
+                                pso_dn,
+                                &[
+                                    (state.scratch.moe_mid_rot.raw(), 0),
+                                    (state.scratch.moe_exp_ids.raw(), 0),
+                                    (experts_buf.raw(), 0),
+                                    (self.shared_buf.raw(), self.shared.lut_f16),
+                                    (self.slot_map_pass2_u32.raw(), 0),
+                                    (state.scratch.moe_dn_out.raw(), 0),
+                                ],
+                                &[(6, bytemuck::bytes_of(&exec_p))],
+                                (8, 8, 1),
+                                moe_dn_t1_tg,
+                            );
                         }
-
-                        // Pass 2 on primary serial queue (strictly ordered after `cb_hit` / `cb_sh`):
-                        // writes `pup_moe_gu_t1` to separate `self.moe_gu_pass2_f32` so Pass 1's
-                        // `state.scratch.moe_dn_out` (`pool_a`) rows remain completely untouched!
-                        self.slot_map_pass2_u32
-                            .as_mut_slice::<u32>(256)
-                            .copy_from_slice(&slot_map_miss);
-                        cb = self.ctx.new_command_buffer();
-                        enc = MetalContext::new_concurrent_encoder(&cb);
-                        let experts_buf = self.layer_experts_buf(layer_idx);
-                        let pso_gu = self.ctx.pipeline(moe_gu_t1_name)?;
-                        MetalContext::dispatch_2d(
-                            &enc,
-                            pso_gu,
-                            &[
-                                (state.scratch.moe_x_rot.raw(), 0),
-                                (state.scratch.moe_exp_ids.raw(), 0),
-                                (experts_buf.raw(), 0),
-                                (self.shared_buf.raw(), self.shared.lut_f16),
-                                (self.slot_map_pass2_u32.raw(), 0),
-                                (self.moe_gu_pass2_f32.raw(), 0),
-                            ],
-                            &[(6, bytemuck::bytes_of(&exec_p))],
-                            (8, 8, 1),
-                            moe_gu_t1_tg,
-                        );
-                        MetalContext::barrier_buffers(&enc, &[self.moe_gu_pass2_f32.raw()]);
-
-                        let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
-                        MetalContext::dispatch_1d(
-                            &enc,
-                            pso_mid,
-                            &[
-                                (self.moe_gu_pass2_f32.raw(), 0),
-                                (self.shared_buf.raw(), self.shared.signs_512),
-                                (state.scratch.moe_mid_rot.raw(), 0),
-                            ],
-                            &[(3, bytemuck::bytes_of(&mid_p))],
-                            (8, 1, 1),
-                            (32, 1, 1),
-                        );
-                        MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
-
-                        let pso_dn = self.ctx.pipeline(moe_dn_t1_name)?;
-                        MetalContext::dispatch_2d(
-                            &enc,
-                            pso_dn,
-                            &[
-                                (state.scratch.moe_mid_rot.raw(), 0),
-                                (state.scratch.moe_exp_ids.raw(), 0),
-                                (experts_buf.raw(), 0),
-                                (self.shared_buf.raw(), self.shared.lut_f16),
-                                (self.slot_map_pass2_u32.raw(), 0),
-                                (state.scratch.moe_dn_out.raw(), 0),
-                            ],
-                            &[(6, bytemuck::bytes_of(&exec_p))],
-                            (8, 8, 1),
-                            moe_dn_t1_tg,
-                        );
                     }
                 } else {
                     // Single-pass fallback (`PUPS_SPLIT_MOE=0`): overlap GPU shared expert behind
@@ -7903,39 +8360,71 @@ impl PupEngine {
                     moe_dn_t1_tg,
                 );
             }
-            MetalContext::barrier_buffers(
-                &enc,
-                &[
-                    state.scratch.moe_dn_out.raw(),
-                    state.scratch.moe_sh_out.raw(),
-                    state.scratch.moe_exp_w.raw(),
-                    state.scratch.moe_sgate.raw(),
-                ],
-            );
+            if let Some(prefix_len) = progressive_prefix_len {
+                MetalContext::barrier_buffers(
+                    &enc,
+                    &[
+                        state.scratch.moe_dn_out.raw(),
+                        state.scratch.moe_exp_w.raw(),
+                        self.moe_prog_acc_f32.raw(),
+                    ],
+                );
+                let pso_res = self.ctx.pipeline("pup_moe_t1_reduce_resume_inject")?;
+                let res_p = PupMoeProgReduceParams {
+                    prefix_len: prefix_len as u32,
+                    do_inject: 1,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_res,
+                    &[
+                        (state.scratch.moe_dn_out.raw(), 0),
+                        (state.scratch.moe_exp_w.raw(), 0),
+                        (self.moe_prog_acc_f32.raw(), 0),
+                        (state.scratch.hc_inj_w.raw(), 0),
+                        (state.scratch.h_4stream.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&res_p))],
+                    (8, 1, 1),
+                    (256, 1, 1),
+                );
+            } else {
+                MetalContext::barrier_buffers(
+                    &enc,
+                    &[
+                        state.scratch.moe_dn_out.raw(),
+                        state.scratch.moe_sh_out.raw(),
+                        state.scratch.moe_exp_w.raw(),
+                        state.scratch.moe_sgate.raw(),
+                    ],
+                );
 
-            let pso_comb = self.ctx.pipeline("pup_moe_t1_reduce_combine_inject")?;
-            let comb_p = PupMoeExecParams {
-                top_k: 8,
-                use_slot_map: use_slot_map as u32,
-                do_inject: 1,
-                t: 1,
-                apply_sgate_sigmoid: 0,
-            };
-            MetalContext::dispatch_1d(
-                &enc,
-                pso_comb,
-                &[
-                    (state.scratch.moe_dn_out.raw(), 0),
-                    (state.scratch.moe_exp_w.raw(), 0),
-                    (state.scratch.moe_sh_out.raw(), 0),
-                    (state.scratch.moe_sgate.raw(), 0),
-                    (state.scratch.hc_inj_w.raw(), 0),
-                    (state.scratch.h_4stream.raw(), 0),
-                ],
-                &[(6, bytemuck::bytes_of(&comb_p))],
-                (8, 1, 1),
-                (256, 1, 1),
-            );
+                let pso_comb = self.ctx.pipeline("pup_moe_t1_reduce_combine_inject")?;
+                let comb_p = PupMoeExecParams {
+                    top_k: 8,
+                    use_slot_map: use_slot_map as u32,
+                    do_inject: 1,
+                    t: 1,
+                    apply_sgate_sigmoid: 0,
+                };
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_comb,
+                    &[
+                        (state.scratch.moe_dn_out.raw(), 0),
+                        (state.scratch.moe_exp_w.raw(), 0),
+                        (state.scratch.moe_sh_out.raw(), 0),
+                        (state.scratch.moe_sgate.raw(), 0),
+                        (state.scratch.hc_inj_w.raw(), 0),
+                        (state.scratch.h_4stream.raw(), 0),
+                    ],
+                    &[(6, bytemuck::bytes_of(&comb_p))],
+                    (8, 1, 1),
+                    (256, 1, 1),
+                );
+            }
             MetalContext::barrier_buffers(&enc, &[state.scratch.h_4stream.raw()]);
         } else if !is_prefill {
             // --- Small-Batch (1 <= T <= 8, DFlash2 verify!) ---
@@ -8063,7 +8552,7 @@ impl PupEngine {
                 in_dim: 512,
             };
 
-            let (use_pass2_bufs, encode_shared_dn_in_cb) = if use_slot_map {
+            let (use_pass2_bufs, encode_shared_dn_in_cb, skip_gu_mid) = if use_slot_map {
                 self.wait_router_cb(cb, enc)?;
                 self.record_optional_router_gap_sample(state, layer_idx, bias_step, applied_bias);
 
@@ -8101,7 +8590,7 @@ impl PupEngine {
                         }
                         cb = self.ctx.new_command_buffer();
                         enc = MetalContext::new_concurrent_encoder(&cb);
-                        (false, true)
+                        (false, true, false)
                     } else {
                         if miss_plan.has_hits {
                             // Split-Pass Overlap: commit Pass 1 (`shared_dn` + resident/prefetched
@@ -8255,32 +8744,173 @@ impl PupEngine {
                             cb_sh.commit();
                         }
 
-                        // Concurrently on CPU/NVMe: load cold/inflight misses + trigger L+1 lookahead.
+                        // Concurrently on CPU/NVMe: progressive 2-stage GU -> early GPU Pass 2a -> DN
+                        // when `PUPS_PROGRESSIVE_SSD_MOE=1` and cold misses exist.
                         let slot_map_miss = miss_plan.slot_map_miss;
-                        {
-                            let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store else {
-                                unreachable!("use_slot_map is only true for BoundedSlru");
+                        if self.use_progressive_ssd_moe && miss_plan.has_cold_to_load() {
+                            let has_inflight = miss_plan.has_inflight();
+                            let slot_map_to_load = miss_plan.slot_map_to_load();
+                            let slot_map_inflight = miss_plan.slot_map_inflight();
+
+                            // Stage 1 NVMe: read ONLY 606 KB `gate+up` prefix per cold miss.
+                            let dn_stage = {
+                                let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store
+                                else {
+                                    unreachable!("use_slot_map is only true for BoundedSlru");
+                                };
+                                cache.load_split_misses_gu(miss_plan)?
                             };
-                            cache.load_split_misses(miss_plan)?;
-                            if let Some(next_layer) = self.layers.get(layer_idx + 1) {
-                                let x_bf16 = state.scratch.x_mixed.as_slice::<u16>(t_len * 2048);
-                                cache.trigger_router_lookahead_batch(
-                                    (layer_idx + 1) as u16,
-                                    x_bf16,
-                                    t_len,
-                                    &self.shared_buf,
-                                    next_layer.moe.router,
+
+                            // Pass 2a on serial queue: wake GPU immediately on cold-miss `gate+up`!
+                            self.slot_map_gu_pass2_u32
+                                .as_mut_slice::<u32>(256)
+                                .copy_from_slice(&slot_map_to_load);
+                            {
+                                let cb_gu2 = self.ctx.new_command_buffer();
+                                let enc_gu2 = MetalContext::new_concurrent_encoder(&cb_gu2);
+                                let experts_buf = self.layer_experts_buf(layer_idx);
+                                let pso_gu = self.ctx.pipeline("pup_moe_smallb_gu")?;
+                                MetalContext::dispatch_2d(
+                                    &enc_gu2,
+                                    pso_gu,
+                                    &[
+                                        (state.scratch.moe_x_rot.raw(), 0),
+                                        (state.scratch.moe_smallb_n_active.raw(), 0),
+                                        (state.scratch.moe_smallb_slot_e.raw(), 0),
+                                        (state.scratch.moe_smallb_slot_off.raw(), 0),
+                                        (state.scratch.moe_smallb_slot_cnt.raw(), 0),
+                                        (state.scratch.moe_smallb_sorted_tok.raw(), 0),
+                                        (experts_buf.raw(), 0),
+                                        (self.shared_buf.raw(), self.shared.lut_f16),
+                                        (self.slot_map_gu_pass2_u32.raw(), 0),
+                                        (self.moe_gu_pass2_f32.raw(), 0),
+                                    ],
+                                    &[(10, bytemuck::bytes_of(&exec_p))],
+                                    (8, t_len * 8, 1),
+                                    (128, 1, 1),
+                                );
+                                if !has_inflight {
+                                    MetalContext::barrier_buffers(
+                                        &enc_gu2,
+                                        &[self.moe_gu_pass2_f32.raw()],
+                                    );
+                                    let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+                                    MetalContext::dispatch_1d(
+                                        &enc_gu2,
+                                        pso_mid,
+                                        &[
+                                            (self.moe_gu_pass2_f32.raw(), 0),
+                                            (self.shared_buf.raw(), self.shared.signs_512),
+                                            (state.scratch.moe_mid_rot.raw(), 0),
+                                        ],
+                                        &[(3, bytemuck::bytes_of(&mid_p))],
+                                        (t_len * 8, 1, 1),
+                                        (32, 1, 1),
+                                    );
+                                }
+                                enc_gu2.endEncoding();
+                                cb_gu2.commit();
+                            }
+
+                            // Stage 2 NVMe concurrently: stream disjoint 303 KB `dn` + L+1 lookahead.
+                            {
+                                let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store
+                                else {
+                                    unreachable!("use_slot_map is only true for BoundedSlru");
+                                };
+                                cache.load_split_misses_dn(dn_stage)?;
+                                if let Some(next_layer) = self.layers.get(layer_idx + 1) {
+                                    let x_bf16 =
+                                        state.scratch.x_mixed.as_slice::<u16>(t_len * 2048);
+                                    cache.trigger_router_lookahead_batch(
+                                        (layer_idx + 1) as u16,
+                                        x_bf16,
+                                        t_len,
+                                        &self.shared_buf,
+                                        next_layer.moe.router,
+                                    );
+                                }
+                            }
+
+                            // Pass 2b on primary serial queue (ordered after `cb_gu2`).
+                            self.slot_map_pass2_u32
+                                .as_mut_slice::<u32>(256)
+                                .copy_from_slice(&slot_map_miss);
+                            cb = self.ctx.new_command_buffer();
+                            enc = MetalContext::new_concurrent_encoder(&cb);
+                            if has_inflight {
+                                self.slot_map_inflight_u32
+                                    .as_mut_slice::<u32>(256)
+                                    .copy_from_slice(&slot_map_inflight);
+                                let experts_buf = self.layer_experts_buf(layer_idx);
+                                let pso_gu = self.ctx.pipeline("pup_moe_smallb_gu")?;
+                                MetalContext::dispatch_2d(
+                                    &enc,
+                                    pso_gu,
+                                    &[
+                                        (state.scratch.moe_x_rot.raw(), 0),
+                                        (state.scratch.moe_smallb_n_active.raw(), 0),
+                                        (state.scratch.moe_smallb_slot_e.raw(), 0),
+                                        (state.scratch.moe_smallb_slot_off.raw(), 0),
+                                        (state.scratch.moe_smallb_slot_cnt.raw(), 0),
+                                        (state.scratch.moe_smallb_sorted_tok.raw(), 0),
+                                        (experts_buf.raw(), 0),
+                                        (self.shared_buf.raw(), self.shared.lut_f16),
+                                        (self.slot_map_inflight_u32.raw(), 0),
+                                        (self.moe_gu_pass2_f32.raw(), 0),
+                                    ],
+                                    &[(10, bytemuck::bytes_of(&exec_p))],
+                                    (8, t_len * 8, 1),
+                                    (128, 1, 1),
+                                );
+                                MetalContext::barrier_buffers(&enc, &[self.moe_gu_pass2_f32.raw()]);
+                                let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+                                MetalContext::dispatch_1d(
+                                    &enc,
+                                    pso_mid,
+                                    &[
+                                        (self.moe_gu_pass2_f32.raw(), 0),
+                                        (self.shared_buf.raw(), self.shared.signs_512),
+                                        (state.scratch.moe_mid_rot.raw(), 0),
+                                    ],
+                                    &[(3, bytemuck::bytes_of(&mid_p))],
+                                    (t_len * 8, 1, 1),
+                                    (32, 1, 1),
+                                );
+                                MetalContext::barrier_buffers(
+                                    &enc,
+                                    &[state.scratch.moe_mid_rot.raw()],
                                 );
                             }
-                        }
+                            (true, false, true)
+                        } else {
+                            {
+                                let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store
+                                else {
+                                    unreachable!("use_slot_map is only true for BoundedSlru");
+                                };
+                                cache.load_split_misses(miss_plan)?;
+                                if let Some(next_layer) = self.layers.get(layer_idx + 1) {
+                                    let x_bf16 =
+                                        state.scratch.x_mixed.as_slice::<u16>(t_len * 2048);
+                                    cache.trigger_router_lookahead_batch(
+                                        (layer_idx + 1) as u16,
+                                        x_bf16,
+                                        t_len,
+                                        &self.shared_buf,
+                                        next_layer.moe.router,
+                                    );
+                                }
+                            }
 
-                        // Pass 2 on primary serial queue (strictly ordered after `cb_hit` / `cb_sh`).
-                        self.slot_map_pass2_u32
-                            .as_mut_slice::<u32>(256)
-                            .copy_from_slice(&slot_map_miss);
-                        cb = self.ctx.new_command_buffer();
-                        enc = MetalContext::new_concurrent_encoder(&cb);
-                        (true, false)
+                            // Pass 2 on primary serial queue (strictly ordered after `cb_hit` / `cb_sh`).
+                            self.slot_map_pass2_u32
+                                .as_mut_slice::<u32>(256)
+                                .copy_from_slice(&slot_map_miss);
+                            cb = self.ctx.new_command_buffer();
+                            enc = MetalContext::new_concurrent_encoder(&cb);
+                            (true, false, false)
+                        }
                     }
                 } else {
                     // Single-pass fallback (`PUPS_SPLIT_MOE=0`): overlap GPU `shared_dn` behind
@@ -8343,7 +8973,7 @@ impl PupEngine {
                         .copy_from_slice(&slot_map);
                     cb = self.ctx.new_command_buffer();
                     enc = MetalContext::new_concurrent_encoder(&cb);
-                    (false, false)
+                    (false, false, false)
                 }
             } else {
                 // Resident mode: finish `shared_expert` `down_proj` behind `moe_sh_mid` only
@@ -8384,7 +9014,7 @@ impl PupEngine {
                         state.scratch.moe_x_rot.raw(),
                     ],
                 );
-                (false, false)
+                (false, false, false)
             };
 
             let experts_buf = self.layer_experts_buf(layer_idx);
@@ -8400,42 +9030,74 @@ impl PupEngine {
                 &state.scratch.moe_gu_out
             };
 
-            let pso_gu = self.ctx.pipeline("pup_moe_smallb_gu")?;
-            MetalContext::dispatch_2d(
-                &enc,
-                pso_gu,
-                &[
-                    (state.scratch.moe_x_rot.raw(), 0),
-                    (state.scratch.moe_smallb_n_active.raw(), 0),
-                    (state.scratch.moe_smallb_slot_e.raw(), 0),
-                    (state.scratch.moe_smallb_slot_off.raw(), 0),
-                    (state.scratch.moe_smallb_slot_cnt.raw(), 0),
-                    (state.scratch.moe_smallb_sorted_tok.raw(), 0),
-                    (experts_buf.raw(), 0),
-                    (self.shared_buf.raw(), self.shared.lut_f16),
-                    (final_slot_map.raw(), 0),
-                    (final_gu_out.raw(), 0),
-                ],
-                &[(10, bytemuck::bytes_of(&exec_p))],
-                (8, t_len * 8, 1),
-                (128, 1, 1),
-            );
-            if encode_shared_dn_in_cb {
-                if use_hadamard {
-                    self.encode_wht128_bf16(
-                        &enc,
-                        &state.scratch.moe_sh_mid,
-                        0,
-                        &state.scratch.moe_sh_mid,
-                        0,
-                        t_len,
-                        512,
-                    )?;
-                    MetalContext::barrier_buffers(
-                        &enc,
-                        &[final_gu_out.raw(), state.scratch.moe_sh_mid.raw()],
-                    );
+            if !skip_gu_mid {
+                let pso_gu = self.ctx.pipeline("pup_moe_smallb_gu")?;
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_gu,
+                    &[
+                        (state.scratch.moe_x_rot.raw(), 0),
+                        (state.scratch.moe_smallb_n_active.raw(), 0),
+                        (state.scratch.moe_smallb_slot_e.raw(), 0),
+                        (state.scratch.moe_smallb_slot_off.raw(), 0),
+                        (state.scratch.moe_smallb_slot_cnt.raw(), 0),
+                        (state.scratch.moe_smallb_sorted_tok.raw(), 0),
+                        (experts_buf.raw(), 0),
+                        (self.shared_buf.raw(), self.shared.lut_f16),
+                        (final_slot_map.raw(), 0),
+                        (final_gu_out.raw(), 0),
+                    ],
+                    &[(10, bytemuck::bytes_of(&exec_p))],
+                    (8, t_len * 8, 1),
+                    (128, 1, 1),
+                );
+                if encode_shared_dn_in_cb {
+                    if use_hadamard {
+                        self.encode_wht128_bf16(
+                            &enc,
+                            &state.scratch.moe_sh_mid,
+                            0,
+                            &state.scratch.moe_sh_mid,
+                            0,
+                            t_len,
+                            512,
+                        )?;
+                        MetalContext::barrier_buffers(
+                            &enc,
+                            &[final_gu_out.raw(), state.scratch.moe_sh_mid.raw()],
+                        );
+                    } else {
+                        self.encode_q8_linear(
+                            &enc,
+                            &state.scratch.moe_sh_mid,
+                            0,
+                            w.shared_dn,
+                            &state.scratch.moe_sh_out,
+                            0,
+                            2048,
+                            512,
+                            t_len,
+                        )?;
+                        MetalContext::barrier_buffers(&enc, &[final_gu_out.raw()]);
+                    }
                 } else {
+                    MetalContext::barrier_buffers(&enc, &[final_gu_out.raw()]);
+                }
+
+                let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_mid,
+                    &[
+                        (final_gu_out.raw(), 0),
+                        (self.shared_buf.raw(), self.shared.signs_512),
+                        (state.scratch.moe_mid_rot.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&mid_p))],
+                    (t_len * 8, 1, 1),
+                    (32, 1, 1),
+                );
+                if encode_shared_dn_in_cb && use_hadamard {
                     self.encode_q8_linear(
                         &enc,
                         &state.scratch.moe_sh_mid,
@@ -8447,39 +9109,9 @@ impl PupEngine {
                         512,
                         t_len,
                     )?;
-                    MetalContext::barrier_buffers(&enc, &[final_gu_out.raw()]);
                 }
-            } else {
-                MetalContext::barrier_buffers(&enc, &[final_gu_out.raw()]);
+                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
             }
-
-            let pso_mid = self.ctx.pipeline("pup_swiglu_wht512_signs")?;
-            MetalContext::dispatch_1d(
-                &enc,
-                pso_mid,
-                &[
-                    (final_gu_out.raw(), 0),
-                    (self.shared_buf.raw(), self.shared.signs_512),
-                    (state.scratch.moe_mid_rot.raw(), 0),
-                ],
-                &[(3, bytemuck::bytes_of(&mid_p))],
-                (t_len * 8, 1, 1),
-                (32, 1, 1),
-            );
-            if encode_shared_dn_in_cb && use_hadamard {
-                self.encode_q8_linear(
-                    &enc,
-                    &state.scratch.moe_sh_mid,
-                    0,
-                    w.shared_dn,
-                    &state.scratch.moe_sh_out,
-                    0,
-                    2048,
-                    512,
-                    t_len,
-                )?;
-            }
-            MetalContext::barrier_buffers(&enc, &[state.scratch.moe_mid_rot.raw()]);
 
             let pso_dn = self.ctx.pipeline("pup_moe_smallb_dn")?;
             MetalContext::dispatch_2d(
@@ -8798,13 +9430,25 @@ impl PupEngine {
                 apply_sgate_sigmoid: 0,
             };
 
-            let (gu_name, dn_name) = if self.use_adaptive_moe_tiles {
+            // Grouped short-prefill MoE (`9 <= T <= 64`, `PUPS_SHORT_PREFILL_MOE=1`,
+            // `antirez/ds4` `ea6a2584` / `c901e30f`): reuses each expert weight load across
+            // up to 4 token pairs in exact per-row dot order without MMA tile-padding overhead.
+            let (gu_name, gu_grid_x, dn_name, dn_grid_x) = if self.use_adaptive_moe_tiles {
                 (
                     "pup_moe_prefill_mma_gu_adaptive",
+                    16usize,
                     "pup_moe_prefill_mma_dn_adaptive",
+                    32usize,
+                )
+            } else if self.use_short_prefill_moe && (17..=64).contains(&t_len) {
+                (
+                    "pup_moe_short_prefill_gu",
+                    8usize,
+                    "pup_moe_short_prefill_dn",
+                    16usize,
                 )
             } else {
-                ("pup_moe_prefill_mma_gu", "pup_moe_prefill_mma_dn")
+                ("pup_moe_prefill_mma_gu", 16usize, "pup_moe_prefill_mma_dn", 32usize)
             };
             let pso_gu = self.ctx.pipeline(gu_name)?;
             MetalContext::dispatch_2d(
@@ -8823,7 +9467,7 @@ impl PupEngine {
                     (state.scratch.moe_gu_out.raw(), 0),
                 ],
                 &[(10, bytemuck::bytes_of(&exec_p))],
-                (16, dispatch_tiles, 1),
+                (gu_grid_x, dispatch_tiles, 1),
                 (128, 1, 1),
             );
             MetalContext::barrier_buffers(&enc, &[state.scratch.moe_gu_out.raw()]);
@@ -8863,7 +9507,7 @@ impl PupEngine {
                     (state.scratch.moe_dn_out.raw(), 0),
                 ],
                 &[(9, bytemuck::bytes_of(&exec_p))],
-                (32, dispatch_tiles, 1),
+                (dn_grid_x, dispatch_tiles, 1),
                 (128, 1, 1),
             );
             MetalContext::barrier_buffers(
@@ -9183,6 +9827,33 @@ fn env_flag_default_on(name: &str) -> bool {
     std::env::var(name)
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
         .unwrap_or(true)
+}
+
+/// Default QSA sparse block top-K (`512` blocks = `2,048` selected tokens).
+pub const PUPS_QSA_TOPK_DEFAULT: usize = QSA_K_SEL;
+
+/// Maximum supported QSA sparse block top-K (`2,048` blocks = `8,192` selected tokens),
+/// bounded by the Metal indexer bitonic/radix scratch capacity (`CAND_CAP = 3072`).
+pub const PUPS_QSA_TOPK_MAX: usize = 2048;
+
+/// Parse `PUPS_QSA_TOPK` (`Kryzern/ember-engine` `qwen4_128k_kv.cuh`: `1024` lifts 6K–76K needle
+/// recall `93/108 -> 105/108`), safely clamping into `[1..=PUPS_QSA_TOPK_MAX]`.
+#[inline]
+pub fn parse_pups_qsa_topk_env(raw: &str) -> Option<usize> {
+    let v = raw.trim().parse::<usize>().ok()?;
+    if v == 0 {
+        return None;
+    }
+    Some(v.clamp(1, PUPS_QSA_TOPK_MAX))
+}
+
+/// Resolve active QSA sparse block top-K from `PUPS_QSA_TOPK` (default `512`).
+#[inline]
+pub fn pups_qsa_topk_from_env() -> usize {
+    std::env::var("PUPS_QSA_TOPK")
+        .ok()
+        .and_then(|s| parse_pups_qsa_topk_env(&s))
+        .unwrap_or(PUPS_QSA_TOPK_DEFAULT)
 }
 
 fn default_shader_cache_dir() -> Option<PathBuf> {
@@ -15553,5 +16224,651 @@ mod tests {
                 "compacted v_scales mismatch for head {h}"
             );
         }
+    }
+
+    fn make_synthetic_lut_and_experts(
+        seed: &mut u64,
+        n_experts: usize,
+    ) -> (Vec<u16>, Vec<u8>) {
+        // 328 half4 entries (1,312 f16s) with modest bounded magnitudes.
+        let mut lut_f16 = vec![0u16; 328 * 4];
+        for v in &mut lut_f16 {
+            *v = f16::from_f32(lcg_next(seed) * 0.5).to_bits();
+        }
+        let stride = crate::format::EXPERT_STRIDE_BYTES;
+        let mut experts = vec![0u8; n_experts * stride];
+        for e in 0..n_experts {
+            let base = e * stride;
+            // Populate gu_lo (524,288 B), gu_hi (65,536 B), gu_sc (16,384 B)
+            // and dn_lo (262,144 B), dn_hi (32,768 B), dn_sc (8,192 B).
+            // Keeping lo bytes in 0..71 ensures every 9-bit LUT index (lo | (hi<<8)) < 328!
+            for b in &mut experts[base..base + 524_288] {
+                *b = ((lcg_next(seed) * 0.5 + 0.5) * 70.0) as u8;
+            }
+            for b in &mut experts[base + 524_288..base + 589_824] {
+                *b = ((lcg_next(seed) * 0.5 + 0.5) * 255.0) as u8;
+            }
+            for sc_i in 0..(16_384 / 2) {
+                let bits = f16::from_f32(0.01 + 0.04 * (lcg_next(seed) * 0.5 + 0.5)).to_bits();
+                let off = base + 589_824 + sc_i * 2;
+                experts[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+            for b in &mut experts[base + 606_208..base + 868_352] {
+                *b = ((lcg_next(seed) * 0.5 + 0.5) * 70.0) as u8;
+            }
+            for b in &mut experts[base + 868_352..base + 901_120] {
+                *b = ((lcg_next(seed) * 0.5 + 0.5) * 255.0) as u8;
+            }
+            for sc_i in 0..(8_192 / 2) {
+                let bits = f16::from_f32(0.01 + 0.04 * (lcg_next(seed) * 0.5 + 0.5)).to_bits();
+                let off = base + 901_120 + sc_i * 2;
+                experts[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        (lut_f16, experts)
+    }
+
+    #[test]
+    fn progressive_ssd_moe_prefix_resume_bit_exact_t1() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_ref = ctx.pipeline("pup_moe_t1_reduce_combine_inject").unwrap();
+        let pso_pre = ctx.pipeline("pup_moe_t1_reduce_prefix").unwrap();
+        let pso_res = ctx.pipeline("pup_moe_t1_reduce_resume_inject").unwrap();
+
+        let mut seed = 0xA804_7900_A6DE_644Cu64;
+        let mut dn_host = vec![0.0f32; 8 * 2048];
+        for v in &mut dn_host {
+            *v = lcg_next(&mut seed) * 2.5;
+        }
+        let mut w_host = [0.0f32; 8];
+        let mut w_sum = 0.0f32;
+        for w in &mut w_host {
+            *w = 0.05 + 0.25 * (lcg_next(&mut seed) * 0.5 + 0.5);
+            w_sum += *w;
+        }
+        for w in &mut w_host {
+            *w /= w_sum;
+        }
+        let mut sh_host = vec![0u16; 2048];
+        for v in &mut sh_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 1.5);
+        }
+        let sg_host = [0.63125f32];
+        let inj_host = [
+            f32_to_bf16_rne(0.25),
+            f32_to_bf16_rne(-0.4),
+            f32_to_bf16_rne(0.75),
+            f32_to_bf16_rne(0.125),
+        ];
+        let mut h_init = vec![0u16; 8192];
+        for v in &mut h_init {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 3.0);
+        }
+
+        let dn_buf = MtlBuffer::from_slice(&ctx.device, &dn_host).unwrap();
+        let w_buf = MtlBuffer::from_slice(&ctx.device, &w_host).unwrap();
+        let sh_buf = MtlBuffer::from_slice(&ctx.device, &sh_host).unwrap();
+        let sg_buf = MtlBuffer::from_slice(&ctx.device, &sg_host).unwrap();
+        let inj_buf = MtlBuffer::from_slice(&ctx.device, &inj_host).unwrap();
+        let acc_buf = MtlBuffer::alloc(&ctx.device, 2048 * 4).unwrap();
+        let h_ref = MtlBuffer::alloc(&ctx.device, 8192 * 2).unwrap();
+        let h_prog = MtlBuffer::alloc(&ctx.device, 8192 * 2).unwrap();
+
+        for do_inject in [0u32, 1u32] {
+            let out_elems = if do_inject != 0 { 8192 } else { 2048 };
+            for prefix_len in [0u32, 1, 3, 5, 7, 8] {
+                h_ref.as_mut_slice::<u16>(8192).copy_from_slice(&h_init);
+                h_prog.as_mut_slice::<u16>(8192).copy_from_slice(&h_init);
+
+                let comb_p = PupMoeExecParams {
+                    top_k: 8,
+                    use_slot_map: 1,
+                    do_inject,
+                    t: 1,
+                    apply_sgate_sigmoid: 0,
+                };
+                let pre_p = PupMoeProgReduceParams {
+                    prefix_len,
+                    do_inject: 0,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                let res_p = PupMoeProgReduceParams {
+                    prefix_len,
+                    do_inject,
+                    pad0: 0,
+                    pad1: 0,
+                };
+
+                let cb = ctx.new_command_buffer();
+                let enc = MetalContext::new_serial_encoder(&cb);
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_ref,
+                    &[
+                        (dn_buf.raw(), 0),
+                        (w_buf.raw(), 0),
+                        (sh_buf.raw(), 0),
+                        (sg_buf.raw(), 0),
+                        (inj_buf.raw(), 0),
+                        (h_ref.raw(), 0),
+                    ],
+                    &[(6, bytemuck::bytes_of(&comb_p))],
+                    (8, 1, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_pre,
+                    &[
+                        (dn_buf.raw(), 0),
+                        (w_buf.raw(), 0),
+                        (sh_buf.raw(), 0),
+                        (sg_buf.raw(), 0),
+                        (acc_buf.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&pre_p))],
+                    (8, 1, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_res,
+                    &[
+                        (dn_buf.raw(), 0),
+                        (w_buf.raw(), 0),
+                        (acc_buf.raw(), 0),
+                        (inj_buf.raw(), 0),
+                        (h_prog.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&res_p))],
+                    (8, 1, 1),
+                    (256, 1, 1),
+                );
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+
+                assert_eq!(
+                    h_prog.as_slice::<u16>(out_elems),
+                    h_ref.as_slice::<u16>(out_elems),
+                    "progressive SSD MoE prefix+resume must be 0-ULP bit-exact (prefix_len={prefix_len}, do_inject={do_inject})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_prefill_moe_parity_t12_t32_t64() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_cs = ctx.pipeline("pup_moe_prefill_counting_sort_tiles").unwrap();
+        let pso_mma_gu = ctx.pipeline("pup_moe_prefill_mma_gu").unwrap();
+        let pso_mma_dn = ctx.pipeline("pup_moe_prefill_mma_dn").unwrap();
+        let pso_sp_gu = ctx.pipeline("pup_moe_short_prefill_gu").unwrap();
+        let pso_sp_dn = ctx.pipeline("pup_moe_short_prefill_dn").unwrap();
+        let pso_mid = ctx.pipeline("pup_swiglu_wht512_signs").unwrap();
+
+        let mut seed = 0xEA6A_2584_C901_E30Fu64;
+        // 16 distinct experts ensure tiles span cnt==1, cnt==2, and cnt>=3..32 across T=12,32,64!
+        let n_experts = 16usize;
+        let (lut_f16, experts) = make_synthetic_lut_and_experts(&mut seed, n_experts);
+        let mut signs_512 = vec![0.0f32; 512];
+        for s in &mut signs_512 {
+            *s = if lcg_next(&mut seed) >= 0.0 { 1.0 } else { -1.0 };
+        }
+        let mut slot_map_host = [crate::expert_cache::UNMAPPED_SLOT; 256];
+        for i in 0..n_experts {
+            slot_map_host[i] = i as u32;
+        }
+
+        let lut_buf = MtlBuffer::from_slice(&ctx.device, &lut_f16).unwrap();
+        let exp_buf = MtlBuffer::from_slice(&ctx.device, &experts).unwrap();
+        let signs_buf = MtlBuffer::from_slice(&ctx.device, &signs_512).unwrap();
+        let sm_buf = MtlBuffer::from_slice(&ctx.device, &slot_map_host).unwrap();
+
+        for &t_len in &[12usize, 32, 64] {
+            let mut x_host = vec![0u16; t_len * 2048];
+            for v in &mut x_host {
+                *v = f16::from_f32(lcg_next(&mut seed) * 0.25).to_bits();
+            }
+            // Generate valid unique-per-token top-8 expert IDs in 0..n_experts.
+            let mut top_idx_host = vec![0u32; t_len * 8];
+            for tok in 0..t_len {
+                let mut picked = [false; 16];
+                for k in 0..8 {
+                    let mut e = (((lcg_next(&mut seed) * 0.5 + 0.5) * 16.0) as usize).min(15);
+                    while picked[e] {
+                        e = (e + 1) % n_experts;
+                    }
+                    picked[e] = true;
+                    top_idx_host[tok * 8 + k] = e as u32;
+                }
+            }
+
+            let max_tiles = 256 + (t_len * 8) / 32;
+            let x_buf = MtlBuffer::from_slice(&ctx.device, &x_host).unwrap();
+            let top_idx_buf = MtlBuffer::from_slice(&ctx.device, &top_idx_host).unwrap();
+            let sorted_tok = MtlBuffer::alloc(&ctx.device, t_len * 8 * 4).unwrap();
+            let inv_perm = MtlBuffer::alloc(&ctx.device, t_len * 8 * 4).unwrap();
+            let n_tiles_buf = MtlBuffer::alloc(&ctx.device, 3 * 4).unwrap();
+            let tile_e = MtlBuffer::alloc(&ctx.device, max_tiles * 2).unwrap();
+            let tile_off = MtlBuffer::alloc(&ctx.device, max_tiles * 4).unwrap();
+            let tile_cnt = MtlBuffer::alloc(&ctx.device, max_tiles * 2).unwrap();
+
+            let gu_mma = MtlBuffer::alloc(&ctx.device, t_len * 8 * 1024 * 4).unwrap();
+            let gu_sp = MtlBuffer::alloc(&ctx.device, t_len * 8 * 1024 * 4).unwrap();
+            let mid_mma = MtlBuffer::alloc(&ctx.device, t_len * 8 * 512 * 2).unwrap();
+            let mid_sp = MtlBuffer::alloc(&ctx.device, t_len * 8 * 512 * 2).unwrap();
+            let dn_mma = MtlBuffer::alloc(&ctx.device, t_len * 8 * 2048 * 4).unwrap();
+            let dn_sp = MtlBuffer::alloc(&ctx.device, t_len * 8 * 2048 * 4).unwrap();
+
+            let route_p = PupRouteParams {
+                t: t_len as u32,
+                norm_topk: 1,
+                pad0: 0,
+                pad1: 0,
+            };
+            let exec_p = PupMoeExecParams {
+                top_k: 8,
+                use_slot_map: 1,
+                do_inject: 0,
+                t: t_len as u32,
+                apply_sgate_sigmoid: 0,
+            };
+            let mid_p = PupWhtParams {
+                rows: (t_len * 8) as u32,
+                in_dim: 512,
+            };
+            let dispatch_tiles = (t_len * 8).min(max_tiles);
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_cs,
+                &[
+                    (top_idx_buf.raw(), 0),
+                    (sorted_tok.raw(), 0),
+                    (inv_perm.raw(), 0),
+                    (n_tiles_buf.raw(), 0),
+                    (tile_e.raw(), 0),
+                    (tile_off.raw(), 0),
+                    (tile_cnt.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&route_p))],
+                (1, 1, 1),
+                (512, 1, 1),
+            );
+            // Reference MMA prefill path
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_mma_gu,
+                &[
+                    (x_buf.raw(), 0),
+                    (n_tiles_buf.raw(), 0),
+                    (tile_e.raw(), 0),
+                    (tile_off.raw(), 0),
+                    (tile_cnt.raw(), 0),
+                    (sorted_tok.raw(), 0),
+                    (exp_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_buf.raw(), 0),
+                    (gu_mma.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&exec_p))],
+                (16, dispatch_tiles, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_mid,
+                &[
+                    (gu_mma.raw(), 0),
+                    (signs_buf.raw(), 0),
+                    (mid_mma.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&mid_p))],
+                (t_len * 8, 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_mma_dn,
+                &[
+                    (mid_mma.raw(), 0),
+                    (n_tiles_buf.raw(), 0),
+                    (tile_e.raw(), 0),
+                    (tile_off.raw(), 0),
+                    (tile_cnt.raw(), 0),
+                    (exp_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_buf.raw(), 0),
+                    (dn_mma.raw(), 0),
+                ],
+                &[(9, bytemuck::bytes_of(&exec_p))],
+                (32, dispatch_tiles, 1),
+                (128, 1, 1),
+            );
+            // Grouped short-prefill MoE path
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_sp_gu,
+                &[
+                    (x_buf.raw(), 0),
+                    (n_tiles_buf.raw(), 0),
+                    (tile_e.raw(), 0),
+                    (tile_off.raw(), 0),
+                    (tile_cnt.raw(), 0),
+                    (sorted_tok.raw(), 0),
+                    (exp_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_buf.raw(), 0),
+                    (gu_sp.raw(), 0),
+                ],
+                &[(10, bytemuck::bytes_of(&exec_p))],
+                (8, dispatch_tiles, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_mid,
+                &[(gu_sp.raw(), 0), (signs_buf.raw(), 0), (mid_sp.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&mid_p))],
+                (t_len * 8, 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_sp_dn,
+                &[
+                    (mid_sp.raw(), 0),
+                    (n_tiles_buf.raw(), 0),
+                    (tile_e.raw(), 0),
+                    (tile_off.raw(), 0),
+                    (tile_cnt.raw(), 0),
+                    (exp_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_buf.raw(), 0),
+                    (dn_sp.raw(), 0),
+                ],
+                &[(9, bytemuck::bytes_of(&exec_p))],
+                (16, dispatch_tiles, 1),
+                (128, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+
+            let check_f32 = |label: &str, a: &[f32], b: &[f32]| {
+                let mut max_abs = 0.0f32;
+                let mut sum_err_sq = 0.0f64;
+                let mut sum_ref_sq = 0.0f64;
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    assert!(x.is_finite() && y.is_finite(), "{label} T={t_len} non-finite");
+                    let d = (x - y).abs();
+                    max_abs = max_abs.max(d);
+                    sum_err_sq += (d as f64) * (d as f64);
+                    sum_ref_sq += (x as f64) * (x as f64);
+                }
+                let rel_rmse = (sum_err_sq.sqrt() / (sum_ref_sq.sqrt() + 1e-12)) as f32;
+                assert!(
+                    rel_rmse < 5e-3 && max_abs < 5e-2,
+                    "{label} T={t_len} parity mismatch: rel_rmse={rel_rmse:.3e} max_abs={max_abs:.3e}"
+                );
+            };
+            check_f32(
+                "pup_moe_short_prefill_gu",
+                gu_mma.as_slice::<f32>(t_len * 8 * 1024),
+                gu_sp.as_slice::<f32>(t_len * 8 * 1024),
+            );
+            check_f32(
+                "pup_moe_short_prefill_dn",
+                dn_mma.as_slice::<f32>(t_len * 8 * 2048),
+                dn_sp.as_slice::<f32>(t_len * 8 * 2048),
+            );
+        }
+    }
+
+    #[test]
+    fn nontemporal_loads_bit_exact_parity() {
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_gu_std = ctx.pipeline("pup_moe_gu_t1").unwrap();
+        let pso_gu_nt = ctx.pipeline("pup_moe_gu_t1_nt").unwrap();
+        let pso_dn_std = ctx.pipeline("pup_moe_dn2d_t1").unwrap();
+        let pso_dn_nt = ctx.pipeline("pup_moe_dn2d_t1_nt").unwrap();
+        let pso_q8_std = ctx.pipeline("q8_gemv_t1_shortk").unwrap();
+        let pso_q8_nt = ctx.pipeline("q8_gemv_t1_shortk_nt").unwrap();
+
+        let mut seed = 0x1513_CAFE_0000_0001u64;
+        let (lut_f16, experts) = make_synthetic_lut_and_experts(&mut seed, 8);
+        let mut x_rot = vec![0u16; 2048];
+        for v in &mut x_rot {
+            *v = f16::from_f32(lcg_next(&mut seed) * 0.3).to_bits();
+        }
+        let mut mid_rot = vec![0u16; 8 * 512];
+        for v in &mut mid_rot {
+            *v = f16::from_f32(lcg_next(&mut seed) * 0.3).to_bits();
+        }
+        let exp_ids = [0u32, 1, 2, 3, 4, 5, 6, 7];
+        let mut sm_host = [0u32; 256];
+        for i in 0..8 {
+            sm_host[i] = i as u32;
+        }
+
+        let x_buf = MtlBuffer::from_slice(&ctx.device, &x_rot).unwrap();
+        let mid_buf = MtlBuffer::from_slice(&ctx.device, &mid_rot).unwrap();
+        let ids_buf = MtlBuffer::from_slice(&ctx.device, &exp_ids).unwrap();
+        let exp_buf = MtlBuffer::from_slice(&ctx.device, &experts).unwrap();
+        let lut_buf = MtlBuffer::from_slice(&ctx.device, &lut_f16).unwrap();
+        let sm_buf = MtlBuffer::from_slice(&ctx.device, &sm_host).unwrap();
+        let gu_std = MtlBuffer::alloc(&ctx.device, 8 * 1024 * 4).unwrap();
+        let gu_nt = MtlBuffer::alloc(&ctx.device, 8 * 1024 * 4).unwrap();
+        let dn_std = MtlBuffer::alloc(&ctx.device, 8 * 2048 * 4).unwrap();
+        let dn_nt = MtlBuffer::alloc(&ctx.device, 8 * 2048 * 4).unwrap();
+
+        let exec_p = PupMoeExecParams {
+            top_k: 8,
+            use_slot_map: 1,
+            do_inject: 0,
+            t: 1,
+            apply_sgate_sigmoid: 0,
+        };
+
+        // Q8 GEMV T=1 shortk vs shortk_nt
+        let (m, n) = (256usize, 2048usize);
+        let mut q8_x = vec![0u16; n];
+        for v in &mut q8_x {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.25);
+        }
+        let mut q8_q = vec![0u8; m * n];
+        for q in &mut q8_q {
+            *q = ((lcg_next(&mut seed) * 0.5 + 0.5) * 254.0) as u8;
+        }
+        let mut q8_s = vec![0u16; m * (n / 128)];
+        for s in &mut q8_s {
+            *s = f16::from_f32(0.002 + 0.008 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+        }
+        let q8_x_buf = MtlBuffer::from_slice(&ctx.device, &q8_x).unwrap();
+        let q8_q_buf = MtlBuffer::from_slice(&ctx.device, &q8_q).unwrap();
+        let q8_s_buf = MtlBuffer::from_slice(&ctx.device, &q8_s).unwrap();
+        let q8_y_std = MtlBuffer::alloc(&ctx.device, m * 2).unwrap();
+        let q8_y_nt = MtlBuffer::alloc(&ctx.device, m * 2).unwrap();
+        let q8_p = Q8GemvParams {
+            m: m as u32,
+            n: n as u32,
+            b: 1,
+            out_f32: 0,
+        };
+
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        for (pso, out_b) in [(pso_gu_std, &gu_std), (pso_gu_nt, &gu_nt)] {
+            MetalContext::dispatch_2d(
+                &enc,
+                pso,
+                &[
+                    (x_buf.raw(), 0),
+                    (ids_buf.raw(), 0),
+                    (exp_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_buf.raw(), 0),
+                    (out_b.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (128, 1, 1),
+            );
+        }
+        for (pso, out_b) in [(pso_dn_std, &dn_std), (pso_dn_nt, &dn_nt)] {
+            MetalContext::dispatch_2d(
+                &enc,
+                pso,
+                &[
+                    (mid_buf.raw(), 0),
+                    (ids_buf.raw(), 0),
+                    (exp_buf.raw(), 0),
+                    (lut_buf.raw(), 0),
+                    (sm_buf.raw(), 0),
+                    (out_b.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&exec_p))],
+                (8, 8, 1),
+                (256, 1, 1),
+            );
+        }
+        for (pso, out_b) in [(pso_q8_std, &q8_y_std), (pso_q8_nt, &q8_y_nt)] {
+            MetalContext::dispatch_1d(
+                &enc,
+                pso,
+                &[
+                    (q8_x_buf.raw(), 0),
+                    (q8_q_buf.raw(), 0),
+                    (q8_s_buf.raw(), 0),
+                    (out_b.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&q8_p))],
+                (m.div_ceil(8), 1, 1),
+                (32, 1, 1),
+            );
+        }
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        assert_eq!(
+            gu_nt.as_slice::<u32>(8 * 1024),
+            gu_std.as_slice::<u32>(8 * 1024),
+            "pup_moe_gu_t1_nt must be 0-ULP bit-exact"
+        );
+        assert_eq!(
+            dn_nt.as_slice::<u32>(8 * 2048),
+            dn_std.as_slice::<u32>(8 * 2048),
+            "pup_moe_dn2d_t1_nt must be 0-ULP bit-exact"
+        );
+        assert_eq!(
+            q8_y_nt.as_slice::<u16>(m),
+            q8_y_std.as_slice::<u16>(m),
+            "q8_gemv_t1_shortk_nt must be 0-ULP bit-exact"
+        );
+    }
+
+    #[test]
+    fn qsa_topk_1024_env_and_gpu_indexer_parity() {
+        assert_eq!(parse_pups_qsa_topk_env("512"), Some(512));
+        assert_eq!(parse_pups_qsa_topk_env("1024"), Some(1024));
+        assert_eq!(parse_pups_qsa_topk_env("2048"), Some(2048));
+        assert_eq!(parse_pups_qsa_topk_env("9999"), Some(PUPS_QSA_TOPK_MAX));
+        assert_eq!(parse_pups_qsa_topk_env("0"), None);
+        assert_eq!(parse_pups_qsa_topk_env("abc"), None);
+
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_std = ctx.pipeline("qsa_indexer_score_topk").unwrap();
+        let pso_p1 = ctx.pipeline("qsa_indexer_score_topk_split_p1").unwrap();
+        let pso_p2 = ctx.pipeline("qsa_indexer_score_topk_split_merge").unwrap();
+
+        let n_blks = 4096usize;
+        let k_sel = 1024usize;
+        let mut seed = 0xE3B3_1024_5678_9ABCu64;
+        let mut scores = vec![0.0f32; n_blks];
+        for (i, s) in scores.iter_mut().enumerate() {
+            // Unique scores so top-1024 set is uniquely determined.
+            *s = lcg_next(&mut seed) * 10.0 + (i as f32) * 1e-6;
+        }
+
+        let mut ranked: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut expected: Vec<u32> = ranked[..k_sel].iter().map(|&(i, _)| i as u32).collect();
+        expected.sort_unstable();
+
+        let scores_buf = MtlBuffer::from_slice(&ctx.device, &scores).unwrap();
+        let sel_std = MtlBuffer::alloc(&ctx.device, k_sel * 4).unwrap();
+        let sel_split = MtlBuffer::alloc(&ctx.device, k_sel * 4).unwrap();
+        let hist_buf = MtlBuffer::alloc(&ctx.device, 16 * 2048 * 4).unwrap();
+
+        let idx_p = QsaIdxScoreTopkParams {
+            t: 1,
+            n_blks: n_blks as u32,
+            k_sel: k_sel as u32,
+            pos0: (n_blks * 4) as i32,
+            q_raw_stride: 640,
+            eps: NORM_EPS,
+            neg_log2_step: QSA_NEG_LOG2_STEP,
+            pad: 0,
+        };
+
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_std,
+            &[(scores_buf.raw(), 0), (sel_std.raw(), 0)],
+            &[(2, bytemuck::bytes_of(&idx_p))],
+            (1, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_p1,
+            &[(scores_buf.raw(), 0), (hist_buf.raw(), 0)],
+            &[(2, bytemuck::bytes_of(&idx_p))],
+            (16, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_p2,
+            &[
+                (scores_buf.raw(), 0),
+                (hist_buf.raw(), 0),
+                (sel_split.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&idx_p))],
+            (1, 1, 1),
+            (256, 1, 1),
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        let mut got_std = sel_std.as_slice::<u32>(k_sel).to_vec();
+        got_std.sort_unstable();
+        let mut got_split = sel_split.as_slice::<u32>(k_sel).to_vec();
+        got_split.sort_unstable();
+        assert_eq!(
+            got_std, expected,
+            "qsa_indexer_score_topk at k_sel=1024 must match exact CPU top-1024"
+        );
+        assert_eq!(
+            got_split, expected,
+            "qsa_indexer_score_topk_split_p1+merge at k_sel=1024 must match exact CPU top-1024"
+        );
     }
 }

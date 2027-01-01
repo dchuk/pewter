@@ -5591,3 +5591,252 @@ kernel void qsa_tree_kv_compact(
         }
     }
 }
+
+// =============================================================================
+// Opt-In Non-Temporal Streaming-KV QSA TQ4 Decode (`PEWTER_NONTEMPORAL_LOADS=1`,
+// `trymirai/uzu` Apple GPU cache-control): streams cold KV cache blocks with
+// `__builtin_nontemporal_load` so active weights & states stay hot in L2 (0-ULP).
+// =============================================================================
+
+static inline float qsa_tq4_kdot_tok_nt(
+    const device uchar* kcp,
+    float4 sk,
+    const thread float (&qa)[4],
+    const thread float (&qb)[4])
+{
+    const uchar b0 = __builtin_nontemporal_load(kcp + 0u);
+    const uchar b1 = __builtin_nontemporal_load(kcp + 32u);
+    const uchar b2 = __builtin_nontemporal_load(kcp + 64u);
+    const uchar b3 = __builtin_nontemporal_load(kcp + 96u);
+    float dot = metal::fma(qa[0], kTq4Centroids[b0 & 0x0Fu], qb[0] * kTq4Centroids[b0 >> 4]) * sk.x;
+    dot = metal::fma(metal::fma(qa[1], kTq4Centroids[b1 & 0x0Fu], qb[1] * kTq4Centroids[b1 >> 4]), sk.y, dot);
+    dot = metal::fma(metal::fma(qa[2], kTq4Centroids[b2 & 0x0Fu], qb[2] * kTq4Centroids[b2 >> 4]), sk.z, dot);
+    dot = metal::fma(metal::fma(qa[3], kTq4Centroids[b3 & 0x0Fu], qb[3] * kTq4Centroids[b3 >> 4]), sk.w, dot);
+    return dot;
+}
+
+static inline void qsa_tq4_vacc_tok_nt(
+    const device uchar* vcp,
+    float4 sv,
+    thread float (&acca)[4],
+    thread float (&accb)[4])
+{
+    const uchar b0 = __builtin_nontemporal_load(vcp + 0u);
+    const uchar b1 = __builtin_nontemporal_load(vcp + 32u);
+    const uchar b2 = __builtin_nontemporal_load(vcp + 64u);
+    const uchar b3 = __builtin_nontemporal_load(vcp + 96u);
+    acca[0] = metal::fma(sv.x, kTq4Centroids[b0 & 0x0Fu], acca[0]);
+    accb[0] = metal::fma(sv.x, kTq4Centroids[b0 >> 4],    accb[0]);
+    acca[1] = metal::fma(sv.y, kTq4Centroids[b1 & 0x0Fu], acca[1]);
+    accb[1] = metal::fma(sv.y, kTq4Centroids[b1 >> 4],    accb[1]);
+    acca[2] = metal::fma(sv.z, kTq4Centroids[b2 & 0x0Fu], acca[2]);
+    accb[2] = metal::fma(sv.z, kTq4Centroids[b2 >> 4],    accb[2]);
+    acca[3] = metal::fma(sv.w, kTq4Centroids[b3 & 0x0Fu], acca[3]);
+    accb[3] = metal::fma(sv.w, kTq4Centroids[b3 >> 4],    accb[3]);
+}
+
+static inline void qsa_tq4_step4_branchless_nt(
+    const device uchar* kc0,
+    const device half4* ks4,
+    const device uchar* vc0,
+    const device half4* vs4,
+    const thread float (&qa)[4],
+    const thread float (&qb)[4],
+    thread float (&acca)[4],
+    thread float (&accb)[4],
+    thread float& m,
+    thread float& l)
+{
+    const float d0 = metal::simd_sum(qsa_tq4_kdot_tok_nt(kc0 +   0ul, float4(__builtin_nontemporal_load(ks4 + 0)), qa, qb));
+    const float d1 = metal::simd_sum(qsa_tq4_kdot_tok_nt(kc0 + 128ul, float4(__builtin_nontemporal_load(ks4 + 1)), qa, qb));
+    const float d2 = metal::simd_sum(qsa_tq4_kdot_tok_nt(kc0 + 256ul, float4(__builtin_nontemporal_load(ks4 + 2)), qa, qb));
+    const float d3 = metal::simd_sum(qsa_tq4_kdot_tok_nt(kc0 + 384ul, float4(__builtin_nontemporal_load(ks4 + 3)), qa, qb));
+
+    const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));
+    const bool has_m = (l > 0.0f);
+    const float new_m = has_m ? metal::max(m, m4) : m4;
+    const float alpha = has_m ? metal::fast::exp2(m - new_m) : 0.0f;
+    const float p0 = metal::fast::exp2(d0 - new_m);
+    const float p1 = metal::fast::exp2(d1 - new_m);
+    const float p2 = metal::fast::exp2(d2 - new_m);
+    const float p3 = metal::fast::exp2(d3 - new_m);
+    l = metal::fma(l, alpha, (p0 + p1) + (p2 + p3));
+    m = new_m;
+
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        acca[b] *= alpha;
+        accb[b] *= alpha;
+    }
+    qsa_tq4_vacc_tok_nt(vc0 +   0ul, float4(__builtin_nontemporal_load(vs4 + 0)) * p0, acca, accb);
+    qsa_tq4_vacc_tok_nt(vc0 + 128ul, float4(__builtin_nontemporal_load(vs4 + 1)) * p1, acca, accb);
+    qsa_tq4_vacc_tok_nt(vc0 + 256ul, float4(__builtin_nontemporal_load(vs4 + 2)) * p2, acca, accb);
+    qsa_tq4_vacc_tok_nt(vc0 + 384ul, float4(__builtin_nontemporal_load(vs4 + 3)) * p3, acca, accb);
+}
+
+static inline void qsa_tq4_step1_tail_nt(
+    const device uchar* kcp,
+    const device half4* ksp,
+    const device uchar* vcp,
+    const device half4* vsp,
+    const thread float (&qa)[4],
+    const thread float (&qb)[4],
+    thread float (&acca)[4],
+    thread float (&accb)[4],
+    thread float& m,
+    thread float& l)
+{
+    const float dot = metal::simd_sum(qsa_tq4_kdot_tok_nt(kcp, float4(__builtin_nontemporal_load(ksp)), qa, qb));
+    const bool has_m = (l > 0.0f);
+    const float new_m = has_m ? metal::max(m, dot) : dot;
+    const float alpha = has_m ? metal::fast::exp2(m - new_m) : 0.0f;
+    const float pr = metal::fast::exp2(dot - new_m);
+    l = metal::fma(l, alpha, pr);
+    m = new_m;
+
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        acca[b] *= alpha;
+        accb[b] *= alpha;
+    }
+    qsa_tq4_vacc_tok_nt(vcp, float4(__builtin_nontemporal_load(vsp)) * pr, acca, accb);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qsa_tq4_attn_decode_nt(
+    const device bfloat* q          [[buffer(0)]],
+    const device uchar*  k_codes    [[buffer(1)]],
+    const device half*   k_scales   [[buffer(2)]],
+    const device uchar*  v_codes    [[buffer(3)]],
+    const device half*   v_scales   [[buffer(4)]],
+    const device int*    sel_blocks [[buffer(5)]],
+    const device bfloat* gate       [[buffer(6)]],
+    device bfloat*       out_direct [[buffer(7)]],
+    device float*        part_o     [[buffer(8)]],
+    device float*        part_m     [[buffer(9)]],
+    device float*        part_l     [[buffer(10)]],
+    constant QsaTq4AttnParams& p    [[buffer(11)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr int D = 256;
+    constexpr int NB = 4;
+    constexpr int C_TOK = 128;
+    constexpr int COMPRESS = 4;
+
+    const uint kv_h = tgid.y;
+    const uint q_sp = tgid.z;
+    const uint q_idx = q_sp / p.splits;
+    const uint sp    = q_sp % p.splits;
+    if (kv_h >= 2u || q_idx >= p.l_q) {
+        return;
+    }
+    const uint q_h = kv_h * 8u + sg;
+    const float scale_log2 = p.scale * M_LOG2E_F;
+
+    const device bfloat* qp = q + (ulong(q_h) * ulong(p.l_q) + ulong(q_idx)) * ulong(D);
+    float qa[NB], qb[NB], acca[NB], accb[NB];
+    #pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        const uint g0 = uint(b) * 64u + lane * 2u;
+        qa[b] = float(qp[g0]) * tq4_sign(g0);
+        qb[b] = float(qp[g0 + 1u]) * tq4_sign(g0 + 1u);
+        fwht_64_scaled(qa[b], qb[b], lane);
+        qa[b] *= scale_log2;
+        qb[b] *= scale_log2;
+        acca[b] = 0.0f;
+        accb[b] = 0.0f;
+    }
+    float m = -1e30f;
+    float l = 0.0f;
+
+    const device uchar* kc_head = k_codes  + ulong(kv_h) * ulong(p.k_cap) * ulong(C_TOK) + ulong(lane);
+    const device half4* ks_head = reinterpret_cast<const device half4*>(
+        k_scales + ulong(kv_h) * ulong(p.k_cap) * ulong(NB));
+    const device uchar* vc_head = v_codes  + ulong(kv_h) * ulong(p.k_cap) * ulong(C_TOK) + ulong(lane);
+    const device half4* vs_head = reinterpret_cast<const device half4*>(
+        v_scales + ulong(kv_h) * ulong(p.k_cap) * ulong(NB));
+
+    const int q_end = p.past_len + int(q_idx) + 1;
+    const int complete_blks = q_end / COMPRESS;
+
+    if (p.has_sparse == 0u) {
+        const int b_start = (int(sp) * complete_blks) / int(p.splits);
+        const int b_end   = ((int(sp) + 1) * complete_blks) / int(p.splits);
+        const int tok_end = (sp + 1u == p.splits) ? q_end : (b_end * COMPRESS);
+        int tok = b_start * COMPRESS;
+        const device uchar* kc_p = kc_head + ulong(tok) * ulong(C_TOK);
+        const device half4* ks_p = ks_head + ulong(tok);
+        const device uchar* vc_p = vc_head + ulong(tok) * ulong(C_TOK);
+        const device half4* vs_p = vs_head + ulong(tok);
+        for (; tok + 4 <= tok_end; tok += 4, kc_p += 512ul, ks_p += 4ul, vc_p += 512ul, vs_p += 4ul) {
+            qsa_tq4_step4_branchless_nt(kc_p, ks_p, vc_p, vs_p, qa, qb, acca, accb, m, l);
+        }
+        for (; tok < tok_end; ++tok, kc_p += 128ul, ks_p += 1ul, vc_p += 128ul, vs_p += 1ul) {
+            qsa_tq4_step1_tail_nt(kc_p, ks_p, vc_p, vs_p, qa, qb, acca, accb, m, l);
+        }
+    } else {
+        const ulong blk_base = ulong(q_idx) * ulong(p.k_sel);
+        const int b_start = (int(sp) * p.k_sel) / int(p.splits);
+        const int b_end   = ((int(sp) + 1) * p.k_sel) / int(p.splits);
+        for (int bi = b_start; bi < b_end; ++bi) {
+            const int blk = sel_blocks[blk_base + ulong(bi)];
+            if (blk >= 0 && blk < complete_blks) {
+                const ulong tok0 = ulong(blk) * 4ul;
+                qsa_tq4_step4_branchless_nt(
+                    kc_head + tok0 * ulong(C_TOK),
+                    ks_head + tok0,
+                    vc_head + tok0 * ulong(C_TOK),
+                    vs_head + tok0,
+                    qa, qb, acca, accb, m, l);
+            }
+        }
+        if (sp + 1u == p.splits) {
+            const int tail_start = complete_blks * COMPRESS;
+            const device uchar* kc_p = kc_head + ulong(tail_start) * ulong(C_TOK);
+            const device half4* ks_p = ks_head + ulong(tail_start);
+            const device uchar* vc_p = vc_head + ulong(tail_start) * ulong(C_TOK);
+            const device half4* vs_p = vs_head + ulong(tail_start);
+            for (int tok = tail_start; tok < q_end; ++tok, kc_p += 128ul, ks_p += 1ul, vc_p += 128ul, vs_p += 1ul) {
+                qsa_tq4_step1_tail_nt(kc_p, ks_p, vc_p, vs_p, qa, qb, acca, accb, m, l);
+            }
+        }
+    }
+
+    if (p.splits == 1u) {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        const ulong gate_base = (ulong(q_idx) * 16ul + ulong(q_h)) * ulong(D);
+        device bfloat* op = (p.has_gate != 0u)
+            ? (out_direct + gate_base)
+            : (out_direct + (ulong(q_h) * ulong(p.l_q) + ulong(q_idx)) * ulong(D));
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            float a = acca[b] * inv_l;
+            float bv = accb[b] * inv_l;
+            fwht_64_scaled(a, bv, lane);
+            const uint g0 = uint(b) * 64u + lane * 2u;
+            float oa = a * tq4_sign(g0);
+            float ob = bv * tq4_sign(g0 + 1u);
+            if (p.has_gate != 0u) {
+                oa *= pups_sigmoid_f32(float(gate[gate_base + ulong(g0)]));
+                ob *= pups_sigmoid_f32(float(gate[gate_base + ulong(g0 + 1u)]));
+            }
+            op[g0]      = bfloat(oa);
+            op[g0 + 1u] = bfloat(ob);
+        }
+    } else {
+        const ulong slot = (ulong(q_h) * ulong(p.l_q) + ulong(q_idx)) * ulong(p.splits) + ulong(sp);
+        device float* po = part_o + slot * ulong(D);
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const uint g0 = uint(b) * 64u + lane * 2u;
+            po[g0]      = acca[b];
+            po[g0 + 1u] = accb[b];
+        }
+        if (lane == 0u) {
+            part_m[slot] = (l > 0.0f) ? m : -INFINITY;
+            part_l[slot] = l;
+        }
+    }
+}

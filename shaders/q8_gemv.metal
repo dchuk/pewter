@@ -3585,3 +3585,363 @@ kernel void q8_gemm_yt_m16_n64_bf16(
     }
 }
 #endif // __METAL_VERSION__ >= 320
+
+// =============================================================================
+// 13. Opt-In Non-Temporal Streaming-Weight T=1 Q8 GEMV & LM-Head Kernels
+//     (`PEWTER_NONTEMPORAL_LOADS=1`, `trymirai/uzu` Apple GPU cache-control)
+//     Streams single-use Q8 weights & scales via `__builtin_nontemporal_load`
+//     while keeping activations `x` cached in L1/L2 (0-ULP bit-exact!).
+// =============================================================================
+
+// Grid: threadgroups = ((M + 7) / 8, 1, 1), threadsPerThreadgroup = (128, 1, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void q8_gemv_t1_nt(
+    const device bfloat* x  [[buffer(0)]],
+    const device uchar*  q  [[buffer(1)]],
+    const device half*   s  [[buffer(2)]],
+    device bfloat*       y  [[buffer(3)]],
+    constant Q8GemvParams& p [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint row0 = (tg_id * 4u + sg) * 2u;
+    if (row0 >= p.M) {
+        return;
+    }
+    const bool has_r1 = (row0 + 1u) < p.M;
+    const uint n_groups = p.N >> 7;
+    const uint n_chunks512 = p.N >> 9;
+    const uint row_u4 = p.N >> 4;
+    const uint row_u32 = p.N >> 2;
+    const uint grp_in_iter = lane >> 3;
+
+    const device uint4* q4_0 = reinterpret_cast<const device uint4*>(q) + ulong(row0) * ulong(row_u4);
+    const device uint4* q4_1 = q4_0 + ulong(row_u4);
+    const device half*  s0   = s + ulong(row0) * ulong(n_groups);
+    const device half*  s1   = s0 + ulong(n_groups);
+    const device uint4* x4   = reinterpret_cast<const device uint4*>(x);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    if (has_r1) {
+        for (uint ch = 0u; ch < n_chunks512; ++ch) {
+            const uint g = ch * 4u + grp_in_iter;
+            const uint u4_idx = ch * 32u + lane;
+            const uint4 xa = x4[ulong(u4_idx) * 2ul];
+            const uint4 xc = x4[ulong(u4_idx) * 2ul + 1ul];
+            const uint4 v0 = __builtin_nontemporal_load(q4_0 + u4_idx);
+            const uint4 v1 = __builtin_nontemporal_load(q4_1 + u4_idx);
+            const float sc0 = float(__builtin_nontemporal_load(s0 + g));
+            const float sc1 = float(__builtin_nontemporal_load(s1 + g));
+
+            float d0 = 0.0f;
+            float d1 = 0.0f;
+            {
+                const float4 xf = bf4_to_f4(xa.xy);
+                d0 = q8_dot_u32_f4(v0.x, xf, d0);
+                d1 = q8_dot_u32_f4(v1.x, xf, d1);
+            }
+            {
+                const float4 xf = bf4_to_f4(xa.zw);
+                d0 = q8_dot_u32_f4(v0.y, xf, d0);
+                d1 = q8_dot_u32_f4(v1.y, xf, d1);
+            }
+            {
+                const float4 xf = bf4_to_f4(xc.xy);
+                d0 = q8_dot_u32_f4(v0.z, xf, d0);
+                d1 = q8_dot_u32_f4(v1.z, xf, d1);
+            }
+            {
+                const float4 xf = bf4_to_f4(xc.zw);
+                d0 = q8_dot_u32_f4(v0.w, xf, d0);
+                d1 = q8_dot_u32_f4(v1.w, xf, d1);
+            }
+            acc0 = metal::fma(sc0, d0, acc0);
+            acc1 = metal::fma(sc1, d1, acc1);
+        }
+    } else {
+        for (uint ch = 0u; ch < n_chunks512; ++ch) {
+            const uint g = ch * 4u + grp_in_iter;
+            const uint u4_idx = ch * 32u + lane;
+            const uint4 xa = x4[ulong(u4_idx) * 2ul];
+            const uint4 xc = x4[ulong(u4_idx) * 2ul + 1ul];
+            const uint4 v0 = __builtin_nontemporal_load(q4_0 + u4_idx);
+            float d0 = 0.0f;
+            d0 = q8_dot_u32_f4(v0.x, bf4_to_f4(xa.xy), d0);
+            d0 = q8_dot_u32_f4(v0.y, bf4_to_f4(xa.zw), d0);
+            d0 = q8_dot_u32_f4(v0.z, bf4_to_f4(xc.xy), d0);
+            d0 = q8_dot_u32_f4(v0.w, bf4_to_f4(xc.zw), d0);
+            acc0 = metal::fma(float(__builtin_nontemporal_load(s0 + g)), d0, acc0);
+        }
+    }
+
+    const uint g_rem_start = n_chunks512 * 4u;
+    if (g_rem_start < n_groups) {
+        const device uint* q1_0 = reinterpret_cast<const device uint*>(q) + ulong(row0) * ulong(row_u32);
+        const device uint* q1_1 = q1_0 + ulong(row_u32);
+        const device uint2* x2  = reinterpret_cast<const device uint2*>(x);
+        for (uint g = g_rem_start; g < n_groups; ++g) {
+            const uint idx = g * 32u + lane;
+            const float4 xf = bf4_to_f4(x2[idx]);
+            const float d0 = q8_dot_u32_f4(__builtin_nontemporal_load(q1_0 + idx), xf, 0.0f);
+            acc0 = metal::fma(float(__builtin_nontemporal_load(s0 + g)), d0, acc0);
+            if (has_r1) {
+                const float d1 = q8_dot_u32_f4(__builtin_nontemporal_load(q1_1 + idx), xf, 0.0f);
+                acc1 = metal::fma(float(__builtin_nontemporal_load(s1 + g)), d1, acc1);
+            }
+        }
+    }
+
+    acc0 = metal::simd_sum(acc0);
+    if (has_r1) {
+        acc1 = metal::simd_sum(acc1);
+    }
+    if (lane == 0u) {
+        y[row0] = bfloat(acc0);
+        if (has_r1) {
+            y[row0 + 1u] = bfloat(acc1);
+        }
+    }
+}
+
+// Grid: threadgroups = ((M + 7) / 8, 1, 1), threadsPerThreadgroup = (32, 1, 1)
+[[max_total_threads_per_threadgroup(32)]]
+kernel void q8_gemv_t1_shortk_nt(
+    const device bfloat* x  [[buffer(0)]],
+    const device uchar*  q  [[buffer(1)]],
+    const device half*   s  [[buffer(2)]],
+    device bfloat*       y  [[buffer(3)]],
+    constant Q8GemvParams& p [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint sub_id = lane >> 3;
+    const uint sub_l  = lane & 7u;
+    const uint row0 = (tg_id * 4u + sub_id) * 2u;
+    if (row0 >= p.M) {
+        return;
+    }
+    const bool has_r1 = (row0 + 1u) < p.M;
+    const uint n_groups = p.N >> 7;
+    const uint row_u4 = p.N >> 4;
+
+    const device uint4* q4_0 = reinterpret_cast<const device uint4*>(q) + ulong(row0) * ulong(row_u4);
+    const device uint4* q4_1 = q4_0 + ulong(row_u4);
+    const device half*  s0   = s + ulong(row0) * ulong(n_groups);
+    const device half*  s1   = s0 + ulong(n_groups);
+    const device uint4* x4   = reinterpret_cast<const device uint4*>(x);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    if (has_r1) {
+        for (uint g = 0u; g < n_groups; ++g) {
+            const uint u4_idx = g * 8u + sub_l;
+            const uint4 xa = x4[ulong(u4_idx) * 2ul];
+            const uint4 xc = x4[ulong(u4_idx) * 2ul + 1ul];
+            const uint4 v0 = __builtin_nontemporal_load(q4_0 + u4_idx);
+            const uint4 v1 = __builtin_nontemporal_load(q4_1 + u4_idx);
+            float d0 = 0.0f;
+            float d1 = 0.0f;
+            {
+                const float4 xf = bf4_to_f4(xa.xy);
+                d0 = q8_dot_u32_f4(v0.x, xf, d0);
+                d1 = q8_dot_u32_f4(v1.x, xf, d1);
+            }
+            {
+                const float4 xf = bf4_to_f4(xa.zw);
+                d0 = q8_dot_u32_f4(v0.y, xf, d0);
+                d1 = q8_dot_u32_f4(v1.y, xf, d1);
+            }
+            {
+                const float4 xf = bf4_to_f4(xc.xy);
+                d0 = q8_dot_u32_f4(v0.z, xf, d0);
+                d1 = q8_dot_u32_f4(v1.z, xf, d1);
+            }
+            {
+                const float4 xf = bf4_to_f4(xc.zw);
+                d0 = q8_dot_u32_f4(v0.w, xf, d0);
+                d1 = q8_dot_u32_f4(v1.w, xf, d1);
+            }
+            acc0 = metal::fma(float(__builtin_nontemporal_load(s0 + g)), d0, acc0);
+            acc1 = metal::fma(float(__builtin_nontemporal_load(s1 + g)), d1, acc1);
+        }
+    } else {
+        for (uint g = 0u; g < n_groups; ++g) {
+            const uint u4_idx = g * 8u + sub_l;
+            const uint4 xa = x4[ulong(u4_idx) * 2ul];
+            const uint4 xc = x4[ulong(u4_idx) * 2ul + 1ul];
+            const uint4 v0 = __builtin_nontemporal_load(q4_0 + u4_idx);
+            float d0 = 0.0f;
+            d0 = q8_dot_u32_f4(v0.x, bf4_to_f4(xa.xy), d0);
+            d0 = q8_dot_u32_f4(v0.y, bf4_to_f4(xa.zw), d0);
+            d0 = q8_dot_u32_f4(v0.z, bf4_to_f4(xc.xy), d0);
+            d0 = q8_dot_u32_f4(v0.w, bf4_to_f4(xc.zw), d0);
+            acc0 = metal::fma(float(__builtin_nontemporal_load(s0 + g)), d0, acc0);
+        }
+    }
+
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(1));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(2));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(4));
+    if (has_r1) {
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(1));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(2));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(4));
+    }
+    if (sub_l == 0u) {
+        y[row0] = bfloat(acc0);
+        if (has_r1) {
+            y[row0 + 1u] = bfloat(acc1);
+        }
+    }
+}
+
+// Grid: threadgroups = ((M + 3) / 4, 1, 1), threadsPerThreadgroup = (128, 1, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void q8_gemv_t1_32l1r_nt(
+    const device bfloat* x  [[buffer(0)]],
+    const device uchar*  q  [[buffer(1)]],
+    const device half*   s  [[buffer(2)]],
+    device bfloat*       y  [[buffer(3)]],
+    constant Q8GemvParams& p [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint row = tg_id * 4u + sg;
+    if (row >= p.M) {
+        return;
+    }
+    const uint n_groups = p.N >> 7;
+    const uint row_u4   = p.N >> 4;
+    const device uint4* q4 = reinterpret_cast<const device uint4*>(q) + ulong(row) * ulong(row_u4);
+    const device half*  sp = s + ulong(row) * ulong(n_groups);
+    const device uint4* x4 = reinterpret_cast<const device uint4*>(x);
+
+    float acc = 0.0f;
+    for (uint k_base = 0u; k_base < p.N; k_base += 1024u) {
+        const uint k_cur = k_base + lane * 32u;
+        if (k_cur < p.N) {
+            const uint g = k_cur >> 7;
+            const uint q_idx = k_cur >> 4;
+            const uint x_idx = k_cur >> 3;
+            float qsum = 0.0f;
+            float xsum = 0.0f;
+            #pragma unroll
+            for (uint h = 0u; h < 2u; ++h) {
+                const uint4 wv = __builtin_nontemporal_load(q4 + q_idx + h);
+                const uint4 xa = x4[x_idx + h * 2u];
+                const uint4 xc = x4[x_idx + h * 2u + 1u];
+                const float4 v0 = bf4_to_f4(xa.xy);
+                const float4 v1 = bf4_to_f4(xa.zw);
+                const float4 v2 = bf4_to_f4(xc.xy);
+                const float4 v3 = bf4_to_f4(xc.zw);
+                const float4 sv = (v0 + v1) + (v2 + v3);
+                xsum += (sv.x + sv.y) + (sv.z + sv.w);
+                qsum += (metal::dot(float4(as_type<uchar4>(wv.x)), v0) + metal::dot(float4(as_type<uchar4>(wv.y)), v1))
+                      + (metal::dot(float4(as_type<uchar4>(wv.z)), v2) + metal::dot(float4(as_type<uchar4>(wv.w)), v3));
+            }
+            acc = metal::fma(float(__builtin_nontemporal_load(sp + g)), metal::fma(-127.0f, xsum, qsum), acc);
+        }
+    }
+
+    acc = metal::simd_sum(acc);
+    if (lane == 0u) {
+        y[row] = bfloat(acc);
+    }
+}
+
+// Grid: threadgroups = ((M + 7) / 8, 1, 1), threadsPerThreadgroup = (32, 1, 1)
+[[max_total_threads_per_threadgroup(32)]]
+kernel void q8_lm_head_t1_shortk_nt(
+    const device bfloat* x      [[buffer(0)]],
+    const device uchar*  q      [[buffer(1)]],
+    const device half*   s      [[buffer(2)]],
+    device float*        logits [[buffer(3)]],
+    constant Q8GemvParams& p    [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint sub_id = lane >> 3;
+    const uint sub_l  = lane & 7u;
+    const uint row0 = (tg_id * 4u + sub_id) * 2u;
+    if (row0 >= p.M) {
+        return;
+    }
+    const bool has_r1 = (row0 + 1u) < p.M;
+    const uint n_groups = p.N >> 7;
+    const uint row_u4 = p.N >> 4;
+
+    const device uint4* q4_0 = reinterpret_cast<const device uint4*>(q) + ulong(row0) * ulong(row_u4);
+    const device uint4* q4_1 = q4_0 + ulong(row_u4);
+    const device half*  s0   = s + ulong(row0) * ulong(n_groups);
+    const device half*  s1   = s0 + ulong(n_groups);
+    const device uint4* x4   = reinterpret_cast<const device uint4*>(x);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    if (has_r1) {
+        for (uint g = 0u; g < n_groups; ++g) {
+            const uint u4_idx = g * 8u + sub_l;
+            const uint4 xa = x4[ulong(u4_idx) * 2ul];
+            const uint4 xc = x4[ulong(u4_idx) * 2ul + 1ul];
+            const uint4 v0 = __builtin_nontemporal_load(q4_0 + u4_idx);
+            const uint4 v1 = __builtin_nontemporal_load(q4_1 + u4_idx);
+            float d0 = 0.0f;
+            float d1 = 0.0f;
+            {
+                const float4 xf = bf4_to_f4(xa.xy);
+                d0 = q8_dot_u32_f4(v0.x, xf, d0);
+                d1 = q8_dot_u32_f4(v1.x, xf, d1);
+            }
+            {
+                const float4 xf = bf4_to_f4(xa.zw);
+                d0 = q8_dot_u32_f4(v0.y, xf, d0);
+                d1 = q8_dot_u32_f4(v1.y, xf, d1);
+            }
+            {
+                const float4 xf = bf4_to_f4(xc.xy);
+                d0 = q8_dot_u32_f4(v0.z, xf, d0);
+                d1 = q8_dot_u32_f4(v1.z, xf, d1);
+            }
+            {
+                const float4 xf = bf4_to_f4(xc.zw);
+                d0 = q8_dot_u32_f4(v0.w, xf, d0);
+                d1 = q8_dot_u32_f4(v1.w, xf, d1);
+            }
+            acc0 = metal::fma(float(__builtin_nontemporal_load(s0 + g)), d0, acc0);
+            acc1 = metal::fma(float(__builtin_nontemporal_load(s1 + g)), d1, acc1);
+        }
+    } else {
+        for (uint g = 0u; g < n_groups; ++g) {
+            const uint u4_idx = g * 8u + sub_l;
+            const uint4 xa = x4[ulong(u4_idx) * 2ul];
+            const uint4 xc = x4[ulong(u4_idx) * 2ul + 1ul];
+            const uint4 v0 = __builtin_nontemporal_load(q4_0 + u4_idx);
+            float d0 = 0.0f;
+            d0 = q8_dot_u32_f4(v0.x, bf4_to_f4(xa.xy), d0);
+            d0 = q8_dot_u32_f4(v0.y, bf4_to_f4(xa.zw), d0);
+            d0 = q8_dot_u32_f4(v0.z, bf4_to_f4(xc.xy), d0);
+            d0 = q8_dot_u32_f4(v0.w, bf4_to_f4(xc.zw), d0);
+            acc0 = metal::fma(float(__builtin_nontemporal_load(s0 + g)), d0, acc0);
+        }
+    }
+
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(1));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(2));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(4));
+    if (has_r1) {
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(1));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(2));
+        acc1 += metal::simd_shuffle_xor(acc1, ushort(4));
+    }
+    if (sub_l == 0u) {
+        logits[row0] = acc0;
+        if (has_r1) {
+            logits[row0 + 1u] = acc1;
+        }
+    }
+}

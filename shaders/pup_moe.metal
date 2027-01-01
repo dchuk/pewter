@@ -3685,3 +3685,882 @@ kernel void pup_write_sentinel_u32(
 {
     atomic_store_explicit(sentinel, p.stamp, memory_order_relaxed);
 }
+
+// =============================================================================
+// 8. Sprint Batch A1 Kernels:
+//    - Bit-exact progressive SSD MoE prefix reduce + resume inject (`PUPS_PROGRESSIVE_SSD_MOE`)
+//    - Grouped short-prefill MoE (`9 <= T <= 64`, `PUPS_SHORT_PREFILL_MOE`)
+//    - Non-temporal streaming weight T=1 MoE variants (`PEWTER_NONTEMPORAL_LOADS`)
+// =============================================================================
+
+struct PupMoeProgReduceParams {
+    uint prefix_len; // contiguous resident router prefix [0..prefix_len)
+    uint do_inject;  // 1 -> in-place 4-stream HC inject; 0 -> write [2048] bf16
+    uint pad0;
+    uint pad1;
+};
+
+// Stage 1 progressive prefix accumulator: reduces `sh_out * s_gate` + contiguous resident
+// router prefix `k in [0..prefix_len)` in exact router order into `prog_acc[2048]` (8 KiB)
+// while SSD cold misses finish loading.
+// Grid: threadgroups = (8, 1, 1), threadsPerThreadgroup = (256, 1, 1)
+[[max_total_threads_per_threadgroup(256)]]
+kernel void pup_moe_t1_reduce_prefix(
+    const device float*             dn_2d    [[buffer(0)]], // [8, 2048] f32
+    const device float*             exp_w    [[buffer(1)]], // [8] f32
+    const device bfloat*            sh_out   [[buffer(2)]], // [2048] bf16
+    const device float*             s_gate   [[buffer(3)]], // [1] f32
+    device float*                   prog_acc [[buffer(4)]], // [2048] f32
+    constant PupMoeProgReduceParams& p       [[buffer(5)]],
+    uint col [[thread_position_in_grid]])
+{
+    if (col >= 2048u) {
+        return;
+    }
+    const uint lim = metal::min(p.prefix_len, 8u);
+    float acc = float(sh_out[col]) * s_gate[0];
+    for (uint k = 0u; k < lim; ++k) {
+        acc = metal::fma(exp_w[k], dn_2d[ulong(k) * 2048ul + ulong(col)], acc);
+    }
+    prog_acc[col] = acc;
+}
+
+// Stage 2 progressive resume + 4-stream HC inject: resumes from `prog_acc[col]` at
+// `k = prefix_len..8` in exact router order (0-ULP bit-exact with `pup_moe_t1_reduce_combine_inject`).
+// Grid: threadgroups = (8, 1, 1), threadsPerThreadgroup = (256, 1, 1)
+[[max_total_threads_per_threadgroup(256)]]
+kernel void pup_moe_t1_reduce_resume_inject(
+    const device float*             dn_2d     [[buffer(0)]], // [8, 2048] f32
+    const device float*             exp_w     [[buffer(1)]], // [8] f32
+    const device float*             prog_acc  [[buffer(2)]], // [2048] f32
+    const device bfloat*            inj_w     [[buffer(3)]], // [4] bf16
+    device bfloat*                  h_4stream [[buffer(4)]], // [8192] bf16 (or [2048] if do_inject == 0)
+    constant PupMoeProgReduceParams& p        [[buffer(5)]],
+    uint col [[thread_position_in_grid]])
+{
+    if (col >= 2048u) {
+        return;
+    }
+    const uint start_k = metal::min(p.prefix_len, 8u);
+    float acc = prog_acc[col];
+    for (uint k = start_k; k < 8u; ++k) {
+        acc = metal::fma(exp_w[k], dn_2d[ulong(k) * 2048ul + ulong(col)], acc);
+    }
+    const bfloat mlp_bf = bfloat(acc);
+    if (p.do_inject != 0u) {
+        const float sub = float(mlp_bf);
+        const float w0 = float(inj_w[0]), w1 = float(inj_w[1]);
+        const float w2 = float(inj_w[2]), w3 = float(inj_w[3]);
+        h_4stream[0ul * 2048ul + ulong(col)] = bfloat(float(h_4stream[0ul * 2048ul + ulong(col)]) + float(bfloat(sub * w0)));
+        h_4stream[1ul * 2048ul + ulong(col)] = bfloat(float(h_4stream[1ul * 2048ul + ulong(col)]) + float(bfloat(sub * w1)));
+        h_4stream[2ul * 2048ul + ulong(col)] = bfloat(float(h_4stream[2ul * 2048ul + ulong(col)]) + float(bfloat(sub * w2)));
+        h_4stream[3ul * 2048ul + ulong(col)] = bfloat(float(h_4stream[3ul * 2048ul + ulong(col)]) + float(bfloat(sub * w3)));
+    } else {
+        h_4stream[col] = mlp_bf;
+    }
+}
+
+// Grouped short-prefill MoE gate_up_proj for 9 <= T <= 64 (`PUPS_SHORT_PREFILL_MOE`):
+// Reuses each expert weight load across up to 4 token pairs in exact per-row dot order
+// with zero barriers inside the K-loop (clean alternative to adaptive BM MMA tiles).
+// Grid: threadgroups = (8, dispatch_tiles, 1), threadsPerThreadgroup = (128, 1, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void pup_moe_short_prefill_gu(
+    const device half*   x_f16       [[buffer(0)]], // [T, 2048] f16
+    const device uint*   n_tiles_buf [[buffer(1)]], // [3] (n_tiles = n_tiles_buf[2])
+    const device ushort* tile_e      [[buffer(2)]], // [max_tiles]
+    const device uint*   tile_off    [[buffer(3)]], // [max_tiles]
+    const device ushort* tile_cnt    [[buffer(4)]], // [max_tiles]
+    const device uint*   sorted_tok  [[buffer(5)]], // [T * 8] u32
+    const device uchar*  experts_buf [[buffer(6)]], // [N_slots, 909312]
+    const device half*   lut_f16     [[buffer(7)]], // [328, 4] f16
+    const device uint*   slot_map    [[buffer(8)]], // [256]
+    device float*        out         [[buffer(9)]], // [T * 8, 1024] f32
+    constant PupMoeExecParams& p     [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint M32 = 32u;
+    constexpr uint NB512 = 4u;
+    constexpr uint OUT_DIM = 1024u;
+    constexpr uint IN_DIM4 = 512u; // 2048 / 4
+
+    const uint t_idx = tgid.y;
+    const uint n_tiles = n_tiles_buf[0] + n_tiles_buf[1];
+    if (t_idx >= n_tiles) {
+        return;
+    }
+    const uint cnt = uint(tile_cnt[t_idx]);
+    if (cnt == 0u) {
+        return;
+    }
+    const uint exp_id  = uint(tile_e[t_idx]);
+    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
+    if (p.use_slot_map != 0u && slot_id == 0xFFFFFFFFu) {
+        return;
+    }
+    const uint off = tile_off[t_idx];
+
+    threadgroup uint4 tg_u4[164];   // 2,624 B LUT
+    threadgroup uint4 tg_x_u4[256]; // 4,096 B x_f16[tok0] for cnt <= 2 (total 6,720 B)
+    threadgroup half4* tg_lut = reinterpret_cast<threadgroup half4*>(tg_u4);
+    threadgroup half4* tg_x   = reinterpret_cast<threadgroup half4*>(tg_x_u4);
+    const device uint4* lut4  = reinterpret_cast<const device uint4*>(lut_f16);
+    tg_u4[tid] = lut4[tid];
+    if (tid < 36u) {
+        tg_u4[tid + 128u] = lut4[tid + 128u];
+    }
+    if (cnt <= 2u) {
+        const uint xi = sorted_tok[off];
+        const device uint4* x_u4 = reinterpret_cast<const device uint4*>(x_f16) + ulong(xi) * 256ul;
+        tg_x_u4[tid]        = x_u4[tid];
+        tg_x_u4[tid + 128u] = x_u4[tid + 128u];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tile = tgid.x * 4u + sg;
+    if (tile >= M32) {
+        return;
+    }
+
+    const device uchar* ep = experts_buf + ulong(slot_id) * kPupExpertStrideBytes;
+    const ulong blk0 = ulong(tile) * ulong(NB512);
+    const device uint4* lo_base = reinterpret_cast<const device uint4*>(ep + kPupGuLoOff) + blk0 * 256ul + ulong(lane);
+    const device uint4* hi_base = reinterpret_cast<const device uint4*>(ep + kPupGuHiOff) + blk0 * 32ul  + ulong(lane);
+    const device half2* sc_base = reinterpret_cast<const device half2*>(ep + kPupGuScOff) + blk0 * 32ul  + ulong(lane);
+    const uint out_row = tile * 32u + lane;
+
+    if (cnt == 1u) {
+        float acc = 0.0f;
+        for (uint kb = 0u; kb < NB512; ++kb) {
+            const uint4 hi = hi_base[ulong(kb) * 32ul];
+            const half2 sc = sc_base[ulong(kb) * 32ul];
+            const device uint4* lo_kb = lo_base + ulong(kb) * 256ul;
+            const threadgroup half4* x_kb = tg_x + kb * 128u;
+            half4 s0a = half4(0.0h), s0b = half4(0.0h);
+            uint4 v = lo_kb[0u];
+            for (uint g = 0u; g < 4u; ++g) {
+                const uint4 vn = lo_kb[(g + 1u) * 32u];
+                const uint hw = ((g < 2u) ? hi.x : hi.y) >> ((g & 1u) * 16u);
+                PUP_UNPACK_W4_1(tg_lut, x_kb + g * 16u, v, hw, s0a, s0b);
+                v = vn;
+            }
+            const half4 s0 = s0a + s0b;
+            acc = metal::fma(float(sc.x), (float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)), acc);
+
+            half4 s1a = half4(0.0h), s1b = half4(0.0h);
+            for (uint g = 4u; g < 8u; ++g) {
+                const uint4 vn = (g < 7u) ? lo_kb[(g + 1u) * 32u] : v;
+                const uint hw = ((g < 6u) ? hi.z : hi.w) >> ((g & 1u) * 16u);
+                PUP_UNPACK_W4_1(tg_lut, x_kb + g * 16u, v, hw, s1a, s1b);
+                v = vn;
+            }
+            const half4 s1 = s1a + s1b;
+            acc = metal::fma(float(sc.y), (float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w)), acc);
+        }
+        out[ulong(off) * ulong(OUT_DIM) + ulong(out_row)] = acc;
+    } else if (cnt == 2u) {
+        const device half4* x4_all = reinterpret_cast<const device half4*>(x_f16);
+        const device half4* x1_ptr = x4_all + ulong(sorted_tok[off + 1u]) * ulong(IN_DIM4);
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (uint kb = 0u; kb < NB512; ++kb) {
+            const uint4 hi = hi_base[ulong(kb) * 32ul];
+            const half2 sc = sc_base[ulong(kb) * 32ul];
+            const device uint4* lo_kb = lo_base + ulong(kb) * 256ul;
+            const threadgroup half4* x0_kb = tg_x + kb * 128u;
+            const ulong k4_kb = ulong(kb) * 128ul;
+            uint4 v = lo_kb[0u];
+            for (uint h = 0u; h < 2u; ++h) {
+                const uint g_base = h * 4u;
+                half4 s0a_0 = half4(0.0h), s0b_0 = half4(0.0h);
+                half4 s0a_1 = half4(0.0h), s0b_1 = half4(0.0h);
+                for (uint gi = 0u; gi < 4u; ++gi) {
+                    const uint g = g_base + gi;
+                    const uint4 vn = (g < 7u) ? lo_kb[(g + 1u) * 32u] : v;
+                    const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
+                    uint hb = hi_w >> ((gi & 1u) * 16u);
+                    const threadgroup half4* xg0 = x0_kb + g * 16u;
+                    const device half4* xg1 = x1_ptr + k4_kb + ulong(g * 16u);
+                    for (uint w = 0u; w < 4u; ++w) {
+                        const uchar4 b = as_type<uchar4>(v[w]);
+                        const half4 w0 = tg_lut[PUP_LUT_IDX0(b, hb)];
+                        s0a_0 = metal::fma(w0, xg0[w * 4u + 0u], s0a_0);
+                        s0a_1 = metal::fma(w0, xg1[w * 4u + 0u], s0a_1);
+                        const half4 w1 = tg_lut[PUP_LUT_IDX1(b, hb)];
+                        s0b_0 = metal::fma(w1, xg0[w * 4u + 1u], s0b_0);
+                        s0b_1 = metal::fma(w1, xg1[w * 4u + 1u], s0b_1);
+                        const half4 w2 = tg_lut[PUP_LUT_IDX2(b, hb)];
+                        s0a_0 = metal::fma(w2, xg0[w * 4u + 2u], s0a_0);
+                        s0a_1 = metal::fma(w2, xg1[w * 4u + 2u], s0a_1);
+                        const half4 w3 = tg_lut[PUP_LUT_IDX3(b, hb)];
+                        s0b_0 = metal::fma(w3, xg0[w * 4u + 3u], s0b_0);
+                        s0b_1 = metal::fma(w3, xg1[w * 4u + 3u], s0b_1);
+                        hb >>= 4;
+                    }
+                    v = vn;
+                }
+                const half4 s0_0 = s0a_0 + s0b_0;
+                const half4 s0_1 = s0a_1 + s0b_1;
+                const float sc_f = (h == 0u) ? float(sc.x) : float(sc.y);
+                acc0 = metal::fma(sc_f, (float(s0_0.x) + float(s0_0.y)) + (float(s0_0.z) + float(s0_0.w)), acc0);
+                acc1 = metal::fma(sc_f, (float(s0_1.x) + float(s0_1.y)) + (float(s0_1.z) + float(s0_1.w)), acc1);
+            }
+        }
+        out[ulong(off + 0u) * ulong(OUT_DIM) + ulong(out_row)] = acc0;
+        out[ulong(off + 1u) * ulong(OUT_DIM) + ulong(out_row)] = acc1;
+    } else {
+        // Grouped 4-token-pair weight reuse in exact per-row dot order (0 stack arrays!).
+        const device half4* x4_all = reinterpret_cast<const device half4*>(x_f16);
+        for (uint p_start = 0u; p_start < cnt; p_start += 4u) {
+            const uint n_sub = metal::min(4u, cnt - p_start);
+            const ulong xo0 = ulong(sorted_tok[off + p_start + 0u]) * ulong(IN_DIM4);
+            const ulong xo1 = (n_sub > 1u) ? (ulong(sorted_tok[off + p_start + 1u]) * ulong(IN_DIM4)) : xo0;
+            const ulong xo2 = (n_sub > 2u) ? (ulong(sorted_tok[off + p_start + 2u]) * ulong(IN_DIM4)) : xo0;
+            const ulong xo3 = (n_sub > 3u) ? (ulong(sorted_tok[off + p_start + 3u]) * ulong(IN_DIM4)) : xo0;
+            const device half4* xp0 = x4_all + xo0;
+            const device half4* xp1 = x4_all + xo1;
+            const device half4* xp2 = x4_all + xo2;
+            const device half4* xp3 = x4_all + xo3;
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+            for (uint kb = 0u; kb < NB512; ++kb) {
+                const uint4 hi = hi_base[ulong(kb) * 32ul];
+                const half2 sc = sc_base[ulong(kb) * 32ul];
+                const device uint4* lo_kb = lo_base + ulong(kb) * 256ul;
+                const ulong k4_kb = ulong(kb) * 128ul;
+                uint4 v = lo_kb[0u];
+                for (uint h = 0u; h < 2u; ++h) {
+                    const uint g_base = h * 4u;
+                    half4 s0a = half4(0.0h), s0b = half4(0.0h);
+                    half4 s1a = half4(0.0h), s1b = half4(0.0h);
+                    half4 s2a = half4(0.0h), s2b = half4(0.0h);
+                    half4 s3a = half4(0.0h), s3b = half4(0.0h);
+                    for (uint gi = 0u; gi < 4u; ++gi) {
+                        const uint g = g_base + gi;
+                        const uint4 vn = (g < 7u) ? lo_kb[(g + 1u) * 32u] : v;
+                        const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
+                        uint hb = hi_w >> ((gi & 1u) * 16u);
+                        const ulong k4_g = k4_kb + ulong(g * 16u);
+                        const device half4* xg0 = xp0 + k4_g;
+                        const device half4* xg1 = xp1 + k4_g;
+                        const device half4* xg2 = xp2 + k4_g;
+                        const device half4* xg3 = xp3 + k4_g;
+                        for (uint w = 0u; w < 4u; ++w) {
+                            const uchar4 b = as_type<uchar4>(v[w]);
+                            const half4 w0 = tg_lut[PUP_LUT_IDX0(b, hb)];
+                            s0a = metal::fma(w0, xg0[w * 4u + 0u], s0a);
+                            s1a = metal::fma(w0, xg1[w * 4u + 0u], s1a);
+                            s2a = metal::fma(w0, xg2[w * 4u + 0u], s2a);
+                            s3a = metal::fma(w0, xg3[w * 4u + 0u], s3a);
+                            const half4 w1 = tg_lut[PUP_LUT_IDX1(b, hb)];
+                            s0b = metal::fma(w1, xg0[w * 4u + 1u], s0b);
+                            s1b = metal::fma(w1, xg1[w * 4u + 1u], s1b);
+                            s2b = metal::fma(w1, xg2[w * 4u + 1u], s2b);
+                            s3b = metal::fma(w1, xg3[w * 4u + 1u], s3b);
+                            const half4 w2 = tg_lut[PUP_LUT_IDX2(b, hb)];
+                            s0a = metal::fma(w2, xg0[w * 4u + 2u], s0a);
+                            s1a = metal::fma(w2, xg1[w * 4u + 2u], s1a);
+                            s2a = metal::fma(w2, xg2[w * 4u + 2u], s2a);
+                            s3a = metal::fma(w2, xg3[w * 4u + 2u], s3a);
+                            const half4 w3 = tg_lut[PUP_LUT_IDX3(b, hb)];
+                            s0b = metal::fma(w3, xg0[w * 4u + 3u], s0b);
+                            s1b = metal::fma(w3, xg1[w * 4u + 3u], s1b);
+                            s2b = metal::fma(w3, xg2[w * 4u + 3u], s2b);
+                            s3b = metal::fma(w3, xg3[w * 4u + 3u], s3b);
+                            hb >>= 4;
+                        }
+                        v = vn;
+                    }
+                    const half4 s0 = s0a + s0b;
+                    const half4 s1 = s1a + s1b;
+                    const half4 s2 = s2a + s2b;
+                    const half4 s3 = s3a + s3b;
+                    const float sc_f = (h == 0u) ? float(sc.x) : float(sc.y);
+                    acc0 = metal::fma(sc_f, (float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)), acc0);
+                    acc1 = metal::fma(sc_f, (float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w)), acc1);
+                    acc2 = metal::fma(sc_f, (float(s2.x) + float(s2.y)) + (float(s2.z) + float(s2.w)), acc2);
+                    acc3 = metal::fma(sc_f, (float(s3.x) + float(s3.y)) + (float(s3.z) + float(s3.w)), acc3);
+                }
+            }
+            out[ulong(off + p_start + 0u) * ulong(OUT_DIM) + ulong(out_row)] = acc0;
+            if (n_sub > 1u) out[ulong(off + p_start + 1u) * ulong(OUT_DIM) + ulong(out_row)] = acc1;
+            if (n_sub > 2u) out[ulong(off + p_start + 2u) * ulong(OUT_DIM) + ulong(out_row)] = acc2;
+            if (n_sub > 3u) out[ulong(off + p_start + 3u) * ulong(OUT_DIM) + ulong(out_row)] = acc3;
+        }
+    }
+}
+
+// Grouped short-prefill MoE down_proj for 9 <= T <= 64 (`PUPS_SHORT_PREFILL_MOE`):
+// Reuses each expert weight load across up to 4 token pairs in exact per-row dot order.
+// Grid: threadgroups = (16, dispatch_tiles, 1), threadsPerThreadgroup = (128, 1, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void pup_moe_short_prefill_dn(
+    const device half*   mid_f16     [[buffer(0)]], // [T * 8, 512] f16
+    const device uint*   n_tiles_buf [[buffer(1)]], // [3]
+    const device ushort* tile_e      [[buffer(2)]], // [max_tiles]
+    const device uint*   tile_off    [[buffer(3)]], // [max_tiles]
+    const device ushort* tile_cnt    [[buffer(4)]], // [max_tiles]
+    const device uchar*  experts_buf [[buffer(5)]], // [N_slots, 909312]
+    const device half*   lut_f16     [[buffer(6)]], // [328, 4] f16
+    const device uint*   slot_map    [[buffer(7)]], // [256]
+    device float*        out         [[buffer(8)]], // [T * 8, 2048] f32
+    constant PupMoeExecParams& p     [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint M32 = 64u;
+    constexpr uint OUT_DIM = 2048u;
+    constexpr uint IN_DIM4 = 128u; // 512 / 4
+
+    const uint t_idx = tgid.y;
+    const uint n_tiles = n_tiles_buf[0] + n_tiles_buf[1];
+    if (t_idx >= n_tiles) {
+        return;
+    }
+    const uint cnt = uint(tile_cnt[t_idx]);
+    if (cnt == 0u) {
+        return;
+    }
+    const uint exp_id  = uint(tile_e[t_idx]);
+    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
+    if (p.use_slot_map != 0u && slot_id == 0xFFFFFFFFu) {
+        return;
+    }
+    const uint off = tile_off[t_idx];
+
+    threadgroup uint4 tg_u4[164];   // 2,624 B LUT
+    threadgroup uint4 tg_m_u4[128]; // 2,048 B mid_f16[off..off+cnt] for cnt <= 2 (total 4,672 B)
+    threadgroup half4* tg_lut = reinterpret_cast<threadgroup half4*>(tg_u4);
+    threadgroup half4* tg_m   = reinterpret_cast<threadgroup half4*>(tg_m_u4);
+    const device uint4* lut4  = reinterpret_cast<const device uint4*>(lut_f16);
+    tg_u4[tid] = lut4[tid];
+    if (tid < 36u) {
+        tg_u4[tid + 128u] = lut4[tid + 128u];
+    }
+    if (cnt <= 2u) {
+        const device uint4* mid4_off = reinterpret_cast<const device uint4*>(mid_f16) + ulong(off) * 64ul;
+        const uint n_u4 = cnt * 64u;
+        if (tid < n_u4) {
+            tg_m_u4[tid] = mid4_off[tid];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tile = tgid.x * 4u + sg;
+    if (tile >= M32) {
+        return;
+    }
+
+    const device uchar* ep = experts_buf + ulong(slot_id) * kPupExpertStrideBytes;
+    const ulong blk0 = ulong(tile);
+    const device uint4* lo_kb = reinterpret_cast<const device uint4*>(ep + kPupDnLoOff) + blk0 * 256ul + ulong(lane);
+    const uint4 hi = (reinterpret_cast<const device uint4*>(ep + kPupDnHiOff))[blk0 * 32ul + ulong(lane)];
+    const half2 sc = (reinterpret_cast<const device half2*>(ep + kPupDnScOff))[blk0 * 32ul + ulong(lane)];
+    const uint out_row = tile * 32u + lane;
+
+    if (cnt == 1u) {
+        half4 s0a = half4(0.0h), s0b = half4(0.0h);
+        uint4 v = lo_kb[0u];
+        for (uint g = 0u; g < 4u; ++g) {
+            const uint4 vn = lo_kb[(g + 1u) * 32u];
+            const uint hw = ((g < 2u) ? hi.x : hi.y) >> ((g & 1u) * 16u);
+            PUP_UNPACK_W4_1(tg_lut, tg_m + g * 16u, v, hw, s0a, s0b);
+            v = vn;
+        }
+        const half4 s0 = s0a + s0b;
+        float acc = float(sc.x) * ((float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)));
+
+        half4 s1a = half4(0.0h), s1b = half4(0.0h);
+        for (uint g = 4u; g < 8u; ++g) {
+            const uint4 vn = (g < 7u) ? lo_kb[(g + 1u) * 32u] : v;
+            const uint hw = ((g < 6u) ? hi.z : hi.w) >> ((g & 1u) * 16u);
+            PUP_UNPACK_W4_1(tg_lut, tg_m + g * 16u, v, hw, s1a, s1b);
+            v = vn;
+        }
+        const half4 s1 = s1a + s1b;
+        acc = metal::fma(float(sc.y), (float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w)), acc);
+        out[ulong(off) * ulong(OUT_DIM) + ulong(out_row)] = acc;
+    } else if (cnt == 2u) {
+        float acc0 = 0.0f, acc1 = 0.0f;
+        uint4 v = lo_kb[0u];
+        for (uint h = 0u; h < 2u; ++h) {
+            const uint g_base = h * 4u;
+            half4 s0a_0 = half4(0.0h), s0b_0 = half4(0.0h);
+            half4 s0a_1 = half4(0.0h), s0b_1 = half4(0.0h);
+            for (uint gi = 0u; gi < 4u; ++gi) {
+                const uint g = g_base + gi;
+                const uint4 vn = (g < 7u) ? lo_kb[(g + 1u) * 32u] : v;
+                const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
+                uint hb = hi_w >> ((gi & 1u) * 16u);
+                const threadgroup half4* xg0 = tg_m + g * 16u;
+                const threadgroup half4* xg1 = tg_m + 128u + g * 16u;
+                for (uint w = 0u; w < 4u; ++w) {
+                    const uchar4 b = as_type<uchar4>(v[w]);
+                    const half4 w0 = tg_lut[PUP_LUT_IDX0(b, hb)];
+                    s0a_0 = metal::fma(w0, xg0[w * 4u + 0u], s0a_0);
+                    s0a_1 = metal::fma(w0, xg1[w * 4u + 0u], s0a_1);
+                    const half4 w1 = tg_lut[PUP_LUT_IDX1(b, hb)];
+                    s0b_0 = metal::fma(w1, xg0[w * 4u + 1u], s0b_0);
+                    s0b_1 = metal::fma(w1, xg1[w * 4u + 1u], s0b_1);
+                    const half4 w2 = tg_lut[PUP_LUT_IDX2(b, hb)];
+                    s0a_0 = metal::fma(w2, xg0[w * 4u + 2u], s0a_0);
+                    s0a_1 = metal::fma(w2, xg1[w * 4u + 2u], s0a_1);
+                    const half4 w3 = tg_lut[PUP_LUT_IDX3(b, hb)];
+                    s0b_0 = metal::fma(w3, xg0[w * 4u + 3u], s0b_0);
+                    s0b_1 = metal::fma(w3, xg1[w * 4u + 3u], s0b_1);
+                    hb >>= 4;
+                }
+                v = vn;
+            }
+            const half4 s0_0 = s0a_0 + s0b_0;
+            const half4 s0_1 = s0a_1 + s0b_1;
+            const float sc_f = (h == 0u) ? float(sc.x) : float(sc.y);
+            acc0 = metal::fma(sc_f, (float(s0_0.x) + float(s0_0.y)) + (float(s0_0.z) + float(s0_0.w)), acc0);
+            acc1 = metal::fma(sc_f, (float(s0_1.x) + float(s0_1.y)) + (float(s0_1.z) + float(s0_1.w)), acc1);
+        }
+        out[ulong(off + 0u) * ulong(OUT_DIM) + ulong(out_row)] = acc0;
+        out[ulong(off + 1u) * ulong(OUT_DIM) + ulong(out_row)] = acc1;
+    } else {
+        const device half4* x4_all = reinterpret_cast<const device half4*>(mid_f16);
+        for (uint p_start = 0u; p_start < cnt; p_start += 4u) {
+            const uint n_sub = metal::min(4u, cnt - p_start);
+            const ulong xo0 = ulong(off + p_start + 0u) * ulong(IN_DIM4);
+            const ulong xo1 = (n_sub > 1u) ? (ulong(off + p_start + 1u) * ulong(IN_DIM4)) : xo0;
+            const ulong xo2 = (n_sub > 2u) ? (ulong(off + p_start + 2u) * ulong(IN_DIM4)) : xo0;
+            const ulong xo3 = (n_sub > 3u) ? (ulong(off + p_start + 3u) * ulong(IN_DIM4)) : xo0;
+            const device half4* xp0 = x4_all + xo0;
+            const device half4* xp1 = x4_all + xo1;
+            const device half4* xp2 = x4_all + xo2;
+            const device half4* xp3 = x4_all + xo3;
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            uint4 v = lo_kb[0u];
+
+            for (uint h = 0u; h < 2u; ++h) {
+                const uint g_base = h * 4u;
+                half4 s0a = half4(0.0h), s0b = half4(0.0h);
+                half4 s1a = half4(0.0h), s1b = half4(0.0h);
+                half4 s2a = half4(0.0h), s2b = half4(0.0h);
+                half4 s3a = half4(0.0h), s3b = half4(0.0h);
+                for (uint gi = 0u; gi < 4u; ++gi) {
+                    const uint g = g_base + gi;
+                    const uint4 vn = (g < 7u) ? lo_kb[(g + 1u) * 32u] : v;
+                    const uint hi_w = (h == 0u) ? ((gi < 2u) ? hi.x : hi.y) : ((gi < 2u) ? hi.z : hi.w);
+                    uint hb = hi_w >> ((gi & 1u) * 16u);
+                    const ulong k4_g = ulong(g * 16u);
+                    const device half4* xg0 = xp0 + k4_g;
+                    const device half4* xg1 = xp1 + k4_g;
+                    const device half4* xg2 = xp2 + k4_g;
+                    const device half4* xg3 = xp3 + k4_g;
+                    for (uint w = 0u; w < 4u; ++w) {
+                        const uchar4 b = as_type<uchar4>(v[w]);
+                        const half4 w0 = tg_lut[PUP_LUT_IDX0(b, hb)];
+                        s0a = metal::fma(w0, xg0[w * 4u + 0u], s0a);
+                        s1a = metal::fma(w0, xg1[w * 4u + 0u], s1a);
+                        s2a = metal::fma(w0, xg2[w * 4u + 0u], s2a);
+                        s3a = metal::fma(w0, xg3[w * 4u + 0u], s3a);
+                        const half4 w1 = tg_lut[PUP_LUT_IDX1(b, hb)];
+                        s0b = metal::fma(w1, xg0[w * 4u + 1u], s0b);
+                        s1b = metal::fma(w1, xg1[w * 4u + 1u], s1b);
+                        s2b = metal::fma(w1, xg2[w * 4u + 1u], s2b);
+                        s3b = metal::fma(w1, xg3[w * 4u + 1u], s3b);
+                        const half4 w2 = tg_lut[PUP_LUT_IDX2(b, hb)];
+                        s0a = metal::fma(w2, xg0[w * 4u + 2u], s0a);
+                        s1a = metal::fma(w2, xg1[w * 4u + 2u], s1a);
+                        s2a = metal::fma(w2, xg2[w * 4u + 2u], s2a);
+                        s3a = metal::fma(w2, xg3[w * 4u + 2u], s3a);
+                        const half4 w3 = tg_lut[PUP_LUT_IDX3(b, hb)];
+                        s0b = metal::fma(w3, xg0[w * 4u + 3u], s0b);
+                        s1b = metal::fma(w3, xg1[w * 4u + 3u], s1b);
+                        s2b = metal::fma(w3, xg2[w * 4u + 3u], s2b);
+                        s3b = metal::fma(w3, xg3[w * 4u + 3u], s3b);
+                        hb >>= 4;
+                    }
+                    v = vn;
+                }
+                const half4 s0 = s0a + s0b;
+                const half4 s1 = s1a + s1b;
+                const half4 s2 = s2a + s2b;
+                const half4 s3 = s3a + s3b;
+                const float sc_f = (h == 0u) ? float(sc.x) : float(sc.y);
+                acc0 = metal::fma(sc_f, (float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)), acc0);
+                acc1 = metal::fma(sc_f, (float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w)), acc1);
+                acc2 = metal::fma(sc_f, (float(s2.x) + float(s2.y)) + (float(s2.z) + float(s2.w)), acc2);
+                acc3 = metal::fma(sc_f, (float(s3.x) + float(s3.y)) + (float(s3.z) + float(s3.w)), acc3);
+            }
+            out[ulong(off + p_start + 0u) * ulong(OUT_DIM) + ulong(out_row)] = acc0;
+            if (n_sub > 1u) out[ulong(off + p_start + 1u) * ulong(OUT_DIM) + ulong(out_row)] = acc1;
+            if (n_sub > 2u) out[ulong(off + p_start + 2u) * ulong(OUT_DIM) + ulong(out_row)] = acc2;
+            if (n_sub > 3u) out[ulong(off + p_start + 3u) * ulong(OUT_DIM) + ulong(out_row)] = acc3;
+        }
+    }
+}
+
+// Opt-in Non-Temporal Streaming-Weight T=1 Routed Expert Variants (`PEWTER_NONTEMPORAL_LOADS=1`,
+// `trymirai/uzu` Apple GPU cache-control): streams single-use expert weights with
+// `__builtin_nontemporal_load` so KV cache & activations stay hot in L2 (0-ULP bit-exact!).
+
+// Grid: threadgroups = (8, 8, 1), threadsPerThreadgroup = (128, 1, 1)
+kernel void pup_moe_gu_t1_nt(
+    const device half*  x_rot       [[buffer(0)]],
+    const device uint*  exp_ids     [[buffer(1)]],
+    const device uchar* experts_buf [[buffer(2)]],
+    const device half*  lut_f16     [[buffer(3)]],
+    const device uint*  slot_map    [[buffer(4)]],
+    device float*       out         [[buffer(5)]],
+    constant PupMoeExecParams& p    [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint M32 = 32u;
+    constexpr uint NB512 = 4u;
+    constexpr uint OUT_DIM = 1024u;
+
+    const uint k_slot = tgid.y;
+    if (k_slot >= p.top_k) {
+        return;
+    }
+    const uint exp_id  = exp_ids[k_slot];
+    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
+    if (p.use_slot_map != 0u && slot_id == 0xFFFFFFFFu) {
+        return;
+    }
+    const uint tile = tgid.x * 4u + sg;
+
+    threadgroup uint4 tg_u4[164];
+    threadgroup uint4 tg_x_u4[256];
+    threadgroup half4* tg_lut = reinterpret_cast<threadgroup half4*>(tg_u4);
+    threadgroup half4* tg_x   = reinterpret_cast<threadgroup half4*>(tg_x_u4);
+    const device uint4* lut4  = reinterpret_cast<const device uint4*>(lut_f16);
+    const device uint4* x_u4  = reinterpret_cast<const device uint4*>(x_rot);
+    tg_u4[tid] = lut4[tid];
+    if (tid < 36u) {
+        tg_u4[tid + 128u] = lut4[tid + 128u];
+    }
+    tg_x_u4[tid]        = x_u4[tid];
+    tg_x_u4[tid + 128u] = x_u4[tid + 128u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tile >= M32) {
+        return;
+    }
+    const device uchar* ep = experts_buf + ulong(slot_id) * kPupExpertStrideBytes;
+
+    const ulong blk0 = ulong(tile) * ulong(NB512);
+    const device uint4* lo_base = reinterpret_cast<const device uint4*>(ep + kPupGuLoOff) + blk0 * 256ul + ulong(lane);
+    const device uint4* hi_base = reinterpret_cast<const device uint4*>(ep + kPupGuHiOff) + blk0 * 32ul  + ulong(lane);
+    const device half2* sc_base = reinterpret_cast<const device half2*>(ep + kPupGuScOff) + blk0 * 32ul  + ulong(lane);
+
+    float acc = 0.0f;
+    for (uint kb = 0u; kb < NB512; ++kb) {
+        const uint4 hi = __builtin_nontemporal_load(hi_base + ulong(kb) * 32ul);
+        const half2 sc = __builtin_nontemporal_load(sc_base + ulong(kb) * 32ul);
+        const device uint4* lo_kb = lo_base + ulong(kb) * 256ul;
+        const threadgroup half4* x_kb = tg_x + kb * 128u;
+
+        half4 s0a = half4(0.0h), s0b = half4(0.0h);
+        uint4 v = __builtin_nontemporal_load(lo_kb);
+        for (uint g = 0u; g < 4u; ++g) {
+            const uint4 vn = __builtin_nontemporal_load(lo_kb + (g + 1u) * 32u);
+            const uint hw = ((g < 2u) ? hi.x : hi.y) >> ((g & 1u) * 16u);
+            PUP_UNPACK_W4_1(tg_lut, x_kb + g * 16u, v, hw, s0a, s0b);
+            v = vn;
+        }
+        const half4 s0 = s0a + s0b;
+        acc = metal::fma(float(sc.x), (float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)), acc);
+
+        half4 s1a = half4(0.0h), s1b = half4(0.0h);
+        for (uint g = 4u; g < 8u; ++g) {
+            const uint4 vn = (g < 7u) ? __builtin_nontemporal_load(lo_kb + (g + 1u) * 32u) : v;
+            const uint hw = ((g < 6u) ? hi.z : hi.w) >> ((g & 1u) * 16u);
+            PUP_UNPACK_W4_1(tg_lut, x_kb + g * 16u, v, hw, s1a, s1b);
+            v = vn;
+        }
+        const half4 s1 = s1a + s1b;
+        acc = metal::fma(float(sc.y), (float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w)), acc);
+    }
+
+    out[ulong(k_slot) * ulong(OUT_DIM) + ulong(tile * 32u + lane)] = acc;
+}
+
+// Grid: threadgroups = (8, 8, 1), threadsPerThreadgroup = (256, 1, 1)
+kernel void pup_moe_dn2d_t1_nt(
+    const device half*  mid_rot     [[buffer(0)]],
+    const device uint*  exp_ids     [[buffer(1)]],
+    const device uchar* experts_buf [[buffer(2)]],
+    const device half*  lut_f16     [[buffer(3)]],
+    const device uint*  slot_map    [[buffer(4)]],
+    device float*       out         [[buffer(5)]],
+    constant PupMoeExecParams& p    [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint M32 = 64u;
+    constexpr uint OUT_DIM = 2048u;
+
+    const uint k_slot = tgid.y;
+    if (k_slot >= p.top_k) {
+        return;
+    }
+    const uint exp_id  = exp_ids[k_slot];
+    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
+    if (p.use_slot_map != 0u && slot_id == 0xFFFFFFFFu) {
+        return;
+    }
+    const uint tile = tgid.x * 8u + sg;
+
+    threadgroup uint4 tg_u4[164];
+    threadgroup uint4 tg_m_u4[64];
+    threadgroup half4* tg_lut = reinterpret_cast<threadgroup half4*>(tg_u4);
+    threadgroup half4* tg_m   = reinterpret_cast<threadgroup half4*>(tg_m_u4);
+    const device uint4* lut4  = reinterpret_cast<const device uint4*>(lut_f16);
+    const device uint4* mid4  = reinterpret_cast<const device uint4*>(mid_rot) + ulong(k_slot) * 64ul;
+    if (tid < 164u) {
+        tg_u4[tid] = lut4[tid];
+    } else if (tid < 228u) {
+        tg_m_u4[tid - 164u] = mid4[tid - 164u];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tile >= M32) {
+        return;
+    }
+    const device uchar* ep = experts_buf + ulong(slot_id) * kPupExpertStrideBytes;
+
+    const ulong blk0 = ulong(tile);
+    const device uint4* lo_kb = reinterpret_cast<const device uint4*>(ep + kPupDnLoOff) + blk0 * 256ul + ulong(lane);
+    const uint4 hi = __builtin_nontemporal_load(reinterpret_cast<const device uint4*>(ep + kPupDnHiOff) + blk0 * 32ul + ulong(lane));
+    const half2 sc = __builtin_nontemporal_load(reinterpret_cast<const device half2*>(ep + kPupDnScOff) + blk0 * 32ul + ulong(lane));
+
+    half4 s0a = half4(0.0h), s0b = half4(0.0h);
+    for (uint g = 0u; g < 4u; ++g) {
+        const uint4 v = __builtin_nontemporal_load(lo_kb + g * 32u);
+        const uint hw = ((g < 2u) ? hi.x : hi.y) >> ((g & 1u) * 16u);
+        PUP_UNPACK_W4_1(tg_lut, tg_m + g * 16u, v, hw, s0a, s0b);
+    }
+    const half4 s0 = s0a + s0b;
+    float acc = float(sc.x) * ((float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)));
+
+    half4 s1a = half4(0.0h), s1b = half4(0.0h);
+    for (uint g = 4u; g < 8u; ++g) {
+        const uint4 v = __builtin_nontemporal_load(lo_kb + g * 32u);
+        const uint hw = ((g < 6u) ? hi.z : hi.w) >> ((g & 1u) * 16u);
+        PUP_UNPACK_W4_1(tg_lut, tg_m + g * 16u, v, hw, s1a, s1b);
+    }
+    const half4 s1 = s1a + s1b;
+    acc = metal::fma(float(sc.y), (float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w)), acc);
+
+    out[ulong(k_slot) * ulong(OUT_DIM) + ulong(tile * 32u + lane)] = acc;
+}
+
+// Grid: threadgroups = (8, 8, 1), threadsPerThreadgroup = (64, 1, 1)
+[[max_total_threads_per_threadgroup(64)]]
+kernel void pup_moe_gu_t1_32row_nt(
+    const device half*  x_rot       [[buffer(0)]],
+    const device uint*  exp_ids     [[buffer(1)]],
+    const device uchar* experts_buf [[buffer(2)]],
+    const device half*  lut_f16     [[buffer(3)]],
+    const device uint*  slot_map    [[buffer(4)]],
+    device float*       out         [[buffer(5)]],
+    constant PupMoeExecParams& p    [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint M32 = 32u;
+    constexpr uint NB512 = 4u;
+    constexpr uint OUT_DIM = 1024u;
+
+    const uint k_slot = tgid.y;
+    if (k_slot >= p.top_k) {
+        return;
+    }
+    const uint exp_id  = exp_ids[k_slot];
+    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
+    if (p.use_slot_map != 0u && slot_id == 0xFFFFFFFFu) {
+        return;
+    }
+    const uint tile0 = tgid.x * 4u + sg * 2u;
+    const uint tile1 = tile0 + 1u;
+
+    threadgroup uint4 tg_u4[164];
+    threadgroup uint4 tg_x_u4[256];
+    threadgroup half4* tg_lut = reinterpret_cast<threadgroup half4*>(tg_u4);
+    threadgroup half4* tg_x   = reinterpret_cast<threadgroup half4*>(tg_x_u4);
+    const device uint4* lut4  = reinterpret_cast<const device uint4*>(lut_f16);
+    const device uint4* x_u4  = reinterpret_cast<const device uint4*>(x_rot);
+    tg_u4[tid]        = lut4[tid];
+    tg_u4[tid + 64u]  = lut4[tid + 64u];
+    if (tid < 36u) {
+        tg_u4[tid + 128u] = lut4[tid + 128u];
+    }
+    tg_x_u4[tid]        = x_u4[tid];
+    tg_x_u4[tid + 64u]  = x_u4[tid + 64u];
+    tg_x_u4[tid + 128u] = x_u4[tid + 128u];
+    tg_x_u4[tid + 192u] = x_u4[tid + 192u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tile0 >= M32) {
+        return;
+    }
+    const device uchar* ep = experts_buf + ulong(slot_id) * kPupExpertStrideBytes;
+
+    const ulong blk0_0 = ulong(tile0) * ulong(NB512);
+    const ulong blk0_1 = ulong(tile1) * ulong(NB512);
+    const device uint4* lo_base0 = reinterpret_cast<const device uint4*>(ep + kPupGuLoOff) + blk0_0 * 256ul + ulong(lane);
+    const device uint4* hi_base0 = reinterpret_cast<const device uint4*>(ep + kPupGuHiOff) + blk0_0 * 32ul  + ulong(lane);
+    const device half2* sc_base0 = reinterpret_cast<const device half2*>(ep + kPupGuScOff) + blk0_0 * 32ul  + ulong(lane);
+    const device uint4* lo_base1 = reinterpret_cast<const device uint4*>(ep + kPupGuLoOff) + blk0_1 * 256ul + ulong(lane);
+    const device uint4* hi_base1 = reinterpret_cast<const device uint4*>(ep + kPupGuHiOff) + blk0_1 * 32ul  + ulong(lane);
+    const device half2* sc_base1 = reinterpret_cast<const device half2*>(ep + kPupGuScOff) + blk0_1 * 32ul  + ulong(lane);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint kb = 0u; kb < NB512; ++kb) {
+        const uint4 hi0 = __builtin_nontemporal_load(hi_base0 + ulong(kb) * 32ul);
+        const half2 sc0 = __builtin_nontemporal_load(sc_base0 + ulong(kb) * 32ul);
+        const uint4 hi1 = __builtin_nontemporal_load(hi_base1 + ulong(kb) * 32ul);
+        const half2 sc1 = __builtin_nontemporal_load(sc_base1 + ulong(kb) * 32ul);
+        const device uint4* lo_kb0 = lo_base0 + ulong(kb) * 256ul;
+        const device uint4* lo_kb1 = lo_base1 + ulong(kb) * 256ul;
+        const threadgroup half4* x_kb = tg_x + kb * 128u;
+
+        half4 s0a_0 = half4(0.0h), s0b_0 = half4(0.0h);
+        half4 s0a_1 = half4(0.0h), s0b_1 = half4(0.0h);
+        uint4 v0 = __builtin_nontemporal_load(lo_kb0);
+        uint4 v1 = __builtin_nontemporal_load(lo_kb1);
+        for (uint g = 0u; g < 4u; ++g) {
+            const uint4 v0n = __builtin_nontemporal_load(lo_kb0 + (g + 1u) * 32u);
+            const uint4 v1n = __builtin_nontemporal_load(lo_kb1 + (g + 1u) * 32u);
+            const uint hw0 = ((g < 2u) ? hi0.x : hi0.y) >> ((g & 1u) * 16u);
+            const uint hw1 = ((g < 2u) ? hi1.x : hi1.y) >> ((g & 1u) * 16u);
+            PUP_UNPACK_W4_2(tg_lut, x_kb + g * 16u, v0, hw0, s0a_0, s0b_0, v1, hw1, s0a_1, s0b_1);
+            v0 = v0n;
+            v1 = v1n;
+        }
+        const half4 s0_0 = s0a_0 + s0b_0;
+        const half4 s0_1 = s0a_1 + s0b_1;
+        acc0 = metal::fma(float(sc0.x), (float(s0_0.x) + float(s0_0.y)) + (float(s0_0.z) + float(s0_0.w)), acc0);
+        acc1 = metal::fma(float(sc1.x), (float(s0_1.x) + float(s0_1.y)) + (float(s0_1.z) + float(s0_1.w)), acc1);
+
+        half4 s1a_0 = half4(0.0h), s1b_0 = half4(0.0h);
+        half4 s1a_1 = half4(0.0h), s1b_1 = half4(0.0h);
+        for (uint g = 4u; g < 8u; ++g) {
+            const uint4 v0n = (g < 7u) ? __builtin_nontemporal_load(lo_kb0 + (g + 1u) * 32u) : v0;
+            const uint4 v1n = (g < 7u) ? __builtin_nontemporal_load(lo_kb1 + (g + 1u) * 32u) : v1;
+            const uint hw0 = ((g < 6u) ? hi0.z : hi0.w) >> ((g & 1u) * 16u);
+            const uint hw1 = ((g < 6u) ? hi1.z : hi1.w) >> ((g & 1u) * 16u);
+            PUP_UNPACK_W4_2(tg_lut, x_kb + g * 16u, v0, hw0, s1a_0, s1b_0, v1, hw1, s1a_1, s1b_1);
+            v0 = v0n;
+            v1 = v1n;
+        }
+        const half4 s1_0 = s1a_0 + s1b_0;
+        const half4 s1_1 = s1a_1 + s1b_1;
+        acc0 = metal::fma(float(sc0.y), (float(s1_0.x) + float(s1_0.y)) + (float(s1_0.z) + float(s1_0.w)), acc0);
+        acc1 = metal::fma(float(sc1.y), (float(s1_1.x) + float(s1_1.y)) + (float(s1_1.z) + float(s1_1.w)), acc1);
+    }
+
+    const ulong row_base = ulong(k_slot) * ulong(OUT_DIM);
+    out[row_base + ulong(tile0 * 32u + lane)] = acc0;
+    out[row_base + ulong(tile1 * 32u + lane)] = acc1;
+}
+
+// Grid: threadgroups = (8, 8, 1), threadsPerThreadgroup = (128, 1, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void pup_moe_dn2d_t1_32row_nt(
+    const device half*  mid_rot     [[buffer(0)]],
+    const device uint*  exp_ids     [[buffer(1)]],
+    const device uchar* experts_buf [[buffer(2)]],
+    const device half*  lut_f16     [[buffer(3)]],
+    const device uint*  slot_map    [[buffer(4)]],
+    device float*       out         [[buffer(5)]],
+    constant PupMoeExecParams& p    [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint M32 = 64u;
+    constexpr uint OUT_DIM = 2048u;
+
+    const uint k_slot = tgid.y;
+    if (k_slot >= p.top_k) {
+        return;
+    }
+    const uint exp_id  = exp_ids[k_slot];
+    const uint slot_id = (p.use_slot_map != 0u) ? slot_map[exp_id] : exp_id;
+    if (p.use_slot_map != 0u && slot_id == 0xFFFFFFFFu) {
+        return;
+    }
+    const uint tile0 = tgid.x * 8u + sg * 2u;
+    const uint tile1 = tile0 + 1u;
+
+    threadgroup uint4 tg_u4[164];
+    threadgroup uint4 tg_m_u4[64];
+    threadgroup half4* tg_lut = reinterpret_cast<threadgroup half4*>(tg_u4);
+    threadgroup half4* tg_m   = reinterpret_cast<threadgroup half4*>(tg_m_u4);
+    const device uint4* lut4  = reinterpret_cast<const device uint4*>(lut_f16);
+    const device uint4* mid4  = reinterpret_cast<const device uint4*>(mid_rot) + ulong(k_slot) * 64ul;
+    tg_u4[tid] = lut4[tid];
+    if (tid < 36u) {
+        tg_u4[tid + 128u] = lut4[tid + 128u];
+    }
+    if (tid < 64u) {
+        tg_m_u4[tid] = mid4[tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tile0 >= M32) {
+        return;
+    }
+    const device uchar* ep = experts_buf + ulong(slot_id) * kPupExpertStrideBytes;
+
+    const ulong blk0_0 = ulong(tile0);
+    const ulong blk0_1 = ulong(tile1);
+    const device uint4* lo_kb0 = reinterpret_cast<const device uint4*>(ep + kPupDnLoOff) + blk0_0 * 256ul + ulong(lane);
+    const uint4 hi0 = __builtin_nontemporal_load(reinterpret_cast<const device uint4*>(ep + kPupDnHiOff) + blk0_0 * 32ul + ulong(lane));
+    const half2 sc0 = __builtin_nontemporal_load(reinterpret_cast<const device half2*>(ep + kPupDnScOff) + blk0_0 * 32ul + ulong(lane));
+    const device uint4* lo_kb1 = reinterpret_cast<const device uint4*>(ep + kPupDnLoOff) + blk0_1 * 256ul + ulong(lane);
+    const uint4 hi1 = __builtin_nontemporal_load(reinterpret_cast<const device uint4*>(ep + kPupDnHiOff) + blk0_1 * 32ul + ulong(lane));
+    const half2 sc1 = __builtin_nontemporal_load(reinterpret_cast<const device half2*>(ep + kPupDnScOff) + blk0_1 * 32ul + ulong(lane));
+
+    half4 s0a_0 = half4(0.0h), s0b_0 = half4(0.0h);
+    half4 s0a_1 = half4(0.0h), s0b_1 = half4(0.0h);
+    for (uint g = 0u; g < 4u; ++g) {
+        const uint4 v0 = __builtin_nontemporal_load(lo_kb0 + g * 32u);
+        const uint4 v1 = __builtin_nontemporal_load(lo_kb1 + g * 32u);
+        const uint hw0 = ((g < 2u) ? hi0.x : hi0.y) >> ((g & 1u) * 16u);
+        const uint hw1 = ((g < 2u) ? hi1.x : hi1.y) >> ((g & 1u) * 16u);
+        PUP_UNPACK_W4_2(tg_lut, tg_m + g * 16u, v0, hw0, s0a_0, s0b_0, v1, hw1, s0a_1, s0b_1);
+    }
+    const half4 s0_0 = s0a_0 + s0b_0;
+    const half4 s0_1 = s0a_1 + s0b_1;
+    float acc0 = float(sc0.x) * ((float(s0_0.x) + float(s0_0.y)) + (float(s0_0.z) + float(s0_0.w)));
+    float acc1 = float(sc1.x) * ((float(s0_1.x) + float(s0_1.y)) + (float(s0_1.z) + float(s0_1.w)));
+
+    half4 s1a_0 = half4(0.0h), s1b_0 = half4(0.0h);
+    half4 s1a_1 = half4(0.0h), s1b_1 = half4(0.0h);
+    for (uint g = 4u; g < 8u; ++g) {
+        const uint4 v0 = __builtin_nontemporal_load(lo_kb0 + g * 32u);
+        const uint4 v1 = __builtin_nontemporal_load(lo_kb1 + g * 32u);
+        const uint hw0 = ((g < 6u) ? hi0.z : hi0.w) >> ((g & 1u) * 16u);
+        const uint hw1 = ((g < 6u) ? hi1.z : hi1.w) >> ((g & 1u) * 16u);
+        PUP_UNPACK_W4_2(tg_lut, tg_m + g * 16u, v0, hw0, s1a_0, s1b_0, v1, hw1, s1a_1, s1b_1);
+    }
+    const half4 s1_0 = s1a_0 + s1b_0;
+    const half4 s1_1 = s1a_1 + s1b_1;
+    acc0 = metal::fma(float(sc0.y), (float(s1_0.x) + float(s1_0.y)) + (float(s1_0.z) + float(s1_0.w)), acc0);
+    acc1 = metal::fma(float(sc1.y), (float(s1_1.x) + float(s1_1.y)) + (float(s1_1.z) + float(s1_1.w)), acc1);
+
+    const ulong row_base = ulong(k_slot) * ulong(OUT_DIM);
+    out[row_base + ulong(tile0 * 32u + lane)] = acc0;
+    out[row_base + ulong(tile1 * 32u + lane)] = acc1;
+}

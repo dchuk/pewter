@@ -49,6 +49,28 @@ pub fn block_accept_enabled() -> bool {
     parse_block_accept_env_str(raw.as_deref())
 }
 
+/// Parse `PEWTER_STOCHASTIC_BULK_COPY` environment string (`0` / `false` / `no` / `off` disables
+/// exact stochastic verification over `32..=128`-token `--bulk-copy` draft blocks at
+/// `temperature > 0`; default `true` ON, inspired by `Kryzern/ember-engine` `aea68844`).
+#[inline]
+pub fn parse_stochastic_bulk_copy_env_str(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        None => true,
+    }
+}
+
+/// Returns `true` when exact stochastic `--bulk-copy` verification (`PEWTER_STOCHASTIC_BULK_COPY`,
+/// default `true` ON) is enabled for `temperature > 0`.
+#[inline]
+pub fn stochastic_bulk_copy_enabled() -> bool {
+    let raw = std::env::var("PEWTER_STOCHASTIC_BULK_COPY").ok();
+    parse_stochastic_bulk_copy_env_str(raw.as_deref())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SamplingParams {
     pub temperature: f32,
@@ -163,6 +185,26 @@ impl SamplingPenalties {
     }
 }
 
+/// Convert 32 random bits into a 24-bit uniform float strictly inside `(0.0, 1.0)`
+/// (`trymirai/uzu` PR #1513): computes `(bits >> 8) as f32 * (1.0 / 16_777_216.0)` clamped to
+/// `[f32::MIN_POSITIVE, 1.0 - f32::EPSILON]`.
+///
+/// Guarantees `u` NEVER equals `0.0` or rounds to `1.0`, so Gumbel-max transforms
+/// `-(-u.ln()).ln()` can never produce `inf` or `0.0 * inf = NaN`.
+#[inline]
+pub fn uniform_f32_from_u32(bits: u32) -> f32 {
+    const INV_2_POW_24: f32 = 1.0 / 16_777_216.0;
+    let raw = ((bits >> 8) as f32) * INV_2_POW_24;
+    raw.clamp(f32::MIN_POSITIVE, 1.0 - f32::EPSILON)
+}
+
+/// Convert 64 random bits into a 24-bit uniform float strictly inside `(0.0, 1.0)` via
+/// [`uniform_f32_from_u32`].
+#[inline]
+pub fn uniform_f32_from_u64(bits: u64) -> f32 {
+    uniform_f32_from_u32((bits >> 32) as u32)
+}
+
 /// Lightweight SplitMix64 PRNG (zero extra crate dependencies).
 #[derive(Debug, Clone)]
 pub struct Rng64 {
@@ -193,10 +235,18 @@ impl Rng64 {
         z ^ (z >> 31)
     }
 
-    /// Uniform float in `[0.0, 1.0)`.
+    /// 24-bit uniform float strictly inside `(0.0, 1.0)` (`[f32::MIN_POSITIVE, 1.0 - f32::EPSILON]`).
+    /// Never emits `0.0` or `1.0`, eliminating `ln(0)` and `-ln(-ln(1.0)) = inf` / `NaN` hazards.
     #[inline]
     pub fn next_f32(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
+        uniform_f32_from_u64(self.next_u64())
+    }
+
+    /// Standard Gumbel(0, 1) variate `-ln(-ln(u))`, guaranteed finite for every RNG state.
+    #[inline]
+    pub fn next_gumbel_f32(&mut self) -> f32 {
+        let u = self.next_f32();
+        -(-u.ln()).ln()
     }
 }
 
@@ -787,6 +837,102 @@ pub fn verify_speculative_leviathan_chen(
         compute_sparse_probs_into(bonus_row, params, &mut scratch);
         let bonus = sample_sparse(&scratch, rng);
         (n_accepted, bonus)
+    })
+}
+
+/// Exact temperature/top-p stochastic verification over an arbitrary-length (e.g. `32..=128`-token)
+/// `--bulk-copy` verbatim draft block (`PEWTER_STOCHASTIC_BULK_COPY`, default `true` ON;
+/// `Kryzern/ember-engine` `aea68844`).
+///
+/// For deterministic bulk-copy proposals (`q_j = δ_{drafts[j]}` point-mass at each slot `j`),
+/// exact Sun et al. 2024 `block_accept` and Leviathan-Chen rejection sampling both reduce
+/// identically to:
+/// - Accept `drafts[j]` with exact probability `p_j(drafts[j])`,
+/// - On the first rejection at slot `j`, sample from the exact normalized residual
+///   `(p_j - δ_{drafts[j]})_+ / (1 - p_j(drafts[j]))` (zeroing out `drafts[j]` and renormalizing
+///   the remaining active support),
+/// - If all `k` draft tokens are accepted, sample a bonus token from `p_k`.
+///
+/// Preserves the exact joint target distribution `p_0 * p_1 * ... * p_k` with zero approximation
+/// error and zero `O(V)` heap allocation (reusing thread-local `SPARSE_SCRATCH`). When
+/// `params.is_greedy()` (`temperature <= 0.0`), performs exact 0-ULP greedy argmax verification
+/// across the full `k`-token block.
+pub fn verify_bulk_copy_stochastic(
+    drafts: &[u32],
+    target_logits_all: &[f32],
+    vocab_stride: usize,
+    valid_vocab: usize,
+    params: SamplingParams,
+    rng: &mut Rng64,
+) -> (usize, u32) {
+    let max_rows = if vocab_stride == 0 {
+        0
+    } else {
+        target_logits_all.len() / vocab_stride
+    };
+    if max_rows == 0 || valid_vocab == 0 {
+        return (0, 0);
+    }
+    let k = drafts.len().min(max_rows.saturating_sub(1));
+
+    if params.is_greedy() {
+        for (j, &draft_tok) in drafts.iter().take(k).enumerate() {
+            let row = &target_logits_all[j * vocab_stride..j * vocab_stride + valid_vocab];
+            let target_tok = argmax_token(row);
+            if draft_tok != target_tok {
+                return (j, target_tok);
+            }
+        }
+        let bonus_row = &target_logits_all[k * vocab_stride..k * vocab_stride + valid_vocab];
+        return (k, argmax_token(bonus_row));
+    }
+
+    if k == 0 {
+        let row0 = &target_logits_all[0..valid_vocab];
+        return (0, sample_from_logits(row0, params, rng));
+    }
+
+    SPARSE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+
+        for (j, &draft_tok) in drafts.iter().take(k).enumerate() {
+            let row = &target_logits_all[j * vocab_stride..j * vocab_stride + valid_vocab];
+            compute_sparse_probs_into(row, params, &mut scratch);
+
+            let p_x = sparse_prob_of(&scratch, draft_tok);
+            if p_x >= 1.0 - 1e-7 || (p_x > 0.0 && rng.next_f32() < p_x) {
+                continue;
+            }
+
+            // Rejected at slot j -> exact point-mass residual `(p_j - δ_{draft_tok})_+`:
+            // zero out `draft_tok` and renormalize remaining support.
+            let mut res_sum = 0.0f64;
+            for &mut (tid, ref mut p_val) in scratch.iter_mut() {
+                if tid == draft_tok {
+                    *p_val = 0.0;
+                } else {
+                    res_sum += *p_val as f64;
+                }
+            }
+
+            let corrected = if res_sum > 1e-12 {
+                let inv = (1.0 / res_sum) as f32;
+                for (_, v) in scratch.iter_mut() {
+                    *v *= inv;
+                }
+                sample_sparse(&scratch, rng)
+            } else {
+                // Degenerate numerical edge: all probability mass was on `draft_tok`.
+                draft_tok
+            };
+            return (j, corrected);
+        }
+
+        // All k bulk-copy drafts accepted -> sample exact bonus token from p_k.
+        let bonus_row = &target_logits_all[k * vocab_stride..k * vocab_stride + valid_vocab];
+        compute_sparse_probs_into(bonus_row, params, &mut scratch);
+        let bonus = sample_sparse(&scratch, rng);
+        (k, bonus)
     })
 }
 
@@ -1794,6 +1940,151 @@ mod tests {
         assert!(
             mean_block > mean_lc + 0.10,
             "expected block_accept ({mean_block:.4}) > Leviathan-Chen ({mean_lc:.4}) + 0.10"
+        );
+    }
+
+    #[test]
+    fn rng_24bit_uniform_strictly_inside_open_unit_interval_and_gumbel_finite() {
+        // Exhaustive boundary & extremal 32-bit patterns must NEVER yield 0.0 or 1.0.
+        for bits in [
+            0u32,
+            1,
+            0xFF,
+            0x100,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0xFFFF_FEFF,
+            0xFFFF_FF00,
+            u32::MAX - 1,
+            u32::MAX,
+        ] {
+            let u = uniform_f32_from_u32(bits);
+            assert!(u > 0.0, "u must be strictly > 0.0 for bits={bits:#x}, got {u}");
+            assert!(u < 1.0, "u must be strictly < 1.0 for bits={bits:#x}, got {u}");
+            assert!(u >= f32::MIN_POSITIVE);
+            assert!(u <= 1.0 - f32::EPSILON);
+            let gumbel = -(-u.ln()).ln();
+            assert!(
+                gumbel.is_finite(),
+                "Gumbel(-ln(-ln(u))) must be finite for bits={bits:#x}, u={u}, gumbel={gumbel}"
+            );
+            assert!((0.0f32 * gumbel).is_finite());
+        }
+
+        // Sweep 100k draws from Rng64 verifying strict (0.0, 1.0) and finite Gumbel outputs.
+        let mut rng = Rng64::new(0xDEAD_BEEF_CAFE_BABE);
+        for _ in 0..100_000 {
+            let u = rng.next_f32();
+            assert!(u > 0.0 && u < 1.0);
+            let g = rng.next_gumbel_f32();
+            assert!(g.is_finite());
+        }
+    }
+
+    #[test]
+    fn verify_bulk_copy_stochastic_exact_distribution_and_64_token_blocks() {
+        // 1. Env toggle defaults to true ON; 0/false/no/off disables.
+        assert!(parse_stochastic_bulk_copy_env_str(None));
+        assert!(parse_stochastic_bulk_copy_env_str(Some("1")));
+        assert!(parse_stochastic_bulk_copy_env_str(Some("true")));
+        assert!(!parse_stochastic_bulk_copy_env_str(Some("0")));
+        assert!(!parse_stochastic_bulk_copy_env_str(Some("false")));
+        assert!(!parse_stochastic_bulk_copy_env_str(Some("NO")));
+        assert!(!parse_stochastic_bulk_copy_env_str(Some("off")));
+
+        // 2. Greedy mode over a 64-token bulk-copy block (far beyond DFLASH_NUM_PROPOSALS=7):
+        //    verifies full-accept, mid-block mismatch, and slot-0 mismatch identically.
+        let vocab = 128usize;
+        let k = 64usize;
+        let drafts: Vec<u32> = (0..k).map(|i| (i % vocab) as u32).collect();
+        let mut logits_all = vec![-10.0f32; (k + 1) * vocab];
+        for j in 0..k {
+            logits_all[j * vocab + (drafts[j] as usize)] = 8.0;
+        }
+        logits_all[k * vocab + 99] = 8.0; // bonus token = 99
+
+        let greedy = SamplingParams::default();
+        let mut rng = Rng64::new(101);
+        assert_eq!(
+            verify_bulk_copy_stochastic(&drafts, &logits_all, vocab, vocab, greedy, &mut rng),
+            (64, 99)
+        );
+        // Force mismatch at slot 41 -> expects (41, 120).
+        logits_all[41 * vocab + 120] = 12.0;
+        assert_eq!(
+            verify_bulk_copy_stochastic(&drafts, &logits_all, vocab, vocab, greedy, &mut rng),
+            (41, 120)
+        );
+
+        // 3. Stochastic mode (temperature > 0, top_p < 1.0) on a 48-token sharp verbatim block
+        //    accepts nearly all 48 tokens in one verify step!
+        let k_sharp = 48usize;
+        let drafts_sharp: Vec<u32> = (0..k_sharp).map(|i| (i % 32) as u32).collect();
+        let mut sharp_logits = vec![-20.0f32; (k_sharp + 1) * 32];
+        for j in 0..k_sharp {
+            sharp_logits[j * 32 + (drafts_sharp[j] as usize)] = 10.0;
+        }
+        sharp_logits[k_sharp * 32 + 7] = 10.0;
+        let stoch_params = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.9,
+        };
+        let (n_acc_sharp, bonus_sharp) = verify_bulk_copy_stochastic(
+            &drafts_sharp,
+            &sharp_logits,
+            32,
+            32,
+            stoch_params,
+            &mut rng,
+        );
+        assert_eq!(n_acc_sharp, k_sharp);
+        assert_eq!(bonus_sharp, 7);
+
+        // 4. Exactness proof via Monte Carlo over a 32-token bulk-copy block with non-trivial
+        //    target probabilities at temperature=0.8, top_p=0.92: verify emitted distribution
+        //    matches `compute_probs_top_p` within tight L1 tolerance!
+        let v = 16usize;
+        let params = SamplingParams {
+            temperature: 0.8,
+            top_p: 0.92,
+        };
+        let mut row0 = vec![-3.0f32; v];
+        row0[1] = 2.0;
+        row0[4] = 1.6;
+        row0[9] = 1.2;
+        row0[13] = 0.9;
+        let expected_p0 = compute_probs_top_p(&row0, params);
+
+        let block_len = 32usize;
+        let draft_block = vec![4u32; block_len]; // drafts token 4 at every slot
+        let mut logits_mc = Vec::with_capacity((block_len + 1) * v);
+        for _ in 0..=block_len {
+            logits_mc.extend_from_slice(&row0);
+        }
+
+        let trials = 40_000usize;
+        let mut counts = vec![0usize; v];
+        let mut mc_rng = Rng64::new(2026_0419);
+        for _ in 0..trials {
+            let (n_acc, next_tok) = verify_bulk_copy_stochastic(
+                &draft_block,
+                &logits_mc,
+                v,
+                v,
+                params,
+                &mut mc_rng,
+            );
+            let emitted0 = if n_acc >= 1 { draft_block[0] } else { next_tok };
+            counts[emitted0 as usize] += 1;
+        }
+        let l1: f32 = expected_p0
+            .iter()
+            .zip(counts.iter())
+            .map(|(&p, &c)| (p - (c as f32 / trials as f32)).abs())
+            .sum();
+        assert!(
+            l1 < 0.02,
+            "verify_bulk_copy_stochastic marginal L1 error too large: {l1:.4}"
         );
     }
 }

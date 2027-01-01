@@ -2402,16 +2402,21 @@ pub fn detect_stuck_loop(raw_messages: &[Value], cfg: &StuckDetectorConfig) -> O
         }
     }
 
-    // 1. Consecutive identical tool errors from the same tool.
+    // 1. Consecutive identical tool errors from the same tool (normalizing volatile shell
+    //    metadata such as timestamps, PIDs, durations, and hex addresses; `antirez/ds4` `c3800535`).
     if cfg.error_limit >= 2 && tool_results.len() >= cfg.error_limit {
         let (last_tool, last_err) = tool_results.last().unwrap();
         if !last_err.is_empty()
             && !is_whitelisted_tool(last_tool, cfg)
             && looks_like_tool_error(last_err)
         {
+            let norm_last_err = crate::think_leash::strip_volatile_metadata(last_err);
             let mut run = 0usize;
             for (t, c) in tool_results.iter().rev() {
-                if t == last_tool && c == last_err {
+                if t == last_tool
+                    && (c == last_err
+                        || crate::think_leash::strip_volatile_metadata(c) == norm_last_err)
+                {
                     run += 1;
                 } else {
                     break;
@@ -2470,6 +2475,28 @@ pub fn detect_stuck_loop(raw_messages: &[Value], cfg: &StuckDetectorConfig) -> O
                     "Detected strict alternating tool-call loop ({} <-> {}) for {} consecutive calls.",
                     a.0, b.0, alt_w
                 ),
+            });
+        }
+    }
+
+    // 4. Cross-tool multi-turn loop check (`antirez/ds4` `c3800535`): catches repeated
+    //    `(thinking + reply + tool_name + normalized_args)` rounds even when volatile shell
+    //    metadata (timestamps, PIDs, durations, hex addresses, or JSON key order) changes.
+    if cfg.repeat_limit >= 2 {
+        let cross_cfg = crate::think_leash::CrossToolLoopConfig {
+            max_consecutive_repeats: cfg.repeat_limit,
+            max_window_repeats: cfg.repeat_limit,
+            window_size: cfg.repeat_limit.saturating_mul(2).max(8),
+        };
+        if let Some(cross_trip) =
+            crate::think_leash::CrossToolLoopDetector::observe_messages(raw_messages, cross_cfg)
+            && !is_whitelisted_tool(&cross_trip.tool_name, cfg)
+        {
+            return Some(StuckTrip {
+                kind: StuckTripKind::Repeat,
+                tool: cross_trip.tool_name,
+                count: cross_trip.consecutive_count.max(cross_trip.window_count),
+                summary: cross_trip.reason,
             });
         }
     }
@@ -3284,19 +3311,254 @@ impl SessionMemoryPressure {
 
 /// Trim idle session checkpoints on `backend` according to [`SessionMemoryPressure`]:
 /// - `Normal`: no-op `(0, 0)`.
-/// - `Soft`: evict down to 1 protected hot session (`trim_idle_checkpoints(false)`).
+/// - `Soft`: evict down to 1 protected hot/live-frontier session (`trim_idle_checkpoints(false)`).
 /// - `Warn` / `Critical`: evict down to 0 (`trim_idle_checkpoints(true)`).
+///
+/// Whenever one or more idle checkpoints are evicted, activates the process-wide post-release
+/// refill pause window (`PEWTER_REFILL_PAUSE_SECS`, default `5` s; pure-MIT `gufo-org/gufo`
+/// PR #2756 & #2757) so background warmups do not immediately re-thrash freed memory.
 pub fn trim_sessions_for_pressure_tier(
     backend: &dyn InferenceBackend,
     tier: SessionMemoryPressure,
 ) -> (usize, usize) {
-    match tier {
+    let (evicted, freed) = match tier {
         SessionMemoryPressure::Normal => (0, 0),
         SessionMemoryPressure::Soft => backend.trim_idle_checkpoints(false),
         SessionMemoryPressure::Warn | SessionMemoryPressure::Critical => {
             backend.trim_idle_checkpoints(true)
         }
+    };
+    if evicted > 0 {
+        global_refill_pause_gate().trigger();
     }
+    (evicted, freed)
+}
+
+// =============================================================================
+// Post-Release Refill Pause Gate (`gufo-org/gufo` PR #2756 & #2757) &
+// Mid-Speculative-Block Stop Sequence Preservation (`antirez/ds4` `6cb09362`)
+// =============================================================================
+
+fn monotonic_epoch_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Lock-free post-release background refill cooldown gate (`PEWTER_REFILL_PAUSE_SECS`,
+/// default `5` s) preventing immediate memory re-thrash after pressure-driven idle-tail trims.
+pub struct RefillPauseGate {
+    pause_ms: u64,
+    paused_until_ms: AtomicU64,
+    pause_triggers: AtomicU64,
+    refill_skips: AtomicU64,
+}
+
+impl RefillPauseGate {
+    pub fn new(pause_secs: u64) -> Self {
+        Self {
+            pause_ms: pause_secs.saturating_mul(1000),
+            paused_until_ms: AtomicU64::new(0),
+            pause_triggers: AtomicU64::new(0),
+            refill_skips: AtomicU64::new(0),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::new(crate::checkpoint::refill_pause_secs_from_env())
+    }
+
+    #[inline]
+    pub fn pause_ms(&self) -> u64 {
+        self.pause_ms
+    }
+
+    /// Activate or extend the post-release refill pause window starting now.
+    pub fn trigger(&self) {
+        self.trigger_at_ms(monotonic_epoch_ms());
+    }
+
+    /// Deterministic clock-injected variant of [`Self::trigger`].
+    pub fn trigger_at_ms(&self, now_ms: u64) {
+        if self.pause_ms == 0 {
+            return;
+        }
+        let target = now_ms.saturating_add(self.pause_ms);
+        self.paused_until_ms.fetch_max(target, Ordering::AcqRel);
+        self.pause_triggers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if background refills are currently paused.
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.is_paused_at_ms(monotonic_epoch_ms())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::is_paused`].
+    #[inline]
+    pub fn is_paused_at_ms(&self, now_ms: u64) -> bool {
+        let until = self.paused_until_ms.load(Ordering::Acquire);
+        until > 0 && now_ms < until
+    }
+
+    /// Returns remaining pause milliseconds at `now_ms` (`0` when unpaused).
+    #[inline]
+    pub fn remaining_ms_at(&self, now_ms: u64) -> u64 {
+        let until = self.paused_until_ms.load(Ordering::Acquire);
+        until.saturating_sub(now_ms)
+    }
+
+    /// Returns `true` if a background refill may proceed; otherwise increments `refill_skips`
+    /// and returns `false`.
+    #[inline]
+    pub fn allow_refill(&self) -> bool {
+        self.allow_refill_at_ms(monotonic_epoch_ms())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::allow_refill`].
+    #[inline]
+    pub fn allow_refill_at_ms(&self, now_ms: u64) -> bool {
+        if self.is_paused_at_ms(now_ms) {
+            self.refill_skips.fetch_add(1, Ordering::Relaxed);
+            false
+        } else {
+            true
+        }
+    }
+
+    #[inline]
+    pub fn pause_triggers(&self) -> u64 {
+        self.pause_triggers.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn refill_skips(&self) -> u64 {
+        self.refill_skips.load(Ordering::Relaxed)
+    }
+
+    pub fn clear(&self) {
+        self.paused_until_ms.store(0, Ordering::Release);
+    }
+}
+
+/// Process-wide post-release refill pause gate shared across server pressure trims.
+pub fn global_refill_pause_gate() -> &'static RefillPauseGate {
+    static GATE: std::sync::OnceLock<RefillPauseGate> = std::sync::OnceLock::new();
+    GATE.get_or_init(RefillPauseGate::from_env)
+}
+
+/// Result of detecting a stop sequence or `</tool_call>` terminator inside a speculative verify block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeculativeStopMatch {
+    /// Number of verified tokens inside the block valid to commit into the Session Bank.
+    /// Includes the closing token for `</tool_call>`; stops strictly before the token where a
+    /// user-provided stop sequence began (or at `stop_token_index` if multi-token).
+    pub valid_tokens: usize,
+    /// Zero-based index inside the speculative block where the stop sequence completed.
+    pub stop_token_index: usize,
+    /// Trailing speculative tokens beyond `valid_tokens` that must be rolled back.
+    pub rollback_tokens: usize,
+    /// Exact stop sequence or `"</tool_call>"` tag that matched.
+    pub matched_stop: String,
+    /// `true` iff the stop matched the Qwen4 `</tool_call>` boundary.
+    pub is_tool_close: bool,
+}
+
+/// Scan decoded token pieces of a verified speculative block to find the earliest user `stop`
+/// sequence or `</tool_call>` boundary (`antirez/ds4` `6cb09362`), returning exact commit and
+/// rollback token counts so the valid prefix up to the stop boundary is preserved cleanly in
+/// the Session Bank without invalidating cached state.
+pub fn find_stop_in_speculative_block(
+    emitted_before: &str,
+    block_pieces: &[&str],
+    stop_sequences: &[String],
+    stop_on_tool_close: bool,
+) -> Option<SpeculativeStopMatch> {
+    if block_pieces.is_empty() || (!stop_on_tool_close && stop_sequences.is_empty()) {
+        return None;
+    }
+
+    let max_stop_bytes = stop_sequences
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max(if stop_on_tool_close {
+            TOOL_CALL_CLOSE.len()
+        } else {
+            0
+        });
+    if max_stop_bytes == 0 {
+        return None;
+    }
+
+    // Keep only a bounded suffix of `emitted_before` so multi-token stops spanning the
+    // previous boundary are caught in O(block_len) time.
+    let tail_keep = max_stop_bytes.saturating_sub(1);
+    let prefix_start = if emitted_before.len() > tail_keep {
+        let mut idx = emitted_before.len() - tail_keep;
+        while idx < emitted_before.len() && !emitted_before.is_char_boundary(idx) {
+            idx += 1;
+        }
+        idx
+    } else {
+        0
+    };
+    let mut window = String::from(&emitted_before[prefix_start..]);
+    let base_bytes = window.len();
+    // Track exclusive end byte offset in `window` for each token piece in `block_pieces`.
+    let mut piece_ends = Vec::with_capacity(block_pieces.len());
+
+    for (i, &piece) in block_pieces.iter().enumerate() {
+        window.push_str(piece);
+        piece_ends.push(window.len());
+
+        let mut best: Option<(usize, String, bool)> = None;
+        if stop_on_tool_close
+            && let Some(pos) = window.find(TOOL_CALL_CLOSE)
+            && pos + TOOL_CALL_CLOSE.len() > base_bytes
+        {
+            best = Some((pos, TOOL_CALL_CLOSE.to_string(), true));
+        }
+        for seq in stop_sequences {
+            if seq.is_empty() {
+                continue;
+            }
+            if let Some(pos) = window.find(seq.as_str())
+                && pos + seq.len() > base_bytes
+            {
+                let replace = match &best {
+                    None => true,
+                    Some((prev_pos, _, _)) => pos < *prev_pos,
+                };
+                if replace {
+                    best = Some((pos, seq.clone(), false));
+                }
+            }
+        }
+
+        if let Some((match_pos, matched_stop, is_tool_close)) = best {
+            let valid_tokens = if is_tool_close {
+                // Keep the complete `</tool_call>` token inside the committed prefix.
+                i + 1
+            } else {
+                // Commit all full verified tokens strictly preceding where the stop sequence began
+                // (first token whose end offset exceeds `match_pos` overlaps the stop sequence).
+                piece_ends
+                    .iter()
+                    .position(|&pe| pe > match_pos)
+                    .unwrap_or(i)
+            };
+            return Some(SpeculativeStopMatch {
+                valid_tokens,
+                stop_token_index: i,
+                rollback_tokens: block_pieces.len().saturating_sub(valid_tokens),
+                matched_stop,
+                is_tool_close,
+            });
+        }
+    }
+
+    None
 }
 
 /// Returns `true` when `req` represents a real multi-turn conversation (non-auxiliary chat
@@ -11096,5 +11358,107 @@ mod tests {
         assert_eq!(trim_sessions_for_pressure_tier(backend.as_ref(), SessionMemoryPressure::Warn).0, 3);
         assert_eq!(trim_sessions_for_pressure_tier(backend.as_ref(), SessionMemoryPressure::Critical).0, 3);
         assert_eq!(*trim_flags.lock().unwrap(), vec![false, true, true]);
+    }
+
+    #[test]
+    fn speculative_stop_block_preservation_refill_pause_gate_and_volatile_stuck_loop() {
+        // 1. Mid-speculative-block stop sequence & `</tool_call>` detection (`antirez/ds4` `6cb09362`).
+        let tool_block = [
+            "<tool_call>",
+            "{\"name\":\"bash\",\"arguments\":{\"cmd\":\"ls\"}}",
+            "</tool_call>",
+            "\nTrailing",
+            " hallucinated",
+        ];
+        let m_tool = find_stop_in_speculative_block("", &tool_block, &[], true)
+            .expect("must catch </tool_call> inside speculative block");
+        assert!(m_tool.is_tool_close);
+        assert_eq!(m_tool.matched_stop, "</tool_call>");
+        assert_eq!(m_tool.valid_tokens, 3);
+        assert_eq!(m_tool.stop_token_index, 2);
+        assert_eq!(m_tool.rollback_tokens, 2);
+
+        let user_stop_block = ["Hello", " world", "\n", "User:", " extra1", " extra2"];
+        let m_stop = find_stop_in_speculative_block(
+            "",
+            &user_stop_block,
+            &["\nUser:".to_string()],
+            false,
+        )
+        .expect("must catch multi-token user stop sequence inside speculative block");
+        assert!(!m_stop.is_tool_close);
+        assert_eq!(m_stop.matched_stop, "\nUser:");
+        assert_eq!(m_stop.valid_tokens, 2);
+        assert_eq!(m_stop.stop_token_index, 3);
+        assert_eq!(m_stop.rollback_tokens, 4);
+
+        // Stop sequence spanning previous emitted text + token 0 of the speculative block.
+        let m_boundary = find_stop_in_speculative_block(
+            "prefix\nUs",
+            &["er:", " tail"],
+            &["\nUser:".to_string()],
+            false,
+        )
+        .expect("must catch stop spanning emitted_before and block[0]");
+        assert_eq!(m_boundary.valid_tokens, 0);
+        assert_eq!(m_boundary.rollback_tokens, 2);
+
+        // Stop sequence starting mid-piece inside block[1] (" world\n") -> rolls back from block[1].
+        let m_mid_piece = find_stop_in_speculative_block(
+            "",
+            &["Hello", " world\n", "User:", " tail"],
+            &["\nUser:".to_string()],
+            false,
+        )
+        .expect("must catch stop starting mid-piece");
+        assert_eq!(m_mid_piece.valid_tokens, 1);
+        assert_eq!(m_mid_piece.stop_token_index, 2);
+        assert_eq!(m_mid_piece.rollback_tokens, 3);
+
+        // 2. Post-release RefillPauseGate cooldown (`gufo-org/gufo` PR #2756 & #2757).
+        let gate = RefillPauseGate::new(5);
+        assert!(!gate.is_paused_at_ms(10_000));
+        assert!(gate.allow_refill_at_ms(10_000));
+
+        gate.trigger_at_ms(10_000);
+        assert!(gate.is_paused_at_ms(10_000));
+        assert!(gate.is_paused_at_ms(14_999));
+        assert_eq!(gate.remaining_ms_at(12_000), 3_000);
+        assert!(!gate.allow_refill_at_ms(12_000));
+        assert_eq!(gate.refill_skips(), 1);
+        assert_eq!(gate.pause_triggers(), 1);
+        assert!(!gate.is_paused_at_ms(15_000));
+        assert!(gate.allow_refill_at_ms(15_000));
+
+        // 3. `detect_stuck_loop` strips volatile shell metadata (timestamps, PIDs, durations, hex)
+        //    so repeated failed shell calls with changing runtime metadata trip reliably!
+        let cfg = StuckDetectorConfig::default();
+        let volatile_err_msgs = vec![
+            json!({"role": "user", "content": "run tests"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\":\"cargo test\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "2026-04-19T12:00:01Z pid=11111 error at 0x7fff12340000: exit code 1 (elapsed=142ms)"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\":\"cargo test --quiet\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "2026-04-19T12:00:09Z pid=22222 error at 0x7fff98760000: exit code 1 (elapsed=389ms)"}),
+        ];
+        let err_trip = detect_stuck_loop(&volatile_err_msgs, &cfg)
+            .expect("volatile shell errors with different timestamps/PIDs/durations must trip");
+        assert_eq!(err_trip.kind, StuckTripKind::RepeatedError);
+        assert_eq!(err_trip.tool, "bash");
+        assert_eq!(err_trip.count, 2);
+
+        // 4. Cross-tool loop detection trips when tool arguments differ only in volatile metadata.
+        let volatile_call_msgs = vec![
+            json!({"role": "assistant", "reasoning_content": "Retry 2026-04-19T12:00:01Z pid=100", "content": "Running", "tool_calls": [{"id": "a1", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\":\"echo 2026-04-19T12:00:01Z elapsed=10ms\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "a1", "content": "ok 1"}),
+            json!({"role": "assistant", "reasoning_content": "Retry 2026-04-19T12:00:05Z pid=200", "content": "Running", "tool_calls": [{"id": "a2", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\":\"echo 2026-04-19T12:00:05Z elapsed=25ms\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "a2", "content": "ok 2"}),
+            json!({"role": "assistant", "reasoning_content": "Retry 2026-04-19T12:00:09Z pid=300", "content": "Running", "tool_calls": [{"id": "a3", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\":\"echo 2026-04-19T12:00:09Z elapsed=40ms\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "a3", "content": "ok 3"}),
+        ];
+        let cross_trip = detect_stuck_loop(&volatile_call_msgs, &cfg)
+            .expect("cross-tool loop with volatile args must trip");
+        assert_eq!(cross_trip.kind, StuckTripKind::Repeat);
+        assert_eq!(cross_trip.tool, "bash");
+        assert_eq!(cross_trip.count, 3);
     }
 }
