@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2027-01-02T03:05:00Z",
+  "updated_utc": "2027-01-02T03:56:00Z",
   "techniques": [
     {
       "id": "ane-hybrid-prefill",
@@ -3735,15 +3735,15 @@
       "chip_scope": [
         "all"
       ],
-      "status": "opt-in",
-      "default_on": false,
+      "status": "accepted",
+      "default_on": true,
       "flags": [
-        "PEWTER_NONTEMPORAL_LOADS=1"
+        "PEWTER_NONTEMPORAL_LOADS=1 (default ON for Pack-of-Pups; =0 disables)"
       ],
       "source": "trymirai/uzu (cache_control.h / cache_control.rs)",
       "source_url": "https://github.com/trymirai/uzu",
       "mechanism": "Marks cold streaming weight/KV loads nontemporal on Apple7-8 (or AGX3 BypassL1/BypassL1L2 on Apple9+) so hot activations and scratch stay resident in L1/L2 while still hitting SoC SLC (0-ULP).",
-      "measured": "apple7_pups_fast: Warmed 3-round confirm (sprint-v08-pups-fast-confirm): +0.23% decode (2/3 wins), -2.06% wall; stacked with PUPS_DRAFT_PREFIX_ROWS=98304 -> +1.36% decode (3/3 wins, peak 67.95 tok/s, -1.83% wall), 100% SHA-256 parity 23cd440d",
+      "measured": "5/5 consecutive M1 Pro paired wins stacked with PUPS_DRAFT_PREFIX_ROWS=98304 on Pack-of-Pups (v09-ideal-pups-fast: +0.66% pp & +6.09% median decode, 2/2 wins, exact SHA-256) -> promoted default-ON for Pack-of-Pups in v0.9.0.",
       "effort": "small",
       "files": [
         "shaders/pup_moe.metal",
@@ -3756,7 +3756,10 @@
       "conflicts": [],
       "revisit_when": "Apple9+ (M3/M4/M5) AGX3 BypassL1L2 cache-control intrinsics or larger resident MoEs where streaming weights thrash SLC.",
       "first_seen": "2027-01-01",
-      "experiment_ids": [],
+      "experiment_ids": [
+        "sprint-v08-pups-fast-confirm",
+        "v09-ideal-pups-fast"
+      ],
       "env_or_cli": "PEWTER_NONTEMPORAL_LOADS=1 (default 0 opt-in)",
       "notes": "__builtin_nontemporal_load compiles cleanly on Metal 3.1/4.0 with 0 warnings across pup_moe, q8_gemv, q4_q6_gemv, gdn_qsa and passes bit-exact GPU parity. Kept opt-in on Apple7 M1 Pro because solo delta (+0.23%) is below 1.5% bar."
     },

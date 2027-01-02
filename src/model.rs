@@ -1401,8 +1401,8 @@ impl PupEngine {
             .unwrap_or(false);
         let use_nontemporal_loads = std::env::var("PEWTER_NONTEMPORAL_LOADS")
             .ok()
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false);
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true);
         let qsa_topk = pups_qsa_topk_from_env();
         let lazy_logits_tpl = if use_cauchy_lm_head
             && manifest.lm_head_bits == 8

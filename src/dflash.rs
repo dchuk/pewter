@@ -254,13 +254,14 @@ pub fn parse_draft_prefix_rows_env(raw: &str) -> Option<usize> {
     t.parse::<usize>().ok()
 }
 
-/// Configured contiguous draft prefix row budget (`PUPS_DRAFT_PREFIX_ROWS`, default `0` opt-in
-/// on M1 Pro because S=16 Cauchy-Schwarz pruning already skips ~55% of rows; set `=98304` to enable).
+/// Configured contiguous draft prefix row budget (`PUPS_DRAFT_PREFIX_ROWS`, default `98,304` ON
+/// after `5/5` consecutive M1 Pro paired wins stacked with `PEWTER_NONTEMPORAL_LOADS=1` and exact
+/// SHA-256 parity; set `=0` to disable).
 pub fn draft_prefix_rows_from_env() -> usize {
     std::env::var("PUPS_DRAFT_PREFIX_ROWS")
         .ok()
         .and_then(|v| parse_draft_prefix_rows_env(&v))
-        .unwrap_or(0)
+        .unwrap_or(DEFAULT_DRAFT_PREFIX_ROWS)
 }
 
 /// 32-token rolling-window guard (`antirez/ds4` `QWEN4_35B.md`) enabling lossless contiguous
