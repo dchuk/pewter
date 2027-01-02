@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2027-01-02T01:45:00Z",
+  "updated_utc": "2027-01-02T03:05:00Z",
   "techniques": [
     {
       "id": "ane-hybrid-prefill",
@@ -4465,23 +4465,29 @@
       "chip_scope": [
         "all"
       ],
-      "status": "discovered",
+      "status": "opt-in",
       "mechanism": "Drop-in Qwen4-35B-A3B drafter (HF: tencent/Qwen4-35B-A3B-DSpine2-b8, 15.8K downloads) replacing DFlash-2 2K KV ring with zero draft KV (shares target QSA KV L23/27/31/35/39 + non-mutating GDN state L34/38) + Token Spine top-16 expected embedding injection + Causal Dual Tail.",
-      "measured": "Zero draft KV bytes/checkpoint overhead and full 128K+ context memory for higher mean_a on long prompts & SLRU amortization.",
+      "measured": "Complete clean-room 23-kernel Metal engine (~322 MB Q4 g128, 0 B draft KV ring, 100% bit-exact SHA-256 parity on both lazy/eager GDN & >2K sparse QSA). Live M1 Pro (200 GB/s) paired A/B vs DFlash-2: short-ctx 3-domain 69.0->50.5 tok/s (-26.8% Q4, -29.1% Q8, MAL 3.40; coding LRU 70.8 tok/s MAL 4.70); 4.2K long-ctx 49.6->42.7 tok/s (-13.8%, gap halves past DFlash-2 2K window); Low-RAM 24.6->22.5 tok/s. Kept opt-in due to 561M drafter DRAM tax on 200 GB/s M1 Pro + ternary-QAT transfer gap.",
       "synergies": [
         "pups-slru-expert-streaming",
         "spec-block-accept-exact"
       ],
       "conflicts": [],
-      "revisit_when": "Dedicated Pack-of-Pups speculative sprint once smaller high-ROI wins land.",
+      "revisit_when": "Re-benchmark --dspine2 on 400-800 GB/s M3/M4/M5 Max/Ultra or native unquantized/FP8 Qwen4-35B-A3B checkpoints.",
       "title": "DSpine2 Zero-Draft-KV Hybrid Linear-Sparse Speculative Drafter for Pack-of-Pups (tencent/Qwen4-35B-A3B-DSpine2-b8)",
       "source": "cglab-public/warpgrid (e34e1d31af (PR #493; arXiv:2612.42290))",
       "default_on": false,
       "flags": [
-        "--dspine2 (future drafter backend)"
+        "--dspine2 [PATH]",
+        "PUPS_DSPINE2=1",
+        "PUPS_DSPINE2_FULL_LM=1",
+        "PUPS_DSPINE2_Q8=1"
       ],
       "first_seen": "2027-01-01",
-      "experiment_ids": []
+      "experiment_ids": [
+        "sprint-v09-dspine2-short-combo",
+        "sprint-v09-dspine2-longctx-3k5"
+      ]
     },
     {
       "id": "magnitude-bounded-verify-reprobe-blockgain-and-rowshift-bias",
@@ -4699,6 +4705,105 @@
       "default_on": false,
       "flags": [],
       "first_seen": "2027-01-01",
+      "experiment_ids": []
+    },
+    {
+      "id": "phaseattn-cumulant-multipole-bsa",
+      "title": "2nd-Order Bilinear Cumulant Multipole Scorer for Muse Glimmer Block-Sparse Attention",
+      "category": "attention",
+      "models": [
+        "glimmer"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "--block-sparse",
+        "GLIMMER_BSA_MODE=cumulant|cauchy|centroid (default cumulant when --block-sparse is on)",
+        "GLIMMER_BSA_LAMBDA=1.0",
+        "GLIMMER_IMMUNE_GATE=1 (opt-in L39 archive-vs-frontier LSE bypass)"
+      ],
+      "source": "jacksonjp0311-gif/phase-attn (PhaseGlimmer-30B v16.0)",
+      "source_url": "https://github.com/jacksonjp0311-gif/phase-attn",
+      "mechanism": "Upgrades block-64 GPU block-sparse KV scoring from 1st-order mean-K centroid alone to a 2nd-order bilinear cumulant (mean + per-dim variance/dispersion) upper bound to sharpen needle recall at 16K-256K context.",
+      "measured": "Shipped & verified on M1 Pro: live GPU needle test proves 2nd-order Cumulant & Cauchy recover cancelled-mean high-variance needle blocks (cos > 0.999) that 1st-order Centroid misses (cos < 0.85). Live 4,589-tok Glimmer prompt: 100% exact needle recall across full/centroid/cumulant/cauchy/immune-gate (+0.00 GB Metal RAM; centroid 11.6->12.5 tok/s +7.8%, immune-gate 0.0% grounded overhead 11.7 tok/s).",
+      "effort": "small",
+      "files": [
+        "shaders/glimmer.metal",
+        "src/glimmer.rs"
+      ],
+      "synergies": [
+        "warpgrid-glimmer-block-sparse-deep-ctx-attn"
+      ],
+      "conflicts": [],
+      "revisit_when": "Benchmark at 16K-64K context + add prefill BSA tiling if 128K+ Glimmer prefill becomes a primary workload.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": []
+    },
+    {
+      "id": "phaseattn-phmla200-unified-kv-mla",
+      "title": "Zero-Retraining Unified [K|V] True MLA (PHMLA200, r=256) for Muse Glimmer Global KV",
+      "category": "kv",
+      "models": [
+        "glimmer"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "queued",
+      "default_on": false,
+      "flags": [
+        "GLIMMER_PHMLA_BASIS=<path>"
+      ],
+      "source": "jacksonjp0311-gif/phase-attn (unifiedenergy11/PhaseGlimmer-30B)",
+      "source_url": "https://huggingface.co/unifiedenergy11/PhaseGlimmer-30B",
+      "mechanism": "Projects concatenated [K|V] on Muse Glimmer's 13 Pure-NoPE global layers into a shared rank-256 Hadamard-balanced latent c_t using an offline Apache-2.0 basis (glimmer_mix_r256_iso.phasemla) with zero retraining.",
+      "measured": "Upstream claims 14.22x 1M global KV compression (13.00 GiB -> 0.914 GiB); queued for M1 Pro feasibility & parity test.",
+      "effort": "medium",
+      "files": [
+        "shaders/glimmer.metal",
+        "src/glimmer.rs"
+      ],
+      "synergies": [
+        "kv-glimmer-k8v4",
+        "warpgrid-glimmer-block-sparse-deep-ctx-attn"
+      ],
+      "conflicts": [],
+      "revisit_when": "Evaluate exact .phasemla basis math and M1 Pro recall/latency.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": []
+    },
+    {
+      "id": "phaseattn-phaseweight-h64-wht-gguf",
+      "title": "PhaseWeight H64+Stein Activation-Side Block-64 WHT Rotation for Muse Glimmer GGUFs",
+      "category": "quant",
+      "models": [
+        "glimmer"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "Auto-detected on GGML_TYPE_PHASE_Q3 (type 44) GGUFs",
+        "GLIMMER_PW_H64=0 (opt-out)"
+      ],
+      "source": "jacksonjp0311-gif/phase-attn (unifiedenergy11/PhaseGlimmer-30B)",
+      "source_url": "https://huggingface.co/unifiedenergy11/PhaseGlimmer-30B",
+      "mechanism": "Applies online block-64 Walsh-Hadamard activation rotation before matmuls to load Hadamard-rotated James-Stein Q3 Muse Glimmer GGUFs (11.59 GiB, -20.65% vs UD-Q4_K_XL).",
+      "measured": "Shipped in v0.9 Wave 2: GGML_TYPE_PHASE_Q3 = 44 (26 B / 64 weights = 3.25 bpw) loader + fused Sylvester block-64 WHT + Metal T=1/T=2..16/BM=64xBN=32 prefill MMA kernels verified via live M1 Pro GPU parity (max_abs < 1e-3, 0 warnings Metal 3.1/4.0, 0 overhead on non-PhaseQ3 GGUFs).",
+      "effort": "medium",
+      "files": [
+        "shaders/glimmer.metal",
+        "src/glimmer.rs"
+      ],
+      "synergies": [],
+      "conflicts": [],
+      "revisit_when": "Run live M1 Pro quality/speed A/B vs Ora-2.5bpw & UD-Q4_K_XL if user downloads 11.59 GiB PhaseGlimmer-30B-PW-Q3-H64-Stein.gguf.",
+      "first_seen": "2027-01-02",
       "experiment_ids": []
     }
   ],
@@ -5130,6 +5235,26 @@
       "recommendation": "Keep GLIMMER_FD_GEMV, GLIMMER_V_UNROLL, GLIMMER_FUSED_EPILOGUE opt-in; revisit FD/fused-epi on UD-Q4_K_XL and V-unroll on Apple9+.",
       "experiment_ids": [
         "sprint-v09-glimmer-combo"
+      ]
+    },
+    {
+      "id": "combo-v09-dspine2-vs-dflash2-short-and-longctx",
+      "title": "Pack-of-Pups DSpine2 Zero-Draft-KV (Q4 / Q8) vs DFlash-2 + block_gain",
+      "techniques": [
+        "warpgrid-dspine2-zero-draft-kv-pups-drafter",
+        "magnitude-bounded-verify-reprobe-blockgain-and-rowshift-bias"
+      ],
+      "models": [
+        "pups"
+      ],
+      "chip": "Apple M1 Pro (32GB)",
+      "status": "conflict",
+      "individual_results": "DFlash-2 + block_gain: 68.3-69.8 tok/s short / 49.6 tok/s @ 4.2K ctx; DSpine2 Q4 full-LM: 50.5 tok/s short (-26.8%) / 42.7 tok/s @ 4.2K (-13.8%), Q8: 48.9 tok/s (-29.1%).",
+      "combined_result": "Mutually exclusive drafters. On 200 GB/s M1 Pro, DSpine2's 561M-param draft round (~322 MB Q4 + 7 serial tail steps) costs 5-7x more DRAM BW than RadixArk DFlash-2 (~170 MB) while ternary-QAT Pack-of-Pups yields MAL 3.40 vs 4.24 on FP8 Qwen4.",
+      "recommendation": "Keep DFlash-2 + PEWTER_BLOCK_GAIN_PRUNE=1 default-ON; ship --dspine2 as opt-in for 400-800 GB/s Max/Ultra Macs and >8K contexts.",
+      "experiment_ids": [
+        "sprint-v09-dspine2-short-combo",
+        "sprint-v09-dspine2-longctx-3k5"
       ]
     }
   ]

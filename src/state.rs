@@ -1214,6 +1214,107 @@ impl TreeGdnScratch {
     }
 }
 
+/// Target-side hidden-state capture hooks required by `DSpine2` (`Qwen4DSpine2DraftModel`).
+///
+/// Allocated lazily via [`ModelState::enable_dspine2`] ONLY when `--dspine2` / `PUPS_DSPINE2`
+/// is active (`None` = 0 extra RAM, 0 extra dispatches).
+pub struct DSpine2TargetHooks {
+    /// `[5, 2048]` BF16 (`20 KiB`) committed target `x_mixed` at `a - 1` for layers `[20, 24, 28, 32, 36]`.
+    pub aux_prev: MtlBuffer,
+    /// `[MAX_VERIFY_LEN, 2048]` BF16 (`32 KiB`) staging for final `x_mixed` before `lm_head`.
+    pub h_prev_stage: MtlBuffer,
+    /// `[2048]` BF16 (`4 KiB`) committed final `x_mixed` at `a - 1` (`h_prev`).
+    pub h_prev: MtlBuffer,
+    /// `[2, 3 + MAX_VERIFY_LEN, 2048]` BF16 (`90 KiB`) rolling boundary `x_mixed` history for target
+    /// GDN layers 34 (`slot 0`, `gdn_idx = 26`) and 38 (`slot 1`, `gdn_idx = 29`).
+    /// Rows `[0..3)` hold `[a-3, a-2, a-1]`; rows `[3..3+T)` stage incoming/verify rows.
+    pub gdn_bnd_hist: MtlBuffer,
+    /// Number of valid committed boundary rows in `gdn_bnd_hist[slot, 0..3]` (`0..=3`).
+    pub gdn_bnd_valid_count: usize,
+    /// Pre-verify snapshot of `gdn_bnd_valid_count` for exact rollback.
+    pub snap_gdn_bnd_valid_count: usize,
+    /// `[5, MAX_VERIFY_LEN, 2048]` BF16 (`160 KiB`) staging for `x_mixed` entering target QSA
+    /// layers `[23, 27, 31, 35, 39]` (`qsa_idx = 5..=9`).
+    pub qsa_query_stage: MtlBuffer,
+    /// `[5, 2048]` BF16 (`20 KiB`) committed `x_mixed` at `a - 1` entering target QSA layers `[23, 27, 31, 35, 39]`.
+    pub qsa_query_prev: MtlBuffer,
+    /// Tracks whether target GDN layers `gdn[26]` (layer 34) and `gdn[29]` (layer 38) were already
+    /// eagerly replayed in `rollback_async` under `use_lazy_gdn`, preventing double-application of
+    /// `pending_gdn_accept` on the next target forward pass.
+    pub gdn_eager_flushed: [bool; 2],
+}
+
+impl DSpine2TargetHooks {
+    /// Target GDN indices read by DSpine2 (`layer 34 -> gdn[26]`, `layer 38 -> gdn[29]`).
+    pub const GDN_INDICES: [usize; 2] = [26, 29];
+    /// Target transformer layer indices for DSpine2 GDN boundary capture.
+    pub const GDN_LAYERS: [usize; 2] = [34, 38];
+    /// Target transformer layer indices for DSpine2 QSA query capture (`qsa_idx = 5..=9`).
+    pub const QSA_LAYERS: [usize; 5] = [23, 27, 31, 35, 39];
+    /// Row stride (in rows) per GDN layer inside `gdn_bnd_hist`: `3 + MAX_VERIFY_LEN = 11`.
+    pub const GDN_HIST_ROWS: usize = 3 + MAX_VERIFY_LEN;
+
+    pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
+        let mut h = Self {
+            aux_prev: MtlBuffer::alloc(device, DFLASH_NUM_TAPS * 2048 * 2)?,
+            h_prev_stage: MtlBuffer::alloc(device, MAX_VERIFY_LEN * 2048 * 2)?,
+            h_prev: MtlBuffer::alloc(device, 2048 * 2)?,
+            gdn_bnd_hist: MtlBuffer::alloc(device, 2 * Self::GDN_HIST_ROWS * 2048 * 2)?,
+            gdn_bnd_valid_count: 0,
+            snap_gdn_bnd_valid_count: 0,
+            qsa_query_stage: MtlBuffer::alloc(device, 5 * MAX_VERIFY_LEN * 2048 * 2)?,
+            qsa_query_prev: MtlBuffer::alloc(device, 5 * 2048 * 2)?,
+            gdn_eager_flushed: [false; 2],
+        };
+        h.reset();
+        Ok(h)
+    }
+
+    pub fn reset(&mut self) {
+        zero_buf(&self.aux_prev);
+        zero_buf(&self.h_prev_stage);
+        zero_buf(&self.h_prev);
+        zero_buf(&self.gdn_bnd_hist);
+        zero_buf(&self.qsa_query_stage);
+        zero_buf(&self.qsa_query_prev);
+        self.gdn_bnd_valid_count = 0;
+        self.snap_gdn_bnd_valid_count = 0;
+        self.gdn_eager_flushed = [false; 2];
+    }
+
+    /// Returns bitmask of valid boundary rows (`bit i = 1` iff row `i` in `0..3` is populated).
+    #[inline]
+    pub fn gdn_bnd_valid_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        if self.gdn_bnd_valid_count >= 3 {
+            mask |= 1 << 0;
+        }
+        if self.gdn_bnd_valid_count >= 2 {
+            mask |= 1 << 1;
+        }
+        if self.gdn_bnd_valid_count >= 1 {
+            mask |= 1 << 2;
+        }
+        mask
+    }
+
+    /// Returns `true` if `gdn_idx` was already eagerly replayed during `rollback_async`.
+    #[inline]
+    pub fn is_gdn_eager_flushed(&self, gdn_idx: usize) -> bool {
+        (gdn_idx == Self::GDN_INDICES[0] && self.gdn_eager_flushed[0])
+            || (gdn_idx == Self::GDN_INDICES[1] && self.gdn_eager_flushed[1])
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        self.aux_prev.len()
+            + self.h_prev_stage.len()
+            + self.h_prev.len()
+            + self.gdn_bnd_hist.len()
+            + self.qsa_query_stage.len()
+            + self.qsa_query_prev.len()
+    }
+}
+
 /// Complete mutable inference state for one active generation sequence.
 pub struct ModelState {
     pub gdn: Vec<GdnLayerState>,
@@ -1222,6 +1323,8 @@ pub struct ModelState {
     pub scratch: ScratchArena,
     /// Lazily-allocated Zero-Rollback Tree-GDN scratch (`Some` ONLY when `PUPS_TREE_GDN=1`).
     pub tree_gdn: Option<TreeGdnScratch>,
+    /// Lazily-allocated DSpine2 target capture hooks (`Some` ONLY when `--dspine2` / `PUPS_DSPINE2` is active).
+    pub dspine2: Option<DSpine2TargetHooks>,
     pub seq_pos: usize,
     pub snap_seq_pos: usize,
     /// Active double-buffered GDN replay log bank (`0` or `1`) for lazy speculative state commit.
@@ -1306,6 +1409,7 @@ impl ModelState {
             ple,
             scratch,
             tree_gdn: None,
+            dspine2: None,
             seq_pos: 0,
             snap_seq_pos: 0,
             gdn_log_bank: 0,
@@ -1327,6 +1431,15 @@ impl ModelState {
         Ok(())
     }
 
+    /// Lazily allocate DSpine2 target capture hooks (`--dspine2` / `PUPS_DSPINE2` only; ~326 KiB).
+    /// No-op once allocated; never called when DSpine2 is off (0 B overhead).
+    pub fn enable_dspine2(&mut self, device: &ProtocolObject<dyn MTLDevice>) -> Result<()> {
+        if self.dspine2.is_none() {
+            self.dspine2 = Some(DSpine2TargetHooks::new(device)?);
+        }
+        Ok(())
+    }
+
     /// Zero all recurrent states, KV cache cursors, and reset PLE n-gram context to `[248044, 248044]`.
     ///
     /// For production-sized contexts (`max_seq >= 4096`), automatically invokes
@@ -1340,6 +1453,9 @@ impl ModelState {
             q.reset();
         }
         self.ple.reset();
+        if let Some(ref mut ds2) = self.dspine2 {
+            ds2.reset();
+        }
         self.seq_pos = 0;
         self.snap_seq_pos = 0;
         self.gdn_log_bank = 0;
@@ -1419,7 +1535,8 @@ impl ModelState {
         let gdn_b: usize = self.gdn.iter().map(|g| g.resident_bytes()).sum();
         let qsa_b = self.qsa_kv_bytes();
         let tree_b = self.tree_gdn.as_ref().map_or(0, |t| t.resident_bytes());
-        gdn_b + qsa_b + self.ple.resident_bytes() + self.scratch.resident_bytes() + tree_b
+        let ds2_b = self.dspine2.as_ref().map_or(0, |d| d.resident_bytes());
+        gdn_b + qsa_b + self.ple.resident_bytes() + self.scratch.resident_bytes() + tree_b + ds2_b
     }
 }
 

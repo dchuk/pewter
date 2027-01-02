@@ -43,7 +43,9 @@ use crate::prompt_lookup::{
     BULK_COPY_LARGE_LEN, BULK_COPY_SMALL_LEN, BulkCopyTracker, GlobalSamCache, PromptLookupConfig,
     bulk_copy_env_enabled, propose_prompt_lookup_long,
 };
-use crate::state::{CAUCHY_MAX_SURV, GdnLayerState, MAX_VERIFY_LEN, ModelState, QSA_K_SEL};
+use crate::state::{
+    CAUCHY_MAX_SURV, DSpine2TargetHooks, GdnLayerState, MAX_VERIFY_LEN, ModelState, QSA_K_SEL,
+};
 
 /// Layers whose post-`attn_hyper_connection` `x_mixed` feeds DFlash2's 5 context taps.
 /// (`post_next_hc_mix` for `k in [19, 23, 27, 31, 35]` -> layers `[20, 24, 28, 32, 36]`).
@@ -87,6 +89,7 @@ const SHADER_SOURCES: &[(&str, &str)] = &[
     ("gdn_qsa", include_str!("../shaders/gdn_qsa.metal")),
     ("pup_moe", include_str!("../shaders/pup_moe.metal")),
     ("dflash", include_str!("../shaders/dflash.metal")),
+    ("dspine2", include_str!("../shaders/dspine2.metal")),
 ];
 
 // =============================================================================
@@ -1026,6 +1029,9 @@ impl BulkCopyStateSnapshot {
             .copy_from_slice(&self.ple_conv);
         state.seq_pos = self.seq_pos;
         state.pending_gdn_accept = None;
+        if let Some(ref mut ds2) = state.dspine2 {
+            ds2.gdn_eager_flushed = [false; 2];
+        }
     }
 }
 
@@ -2208,6 +2214,7 @@ impl PupEngine {
         };
 
         let chunk_pipe_enabled = !capture_snapshots
+            && state.dspine2.is_none()
             && self.manifest.dense_bits == 8
             && self.ane_prefill.as_ref().is_some_and(|a| a.chunk_pipe);
         let pipe_plan = plan_causal_chunk_pairs(total_len, max_chunk, chunk_pipe_enabled);
@@ -2314,7 +2321,14 @@ impl PupEngine {
         let v_off = GdnLayerState::replay_v_bank_offset(bank);
         let g_off = GdnLayerState::replay_g_bank_offset(bank);
         let b_off = GdnLayerState::replay_beta_bank_offset(bank);
-        for gdn in &state.gdn {
+        for (idx, gdn) in state.gdn.iter().enumerate() {
+            if state
+                .dspine2
+                .as_ref()
+                .is_some_and(|ds2| ds2.is_gdn_eager_flushed(idx))
+            {
+                continue;
+            }
             MetalContext::dispatch_3d(
                 &enc,
                 pso_gdn_replay,
@@ -2330,6 +2344,9 @@ impl PupEngine {
                 (1, 8, 32),
                 (32, 4, 1),
             );
+        }
+        if let Some(ref mut ds2) = state.dspine2 {
+            ds2.gdn_eager_flushed = [false; 2];
         }
         enc.endEncoding();
         cb.commit();
@@ -2381,7 +2398,8 @@ impl PupEngine {
         let enc = MetalContext::new_concurrent_encoder(&cb);
 
         let pso_gdn_conv_rb = self.ctx.pipeline("gdn_rollback_conv_state")?;
-        let pso_gdn_replay = if !self.use_lazy_gdn && keep > 0 {
+        let dspine2_active = state.dspine2.is_some();
+        let pso_gdn_replay = if keep > 0 && (!self.use_lazy_gdn || dspine2_active) {
             Some(self.ctx.pipeline("gdn_replay_ssm")?)
         } else {
             None
@@ -2405,7 +2423,7 @@ impl PupEngine {
         let g_off = GdnLayerState::replay_g_bank_offset(cur_bank);
         let b_off = GdnLayerState::replay_beta_bank_offset(cur_bank);
 
-        for gdn in &state.gdn {
+        for (gdn_idx, gdn) in state.gdn.iter().enumerate() {
             MetalContext::dispatch_2d(
                 &enc,
                 pso_gdn_conv_rb,
@@ -2414,7 +2432,11 @@ impl PupEngine {
                 (32, 3, 1),
                 (256, 1, 1),
             );
-            if let Some(pso_replay) = pso_gdn_replay {
+            let replay_this_layer = !self.use_lazy_gdn
+                || (dspine2_active && DSpine2TargetHooks::GDN_INDICES.contains(&gdn_idx));
+            if replay_this_layer
+                && let Some(pso_replay) = pso_gdn_replay
+            {
                 MetalContext::dispatch_3d(
                     &enc,
                     pso_replay,
@@ -2438,13 +2460,24 @@ impl PupEngine {
                 // Defer the 62.9 MB GDN state replay: fold `keep` tokens from `cur_bank` in
                 // registers at the start of the next `gdn_recurrence_multi` / `gdn_step_t1_fused`,
                 // and swap active log bank so the next verify round records into the other half!
+                // When DSpine2 is active, `gdn[26]` and `gdn[29]` were already eagerly replayed
+                // above (~0.04 ms), so mark them flushed to prevent double-applying `prev_keep`.
                 state.pending_gdn_accept = Some((cur_bank, keep));
                 state.gdn_log_bank = cur_bank ^ 1;
+                if let Some(ref mut ds2) = state.dspine2 {
+                    ds2.gdn_eager_flushed = [true, true];
+                }
             } else {
                 state.pending_gdn_accept = None;
+                if let Some(ref mut ds2) = state.dspine2 {
+                    ds2.gdn_eager_flushed = [false; 2];
+                }
             }
         } else {
             state.pending_gdn_accept = None;
+            if let Some(ref mut ds2) = state.dspine2 {
+                ds2.gdn_eager_flushed = [false; 2];
+            }
         }
 
         if self.shared.ple.is_some() {
@@ -2508,6 +2541,47 @@ impl PupEngine {
         }
 
         state.seq_pos = state.snap_seq_pos + keep;
+
+        // DSpine2 CPU-side tap/boundary/query/h_prev rollback (overlaps GPU rollback!)
+        if let Some(ref mut ds2) = state.dspine2 {
+            if keep > 0 {
+                let last_row = keep - 1;
+                // 1. Committed aux_prev [5, 2048] from taps_buf[last_row]
+                {
+                    let src = &state.scratch.taps_buf.as_slice::<u16>(MAX_VERIFY_LEN * 10240)
+                        [last_row * 10240..(last_row + 1) * 10240];
+                    ds2.aux_prev.as_mut_slice::<u16>(10240).copy_from_slice(src);
+                }
+                // 2. Committed h_prev [2048] from h_prev_stage[last_row]
+                {
+                    let src = &ds2.h_prev_stage.as_slice::<u16>(MAX_VERIFY_LEN * 2048)
+                        [last_row * 2048..(last_row + 1) * 2048];
+                    ds2.h_prev.as_mut_slice::<u16>(2048).copy_from_slice(src);
+                }
+                // 3. Committed qsa_query_prev [5, 2048] from qsa_query_stage[slot, last_row]
+                {
+                    let stage = ds2.qsa_query_stage.as_slice::<u16>(5 * MAX_VERIFY_LEN * 2048);
+                    let prev = ds2.qsa_query_prev.as_mut_slice::<u16>(5 * 2048);
+                    for slot in 0..5usize {
+                        let s0 = (slot * MAX_VERIFY_LEN + last_row) * 2048;
+                        prev[slot * 2048..(slot + 1) * 2048]
+                            .copy_from_slice(&stage[s0..s0 + 2048]);
+                    }
+                }
+                // 4. Rolling GDN boundary history [2, 11, 2048]: shift [keep..keep+3) -> [0..3)
+                {
+                    let hist_stride = DSpine2TargetHooks::GDN_HIST_ROWS * 2048;
+                    let hist = ds2.gdn_bnd_hist.as_mut_slice::<u16>(2 * hist_stride);
+                    for slot in 0..2usize {
+                        let base = slot * hist_stride;
+                        hist.copy_within(base + keep * 2048..base + (keep + 3) * 2048, base);
+                    }
+                    ds2.gdn_bnd_valid_count = (ds2.snap_gdn_bnd_valid_count + keep).min(3);
+                }
+            } else {
+                ds2.gdn_bnd_valid_count = ds2.snap_gdn_bnd_valid_count;
+            }
+        }
 
         Ok(cb)
     }
@@ -3097,6 +3171,108 @@ impl PupEngine {
         self.engram.prefetch_anchor_token(prev2, prev1, anchor_tok)
     }
 
+    /// Run target QSA layer `23 + 4 * li` (`qsa_idx = 5 + li`)'s sparse indexer for a single
+    /// query row `q_buf[q_byte_off..]` at position `query_pos = a - 1`, writing up to `QSA_K_SEL`
+    /// (`512`) selected 4-token block IDs into `state.scratch.sel_blocks`. Returns `k_sel_out`.
+    pub fn encode_dspine2_qsa_indexer(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        state: &ModelState,
+        ds2_layer_idx: usize,
+        q_buf: &MtlBuffer,
+        q_byte_off: usize,
+        query_pos: usize,
+    ) -> Result<usize> {
+        let target_layer = DSpine2TargetHooks::QSA_LAYERS
+            .get(ds2_layer_idx)
+            .copied()
+            .ok_or_else(|| anyhow!("Invalid DSpine2 QSA layer index {ds2_layer_idx}"))?;
+        let qsa_w = match self.layers[target_layer].attn {
+            AttnWeights::Qsa(w) => w,
+            AttnWeights::Gdn(_) => bail!("Target layer {target_layer} is not a QSA layer"),
+        };
+        let qsa = &state.qsa[qsa_w.qsa_idx];
+        let n_blks = qsa.n_pooled;
+        let k_sel_out = QSA_K_SEL.min(n_blks);
+        if k_sel_out == 0 {
+            return Ok(0);
+        }
+
+        // 1. Project q_buf -> idx_qk [1, 640] BF16
+        let bf_p = Bf16MatmulParams {
+            m: 640,
+            n: 2048,
+            b: 1,
+            pad: 0,
+        };
+        let pso_bf = self.ctx.pipeline("bf16_gemv_small")?;
+        MetalContext::dispatch_1d(
+            enc,
+            pso_bf,
+            &[
+                (q_buf.raw(), q_byte_off),
+                (self.shared_buf.raw(), qsa_w.idx_qk),
+                (state.scratch.idx_qk.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&bf_p))],
+            (640usize.div_ceil(4), 1, 1),
+            (128, 1, 1),
+        );
+
+        let idx_p = QsaIdxScoreTopkParams {
+            t: 1,
+            n_blks: n_blks as u32,
+            k_sel: k_sel_out as u32,
+            pos0: query_pos as i32,
+            q_raw_stride: 640,
+            eps: NORM_EPS,
+            neg_log2_step: QSA_NEG_LOG2_STEP,
+            pad: 0,
+        };
+        let pso_iq = self.ctx.pipeline("qsa_indexer_q_norm_rope")?;
+        MetalContext::dispatch_2d(
+            enc,
+            pso_iq,
+            &[
+                (state.scratch.idx_qk.raw(), 0),
+                (self.shared_buf.raw(), qsa_w.idx_q_norm_p1),
+                (state.scratch.idx_q.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&idx_p))],
+            (1, 1, 1),
+            (32, 4, 1),
+        );
+
+        let pso_sc = self.ctx.pipeline("qsa_indexer_score")?;
+        MetalContext::dispatch_2d(
+            enc,
+            pso_sc,
+            &[
+                (state.scratch.idx_q.raw(), 0),
+                (qsa.idx_pooled_k.raw(), 0),
+                (state.scratch.idx_scores.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&idx_p))],
+            (n_blks.div_ceil(16), 1, 1),
+            (128, 1, 1),
+        );
+
+        let pso_tk = self.ctx.pipeline("qsa_indexer_score_topk")?;
+        MetalContext::dispatch_2d(
+            enc,
+            pso_tk,
+            &[
+                (state.scratch.idx_scores.raw(), 0),
+                (state.scratch.sel_blocks.raw(), 0),
+            ],
+            &[(2, bytemuck::bytes_of(&idx_p))],
+            (1, 1, 1),
+            (256, 1, 1),
+        );
+
+        Ok(k_sel_out)
+    }
+
     /// Launch DFlash-2 `propose_block` after firing best-effort in-flight cold Engram prefetch
     /// for `anchor_tok` so macOS/NVMe overlaps with the 5-layer DFlash-2 GPU pass.
     pub fn dflash_propose_block(
@@ -3451,6 +3627,12 @@ impl PupEngine {
         let pending_gdn = state.pending_gdn_accept;
         let cur_gdn_bank = state.gdn_log_bank;
 
+        if let Some(ref mut ds2) = state.dspine2
+            && capture_snapshots
+        {
+            ds2.snap_gdn_bnd_valid_count = ds2.gdn_bnd_valid_count;
+        }
+
         // Upload token IDs into unified memory scratch buffer.
         state.scratch.tokens_u32.as_mut_slice::<u32>(t_len).copy_from_slice(tokens);
 
@@ -3666,6 +3848,91 @@ impl PupEngine {
                 enc = MetalContext::new_concurrent_encoder(&cb);
             }
 
+            // Capture DSpine2 target state hooks (0 dispatches when `state.dspine2.is_none()`!)
+            if let Some(ref ds2) = state.dspine2 {
+                if !capture_snapshots
+                    && compute_logits != LogitsMode::None
+                    && let Some(slot) = DFLASH_TAP_LAYERS.iter().position(|&l| l == layer_idx)
+                {
+                    enc.endEncoding();
+                    let blit = cb
+                        .blitCommandEncoder()
+                        .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            state.scratch.x_mixed.raw(),
+                            (t_len - 1) * 2048 * 2,
+                            ds2.aux_prev.raw(),
+                            slot * 2048 * 2,
+                            2048 * 2,
+                        );
+                    }
+                    blit.endEncoding();
+                    enc = MetalContext::new_concurrent_encoder(&cb);
+                } else if let Some(slot) =
+                    DSpine2TargetHooks::GDN_LAYERS.iter().position(|&l| l == layer_idx)
+                {
+                    let slot_base = slot * DSpine2TargetHooks::GDN_HIST_ROWS * 2048 * 2;
+                    let (src_row, n_rows) = if capture_snapshots {
+                        (0usize, t_len)
+                    } else {
+                        let k = t_len.min(3);
+                        (t_len - k, k)
+                    };
+                    enc.endEncoding();
+                    let blit = cb
+                        .blitCommandEncoder()
+                        .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            state.scratch.x_mixed.raw(),
+                            src_row * 2048 * 2,
+                            ds2.gdn_bnd_hist.raw(),
+                            slot_base + 3 * 2048 * 2,
+                            n_rows * 2048 * 2,
+                        );
+                    }
+                    blit.endEncoding();
+                    enc = MetalContext::new_concurrent_encoder(&cb);
+                } else if let Some(qslot) =
+                    DSpine2TargetHooks::QSA_LAYERS.iter().position(|&l| l == layer_idx)
+                {
+                    if capture_snapshots {
+                        enc.endEncoding();
+                        let blit = cb
+                            .blitCommandEncoder()
+                            .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+                        unsafe {
+                            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                                state.scratch.x_mixed.raw(),
+                                0,
+                                ds2.qsa_query_stage.raw(),
+                                qslot * MAX_VERIFY_LEN * 2048 * 2,
+                                t_len * 2048 * 2,
+                            );
+                        }
+                        blit.endEncoding();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                    } else if compute_logits != LogitsMode::None {
+                        enc.endEncoding();
+                        let blit = cb
+                            .blitCommandEncoder()
+                            .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+                        unsafe {
+                            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                                state.scratch.x_mixed.raw(),
+                                (t_len - 1) * 2048 * 2,
+                                ds2.qsa_query_prev.raw(),
+                                qslot * 2048 * 2,
+                                2048 * 2,
+                            );
+                        }
+                        blit.endEncoding();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                    }
+                }
+            }
+
             // B. Sequence Mixing: GDN (30 layers) or QSA (10 layers) -> sub_out
             let skip_post_kv = !keep_final_layer_hidden
                 && should_skip_final_layer_post_kv(
@@ -3841,6 +4108,42 @@ impl PupEngine {
 
         if pending_gdn.is_some() {
             state.pending_gdn_accept = None;
+            if let Some(ref mut ds2) = state.dspine2 {
+                ds2.gdn_eager_flushed = [false; 2];
+            }
+        }
+
+        // Update DSpine2 rolling GDN boundary history (non-verify) and final `h_prev` from `x_mixed`!
+        if let Some(ref mut ds2) = state.dspine2 {
+            if !capture_snapshots {
+                let k = t_len.min(3);
+                let hist_stride = DSpine2TargetHooks::GDN_HIST_ROWS * 2048;
+                let hist = ds2.gdn_bnd_hist.as_mut_slice::<u16>(2 * hist_stride);
+                for slot in 0..2usize {
+                    let base = slot * hist_stride;
+                    hist.copy_within(base + k * 2048..base + (3 + k) * 2048, base);
+                }
+                ds2.gdn_bnd_valid_count = (ds2.gdn_bnd_valid_count + t_len).min(3);
+            }
+            match compute_logits {
+                LogitsMode::None => {}
+                LogitsMode::LastTokenOnly => {
+                    let src = state.scratch.x_mixed.as_slice::<u16>(2048);
+                    ds2.h_prev.as_mut_slice::<u16>(2048).copy_from_slice(src);
+                }
+                LogitsMode::AllTokens => {
+                    if capture_snapshots {
+                        let src = state.scratch.x_mixed.as_slice::<u16>(t_len * 2048);
+                        ds2.h_prev_stage
+                            .as_mut_slice::<u16>(t_len * 2048)
+                            .copy_from_slice(src);
+                    } else {
+                        let src = &state.scratch.x_mixed.as_slice::<u16>(t_len * 2048)
+                            [(t_len - 1) * 2048..t_len * 2048];
+                        ds2.h_prev.as_mut_slice::<u16>(2048).copy_from_slice(src);
+                    }
+                }
+            }
         }
 
         if prefill_stream_mode
@@ -6285,15 +6588,23 @@ impl PupEngine {
             )
         };
 
-        let (prev_keep, pk_off, pv_off, pg_off, pb_off) = match pending_gdn {
-            Some((pb, pk)) if pk > 0 => (
-                pk as u32,
-                GdnLayerState::replay_k_bank_offset(pb),
-                GdnLayerState::replay_v_bank_offset(pb),
-                GdnLayerState::replay_g_bank_offset(pb),
-                GdnLayerState::replay_beta_bank_offset(pb),
-            ),
-            _ => (0u32, 0usize, 0usize, 0usize, 0usize),
+        let skip_pending_for_layer = state
+            .dspine2
+            .as_ref()
+            .is_some_and(|ds2| ds2.is_gdn_eager_flushed(w.gdn_idx));
+        let (prev_keep, pk_off, pv_off, pg_off, pb_off) = if skip_pending_for_layer {
+            (0u32, 0usize, 0usize, 0usize, 0usize)
+        } else {
+            match pending_gdn {
+                Some((pb, pk)) if pk > 0 => (
+                    pk as u32,
+                    GdnLayerState::replay_k_bank_offset(pb),
+                    GdnLayerState::replay_v_bank_offset(pb),
+                    GdnLayerState::replay_g_bank_offset(pb),
+                    GdnLayerState::replay_beta_bank_offset(pb),
+                ),
+                _ => (0u32, 0usize, 0usize, 0usize, 0usize),
+            }
         };
 
         // Super-fused single-dispatch T=1 path (`use_t1_fast` => `t_len == 1 && !capture_snapshots`):
@@ -17862,5 +18173,137 @@ mod tests {
             "causal chunk-pair overlapped ANE/GPU projection parity max_rel={max_rel:.4}"
         );
         db.reclaim();
+    }
+
+    #[test]
+    fn dspine2_lazy_gdn_eager_flush_prevents_double_apply() {
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        ctx.compile_library(&[("gdn_qsa", include_str!("../shaders/gdn_qsa.metal"))], None)
+            .expect("compile gdn_qsa.metal");
+
+        let mut state = ModelState::new_with_options(&ctx.device, 40, 256, 2048, true)
+            .expect("ModelState::new_with_options");
+        // Before enabling DSpine2: hooks are None -> 0 extra RAM.
+        let bytes_without = state.resident_bytes();
+        state.enable_dspine2(&ctx.device).expect("enable_dspine2");
+        let bytes_with = state.resident_bytes();
+        assert!(bytes_with > bytes_without);
+        assert!(
+            bytes_with - bytes_without < 512 * 1024,
+            "DSpine2 target hooks should stay compact (< 512 KiB), got {} B",
+            bytes_with - bytes_without
+        );
+
+        // Verify gdn_eager_flushed tracking for layers 26 & 29 vs all other 28 GDN layers!
+        let ds2 = state.dspine2.as_mut().unwrap();
+        assert_eq!(DSpine2TargetHooks::GDN_INDICES, [26, 29]);
+        assert!(!ds2.is_gdn_eager_flushed(26));
+        assert!(!ds2.is_gdn_eager_flushed(29));
+        assert!(!ds2.is_gdn_eager_flushed(0));
+
+        // Simulate rollback_async under use_lazy_gdn with keep = 2:
+        // gdn[26] and gdn[29] get eagerly replayed on GPU and marked flushed, while the
+        // other 28 GDN layers defer replay via pending_gdn_accept = Some((bank=0, keep=2)).
+        let keep = 2usize;
+        let k_vals = vec![half::bf16::from_f32(0.25).to_bits(); keep * 16 * 128];
+        let v_vals = vec![half::bf16::from_f32(0.50).to_bits(); keep * 32 * 128];
+        let g_vals = vec![0.9f32; keep * 32];
+        let b_vals = vec![0.5f32; keep * 32];
+
+        for &gidx in &[0usize, 26, 29] {
+            let g = &mut state.gdn[gidx];
+            g.replay_k.as_mut_slice::<u16>(k_vals.len()).copy_from_slice(&k_vals);
+            g.replay_v.as_mut_slice::<u16>(v_vals.len()).copy_from_slice(&v_vals);
+            g.replay_g.as_mut_slice::<f32>(g_vals.len()).copy_from_slice(&g_vals);
+            g.replay_beta.as_mut_slice::<f32>(b_vals.len()).copy_from_slice(&b_vals);
+        }
+
+        // Eagerly replay ONLY gdn[26] and gdn[29] (exact same dispatch as rollback_async!)
+        let pso_replay = ctx.pipeline("gdn_replay_ssm").unwrap();
+        let rp = GdnRecurrenceParams {
+            t: keep as u32,
+            write_state: 1,
+            prev_keep: 0,
+            pad1: 0,
+        };
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        for &gidx in &DSpine2TargetHooks::GDN_INDICES {
+            let g = &state.gdn[gidx];
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_replay,
+                &[
+                    (g.replay_k.raw(), 0),
+                    (g.replay_v.raw(), 0),
+                    (g.replay_g.raw(), 0),
+                    (g.replay_beta.raw(), 0),
+                    (g.ssm_state.raw(), 0),
+                    (g.ssm_state.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&rp))],
+                (1, 8, 32),
+                (32, 4, 1),
+            );
+        }
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        state.pending_gdn_accept = Some((0, keep));
+        state.dspine2.as_mut().unwrap().gdn_eager_flushed = [true, true];
+
+        let s26_after_eager = state.gdn[26].ssm_state.as_slice::<f32>(32 * 128 * 128).to_vec();
+        let s29_after_eager = state.gdn[29].ssm_state.as_slice::<f32>(32 * 128 * 128).to_vec();
+        assert!(
+            s26_after_eager.iter().any(|&v| v.abs() > 1e-4),
+            "gdn[26] ssm_state must be populated after eager replay"
+        );
+        assert_eq!(s26_after_eager, s29_after_eager);
+        assert!(
+            state.gdn[0].ssm_state.as_slice::<f32>(32 * 128 * 128).iter().all(|&v| v == 0.0),
+            "gdn[0] ssm_state must still be deferred (0)"
+        );
+
+        // Now simulate the selective flush / next encode_gdn_layer check:
+        // gdn[0] gets replayed (not flushed), while gdn[26] and gdn[29] are skipped!
+        let cb2 = ctx.new_command_buffer();
+        let enc2 = MetalContext::new_serial_encoder(&cb2);
+        for &gidx in &[0usize, 26, 29] {
+            if state.dspine2.as_ref().unwrap().is_gdn_eager_flushed(gidx) {
+                continue;
+            }
+            let g = &state.gdn[gidx];
+            MetalContext::dispatch_3d(
+                &enc2,
+                pso_replay,
+                &[
+                    (g.replay_k.raw(), 0),
+                    (g.replay_v.raw(), 0),
+                    (g.replay_g.raw(), 0),
+                    (g.replay_beta.raw(), 0),
+                    (g.ssm_state.raw(), 0),
+                    (g.ssm_state.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&rp))],
+                (1, 8, 32),
+                (32, 4, 1),
+            );
+        }
+        enc2.endEncoding();
+        cb2.commit();
+        cb2.waitUntilCompleted();
+        state.pending_gdn_accept = None;
+        state.dspine2.as_mut().unwrap().gdn_eager_flushed = [false, false];
+
+        // All 3 layers must now have IDENTICAL bit-exact ssm_state (no double-apply on 26 or 29!).
+        let s0_final = state.gdn[0].ssm_state.as_slice::<f32>(32 * 128 * 128);
+        let s26_final = state.gdn[26].ssm_state.as_slice::<f32>(32 * 128 * 128);
+        let s29_final = state.gdn[29].ssm_state.as_slice::<f32>(32 * 128 * 128);
+        assert_eq!(s26_final, s26_after_eager.as_slice(), "gdn[26] must not be double-applied!");
+        assert_eq!(s29_final, s29_after_eager.as_slice(), "gdn[29] must not be double-applied!");
+        assert_eq!(s0_final, s26_final, "deferred gdn[0] must match eagerly-flushed gdn[26] bit-for-bit!");
     }
 }

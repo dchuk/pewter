@@ -660,6 +660,99 @@ pub fn glimmer_block_sparse_enabled() -> bool {
     parse_env_bool("GLIMMER_BLOCK_SPARSE").unwrap_or(false)
 }
 
+/// 2nd-order multipole block-scoring mode for `--block-sparse` (`GLIMMER_BSA_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BsaScoreMode {
+    /// 1st-order block centroid dot product: `scale * (mu_B . q)`.
+    Centroid = 0,
+    /// 2nd-order bilinear cumulant (default when BSA is on):
+    /// `scale * (mu_B . q) + 0.5 * lambda * scale^2 * (var_B . q^2)`.
+    Cumulant = 1,
+    /// 2nd-order Cauchy-Schwarz upper bound:
+    /// `scale * (mu_B . q) + scale * sqrt(sum(var_B)) * sqrt(sum(q^2))`.
+    Cauchy = 2,
+}
+
+/// Parse a `GLIMMER_BSA_MODE` string (`cumulant|cauchy|centroid`, default `Cumulant`).
+pub fn parse_bsa_score_mode(raw: &str) -> BsaScoreMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "centroid" | "0" | "mean" => BsaScoreMode::Centroid,
+        "cauchy" | "2" | "cs" => BsaScoreMode::Cauchy,
+        _ => BsaScoreMode::Cumulant,
+    }
+}
+
+/// Resolve BSA block-scoring mode (`GLIMMER_BSA_MODE=cumulant|cauchy|centroid`, default `Cumulant`).
+pub fn glimmer_bsa_score_mode() -> BsaScoreMode {
+    std::env::var("GLIMMER_BSA_MODE")
+        .ok()
+        .map(|s| parse_bsa_score_mode(&s))
+        .unwrap_or(BsaScoreMode::Cumulant)
+}
+
+/// Resolve 2nd-order cumulant weight `lambda` (`GLIMMER_BSA_LAMBDA`, default `1.0`).
+pub fn glimmer_bsa_lambda() -> f32 {
+    parse_env_f32("GLIMMER_BSA_LAMBDA")
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(1.0)
+}
+
+/// Global NoPE layer probed by the Pre-Speech Immune Gate (`jacksonjp0311-gif/phase-attn`).
+pub const GLIMMER_IMMUNE_GATE_LAYER: usize = 39;
+
+/// Trailing frontier window size (tokens) used by the Pre-Speech Immune Gate.
+pub const GLIMMER_IMMUNE_GATE_FRONTIER: usize = 512;
+
+/// Default `df = mean_h(LSE_archive) - mean_h(LSE_frontier)` threshold below which
+/// DFlash-2 drafting is bypassed for the current turn.
+pub const GLIMMER_IMMUNE_GATE_DEFAULT_THRESHOLD: f32 = 0.50;
+
+/// Resolve opt-in Pre-Speech Immune Gate (`GLIMMER_IMMUNE_GATE=1` or `GLIMMER_IMMUNE_THRESHOLD=<f32>`,
+/// default `false` opt-in).
+pub fn glimmer_immune_gate_enabled() -> bool {
+    if let Some(v) = parse_env_bool("GLIMMER_IMMUNE_GATE") {
+        v
+    } else {
+        parse_env_f32("GLIMMER_IMMUNE_THRESHOLD").is_some()
+    }
+}
+
+/// Resolve Pre-Speech Immune Gate threshold (`GLIMMER_IMMUNE_THRESHOLD`, default `0.50`).
+pub fn glimmer_immune_gate_threshold() -> f32 {
+    parse_env_f32("GLIMMER_IMMUNE_THRESHOLD")
+        .filter(|v| v.is_finite())
+        .unwrap_or(GLIMMER_IMMUNE_GATE_DEFAULT_THRESHOLD)
+}
+
+/// Compute `df = mean_h(LSE_archive[h]) - mean_h(LSE_frontier[h])` over all Q heads.
+#[inline]
+pub fn compute_immune_gate_df(lse_archive: &[f32], lse_frontier: &[f32]) -> f32 {
+    let n = lse_archive.len().min(lse_frontier.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mut sum_arch = 0.0f64;
+    let mut sum_fron = 0.0f64;
+    for i in 0..n {
+        sum_arch += lse_archive[i] as f64;
+        sum_fron += lse_frontier[i] as f64;
+    }
+    ((sum_arch - sum_fron) / n as f64) as f32
+}
+
+/// Decide whether Pre-Speech Immune Gate should bypass DFlash-2 drafting for this turn (`df < threshold`).
+#[inline]
+pub fn immune_gate_should_bypass_dflash(df: f32, threshold: f32) -> bool {
+    df.is_finite() && df < threshold
+}
+
+/// Resolve automatic Sylvester WHT-64 activation rotation for `PhaseQ3` tensors
+/// (`GLIMMER_PW_H64=1|0`, default `true` — only dispatches on `GgmlType::PhaseQ3` tensors).
+pub fn glimmer_pw_h64_enabled() -> bool {
+    parse_env_bool("GLIMMER_PW_H64").unwrap_or(true)
+}
+
 /// Decide whether Block-Sparse Attention activates for this global NoPE layer (`window == 0`)
 /// at sequence position `pos` and decode/verify batch size `t_len <= 16`.
 #[inline]
@@ -1212,8 +1305,30 @@ struct GlimmerBsaSelectParams {
     score_stride: u32,
     sel_stride: u32,
     scale: f32,
-    pad0: u32,
-    pad1: u32,
+    score_mode: u32,
+    lambda: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GlimmerImmuneGateParams {
+    q_row: u32,
+    seq_len: u32,
+    archive_end: u32,
+    k_cap: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    kv_fmt: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GlimmerFwht64Params {
+    t: u32,
+    k: u32,
+    x_stride: u32,
+    y_stride: u32,
 }
 
 #[repr(C)]
@@ -5323,6 +5438,8 @@ pub struct GlimmerKvLayer {
     pub v_s: MtlBuffer,
     /// Lazy `[bsa_max_blocks, n_kv_heads, head_dim]` FP16 mean-K block centroids (`0 B` when BSA is off).
     pub bsa_blk_k: Option<MtlBuffer>,
+    /// Lazy `[bsa_max_blocks, n_kv_heads, head_dim]` FP16 diagonal-variance K summaries (`0 B` when BSA is off).
+    pub bsa_blk_k_var: Option<MtlBuffer>,
     pub bsa_max_blocks: usize,
     pub bsa_valid_blocks: usize,
 }
@@ -5353,6 +5470,7 @@ impl GlimmerKvLayer {
             v_q: MtlBuffer::alloc(device, n_kv_heads * k_cap * v_q_row)?,
             v_s: MtlBuffer::alloc(device, n_kv_heads * k_cap * v_s_row)?,
             bsa_blk_k: None,
+            bsa_blk_k_var: None,
             bsa_max_blocks: 0,
             bsa_valid_blocks: 0,
         })
@@ -5364,6 +5482,7 @@ impl GlimmerKvLayer {
             + self.v_q.len()
             + self.v_s.len()
             + self.bsa_blk_k.as_ref().map_or(0, |b| b.len())
+            + self.bsa_blk_k_var.as_ref().map_or(0, |b| b.len())
     }
 
     /// Returns `(k_q_row, k_s_row, v_q_row, v_s_row)` byte strides per `(kv_head, token)`.
@@ -5508,6 +5627,7 @@ impl GlimmerKvLayer {
         self.v_s = new_v_s;
         self.k_cap = new_k_cap;
         self.bsa_blk_k = None;
+        self.bsa_blk_k_var = None;
         self.bsa_max_blocks = 0;
         self.bsa_valid_blocks = 0;
         ctx.register_resident(&[&self.k_q, &self.k_s, &self.v_q, &self.v_s]);
@@ -5550,6 +5670,8 @@ pub struct GlimmerScratch {
     pub bsa_selected: Option<MtlBuffer>,
     pub bsa_score_cap: usize,
     pub bsa_sel_cap: usize,
+    /// Lazy Pre-Speech Immune Gate `[2, n_heads]` FP32 LSE readout buffer (`0 B` when `GLIMMER_IMMUNE_GATE=0`).
+    pub immune_gate_buf: Option<MtlBuffer>,
 }
 
 impl GlimmerScratch {
@@ -5642,6 +5764,7 @@ impl GlimmerScratch {
             bsa_selected: None,
             bsa_score_cap: 0,
             bsa_sel_cap: 0,
+            immune_gate_buf: None,
         })
     }
 
@@ -5729,6 +5852,7 @@ impl GlimmerScratch {
             + self.taps_verify.as_ref().map_or(0, |b| b.len())
             + self.bsa_scores.as_ref().map_or(0, |b| b.len())
             + self.bsa_selected.as_ref().map_or(0, |b| b.len())
+            + self.immune_gate_buf.as_ref().map_or(0, |b| b.len())
     }
 }
 
@@ -5745,6 +5869,14 @@ pub struct GlimmerState {
     pub dynamic_kv: bool,
     /// Opt-in GPU-resident Block-Sparse Deep-Context Attention toggle (`GLIMMER_BLOCK_SPARSE`).
     pub block_sparse: bool,
+    /// Opt-in Pre-Speech Immune Gate toggle (`GLIMMER_IMMUNE_GATE`).
+    pub immune_gate: bool,
+    /// Pre-Speech Immune Gate `df` threshold (`GLIMMER_IMMUNE_THRESHOLD`, default `0.50`).
+    pub immune_gate_threshold: f32,
+    /// Set to `true` before Token 0 when `df < immune_gate_threshold` on layer 39 to bypass DFlash-2 drafting.
+    pub immune_gate_bypass_dflash: bool,
+    /// Most recent `df = mean_h(LSE_archive) - mean_h(LSE_frontier)` reading when immune gate ran.
+    pub immune_gate_last_df: Option<f32>,
     /// Optional FWHT-128 / 1-bit `hi_plane` cascade scratch when `GLIMMER_S3_PACK=1`.
     pub s3_scratch: Option<crate::s3_pack::S3CascadeScratch>,
 }
@@ -5819,6 +5951,10 @@ impl GlimmerState {
             global_alloc_ctx,
             dynamic_kv,
             block_sparse: glimmer_block_sparse_enabled(),
+            immune_gate: glimmer_immune_gate_enabled(),
+            immune_gate_threshold: glimmer_immune_gate_threshold(),
+            immune_gate_bypass_dflash: false,
+            immune_gate_last_df: None,
             s3_scratch: None,
         })
     }
@@ -5851,13 +5987,16 @@ impl GlimmerState {
             }
             let needed_blocks = kv.k_cap.div_ceil(BSA_BLOCK_SIZE).max(1);
             max_blocks_any = max_blocks_any.max(needed_blocks);
-            if kv.bsa_blk_k.is_none() || kv.bsa_max_blocks < needed_blocks {
-                let buf = MtlBuffer::alloc(
-                    &ctx.device,
-                    needed_blocks * hp.n_kv_heads * hp.head_dim * 2,
-                )?;
-                ctx.register_resident(&[&buf]);
-                kv.bsa_blk_k = Some(buf);
+            if kv.bsa_blk_k.is_none()
+                || kv.bsa_blk_k_var.is_none()
+                || kv.bsa_max_blocks < needed_blocks
+            {
+                let bytes = needed_blocks * hp.n_kv_heads * hp.head_dim * 2;
+                let buf_mean = MtlBuffer::alloc(&ctx.device, bytes)?;
+                let buf_var = MtlBuffer::alloc(&ctx.device, bytes)?;
+                ctx.register_resident(&[&buf_mean, &buf_var]);
+                kv.bsa_blk_k = Some(buf_mean);
+                kv.bsa_blk_k_var = Some(buf_var);
                 kv.bsa_max_blocks = needed_blocks;
                 kv.bsa_valid_blocks = 0;
             }
@@ -5875,6 +6014,26 @@ impl GlimmerState {
             ctx.register_resident(&[&buf]);
             self.scratch.bsa_selected = Some(buf);
             self.scratch.bsa_sel_cap = needed_sel;
+        }
+        Ok(())
+    }
+
+    /// Lazily allocate the tiny `[2, n_heads]` FP32 Pre-Speech Immune Gate LSE buffer (`0 B` when off).
+    pub fn ensure_immune_gate_buffer(
+        &mut self,
+        ctx: &MetalContext,
+        hp: &GlimmerHyperParams,
+    ) -> Result<()> {
+        let needed_bytes = 2 * hp.n_heads * 4;
+        if self
+            .scratch
+            .immune_gate_buf
+            .as_ref()
+            .is_none_or(|b| b.len() < needed_bytes)
+        {
+            let buf = MtlBuffer::alloc(&ctx.device, needed_bytes)?;
+            ctx.register_resident(&[&buf]);
+            self.scratch.immune_gate_buf = Some(buf);
         }
         Ok(())
     }
@@ -5979,6 +6138,7 @@ impl GlimmerState {
             kv.v_s = nvs;
             kv.k_cap = new_cap;
             kv.bsa_blk_k = None;
+            kv.bsa_blk_k_var = None;
             kv.bsa_max_blocks = 0;
             kv.bsa_valid_blocks = 0;
         }
@@ -6034,6 +6194,8 @@ impl GlimmerState {
     #[inline]
     pub fn reset(&mut self) {
         self.seq_pos = 0;
+        self.immune_gate_bypass_dflash = false;
+        self.immune_gate_last_df = None;
         for kv in &mut self.kv_layers {
             kv.bsa_valid_blocks = 0;
         }
@@ -6349,6 +6511,8 @@ pub struct GlimmerEngine {
     fd_gemv_active: bool,
     /// Engine-level default/override for Block-Sparse Deep-Context Attention (`GLIMMER_BLOCK_SPARSE`).
     block_sparse: bool,
+    /// Engine-level default/override for Pre-Speech Immune Gate (`GLIMMER_IMMUNE_GATE`).
+    immune_gate: bool,
 }
 
 impl GlimmerEngine {
@@ -6384,6 +6548,7 @@ impl GlimmerEngine {
             false
         };
         let block_sparse = glimmer_block_sparse_enabled();
+        let immune_gate = glimmer_immune_gate_enabled();
 
         let ssd = GgufSsdReader::open(&gguf)?;
         let emb_info = gguf.tensor("token_embd.weight")?.clone();
@@ -6686,6 +6851,7 @@ impl GlimmerEngine {
                 tap_after,
                 fd_gemv_active,
                 block_sparse,
+                immune_gate,
             },
             gguf,
         ))
@@ -6851,6 +7017,36 @@ impl GlimmerEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn encode_fwht_64_rows_bf16(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        src_buf: &ProtocolObject<dyn MTLBuffer>,
+        src_off: usize,
+        dst_buf: &ProtocolObject<dyn MTLBuffer>,
+        dst_off: usize,
+        t_len: usize,
+        k: usize,
+    ) -> Result<()> {
+        debug_assert!(k.is_multiple_of(64));
+        let pso = self.ctx.pipeline("glimmer_fwht_64_rows_bf16")?;
+        let p = GlimmerFwht64Params {
+            t: t_len as u32,
+            k: k as u32,
+            x_stride: k as u32,
+            y_stride: k as u32,
+        };
+        MetalContext::dispatch_2d(
+            enc,
+            pso,
+            &[(src_buf, src_off), (dst_buf, dst_off)],
+            &[(2, bytemuck::bytes_of(&p))],
+            (k / 64, t_len, 1),
+            (32, 1, 1),
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn encode_quant_proj(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -6985,6 +7181,42 @@ impl GlimmerEngine {
                     &bufs,
                     &[(3, bytemuck::bytes_of(&p))],
                     (m.div_ceil(64), b.div_ceil(32), 1),
+                    (128, 1, 1),
+                );
+            }
+            return Ok(());
+        }
+
+        if w_dtype == GgmlType::PhaseQ3 {
+            let bufs = [(x_buf, x_off), (w_buf, w_off), (y_buf, y_off)];
+            if b == 1 {
+                let pso = self.ctx.pipeline("glimmer_phase_q3_gemv_t1")?;
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso,
+                    &bufs,
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(16), 1, 1),
+                    (64, 1, 1),
+                );
+            } else if b <= 16 {
+                let pso = self.ctx.pipeline("glimmer_phase_q3_gemv_smallb")?;
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso,
+                    &bufs,
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(32), 1, 1),
+                    (32, 1, 1),
+                );
+            } else {
+                let pso = self.ctx.pipeline("glimmer_phase_q3_gemm_prefill")?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso,
+                    &bufs,
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(32), b.div_ceil(64), 1),
                     (128, 1, 1),
                 );
             }
@@ -7151,6 +7383,7 @@ impl GlimmerEngine {
         tree: Option<&GlimmerTreeSpec>,
         prenorm_ready: bool,
         skip_post_kv: bool,
+        run_immune_gate: bool,
     ) -> Result<bool> {
         let offs = &self.layer_layouts[layer_idx].offsets;
         let dtypes = &self.layer_layouts[layer_idx].dtypes;
@@ -7295,12 +7528,13 @@ impl GlimmerEngine {
             MetalContext::barrier_all(enc);
         } else {
             let verify_b24 = glimmer_verify_b24_enabled();
+            let pw_h64 = glimmer_pw_h64_enabled();
+            let is_iq_b24 = |dt: GgmlType| !matches!(dt, GgmlType::Q4_K | GgmlType::PhaseQ3);
             let qkvg_xt = if verify_b24
                 && (2..=4).contains(&t_len)
-                && ((!skip_post_kv
-                    && (dtypes.attn_q != GgmlType::Q4_K || dtypes.attn_gate != GgmlType::Q4_K))
-                    || dtypes.attn_k != GgmlType::Q4_K
-                    || dtypes.attn_v != GgmlType::Q4_K)
+                && ((!skip_post_kv && (is_iq_b24(dtypes.attn_q) || is_iq_b24(dtypes.attn_gate)))
+                    || is_iq_b24(dtypes.attn_k)
+                    || is_iq_b24(dtypes.attn_v))
             {
                 self.encode_iq_transpose_x(
                     enc,
@@ -7315,65 +7549,222 @@ impl GlimmerEngine {
             } else {
                 None
             };
-            if !skip_post_kv {
+            let any_pw_qkvg = pw_h64
+                && ((!skip_post_kv
+                    && (dtypes.attn_q == GgmlType::PhaseQ3
+                        || dtypes.attn_gate == GgmlType::PhaseQ3))
+                    || dtypes.attn_k == GgmlType::PhaseQ3
+                    || dtypes.attn_v == GgmlType::PhaseQ3);
+            if !any_pw_qkvg {
+                if !skip_post_kv {
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        qkvg_xt,
+                        w_buf,
+                        w_base + offs.attn_q,
+                        dtypes.attn_q,
+                        sc.q_buf.raw(),
+                        0,
+                        hp.q_dim,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                }
                 self.encode_quant_proj(
                     enc,
                     sc.x_norm.raw(),
                     0,
                     qkvg_xt,
                     w_buf,
-                    w_base + offs.attn_q,
-                    dtypes.attn_q,
-                    sc.q_buf.raw(),
+                    w_base + offs.attn_k,
+                    dtypes.attn_k,
+                    sc.k_buf.raw(),
                     0,
-                    hp.q_dim,
+                    hp.kv_dim,
                     hp.hidden,
                     t_len,
                 )?;
-            }
-            self.encode_quant_proj(
-                enc,
-                sc.x_norm.raw(),
-                0,
-                qkvg_xt,
-                w_buf,
-                w_base + offs.attn_k,
-                dtypes.attn_k,
-                sc.k_buf.raw(),
-                0,
-                hp.kv_dim,
-                hp.hidden,
-                t_len,
-            )?;
-            self.encode_quant_proj(
-                enc,
-                sc.x_norm.raw(),
-                0,
-                qkvg_xt,
-                w_buf,
-                w_base + offs.attn_v,
-                dtypes.attn_v,
-                sc.v_buf.raw(),
-                0,
-                hp.kv_dim,
-                hp.hidden,
-                t_len,
-            )?;
-            if !skip_post_kv {
                 self.encode_quant_proj(
                     enc,
                     sc.x_norm.raw(),
                     0,
                     qkvg_xt,
                     w_buf,
-                    w_base + offs.attn_gate,
-                    dtypes.attn_gate,
-                    sc.gate_buf.raw(),
+                    w_base + offs.attn_v,
+                    dtypes.attn_v,
+                    sc.v_buf.raw(),
                     0,
-                    hp.q_dim,
+                    hp.kv_dim,
                     hp.hidden,
                     t_len,
                 )?;
+                if !skip_post_kv {
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        qkvg_xt,
+                        w_buf,
+                        w_base + offs.attn_gate,
+                        dtypes.attn_gate,
+                        sc.gate_buf.raw(),
+                        0,
+                        hp.q_dim,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                }
+            } else {
+                // PhaseQ3-aware pass: run any non-PhaseQ3 projections on unrotated x_norm first,
+                // then apply Sylvester H64 in-place ONCE and run all PhaseQ3 projections!
+                let mut ran_non_pw = false;
+                if !skip_post_kv && dtypes.attn_q != GgmlType::PhaseQ3 {
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        qkvg_xt,
+                        w_buf,
+                        w_base + offs.attn_q,
+                        dtypes.attn_q,
+                        sc.q_buf.raw(),
+                        0,
+                        hp.q_dim,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                    ran_non_pw = true;
+                }
+                if dtypes.attn_k != GgmlType::PhaseQ3 {
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        qkvg_xt,
+                        w_buf,
+                        w_base + offs.attn_k,
+                        dtypes.attn_k,
+                        sc.k_buf.raw(),
+                        0,
+                        hp.kv_dim,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                    ran_non_pw = true;
+                }
+                if dtypes.attn_v != GgmlType::PhaseQ3 {
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        qkvg_xt,
+                        w_buf,
+                        w_base + offs.attn_v,
+                        dtypes.attn_v,
+                        sc.v_buf.raw(),
+                        0,
+                        hp.kv_dim,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                    ran_non_pw = true;
+                }
+                if !skip_post_kv && dtypes.attn_gate != GgmlType::PhaseQ3 {
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        qkvg_xt,
+                        w_buf,
+                        w_base + offs.attn_gate,
+                        dtypes.attn_gate,
+                        sc.gate_buf.raw(),
+                        0,
+                        hp.q_dim,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                    ran_non_pw = true;
+                }
+                if ran_non_pw {
+                    MetalContext::barrier_all(enc);
+                }
+                self.encode_fwht_64_rows_bf16(
+                    enc,
+                    sc.x_norm.raw(),
+                    0,
+                    sc.x_norm.raw(),
+                    0,
+                    t_len,
+                    hp.hidden,
+                )?;
+                MetalContext::barrier_all(enc);
+                if !skip_post_kv && dtypes.attn_q == GgmlType::PhaseQ3 {
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        None,
+                        w_buf,
+                        w_base + offs.attn_q,
+                        dtypes.attn_q,
+                        sc.q_buf.raw(),
+                        0,
+                        hp.q_dim,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                }
+                if dtypes.attn_k == GgmlType::PhaseQ3 {
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        None,
+                        w_buf,
+                        w_base + offs.attn_k,
+                        dtypes.attn_k,
+                        sc.k_buf.raw(),
+                        0,
+                        hp.kv_dim,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                }
+                if dtypes.attn_v == GgmlType::PhaseQ3 {
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        None,
+                        w_buf,
+                        w_base + offs.attn_v,
+                        dtypes.attn_v,
+                        sc.v_buf.raw(),
+                        0,
+                        hp.kv_dim,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                }
+                if !skip_post_kv && dtypes.attn_gate == GgmlType::PhaseQ3 {
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        None,
+                        w_buf,
+                        w_base + offs.attn_gate,
+                        dtypes.attn_gate,
+                        sc.gate_buf.raw(),
+                        0,
+                        hp.q_dim,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                }
             }
             MetalContext::barrier_all(enc);
         }
@@ -7430,6 +7821,46 @@ impl GlimmerEngine {
             return Ok(true);
         }
 
+        // 3b. Opt-in Pre-Speech Immune Gate (`GLIMMER_IMMUNE_GATE=1`, default OFF):
+        //     Runs ONCE before Token 0 on global NoPE layer 39 when `seq_len > 512`, computing
+        //     exact archive vs frontier LSE per Q head with 0 extra syncs and 0 dispatches when off.
+        if run_immune_gate
+            && layer_idx == GLIMMER_IMMUNE_GATE_LAYER
+            && !kv.is_local
+            && pos0 + t_len > GLIMMER_IMMUNE_GATE_FRONTIER
+            && let Some(ref immune_buf) = sc.immune_gate_buf
+        {
+            let seq_len = pos0 + t_len;
+            let archive_end = seq_len - GLIMMER_IMMUNE_GATE_FRONTIER;
+            let ig_p = GlimmerImmuneGateParams {
+                q_row: (t_len - 1) as u32,
+                seq_len: seq_len as u32,
+                archive_end: archive_end as u32,
+                k_cap: kv.k_cap as u32,
+                num_q_heads: hp.n_heads as u32,
+                num_kv_heads: hp.n_kv_heads as u32,
+                kv_fmt: match kv.quant {
+                    GlimmerKvQuant::Q8 | GlimmerKvQuant::K8V4 => 0,
+                    GlimmerKvQuant::Tq4 => 1,
+                },
+                scale: hp.attn_scale,
+            };
+            let pso_ig = self.ctx.pipeline("glimmer_immune_gate_lse")?;
+            MetalContext::dispatch_2d(
+                enc,
+                pso_ig,
+                &[
+                    (sc.q_buf.raw(), 0),
+                    (kv.k_q.raw(), 0),
+                    (kv.k_s.raw(), 0),
+                    (immune_buf.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&ig_p))],
+                (1, hp.n_kv_heads, 1),
+                (32, 8, 1),
+            );
+        }
+
         // 4. Hardware MMA GQA 32Q/2KV FlashAttention over Q8_0 KV + fused sigmoid(gate) * attn_out
         //    - Multi-row (`R=2`) KV-sharing GQA=16 Split-K (`glimmer_gqa_attn_gated_r2_p1`) for
         //      Q8 `T >= 2` (`GLIMMER_R2_KVSHARE`, default ON), halving KV DRAM traffic over one 4 KiB KV tile!
@@ -7444,11 +7875,13 @@ impl GlimmerEngine {
         let bsa_enabled = self.block_sparse || state.block_sparse;
         let bsa_active = use_glimmer_block_sparse(bsa_enabled, kv.window, pos0, t_len)
             && kv.bsa_blk_k.is_some()
+            && kv.bsa_blk_k_var.is_some()
             && sc.bsa_scores.is_some()
             && sc.bsa_selected.is_some();
         if bsa_active
-            && let (Some(bsa_blk_k), Some(bsa_scores), Some(bsa_selected)) = (
+            && let (Some(bsa_blk_k), Some(bsa_blk_k_var), Some(bsa_scores), Some(bsa_selected)) = (
                 kv.bsa_blk_k.as_ref(),
+                kv.bsa_blk_k_var.as_ref(),
                 sc.bsa_scores.as_ref(),
                 sc.bsa_selected.as_ref(),
             )
@@ -7483,8 +7916,9 @@ impl GlimmerEngine {
                         (kv.k_q.raw(), 0),
                         (kv.k_s.raw(), 0),
                         (bsa_blk_k.raw(), 0),
+                        (bsa_blk_k_var.raw(), 0),
                     ],
-                    &[(3, bytemuck::bytes_of(&summary_p))],
+                    &[(4, bytemuck::bytes_of(&summary_p))],
                     (n_new, hp.n_kv_heads, 1),
                     (32, 1, 1),
                 );
@@ -7510,8 +7944,8 @@ impl GlimmerEngine {
                 score_stride: sc.bsa_score_cap as u32,
                 sel_stride: total_sel as u32,
                 scale: hp.attn_scale,
-                pad0: 0,
-                pad1: 0,
+                score_mode: glimmer_bsa_score_mode() as u32,
+                lambda: glimmer_bsa_lambda(),
             };
             if n_middle > k_sel {
                 let pso_score = self.ctx.pipeline("glimmer_bsa_score_blocks")?;
@@ -7521,9 +7955,10 @@ impl GlimmerEngine {
                     &[
                         (sc.q_buf.raw(), 0),
                         (bsa_blk_k.raw(), 0),
+                        (bsa_blk_k_var.raw(), 0),
                         (bsa_scores.raw(), 0),
                     ],
-                    &[(3, bytemuck::bytes_of(&sel_p))],
+                    &[(4, bytemuck::bytes_of(&sel_p))],
                     (n_middle, hp.n_kv_heads, 1),
                     (32, 4, 1),
                 );
@@ -7815,9 +8250,21 @@ impl GlimmerEngine {
                 false,
             );
         } else {
+            if dtypes.attn_output == GgmlType::PhaseQ3 && glimmer_pw_h64_enabled() {
+                self.encode_fwht_64_rows_bf16(
+                    enc,
+                    sc.attn_out.raw(),
+                    0,
+                    sc.attn_out.raw(),
+                    0,
+                    t_len,
+                    hp.q_dim,
+                )?;
+                MetalContext::barrier_all(enc);
+            }
             let o_xt = if glimmer_verify_b24_enabled()
                 && (2..=4).contains(&t_len)
-                && dtypes.attn_output != GgmlType::Q4_K
+                && !matches!(dtypes.attn_output, GgmlType::Q4_K | GgmlType::PhaseQ3)
             {
                 self.encode_iq_transpose_x(
                     enc,
@@ -7966,6 +8413,7 @@ impl GlimmerEngine {
         prenorm_ready: bool,
         next_norm: Option<(&ProtocolObject<dyn MTLBuffer>, usize, u32)>,
         skip_post_kv: bool,
+        run_immune_gate: bool,
     ) -> Result<()> {
         if self.encode_layer_pre_mlp(
             cb,
@@ -7980,6 +8428,7 @@ impl GlimmerEngine {
             tree,
             prenorm_ready,
             skip_post_kv,
+            run_immune_gate,
         )? {
             return Ok(());
         }
@@ -8137,9 +8586,13 @@ impl GlimmerEngine {
                 );
                 MetalContext::barrier_all(enc);
             } else {
+                let pw_h64 = glimmer_pw_h64_enabled();
+                let gate_pw = dtypes.ffn_gate == GgmlType::PhaseQ3 && pw_h64;
+                let up_pw = dtypes.ffn_up == GgmlType::PhaseQ3 && pw_h64;
                 let gu_xt = if verify_b24
                     && (2..=4).contains(&t_len)
-                    && (dtypes.ffn_gate != GgmlType::Q4_K || dtypes.ffn_up != GgmlType::Q4_K)
+                    && (!matches!(dtypes.ffn_gate, GgmlType::Q4_K | GgmlType::PhaseQ3)
+                        || !matches!(dtypes.ffn_up, GgmlType::Q4_K | GgmlType::PhaseQ3))
                 {
                     self.encode_iq_transpose_x(
                         enc,
@@ -8154,34 +8607,151 @@ impl GlimmerEngine {
                 } else {
                     None
                 };
-                self.encode_quant_proj(
-                    enc,
-                    sc.x_norm.raw(),
-                    0,
-                    gu_xt,
-                    w_buf,
-                    w_base + offs.ffn_gate,
-                    dtypes.ffn_gate,
-                    sc.ffn_gate.raw(),
-                    0,
-                    hp.inter,
-                    hp.hidden,
-                    t_len,
-                )?;
-                self.encode_quant_proj(
-                    enc,
-                    sc.x_norm.raw(),
-                    0,
-                    gu_xt,
-                    w_buf,
-                    w_base + offs.ffn_up,
-                    dtypes.ffn_up,
-                    sc.ffn_up.raw(),
-                    0,
-                    hp.inter,
-                    hp.hidden,
-                    t_len,
-                )?;
+                if gate_pw && up_pw {
+                    // Apply Sylvester H64 in-place ONCE for both PhaseQ3 ffn_gate & ffn_up!
+                    self.encode_fwht_64_rows_bf16(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        sc.x_norm.raw(),
+                        0,
+                        t_len,
+                        hp.hidden,
+                    )?;
+                    MetalContext::barrier_all(enc);
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        None,
+                        w_buf,
+                        w_base + offs.ffn_gate,
+                        dtypes.ffn_gate,
+                        sc.ffn_gate.raw(),
+                        0,
+                        hp.inter,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        None,
+                        w_buf,
+                        w_base + offs.ffn_up,
+                        dtypes.ffn_up,
+                        sc.ffn_up.raw(),
+                        0,
+                        hp.inter,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                } else if gate_pw != up_pw {
+                    // Mixed-quant FFN: run non-PhaseQ3 on unrotated x_norm, rotate once, then PhaseQ3.
+                    if !gate_pw {
+                        self.encode_quant_proj(
+                            enc,
+                            sc.x_norm.raw(),
+                            0,
+                            gu_xt,
+                            w_buf,
+                            w_base + offs.ffn_gate,
+                            dtypes.ffn_gate,
+                            sc.ffn_gate.raw(),
+                            0,
+                            hp.inter,
+                            hp.hidden,
+                            t_len,
+                        )?;
+                    } else {
+                        self.encode_quant_proj(
+                            enc,
+                            sc.x_norm.raw(),
+                            0,
+                            gu_xt,
+                            w_buf,
+                            w_base + offs.ffn_up,
+                            dtypes.ffn_up,
+                            sc.ffn_up.raw(),
+                            0,
+                            hp.inter,
+                            hp.hidden,
+                            t_len,
+                        )?;
+                    }
+                    MetalContext::barrier_all(enc);
+                    self.encode_fwht_64_rows_bf16(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        sc.x_norm.raw(),
+                        0,
+                        t_len,
+                        hp.hidden,
+                    )?;
+                    MetalContext::barrier_all(enc);
+                    if gate_pw {
+                        self.encode_quant_proj(
+                            enc,
+                            sc.x_norm.raw(),
+                            0,
+                            None,
+                            w_buf,
+                            w_base + offs.ffn_gate,
+                            dtypes.ffn_gate,
+                            sc.ffn_gate.raw(),
+                            0,
+                            hp.inter,
+                            hp.hidden,
+                            t_len,
+                        )?;
+                    } else {
+                        self.encode_quant_proj(
+                            enc,
+                            sc.x_norm.raw(),
+                            0,
+                            None,
+                            w_buf,
+                            w_base + offs.ffn_up,
+                            dtypes.ffn_up,
+                            sc.ffn_up.raw(),
+                            0,
+                            hp.inter,
+                            hp.hidden,
+                            t_len,
+                        )?;
+                    }
+                } else {
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        gu_xt,
+                        w_buf,
+                        w_base + offs.ffn_gate,
+                        dtypes.ffn_gate,
+                        sc.ffn_gate.raw(),
+                        0,
+                        hp.inter,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                    self.encode_quant_proj(
+                        enc,
+                        sc.x_norm.raw(),
+                        0,
+                        gu_xt,
+                        w_buf,
+                        w_base + offs.ffn_up,
+                        dtypes.ffn_up,
+                        sc.ffn_up.raw(),
+                        0,
+                        hp.inter,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                }
                 MetalContext::barrier_all(enc);
 
                 // Opt-in `GLIMMER_FUSED_EPILOGUE=1`: on non-paired T=1 paths with Q4_K down_proj,
@@ -8243,9 +8813,21 @@ impl GlimmerEngine {
             }
 
             // 8. ffn_down -> post_ffw_norm + residual add into h
+            if dtypes.ffn_down == GgmlType::PhaseQ3 && glimmer_pw_h64_enabled() {
+                self.encode_fwht_64_rows_bf16(
+                    enc,
+                    sc.mlp_mid.raw(),
+                    0,
+                    sc.mlp_mid.raw(),
+                    0,
+                    t_len,
+                    hp.inter,
+                )?;
+                MetalContext::barrier_all(enc);
+            }
             let dn_xt = if verify_b24
                 && (2..=4).contains(&t_len)
-                && dtypes.ffn_down != GgmlType::Q4_K
+                && !matches!(dtypes.ffn_down, GgmlType::Q4_K | GgmlType::PhaseQ3)
             {
                 self.encode_iq_transpose_x(
                     enc,
@@ -8300,6 +8882,7 @@ impl GlimmerEngine {
         logits_mode: LogitsMode,
         tap_out: Option<(&MtlBuffer, usize)>,
         final_norm_opt: Option<(&ProtocolObject<dyn MTLBuffer>, usize, u32)>,
+        run_immune_gate: bool,
     ) -> Result<Option<usize>> {
         let hp = &self.hp;
         let sc = &state.scratch;
@@ -8411,6 +8994,7 @@ impl GlimmerEngine {
                 None,
                 l > 0,
                 skip_post_kv,
+                run_immune_gate,
             )? {
                 continue;
             }
@@ -8594,34 +9178,96 @@ impl GlimmerEngine {
                 }
                 MetalContext::barrier_all(&enc);
             } else {
-                self.encode_quant_proj(
-                    &enc,
-                    sc.x_norm.raw(),
-                    0,
-                    None,
-                    w_raw,
-                    w_base + offs.ffn_gate,
-                    dtypes.ffn_gate,
-                    sc.ffn_gate.raw(),
-                    0,
-                    hp.inter,
-                    hp.hidden,
-                    t_len,
-                )?;
-                self.encode_quant_proj(
-                    &enc,
-                    sc.x_norm.raw(),
-                    0,
-                    None,
-                    w_raw,
-                    w_base + offs.ffn_up,
-                    dtypes.ffn_up,
-                    sc.ffn_up.raw(),
-                    0,
-                    hp.inter,
-                    hp.hidden,
-                    t_len,
-                )?;
+                let pw_h64 = glimmer_pw_h64_enabled();
+                let gate_pw = dtypes.ffn_gate == GgmlType::PhaseQ3 && pw_h64;
+                let up_pw = dtypes.ffn_up == GgmlType::PhaseQ3 && pw_h64;
+                if gate_pw && up_pw {
+                    self.encode_fwht_64_rows_bf16(
+                        &enc,
+                        sc.x_norm.raw(),
+                        0,
+                        sc.x_norm.raw(),
+                        0,
+                        t_len,
+                        hp.hidden,
+                    )?;
+                    MetalContext::barrier_all(&enc);
+                } else if gate_pw != up_pw {
+                    if !gate_pw {
+                        self.encode_quant_proj(
+                            &enc,
+                            sc.x_norm.raw(),
+                            0,
+                            None,
+                            w_raw,
+                            w_base + offs.ffn_gate,
+                            dtypes.ffn_gate,
+                            sc.ffn_gate.raw(),
+                            0,
+                            hp.inter,
+                            hp.hidden,
+                            t_len,
+                        )?;
+                    } else {
+                        self.encode_quant_proj(
+                            &enc,
+                            sc.x_norm.raw(),
+                            0,
+                            None,
+                            w_raw,
+                            w_base + offs.ffn_up,
+                            dtypes.ffn_up,
+                            sc.ffn_up.raw(),
+                            0,
+                            hp.inter,
+                            hp.hidden,
+                            t_len,
+                        )?;
+                    }
+                    MetalContext::barrier_all(&enc);
+                    self.encode_fwht_64_rows_bf16(
+                        &enc,
+                        sc.x_norm.raw(),
+                        0,
+                        sc.x_norm.raw(),
+                        0,
+                        t_len,
+                        hp.hidden,
+                    )?;
+                    MetalContext::barrier_all(&enc);
+                }
+                if gate_pw == up_pw || gate_pw {
+                    self.encode_quant_proj(
+                        &enc,
+                        sc.x_norm.raw(),
+                        0,
+                        None,
+                        w_raw,
+                        w_base + offs.ffn_gate,
+                        dtypes.ffn_gate,
+                        sc.ffn_gate.raw(),
+                        0,
+                        hp.inter,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                }
+                if gate_pw == up_pw || up_pw {
+                    self.encode_quant_proj(
+                        &enc,
+                        sc.x_norm.raw(),
+                        0,
+                        None,
+                        w_raw,
+                        w_base + offs.ffn_up,
+                        dtypes.ffn_up,
+                        sc.ffn_up.raw(),
+                        0,
+                        hp.inter,
+                        hp.hidden,
+                        t_len,
+                    )?;
+                }
                 MetalContext::barrier_all(&enc);
             }
 
@@ -8757,6 +9403,18 @@ impl GlimmerEngine {
                 }
                 MetalContext::barrier_all(&enc);
             } else {
+                if dtypes.ffn_down == GgmlType::PhaseQ3 && glimmer_pw_h64_enabled() {
+                    self.encode_fwht_64_rows_bf16(
+                        &enc,
+                        sc.mlp_mid.raw(),
+                        0,
+                        sc.mlp_mid.raw(),
+                        0,
+                        t_len,
+                        hp.inter,
+                    )?;
+                    MetalContext::barrier_all(&enc);
+                }
                 self.encode_quant_proj(
                     &enc,
                     sc.mlp_mid.raw(),
@@ -8904,6 +9562,48 @@ impl GlimmerEngine {
                     &[(6, cp_bytes)],
                     (rem_rows.div_ceil(rows_per_tg), 1, 1),
                     (64, 1, 1),
+                );
+            }
+        } else if self.output_weight_dtype == GgmlType::PhaseQ3 {
+            if glimmer_pw_h64_enabled() {
+                self.encode_fwht_64_rows_bf16(
+                    enc,
+                    sc.x_norm.raw(),
+                    x_norm_byte_off,
+                    sc.x_norm.raw(),
+                    x_norm_byte_off,
+                    logit_rows,
+                    hp.hidden,
+                )?;
+                MetalContext::barrier_all(enc);
+            }
+            let lm_bufs = [
+                (sc.x_norm.raw(), x_norm_byte_off),
+                (
+                    self.output_weight.buf.raw(),
+                    self.output_weight.inner_offset,
+                ),
+                (sc.logits.raw(), 0),
+            ];
+            if logit_rows == 1 {
+                let pso_lm = self.ctx.pipeline("glimmer_phase_q3_gemv_t1")?;
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_lm,
+                    &lm_bufs,
+                    &[(3, bytemuck::bytes_of(&lm_p))],
+                    (hp.vocab_size.div_ceil(16), 1, 1),
+                    (64, 1, 1),
+                );
+            } else {
+                let pso_lm = self.ctx.pipeline("glimmer_phase_q3_gemv_smallb")?;
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_lm,
+                    &lm_bufs,
+                    &[(3, bytemuck::bytes_of(&lm_p))],
+                    (hp.vocab_size.div_ceil(32), 1, 1),
+                    (32, 1, 1),
                 );
             }
         } else if self.output_weight_dtype == GgmlType::Q4_K {
@@ -9216,6 +9916,18 @@ impl GlimmerEngine {
             state.ensure_bsa_buffers(&self.ctx, &self.hp)?;
         }
 
+        // Opt-in Pre-Speech Immune Gate (`GLIMMER_IMMUNE_GATE=1`, default OFF):
+        // runs ONCE on the final prefill chunk (`LogitsMode::LastTokenOnly`) before Token 0
+        // when `seq_pos > 512` on global NoPE layer 39 (0 B & 0 dispatches when off!).
+        let run_immune_gate = (self.immune_gate || state.immune_gate)
+            && matches!(logits_mode, LogitsMode::LastTokenOnly)
+            && pos0 + t_len > GLIMMER_IMMUNE_GATE_FRONTIER
+            && self.hp.num_layers > GLIMMER_IMMUNE_GATE_LAYER
+            && !self.hp.is_local_layer[GLIMMER_IMMUNE_GATE_LAYER];
+        if run_immune_gate {
+            state.ensure_immune_gate_buffer(&self.ctx, &self.hp)?;
+        }
+
         state
             .scratch
             .ensure_prefill_capacity(&self.ctx.device, &self.hp, t_len)?;
@@ -9276,6 +9988,7 @@ impl GlimmerEngine {
                         logits_mode,
                         tap_out,
                         final_norm_opt,
+                        run_immune_gate,
                     )?
                 } else {
                     None
@@ -9342,6 +10055,7 @@ impl GlimmerEngine {
                             l > 0,
                             next_norm,
                             skip_post_kv,
+                            run_immune_gate,
                         )?;
 
                         // 8-Layer Prefill Command-Buffer Slicing (`orochi` #3):
@@ -9462,6 +10176,7 @@ impl GlimmerEngine {
                         l > 0,
                         next_norm,
                         skip_post_kv,
+                        run_immune_gate,
                     )?;
                 }
                 enc_init.endEncoding();
@@ -9511,6 +10226,7 @@ impl GlimmerEngine {
                         false,
                         next_norm,
                         skip_post_kv,
+                        run_immune_gate,
                     )?;
                     if l + 1 == n_layers {
                         final_logit_rows = self.encode_final_lm_head(
@@ -9570,6 +10286,16 @@ impl GlimmerEngine {
         }
 
         state.seq_pos = pos0 + t_len;
+        if run_immune_gate
+            && let Some(ref immune_buf) = state.scratch.immune_gate_buf
+        {
+            let n_h = self.hp.n_heads;
+            let lse = immune_buf.as_slice::<f32>(2 * n_h);
+            let df = compute_immune_gate_df(&lse[..n_h], &lse[n_h..2 * n_h]);
+            state.immune_gate_last_df = Some(df);
+            state.immune_gate_bypass_dflash =
+                immune_gate_should_bypass_dflash(df, state.immune_gate_threshold);
+        }
         if bsa_step_active {
             let completed_blocks = if tree.is_some() {
                 pos0 / BSA_BLOCK_SIZE
@@ -9709,6 +10435,7 @@ impl GlimmerEngine {
                         l > 0,
                         next_norm,
                         false,
+                        false,
                     )?;
                     if slice_prefill
                         && (l + 1) < n_layers
@@ -9799,6 +10526,7 @@ impl GlimmerEngine {
                         l > 0,
                         next_norm,
                         false,
+                        false,
                     )?;
                 }
                 enc_init.endEncoding();
@@ -9833,6 +10561,7 @@ impl GlimmerEngine {
                         None,
                         false,
                         next_norm,
+                        false,
                         false,
                     )?;
                     enc.endEncoding();
@@ -14788,6 +15517,8 @@ impl GlimmerRuntime {
 
         let df_active = use_dflash && self.drafter.is_some();
         let t0 = Instant::now();
+        self.state.immune_gate_bypass_dflash = false;
+        self.state.immune_gate_last_df = None;
 
         let mut cached = 0usize;
         if reuse_prefix && !self.fed_tokens.is_empty() {
@@ -15025,6 +15756,7 @@ impl GlimmerRuntime {
         }
 
         let df_active = use_dflash && self.drafter.is_some() && logprobs_top_k.is_none();
+        let immune_bypass = self.state.immune_gate_bypass_dflash;
         let copy_only_active = use_dflash
             && self.drafter.is_none()
             && self.context_copy_only
@@ -15090,6 +15822,7 @@ impl GlimmerRuntime {
             // think-leash limit is active so bulk-copy never overshoots a forced-`</think>`
             // transition mid-block, falling back cleanly to regular single-block verify once exhausted.
             if self.bulk_copy
+                && !immune_bypass
                 && (copy_only_active || df_active)
                 && consecutive_full_copy_blocks >= GLIMMER_BULK_COPY_TRIGGER_BLOCKS
                 && self.state.seq_pos >= GLIMMER_BULK_COPY_MIN_POS
@@ -15336,7 +16069,7 @@ impl GlimmerRuntime {
                 }
             }
 
-            if !df_active || max_k == 0 {
+            if !df_active || immune_bypass || max_k == 0 {
                 // Standalone `T = 1` decode (also used on the final token when `max_k == 0`)
                 if df_active && pending_taps >= GLIMMER_MAX_VERIFY_T {
                     if let (Some(dr), Some(ring), Some(taps_buf)) = (
@@ -24458,6 +25191,11 @@ mod tests {
             "glimmer_bsa_topk_blocks",
             "glimmer_attn_global_bsa_splitk_part",
             "glimmer_attn_global_bsa_splitk_part_tq4",
+            "glimmer_immune_gate_lse",
+            "glimmer_fwht_64_rows_bf16",
+            "glimmer_phase_q3_gemv_t1",
+            "glimmer_phase_q3_gemv_smallb",
+            "glimmer_phase_q3_gemm_prefill",
             "glimmer_gqa_attn_gated_1pass_vu8",
             "glimmer_gqa_attn_gated_1pass_vu16",
             "glimmer_gqa_attn_gated_p1_vu8",
@@ -24756,8 +25494,11 @@ mod tests {
         let vts4_buf = MtlBuffer::from_slice(&ctx.device, &v_ts4).unwrap();
 
         let blk_k_q8 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
+        let blk_k_var_q8 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
         let blk_k_fp16 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
+        let blk_k_var_fp16 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
         let blk_k_tq4 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
+        let blk_k_var_tq4 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
         let bsa_scores = MtlBuffer::alloc(&ctx.device, n_kv * n_blocks * 4).unwrap();
         let bsa_selected = MtlBuffer::alloc(&ctx.device, n_kv * total_sel * 4).unwrap();
 
@@ -24796,8 +25537,8 @@ mod tests {
             score_stride: n_blocks as u32,
             sel_stride: total_sel as u32,
             scale,
-            pad0: 0,
-            pad1: 0,
+            score_mode: BsaScoreMode::Cumulant as u32,
+            lambda: 1.0,
         };
         let full_ap = GlimmerGqaAttnParams {
             t: 1,
@@ -24843,28 +25584,43 @@ mod tests {
         let pso_bsa_tq4 = ctx.pipeline("glimmer_attn_global_bsa_splitk_part_tq4").unwrap();
         let pso_p2 = ctx.pipeline("glimmer_gqa_attn_gated_p2").unwrap();
 
-        // (a) Centroid summaries for Q8, FP16, TQ4
+        // (a) Centroid + diagonal-variance summaries for Q8, FP16, TQ4
         MetalContext::dispatch_2d(
             &enc,
             pso_sum,
-            &[(kq8_buf.raw(), 0), (ks8_buf.raw(), 0), (blk_k_q8.raw(), 0)],
-            &[(3, bytemuck::bytes_of(&sum_q8_p))],
+            &[
+                (kq8_buf.raw(), 0),
+                (ks8_buf.raw(), 0),
+                (blk_k_q8.raw(), 0),
+                (blk_k_var_q8.raw(), 0),
+            ],
+            &[(4, bytemuck::bytes_of(&sum_q8_p))],
             (n_blocks, n_kv, 1),
             (32, 1, 1),
         );
         MetalContext::dispatch_2d(
             &enc,
             pso_sum,
-            &[(kfp16_buf.raw(), 0), (ks8_buf.raw(), 0), (blk_k_fp16.raw(), 0)],
-            &[(3, bytemuck::bytes_of(&sum_fp16_p))],
+            &[
+                (kfp16_buf.raw(), 0),
+                (ks8_buf.raw(), 0),
+                (blk_k_fp16.raw(), 0),
+                (blk_k_var_fp16.raw(), 0),
+            ],
+            &[(4, bytemuck::bytes_of(&sum_fp16_p))],
             (n_blocks, n_kv, 1),
             (32, 1, 1),
         );
         MetalContext::dispatch_2d(
             &enc,
             pso_sum,
-            &[(ktq4_buf.raw(), 0), (kts4_buf.raw(), 0), (blk_k_tq4.raw(), 0)],
-            &[(3, bytemuck::bytes_of(&sum_tq4_p))],
+            &[
+                (ktq4_buf.raw(), 0),
+                (kts4_buf.raw(), 0),
+                (blk_k_tq4.raw(), 0),
+                (blk_k_var_tq4.raw(), 0),
+            ],
+            &[(4, bytemuck::bytes_of(&sum_tq4_p))],
             (n_blocks, n_kv, 1),
             (32, 1, 1),
         );
@@ -24873,8 +25629,13 @@ mod tests {
         MetalContext::dispatch_2d(
             &enc,
             pso_score,
-            &[(q_buf.raw(), 0), (blk_k_q8.raw(), 0), (bsa_scores.raw(), 0)],
-            &[(3, bytemuck::bytes_of(&sel_p))],
+            &[
+                (q_buf.raw(), 0),
+                (blk_k_q8.raw(), 0),
+                (blk_k_var_q8.raw(), 0),
+                (bsa_scores.raw(), 0),
+            ],
+            &[(4, bytemuck::bytes_of(&sel_p))],
             (n_middle, n_kv, 1),
             (32, 4, 1),
         );
@@ -25618,5 +26379,997 @@ mod tests {
             choose_glimmer_bulk_copy_chunk(true, 3, 3000, GLIMMER_BULK_COPY_MIN_POS, 128, b_answer),
             Some(128)
         );
+    }
+
+    #[test]
+    fn glimmer_bsa_cumulant_vs_centroid_needle_recall_parity() {
+        assert_eq!(parse_bsa_score_mode("centroid"), BsaScoreMode::Centroid);
+        assert_eq!(parse_bsa_score_mode("cumulant"), BsaScoreMode::Cumulant);
+        assert_eq!(parse_bsa_score_mode("cauchy"), BsaScoreMode::Cauchy);
+        assert_eq!(parse_bsa_score_mode("unknown"), BsaScoreMode::Cumulant);
+
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        ctx.compile_library(&[("glimmer", include_str!("../shaders/glimmer.metal"))], None)
+            .expect("compile glimmer.metal");
+
+        let n_q = 32usize;
+        let n_kv = 2usize;
+        let d = 128usize;
+        let seq_len = 4096usize;
+        let n_blocks = seq_len / BSA_BLOCK_SIZE; // 64
+        let sink_blocks = BSA_SINK_BLOCKS; // 2
+        let top_k_blocks = BSA_TOP_K_BLOCKS; // 32
+        let local_start = n_blocks - BSA_LOCAL_BLOCKS; // 48
+        let n_middle = local_start - sink_blocks; // 46
+        let total_sel = sink_blocks + top_k_blocks + BSA_LOCAL_BLOCKS; // 50
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let needle_blk = 19usize;
+
+        let mut rng = Rng64::new(0xC0B0_2027_4096_0019u64);
+
+        let mut q_dir = vec![vec![0.0f32; d]; n_kv];
+        for h in 0..n_kv {
+            for c in 0..d {
+                q_dir[h][c] = if ((c + h * 19) % 4) < 2 { 1.0 } else { -1.0 };
+            }
+        }
+        let mut q_bf16 = vec![0u16; n_q * d];
+        for h in 0..n_kv {
+            for r in 0..16 {
+                let qh = h * 16 + r;
+                for c in 0..d {
+                    let v = q_dir[h][c] * 1.50 + (rng.next_f32() * 2.0 - 1.0) * 0.04;
+                    q_bf16[qh * d + c] = f32_to_bf16_rne(v);
+                }
+            }
+        }
+        let gate_bf16: Vec<u16> = (0..n_q * d)
+            .map(|_| f32_to_bf16_rne(1.2 + (rng.next_f32() * 2.0 - 1.0) * 0.2))
+            .collect();
+
+        // Build 4096-token Q8 + TQ4 KV cache with ONE high-variance cancelled-mean needle block
+        // (block 19: token 0 = +6.3 * q_dir, tokens 1..63 = -0.1 * q_dir => mean ~ 0.0, var ~ 0.63)
+        // while all 45 other middle blocks have small positive mean (+0.02 * q_dir) & tiny variance!
+        let mut k_f32 = vec![0.0f32; n_kv * seq_len * d];
+        let mut k_q8 = vec![0i8; n_kv * seq_len * d];
+        let mut k_s8 = vec![0u16; n_kv * seq_len * 4];
+        let mut v_q8 = vec![0i8; n_kv * seq_len * d];
+        let mut v_s8 = vec![0u16; n_kv * seq_len * 4];
+
+        for h in 0..n_kv {
+            for pos in 0..seq_len {
+                let blk = pos / BSA_BLOCK_SIZE;
+                let in_blk = pos % BSA_BLOCK_SIZE;
+                let mut krow = [0.0f32; 128];
+                let mut vrow = [0.0f32; 128];
+                for c in 0..d {
+                    let kv = if blk == needle_blk {
+                        if in_blk == 0 {
+                            q_dir[h][c] * 6.30
+                        } else {
+                            -q_dir[h][c] * 0.10
+                        }
+                    } else if blk < sink_blocks || blk >= local_start {
+                        q_dir[h][c] * 0.10 + (rng.next_f32() * 2.0 - 1.0) * 0.01
+                    } else {
+                        q_dir[h][c] * 0.02 + (rng.next_f32() * 2.0 - 1.0) * 0.005
+                    };
+                    krow[c] = kv;
+                    k_f32[(h * seq_len + pos) * d + c] = kv;
+                    // Distinct strong V on the needle token vs orthogonal V elsewhere
+                    vrow[c] = if blk == needle_blk && in_blk == 0 {
+                        if ((c + h * 7) % 2) == 0 { 2.5 } else { -2.5 }
+                    } else {
+                        if ((c + h * 7) % 4) < 2 { 0.4 } else { -0.4 }
+                    };
+                }
+                for grp in 0..4 {
+                    let mut kamax = 0.0f32;
+                    let mut vamax = 0.0f32;
+                    for j in 0..32 {
+                        kamax = kamax.max(krow[grp * 32 + j].abs());
+                        vamax = vamax.max(vrow[grp * 32 + j].abs());
+                    }
+                    let ks = f16::from_f32((kamax / 127.0).max(1e-6));
+                    let vs = f16::from_f32((vamax / 127.0).max(1e-6));
+                    k_s8[(h * seq_len + pos) * 4 + grp] = ks.to_bits();
+                    v_s8[(h * seq_len + pos) * 4 + grp] = vs.to_bits();
+                    let iks = 1.0 / ks.to_f32();
+                    let ivs = 1.0 / vs.to_f32();
+                    for j in 0..32 {
+                        let c = grp * 32 + j;
+                        k_q8[(h * seq_len + pos) * d + c] =
+                            (krow[c] * iks).round().clamp(-127.0, 127.0) as i8;
+                        v_q8[(h * seq_len + pos) * d + c] =
+                            (vrow[c] * ivs).round().clamp(-127.0, 127.0) as i8;
+                    }
+                }
+            }
+        }
+
+        // Also quantize K to TQ4 to verify unrotated-space variance accuracy on TQ4!
+        let tq4_sign = |g: u32| -> f32 {
+            let mut h = g.wrapping_mul(0x9E3779B9).wrapping_add(0x7F4A7C15);
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x85EBCA6B);
+            h ^= h >> 13;
+            if (h & 1) != 0 { 1.0 } else { -1.0 }
+        };
+        let tq4_quant = |w: f32| -> u8 {
+            let a = w.abs();
+            let mag = u32::from(a >= 0.2582217)
+                + u32::from(a >= 0.5224037)
+                + u32::from(a >= 0.7995498)
+                + u32::from(a >= 1.0992858)
+                + u32::from(a >= 1.4371388)
+                + u32::from(a >= 1.8435318)
+                + u32::from(a >= 2.4008034);
+            (if w >= 0.0 { 8 + mag } else { 7 - mag }) as u8
+        };
+        let mut k_tq4 = vec![0u8; n_kv * seq_len * 64];
+        let mut k_ts4 = vec![0u16; n_kv * seq_len * 2];
+        for h in 0..n_kv {
+            for pos in 0..seq_len {
+                let slot = h * seq_len + pos;
+                for blk64 in 0..2 {
+                    let mut kb = [0.0f32; 64];
+                    let mut kss = 0.0f32;
+                    for j in 0..64 {
+                        let kv = k_f32[slot * d + blk64 * 64 + j];
+                        kb[j] = kv;
+                        kss += kv * kv;
+                    }
+                    let ks = f16::from_f32((kss / 64.0).sqrt() + 1e-8);
+                    k_ts4[slot * 2 + blk64] = ks.to_bits();
+                    let iks = 1.0 / ks.to_f32().max(1e-6);
+                    for j in 0..64 {
+                        kb[j] = kb[j] * iks * tq4_sign((blk64 * 64 + j) as u32);
+                    }
+                    crate::gguf::fwht_64_cpu(&mut kb);
+                    for l in 0..32 {
+                        k_tq4[slot * 64 + blk64 * 32 + l] =
+                            tq4_quant(kb[l * 2]) | (tq4_quant(kb[l * 2 + 1]) << 4);
+                    }
+                }
+            }
+        }
+
+        let q_buf = MtlBuffer::from_slice(&ctx.device, &q_bf16).unwrap();
+        let g_buf = MtlBuffer::from_slice(&ctx.device, &gate_bf16).unwrap();
+        let kq8_buf = MtlBuffer::from_slice(&ctx.device, &k_q8).unwrap();
+        let ks8_buf = MtlBuffer::from_slice(&ctx.device, &k_s8).unwrap();
+        let vq8_buf = MtlBuffer::from_slice(&ctx.device, &v_q8).unwrap();
+        let vs8_buf = MtlBuffer::from_slice(&ctx.device, &v_s8).unwrap();
+        let ktq4_buf = MtlBuffer::from_slice(&ctx.device, &k_tq4).unwrap();
+        let kts4_buf = MtlBuffer::from_slice(&ctx.device, &k_ts4).unwrap();
+
+        let blk_mean_q8 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
+        let blk_var_q8 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
+        let blk_mean_tq4 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
+        let blk_var_tq4 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
+
+        let scores_cen = MtlBuffer::alloc(&ctx.device, n_kv * n_blocks * 4).unwrap();
+        let scores_cum = MtlBuffer::alloc(&ctx.device, n_kv * n_blocks * 4).unwrap();
+        let scores_cau = MtlBuffer::alloc(&ctx.device, n_kv * n_blocks * 4).unwrap();
+        let sel_cen = MtlBuffer::alloc(&ctx.device, n_kv * total_sel * 4).unwrap();
+        let sel_cum = MtlBuffer::alloc(&ctx.device, n_kv * total_sel * 4).unwrap();
+        let sel_cau = MtlBuffer::alloc(&ctx.device, n_kv * total_sel * 4).unwrap();
+
+        let splits = 8u32;
+        let part_o = MtlBuffer::alloc(&ctx.device, n_q * splits as usize * d * 4).unwrap();
+        let part_m = MtlBuffer::alloc(&ctx.device, n_q * splits as usize * 4).unwrap();
+        let part_l = MtlBuffer::alloc(&ctx.device, n_q * splits as usize * 4).unwrap();
+        let out_full = MtlBuffer::alloc(&ctx.device, n_q * d * 2).unwrap();
+        let out_cen = MtlBuffer::alloc(&ctx.device, n_q * d * 2).unwrap();
+        let out_cum = MtlBuffer::alloc(&ctx.device, n_q * d * 2).unwrap();
+        let out_cau = MtlBuffer::alloc(&ctx.device, n_q * d * 2).unwrap();
+
+        let sum_q8_p = GlimmerBsaSummaryParams {
+            blk_start: 0,
+            n_blocks: n_blocks as u32,
+            k_cap: seq_len as u32,
+            num_kv_heads: n_kv as u32,
+            kv_fmt: 0,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        let sum_tq4_p = GlimmerBsaSummaryParams { kv_fmt: 1, ..sum_q8_p };
+        let base_sel_p = GlimmerBsaSelectParams {
+            t: 1,
+            num_q_heads: n_q as u32,
+            num_kv_heads: n_kv as u32,
+            n_blocks: n_blocks as u32,
+            sink_blocks: sink_blocks as u32,
+            top_k_blocks: top_k_blocks as u32,
+            local_start_block: local_start as u32,
+            score_stride: n_blocks as u32,
+            sel_stride: total_sel as u32,
+            scale,
+            score_mode: BsaScoreMode::Centroid as u32,
+            lambda: 1.0,
+        };
+        let sel_cen_p = GlimmerBsaSelectParams { score_mode: BsaScoreMode::Centroid as u32, ..base_sel_p };
+        let sel_cum_p = GlimmerBsaSelectParams { score_mode: BsaScoreMode::Cumulant as u32, ..base_sel_p };
+        let sel_cau_p = GlimmerBsaSelectParams { score_mode: BsaScoreMode::Cauchy as u32, ..base_sel_p };
+
+        let full_ap = GlimmerGqaAttnParams {
+            t: 1,
+            pos0: (seq_len - 1) as u32,
+            k_cap: seq_len as u32,
+            window: 0,
+            num_q_heads: n_q as u32,
+            num_kv_heads: n_kv as u32,
+            splits: 1,
+            has_gate: 1,
+            scale,
+            is_tree: 0,
+            pad1: 0,
+            pad2: 0,
+            tree_depths: [0; 4],
+            tree_anc_mask: [0; 8],
+        };
+        let p2_ap = GlimmerGqaAttnParams { splits, ..full_ap };
+        let bsa_ap = GlimmerBsaAttnParams {
+            t: 1,
+            pos0: (seq_len - 1) as u32,
+            k_cap: seq_len as u32,
+            num_q_heads: n_q as u32,
+            num_kv_heads: n_kv as u32,
+            splits,
+            has_gate: 1,
+            total_sel: total_sel as u32,
+            kv_fmt: 0,
+            is_tree: 0,
+            scale,
+            use_sqs: 1,
+            tree_depths: [0; 4],
+            tree_anc_mask: [0; 8],
+        };
+
+        let pso_sum = ctx.pipeline("glimmer_bsa_update_k_summary").unwrap();
+        let pso_score = ctx.pipeline("glimmer_bsa_score_blocks").unwrap();
+        let pso_topk = ctx.pipeline("glimmer_bsa_topk_blocks").unwrap();
+        let pso_bsa = ctx.pipeline("glimmer_attn_global_bsa_splitk_part").unwrap();
+        let pso_p2 = ctx.pipeline("glimmer_gqa_attn_gated_p2").unwrap();
+
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_sum,
+            &[
+                (kq8_buf.raw(), 0),
+                (ks8_buf.raw(), 0),
+                (blk_mean_q8.raw(), 0),
+                (blk_var_q8.raw(), 0),
+            ],
+            &[(4, bytemuck::bytes_of(&sum_q8_p))],
+            (n_blocks, n_kv, 1),
+            (32, 1, 1),
+        );
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_sum,
+            &[
+                (ktq4_buf.raw(), 0),
+                (kts4_buf.raw(), 0),
+                (blk_mean_tq4.raw(), 0),
+                (blk_var_tq4.raw(), 0),
+            ],
+            &[(4, bytemuck::bytes_of(&sum_tq4_p))],
+            (n_blocks, n_kv, 1),
+            (32, 1, 1),
+        );
+        // Full attention reference
+        MetalContext::dispatch_3d(
+            &enc,
+            ctx.pipeline("glimmer_gqa_attn_gated_1pass").unwrap(),
+            &[
+                (q_buf.raw(), 0),
+                (kq8_buf.raw(), 0),
+                (ks8_buf.raw(), 0),
+                (vq8_buf.raw(), 0),
+                (vs8_buf.raw(), 0),
+                (g_buf.raw(), 0),
+                (out_full.raw(), 0),
+            ],
+            &[(7, bytemuck::bytes_of(&full_ap))],
+            (1, n_kv, 1),
+            (32, 4, 1),
+        );
+        for (sel_p, sc_buf, sl_buf, out_buf) in [
+            (&sel_cen_p, &scores_cen, &sel_cen, &out_cen),
+            (&sel_cum_p, &scores_cum, &sel_cum, &out_cum),
+            (&sel_cau_p, &scores_cau, &sel_cau, &out_cau),
+        ] {
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_score,
+                &[
+                    (q_buf.raw(), 0),
+                    (blk_mean_q8.raw(), 0),
+                    (blk_var_q8.raw(), 0),
+                    (sc_buf.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(sel_p))],
+                (n_middle, n_kv, 1),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_topk,
+                &[(sc_buf.raw(), 0), (sl_buf.raw(), 0)],
+                &[(2, bytemuck::bytes_of(sel_p))],
+                (1, n_kv, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_bsa,
+                &[
+                    (q_buf.raw(), 0),
+                    (kq8_buf.raw(), 0),
+                    (ks8_buf.raw(), 0),
+                    (vq8_buf.raw(), 0),
+                    (vs8_buf.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (sl_buf.raw(), 0),
+                    (out_buf.raw(), 0),
+                    (part_o.raw(), 0),
+                    (part_m.raw(), 0),
+                    (part_l.raw(), 0),
+                ],
+                &[(11, bytemuck::bytes_of(&bsa_ap))],
+                (1, n_kv, splits as usize),
+                (32, 4, 1),
+            );
+            MetalContext::dispatch_3d(
+                &enc,
+                pso_p2,
+                &[
+                    (part_o.raw(), 0),
+                    (part_m.raw(), 0),
+                    (part_l.raw(), 0),
+                    (g_buf.raw(), 0),
+                    (out_buf.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&p2_ap))],
+                (1, n_q, 1),
+                (32, 1, 1),
+            );
+        }
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert!(cb.error().is_none(), "Metal error in cumulant BSA test: {:?}", cb.error());
+
+        // Verify diagonal variance on needle block 19 is high in both Q8 & TQ4 unrotated K space!
+        let var_q8 = blk_var_q8.as_slice::<u16>(n_blocks * n_kv * d);
+        let var_tq4 = blk_var_tq4.as_slice::<u16>(n_blocks * n_kv * d);
+        for h in 0..n_kv {
+            let base = (needle_blk * n_kv + h) * d;
+            let avg_vq8: f32 = (0..d).map(|c| f16::from_bits(var_q8[base + c]).to_f32()).sum::<f32>() / d as f32;
+            let avg_vtq4: f32 = (0..d).map(|c| f16::from_bits(var_tq4[base + c]).to_f32()).sum::<f32>() / d as f32;
+            assert!(
+                (avg_vq8 - 0.63).abs() < 0.03,
+                "Q8 needle block variance expected ~0.63, got {avg_vq8:.4}"
+            );
+            assert!(
+                (avg_vtq4 - 0.63).abs() < 0.08,
+                "TQ4 unrotated needle block variance expected ~0.63, got {avg_vtq4:.4}"
+            );
+        }
+
+        // Verify Centroid misses cancelled-mean needle block 19, while Cumulant & Cauchy recover it!
+        let s_cen = sel_cen.as_slice::<u32>(n_kv * total_sel);
+        let s_cum = sel_cum.as_slice::<u32>(n_kv * total_sel);
+        let s_cau = sel_cau.as_slice::<u32>(n_kv * total_sel);
+        for h in 0..n_kv {
+            let row_cen = &s_cen[h * total_sel..(h + 1) * total_sel];
+            let row_cum = &s_cum[h * total_sel..(h + 1) * total_sel];
+            let row_cau = &s_cau[h * total_sel..(h + 1) * total_sel];
+            assert!(
+                !row_cen.contains(&(needle_blk as u32)),
+                "1st-order Centroid should miss cancelled-mean needle block {needle_blk} for kv_h={h}"
+            );
+            assert!(
+                row_cum.contains(&(needle_blk as u32)),
+                "2nd-order Cumulant must recover cancelled-mean needle block {needle_blk} for kv_h={h}"
+            );
+            assert!(
+                row_cau.contains(&(needle_blk as u32)),
+                "2nd-order Cauchy must recover cancelled-mean needle block {needle_blk} for kv_h={h}"
+            );
+        }
+
+        let bf16_cos = |a: &[u16], b: &[u16]| -> f64 {
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&au, &bu) in a.iter().zip(b.iter()) {
+                let x = bf16_to_f32(au) as f64;
+                let y = bf16_to_f32(bu) as f64;
+                dot += x * y;
+                na += x * x;
+                nb += y * y;
+            }
+            dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+        };
+        let ref_slice = out_full.as_slice::<u16>(n_q * d);
+        let cos_cen = bf16_cos(ref_slice, out_cen.as_slice::<u16>(n_q * d));
+        let cos_cum = bf16_cos(ref_slice, out_cum.as_slice::<u16>(n_q * d));
+        let cos_cau = bf16_cos(ref_slice, out_cau.as_slice::<u16>(n_q * d));
+        assert!(
+            cos_cen < 0.85,
+            "Centroid missed needle block so cos should degrade (got {cos_cen:.5})"
+        );
+        assert!(
+            cos_cum > 0.999,
+            "Cumulant sparse attention cosine too low: {cos_cum:.6} (expected > 0.999)"
+        );
+        assert!(
+            cos_cau > 0.999,
+            "Cauchy sparse attention cosine too low: {cos_cau:.6} (expected > 0.999)"
+        );
+    }
+
+    #[test]
+    fn glimmer_immune_gate_archive_vs_frontier_lse_decision() {
+        // 1. Pure helper exactness & threshold boundary tests
+        let arch_hi = vec![8.25f32; 32];
+        let fron_lo = vec![7.75f32; 32];
+        let df_exact_edge = compute_immune_gate_df(&arch_hi, &fron_lo);
+        assert!((df_exact_edge - 0.50).abs() < 1e-6);
+        assert!(
+            !immune_gate_should_bypass_dflash(df_exact_edge, GLIMMER_IMMUNE_GATE_DEFAULT_THRESHOLD),
+            "df == 0.50 must pass through DFlash-2"
+        );
+        assert!(
+            immune_gate_should_bypass_dflash(0.499, GLIMMER_IMMUNE_GATE_DEFAULT_THRESHOLD),
+            "df < 0.50 must trigger DFlash-2 bypass"
+        );
+        assert!(
+            !immune_gate_should_bypass_dflash(f32::NAN, GLIMMER_IMMUNE_GATE_DEFAULT_THRESHOLD),
+            "NaN df must never spuriously bypass"
+        );
+
+        // 2. Live Metal GPU verification of `glimmer_immune_gate_lse` on Q8 & TQ4
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        ctx.compile_library(&[("glimmer", include_str!("../shaders/glimmer.metal"))], None)
+            .expect("compile glimmer.metal");
+
+        let n_q = 32usize;
+        let n_kv = 2usize;
+        let d = 128usize;
+        let seq_len = 1024usize;
+        let archive_end = seq_len - GLIMMER_IMMUNE_GATE_FRONTIER; // 512
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let mut rng = Rng64::new(0x1330_1024_0039_0512u64);
+
+        let mut q_f32 = vec![0.0f32; n_q * d];
+        let mut q_bf16 = vec![0u16; n_q * d];
+        for h in 0..n_q {
+            for c in 0..d {
+                let v = if ((c + (h / 16) * 11) % 4) < 2 { 0.8 } else { -0.8 }
+                    + (rng.next_f32() * 2.0 - 1.0) * 0.08;
+                let bf = f32_to_bf16_rne(v);
+                q_bf16[h * d + c] = bf;
+                q_f32[h * d + c] = bf16_to_f32(bf);
+            }
+        }
+        let q_buf = MtlBuffer::from_slice(&ctx.device, &q_bf16).unwrap();
+        let out_lse = MtlBuffer::alloc(&ctx.device, 2 * n_q * 4).unwrap();
+        let pso_ig = ctx.pipeline("glimmer_immune_gate_lse").unwrap();
+
+        let tq4_sign = |g: u32| -> f32 {
+            let mut h = g.wrapping_mul(0x9E3779B9).wrapping_add(0x7F4A7C15);
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x85EBCA6B);
+            h ^= h >> 13;
+            if (h & 1) != 0 { 1.0 } else { -1.0 }
+        };
+        let tq4_quant = |w: f32| -> u8 {
+            let a = w.abs();
+            let mag = u32::from(a >= 0.2582217)
+                + u32::from(a >= 0.5224037)
+                + u32::from(a >= 0.7995498)
+                + u32::from(a >= 1.0992858)
+                + u32::from(a >= 1.4371388)
+                + u32::from(a >= 1.8435318)
+                + u32::from(a >= 2.4008034);
+            (if w >= 0.0 { 8 + mag } else { 7 - mag }) as u8
+        };
+
+        // Run BOTH scenarios: (grounded: archive strong -> df >= 0.50 -> bypass=false)
+        // and (trap/abstention: archive weak, frontier strong -> df < 0.50 -> bypass=true).
+        for (scenario, arch_align, fron_align, expect_bypass) in [
+            ("grounded", 0.90f32, 0.15f32, false),
+            ("trap_abstention", 0.05f32, 0.85f32, true),
+        ] {
+            let mut k_f32 = vec![0.0f32; n_kv * seq_len * d];
+            let mut k_q8 = vec![0i8; n_kv * seq_len * d];
+            let mut k_s8 = vec![0u16; n_kv * seq_len * 4];
+            let mut k_tq4 = vec![0u8; n_kv * seq_len * 64];
+            let mut k_ts4 = vec![0u16; n_kv * seq_len * 2];
+
+            for h in 0..n_kv {
+                for pos in 0..seq_len {
+                    let align = if pos < archive_end { arch_align } else { fron_align };
+                    let mut krow = [0.0f32; 128];
+                    for c in 0..d {
+                        let base = if ((c + h * 11) % 4) < 2 { 1.0 } else { -1.0 };
+                        let kv = base * align + (rng.next_f32() * 2.0 - 1.0) * 0.06;
+                        krow[c] = kv;
+                        k_f32[(h * seq_len + pos) * d + c] = kv;
+                    }
+                    for grp in 0..4 {
+                        let mut amax = 0.0f32;
+                        for j in 0..32 {
+                            amax = amax.max(krow[grp * 32 + j].abs());
+                        }
+                        let ks = f16::from_f32((amax / 127.0).max(1e-6));
+                        k_s8[(h * seq_len + pos) * 4 + grp] = ks.to_bits();
+                        let iks = 1.0 / ks.to_f32();
+                        for j in 0..32 {
+                            let c = grp * 32 + j;
+                            k_q8[(h * seq_len + pos) * d + c] =
+                                (krow[c] * iks).round().clamp(-127.0, 127.0) as i8;
+                        }
+                    }
+                    let slot = h * seq_len + pos;
+                    for blk64 in 0..2 {
+                        let mut kb = [0.0f32; 64];
+                        let mut kss = 0.0f32;
+                        for j in 0..64 {
+                            let kv = krow[blk64 * 64 + j];
+                            kb[j] = kv;
+                            kss += kv * kv;
+                        }
+                        let ks = f16::from_f32((kss / 64.0).sqrt() + 1e-8);
+                        k_ts4[slot * 2 + blk64] = ks.to_bits();
+                        let iks = 1.0 / ks.to_f32().max(1e-6);
+                        for j in 0..64 {
+                            kb[j] = kb[j] * iks * tq4_sign((blk64 * 64 + j) as u32);
+                        }
+                        crate::gguf::fwht_64_cpu(&mut kb);
+                        for l in 0..32 {
+                            k_tq4[slot * 64 + blk64 * 32 + l] =
+                                tq4_quant(kb[l * 2]) | (tq4_quant(kb[l * 2 + 1]) << 4);
+                        }
+                    }
+                }
+            }
+
+            // CPU FP64 exact LSE reference over dequantized Q8 keys
+            let mut ref_arch = vec![0.0f32; n_q];
+            let mut ref_fron = vec![0.0f32; n_q];
+            for qh in 0..n_q {
+                let kv_h = qh / 16;
+                let mut scores_a = Vec::with_capacity(archive_end);
+                let mut scores_f = Vec::with_capacity(seq_len - archive_end);
+                for pos in 0..seq_len {
+                    let mut dot = 0.0f64;
+                    for c in 0..d {
+                        let dq = (k_q8[(kv_h * seq_len + pos) * d + c] as f64)
+                            * (f16::from_bits(k_s8[(kv_h * seq_len + pos) * 4 + (c / 32)]).to_f32() as f64);
+                        dot += (q_f32[qh * d + c] as f64) * dq;
+                    }
+                    let s = dot * (scale as f64);
+                    if pos < archive_end {
+                        scores_a.push(s);
+                    } else {
+                        scores_f.push(s);
+                    }
+                }
+                let lse_fn = |vals: &[f64]| -> f32 {
+                    let m = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let sum: f64 = vals.iter().map(|&v| (v - m).exp()).sum();
+                    (m + sum.ln()) as f32
+                };
+                ref_arch[qh] = lse_fn(&scores_a);
+                ref_fron[qh] = lse_fn(&scores_f);
+            }
+            let ref_df = compute_immune_gate_df(&ref_arch, &ref_fron);
+
+            // GPU Q8 check
+            let kq8_buf = MtlBuffer::from_slice(&ctx.device, &k_q8).unwrap();
+            let ks8_buf = MtlBuffer::from_slice(&ctx.device, &k_s8).unwrap();
+            let ig_p = GlimmerImmuneGateParams {
+                q_row: 0,
+                seq_len: seq_len as u32,
+                archive_end: archive_end as u32,
+                k_cap: seq_len as u32,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                kv_fmt: 0,
+                scale,
+            };
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_ig,
+                &[
+                    (q_buf.raw(), 0),
+                    (kq8_buf.raw(), 0),
+                    (ks8_buf.raw(), 0),
+                    (out_lse.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&ig_p))],
+                (1, n_kv, 1),
+                (32, 8, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error in immune gate Q8 test: {:?}", cb.error());
+
+            let got_lse = out_lse.as_slice::<f32>(2 * n_q);
+            let mut max_lse_err = 0.0f32;
+            for h in 0..n_q {
+                max_lse_err = max_lse_err
+                    .max((got_lse[h] - ref_arch[h]).abs())
+                    .max((got_lse[n_q + h] - ref_fron[h]).abs());
+            }
+            assert!(
+                max_lse_err < 1e-3,
+                "Immune gate Q8 LSE max err too high ({scenario}): {max_lse_err:.5}"
+            );
+            let gpu_df = compute_immune_gate_df(&got_lse[..n_q], &got_lse[n_q..2 * n_q]);
+            assert!(
+                (gpu_df - ref_df).abs() < 1e-3,
+                "Immune gate Q8 df mismatch ({scenario}): gpu={gpu_df:.5} ref={ref_df:.5}"
+            );
+            assert_eq!(
+                immune_gate_should_bypass_dflash(gpu_df, GLIMMER_IMMUNE_GATE_DEFAULT_THRESHOLD),
+                expect_bypass,
+                "Immune gate Q8 decision mismatch for {scenario}: df={gpu_df:.4}"
+            );
+
+            // GPU TQ4 check
+            let ktq4_buf = MtlBuffer::from_slice(&ctx.device, &k_tq4).unwrap();
+            let kts4_buf = MtlBuffer::from_slice(&ctx.device, &k_ts4).unwrap();
+            let ig_tq4_p = GlimmerImmuneGateParams { kv_fmt: 1, ..ig_p };
+            let cb2 = ctx.new_command_buffer();
+            let enc2 = MetalContext::new_serial_encoder(&cb2);
+            MetalContext::dispatch_2d(
+                &enc2,
+                pso_ig,
+                &[
+                    (q_buf.raw(), 0),
+                    (ktq4_buf.raw(), 0),
+                    (kts4_buf.raw(), 0),
+                    (out_lse.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&ig_tq4_p))],
+                (1, n_kv, 1),
+                (32, 8, 1),
+            );
+            enc2.endEncoding();
+            cb2.commit();
+            cb2.waitUntilCompleted();
+            assert!(cb2.error().is_none(), "Metal error in immune gate TQ4 test: {:?}", cb2.error());
+            let got_tq4 = out_lse.as_slice::<f32>(2 * n_q);
+            let gpu_df_tq4 = compute_immune_gate_df(&got_tq4[..n_q], &got_tq4[n_q..2 * n_q]);
+            assert_eq!(
+                immune_gate_should_bypass_dflash(gpu_df_tq4, GLIMMER_IMMUNE_GATE_DEFAULT_THRESHOLD),
+                expect_bypass,
+                "Immune gate TQ4 decision mismatch for {scenario}: df={gpu_df_tq4:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn glimmer_phase_q3_wht64_gemv_and_prefill_gpu_parity() {
+        use crate::gguf::{PHASE_Q3_LEVELS, dequant_row_f32, fwht_64_cpu};
+        use objc2_metal::MTLLanguageVersion;
+
+        // 1. GgmlType::PhaseQ3 metadata & involutory H64^2 = I identity check
+        assert_eq!(GgmlType::from_u32(44).unwrap(), GgmlType::PhaseQ3);
+        assert_eq!(GgmlType::PhaseQ3.block_size(), 64);
+        assert_eq!(GgmlType::PhaseQ3.type_size(), 26);
+        assert_eq!(GgmlType::PhaseQ3.name(), "PHASE_Q3");
+        assert!(GgmlType::PhaseQ3.supports_row_dequant());
+        assert!(GgmlType::PhaseQ3.is_glimmer_quant());
+
+        let mut rng = Rng64::new(0xFA5E_0044_0064_0026u64);
+        let mut v_id: Vec<f32> = (0..256).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let v_orig = v_id.clone();
+        fwht_64_cpu(&mut v_id);
+        fwht_64_cpu(&mut v_id);
+        let max_id_err = v_id
+            .iter()
+            .zip(v_orig.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_id_err < 1e-6,
+            "fwht_64_cpu must satisfy H64(H64(x)) == x (max_err={max_id_err:.3e})"
+        );
+
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        let glimmer_src = include_str!("../shaders/glimmer.metal");
+        ctx.compile_library(&[("glimmer", glimmer_src)], None)
+            .expect("compile glimmer.metal");
+
+        // Verify 0-error, 0-warning compile on BOTH Metal 3.1 and Metal 4.0 under MTLMathModeFast
+        for (ver_name, lang_ver) in [
+            ("metal3.1", MTLLanguageVersion::Version3_1),
+            ("metal4.0", MTLLanguageVersion::Version4_0),
+        ] {
+            if lang_ver == MTLLanguageVersion::Version4_0
+                && ctx.lang_version != MTLLanguageVersion::Version4_0
+            {
+                continue;
+            }
+            let opts = objc2_metal::MTLCompileOptions::new();
+            opts.setMathMode(objc2_metal::MTLMathMode::Fast);
+            opts.setLanguageVersion(lang_ver);
+            let ns_src = objc2_foundation::NSString::from_str(glimmer_src);
+            let mut err: *mut objc2_foundation::NSError = std::ptr::null_mut();
+            let lib: Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLLibrary>>> =
+                unsafe {
+                    objc2::msg_send![
+                        &*ctx.device,
+                        newLibraryWithSource: &*ns_src,
+                        options: Some(&*opts),
+                        error: &mut err
+                    ]
+                };
+            assert!(lib.is_some(), "glimmer.metal failed to compile under {ver_name}");
+            if !err.is_null() {
+                let msg = unsafe { (&*err).localizedDescription().to_string() };
+                panic!("glimmer.metal emitted warnings under {ver_name}:\n{msg}");
+            }
+        }
+
+        // 2. GPU vs CPU `glimmer_fwht_64_rows_bf16` parity (out-of-place & in-place)
+        let t_max = 64usize;
+        let m = 128usize;
+        let k = 256usize; // 4 x 64 blocks
+        let mut x_bf16 = vec![0u16; t_max * k];
+        let mut x_f32 = vec![0.0f32; t_max * k];
+        for i in 0..(t_max * k) {
+            let v = (rng.next_f32() * 2.0 - 1.0) * 0.15;
+            let bf = f32_to_bf16_rne(v);
+            x_bf16[i] = bf;
+            x_f32[i] = bf16_to_f32(bf);
+        }
+        let mut x_rot_cpu = x_f32.clone();
+        fwht_64_cpu(&mut x_rot_cpu);
+
+        let x_buf = MtlBuffer::from_slice(&ctx.device, &x_bf16).unwrap();
+        let x_rot_gpu_buf = MtlBuffer::alloc(&ctx.device, t_max * k * 2).unwrap();
+        let x_inplace_buf = MtlBuffer::from_slice(&ctx.device, &x_bf16).unwrap();
+        let fwht_p = GlimmerFwht64Params {
+            t: t_max as u32,
+            k: k as u32,
+            x_stride: k as u32,
+            y_stride: k as u32,
+        };
+        let pso_fwht = ctx.pipeline("glimmer_fwht_64_rows_bf16").unwrap();
+        {
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_fwht,
+                &[(x_buf.raw(), 0), (x_rot_gpu_buf.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&fwht_p))],
+                (k / 64, t_max, 1),
+                (32, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                &enc,
+                pso_fwht,
+                &[(x_inplace_buf.raw(), 0), (x_inplace_buf.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&fwht_p))],
+                (k / 64, t_max, 1),
+                (32, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error in glimmer_fwht_64_rows_bf16: {:?}", cb.error());
+        }
+        let got_rot = x_rot_gpu_buf.as_slice::<u16>(t_max * k);
+        let got_inp = x_inplace_buf.as_slice::<u16>(t_max * k);
+        assert_eq!(got_rot, got_inp, "in-place vs out-of-place glimmer_fwht_64_rows_bf16 must match bit-exactly");
+        let max_fwht_abs = got_rot
+            .iter()
+            .zip(x_rot_cpu.iter())
+            .map(|(&g, &r)| (bf16_to_f32(g) - r).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_fwht_abs < 1e-3,
+            "glimmer_fwht_64_rows_bf16 GPU vs CPU max_abs={max_fwht_abs:.4e} (expected < 1e-3)"
+        );
+
+        // 3. Quantize rotated weights W' = W @ H64 into `PhaseQ3` (26 B / 64 weights)
+        let n_blocks = k / 64;
+        let row_bytes = GgmlType::PhaseQ3.row_bytes(k);
+        assert_eq!(row_bytes, n_blocks * 26);
+        let mut w_phase_q3 = vec![0u8; m * row_bytes];
+        let mut w_deq_f32 = vec![0.0f32; m * k];
+        for r in 0..m {
+            let mut w_row: Vec<f32> = (0..k).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.6).collect();
+            // Rotate row by H64: W' = W @ H64
+            fwht_64_cpu(&mut w_row);
+            for b in 0..n_blocks {
+                let blk_w = &w_row[b * 64..(b + 1) * 64];
+                let rms = (blk_w.iter().map(|v| v * v).sum::<f32>() / 64.0).sqrt().max(1e-6);
+                let d_h = f16::from_f32(rms);
+                let d_f = d_h.to_f32().max(1e-6);
+                let dst = &mut w_phase_q3[r * row_bytes + b * 26..r * row_bytes + (b + 1) * 26];
+                dst[0..2].copy_from_slice(&d_h.to_le_bytes());
+                let mut ql = [0u8; 16];
+                let mut qh = [0u8; 8];
+                for j in 0..64usize {
+                    let norm_w = blk_w[j] / d_f;
+                    let mut best_c = 0usize;
+                    let mut best_dist = f32::INFINITY;
+                    for (ci, &lvl) in PHASE_Q3_LEVELS.iter().enumerate() {
+                        let dist = (norm_w - lvl).abs();
+                        if dist < best_dist {
+                            best_dist = dist;
+                            best_c = ci;
+                        }
+                    }
+                    let lo = (best_c & 3) as u8;
+                    let hi = ((best_c >> 2) & 1) as u8;
+                    ql[j >> 2] |= lo << ((j & 3) << 1);
+                    qh[j >> 3] |= hi << (j & 7);
+                }
+                dst[2..18].copy_from_slice(&ql);
+                dst[18..26].copy_from_slice(&qh);
+            }
+            dequant_row_f32(
+                GgmlType::PhaseQ3,
+                &w_phase_q3[r * row_bytes..(r + 1) * row_bytes],
+                &mut w_deq_f32[r * k..(r + 1) * k],
+            )
+            .unwrap();
+        }
+
+        // Exact CPU FP32 reference: dequant(W') @ (H64 @ x) using GPU-rotated BF16 x_rot
+        let x_rot_f32: Vec<f32> = got_rot.iter().map(|&u| bf16_to_f32(u)).collect();
+        let mut ref_y_f32 = vec![0.0f32; t_max * m];
+        for t in 0..t_max {
+            for r in 0..m {
+                let mut acc = 0.0f64;
+                for c in 0..k {
+                    acc += (w_deq_f32[r * k + c] as f64) * (x_rot_f32[t * k + c] as f64);
+                }
+                ref_y_f32[t * m + r] = acc as f32;
+            }
+        }
+
+        let w_buf = MtlBuffer::from_slice(&ctx.device, &w_phase_q3).unwrap();
+        let pso_t1 = ctx.pipeline("glimmer_phase_q3_gemv_t1").unwrap();
+        let pso_sb = ctx.pipeline("glimmer_phase_q3_gemv_smallb").unwrap();
+        let pso_pf = ctx.pipeline("glimmer_phase_q3_gemm_prefill").unwrap();
+
+        let rel_l2_fn = |got: &[f32], ref_v: &[f32]| -> f64 {
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for (&g, &r) in got.iter().zip(ref_v.iter()) {
+                let d = (g as f64) - (r as f64);
+                num += d * d;
+                den += (r as f64) * (r as f64);
+            }
+            (num / den.max(1e-12)).sqrt()
+        };
+
+        // Test T = 1 (gemv_t1: both BF16 & F32 out), T = 4 & 16 (gemv_smallb), T = 64 (gemm_prefill)
+        for &(t_len, label) in &[(1usize, "gemv_t1"), (4, "gemv_smallb_t4"), (16, "gemv_smallb_t16"), (64, "gemm_prefill_t64")] {
+            let y_bf16_buf = MtlBuffer::alloc(&ctx.device, t_len * m * 2).unwrap();
+            let p_bf16 = Q4kGemvParams {
+                m: m as u32,
+                n: k as u32,
+                b: t_len as u32,
+                out_f32: 0,
+                logit_scale: 0.0,
+                softcap: 0.0,
+                pad0: 0,
+                pad1: 0,
+            };
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            if t_len == 1 {
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_t1,
+                    &[(x_rot_gpu_buf.raw(), 0), (w_buf.raw(), 0), (y_bf16_buf.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&p_bf16))],
+                    (m.div_ceil(16), 1, 1),
+                    (64, 1, 1),
+                );
+            } else if t_len <= 16 {
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_sb,
+                    &[(x_rot_gpu_buf.raw(), 0), (w_buf.raw(), 0), (y_bf16_buf.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&p_bf16))],
+                    (m.div_ceil(32), 1, 1),
+                    (32, 1, 1),
+                );
+            } else {
+                MetalContext::dispatch_2d(
+                    &enc,
+                    pso_pf,
+                    &[(x_rot_gpu_buf.raw(), 0), (w_buf.raw(), 0), (y_bf16_buf.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&p_bf16))],
+                    (m.div_ceil(32), t_len.div_ceil(64), 1),
+                    (128, 1, 1),
+                );
+            }
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error in PhaseQ3 {label}: {:?}", cb.error());
+
+            let got_f32: Vec<f32> = y_bf16_buf
+                .as_slice::<u16>(t_len * m)
+                .iter()
+                .map(|&u| bf16_to_f32(u))
+                .collect();
+            // Compare GPU BF16 output against BF16-rounded FP32 ref (`rel_l2 < 1e-3`) AND against
+            // raw FP32 ref (`rel_l2 < 5e-3`, since BF16 rounding floor itself is ~2.2e-3).
+            let ref_bf16_f32: Vec<f32> = ref_y_f32[..t_len * m]
+                .iter()
+                .map(|&v| bf16_to_f32(f32_to_bf16_rne(v)))
+                .collect();
+            let rl2_bf16 = rel_l2_fn(&got_f32, &ref_bf16_f32);
+            let rl2_fp32 = rel_l2_fn(&got_f32, &ref_y_f32[..t_len * m]);
+            assert!(
+                rl2_bf16 < 1e-3,
+                "PhaseQ3 {label} GPU vs BF16(dequant(W')@(H64@x)) rel_l2={rl2_bf16:.4e} (expected < 1e-3)"
+            );
+            assert!(
+                rl2_fp32 < 5e-3,
+                "PhaseQ3 {label} GPU vs FP32 dequant(W')@(H64@x) rel_l2={rl2_fp32:.4e} (expected < 5e-3)"
+            );
+
+            // Also verify raw FP32 (`out_f32=1`) exactness (< 1e-3 against raw FP32 ref) for t1 & smallb
+            if t_len <= 16 {
+                let y_f32_buf = MtlBuffer::alloc(&ctx.device, t_len * m * 4).unwrap();
+                let p_f32 = Q4kGemvParams { out_f32: 1, ..p_bf16 };
+                let cb2 = ctx.new_command_buffer();
+                let enc2 = MetalContext::new_serial_encoder(&cb2);
+                if t_len == 1 {
+                    MetalContext::dispatch_1d(
+                        &enc2,
+                        pso_t1,
+                        &[(x_rot_gpu_buf.raw(), 0), (w_buf.raw(), 0), (y_f32_buf.raw(), 0)],
+                        &[(3, bytemuck::bytes_of(&p_f32))],
+                        (m.div_ceil(16), 1, 1),
+                        (64, 1, 1),
+                    );
+                } else {
+                    MetalContext::dispatch_1d(
+                        &enc2,
+                        pso_sb,
+                        &[(x_rot_gpu_buf.raw(), 0), (w_buf.raw(), 0), (y_f32_buf.raw(), 0)],
+                        &[(3, bytemuck::bytes_of(&p_f32))],
+                        (m.div_ceil(32), 1, 1),
+                        (32, 1, 1),
+                    );
+                }
+                enc2.endEncoding();
+                cb2.commit();
+                cb2.waitUntilCompleted();
+                assert!(cb2.error().is_none(), "Metal error in PhaseQ3 {label} f32: {:?}", cb2.error());
+                let rl2_raw = rel_l2_fn(y_f32_buf.as_slice::<f32>(t_len * m), &ref_y_f32[..t_len * m]);
+                assert!(
+                    rl2_raw < 1e-3,
+                    "PhaseQ3 {label} (f32 out) vs FP32 dequant(W')@(H64@x) rel_l2={rl2_raw:.4e} (expected < 1e-3)"
+                );
+            }
+        }
     }
 }

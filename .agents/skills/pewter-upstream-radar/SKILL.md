@@ -127,7 +127,12 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
   16-format INT8 prefill traits, per-shape ABBA quick autotuner),
   `gufo-org/gufo` (`MIT`, unified-memory APU engine for Qwen4-35B-A3B +
   Inkling-2-Mini — pressure-driven idle-tail cache trim & live-frontier
-  preservation, slow-Engram telemetry)
+  preservation, slow-Engram telemetry), `jacksonjp0311-gif/phase-attn` (`MIT`,
+  PhaseGlimmer-30B zero-retraining Pure-NoPE `PHMLA200` unified `[K|V]` MLA,
+  2nd-order bilinear cumulant multipole sparse attention, and `PhaseWeight
+  H64+Stein` block-64 Hadamard quantization), `Tencent/DSpine` (`Apache-2.0`,
+  `DSpine2` zero-draft-KV hybrid linear-sparse parallel speculative drafter for
+  Qwen4-35B-A3B)
 - Low-RAM / MoE / KV / Cache engines: `kvmem/kvmem`, `Niko1221/Strata`,
   `RustingStudio/RustingStrata`, `LocalMaxxer/LocalMaxxer`, `ashhart/HKV`,
   `NakliTechie/mlx-nvme` (`Apache-2.0`, 3-surface Apple Silicon NVMe streaming —
@@ -152,7 +157,7 @@ as `pewter` adds new inspirations. Typical tracked repositories include:
 1. Partition the discovered GitHub repositories into **3–5 balanced domain
    batches** (~4–6 repos per subagent), e.g.:
    - *Batch A (Core Metal & GGUF/MLX):* `llama.cpp`, `mlx`, `mlx-lm`, `ashhart/TensorFold`, `mrv777/TensorFold`, `Kith-Precision-Services/annul`, `1picassoai/orochi`, `AtomicBot-ai/atomic-engine`, `Neroued/ninfer`, `a2o-labs/zipsr-mlx`, `Anemll/anemll-forge`, `magnitudedev/magnitude`, `koshibatRL/dram-per-token`, `DeeStiz/quench`, `oy-ai/konyok`, `beamivalice/sushi`, `AmaLS367/AmaFloat`, `trymirai/uzu`, `antirez/ds4`, `OraLLMCompress/ora-vllm`, `oxinfer`, `nanoattention`, `mist`
-   - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `andginja/spark.cu`, `VibeCodyH/glimmer15-16gb-mac`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`, `b-ostrov/PreCog-kv`, plus HuggingFace availability check for `nvidia/FuseSpec-*` checkpoints (`arXiv:2612.37709v1`)
+   - *Batch B (Apple Silicon Kernels & Speculative):* `warpgrid`, `ember-engine`, `SandRunes`, `incoai/splash`, `paperniuk/splash`, `MTPLX`, `andginja/spark.cu`, `VibeCodyH/glimmer15-16gb-mac`, `ouroborosofficial/muse-glimmer-30b-16gb-recipe`, `ouroborosofficial/basalt`, `b-ostrov/PreCog-kv`, `jacksonjp0311-gif/phase-attn`, `Tencent/DSpine`, plus HuggingFace availability check for `nvidia/FuseSpec-*` checkpoints (`arXiv:2612.37709v1`)
    - *Batch C (Low-RAM, MoE & KV Streaming):* `kvmem`, `Strata`, `RustingStrata`, `LocalMaxxer`, `HKV`, `NakliTechie/mlx-nvme`, `oxil`, `Zefan-Cai/LastKV`, `gufo-org/gufo`
    - *Batch D (Serving, Launchers & Telemetry):* `jundot/omlx`, `rec`, `alloy`, `collider`, `macmon`, `llm-visuals`, `local-ai-field-notes`
 2. Spawn one subagent per batch **in parallel** (using `invoke_subagent` with a

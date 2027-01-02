@@ -225,3 +225,1429 @@ timestamp_utc,experiment_id,git_sha,chip,preset,prompt_tag,round,order,arm,prefi
 2027-01-02T01:41:28Z,sprint-v09-engram-coalesce-exact-parity,3e5a8b7,Apple M1 Pro (32GB),pups-low-ram,default,1,"A,B",candidate,47.400,19.440,886.08,4.7024,1d537c1103df326782f0bcf9ab5089d883829e7c88b055679a2281f454ff340e,true,nominal,nominal,0.00,,tensorfold-coalesced-engram-planner-and-postlayer-prefetch,PEWTER_ENGRAM_COALESCE=1
 2027-01-02T01:41:33Z,sprint-v09-glimmer-blocksparse-smoke,3e5a8b7,Apple M1 Pro (32GB),glimmer-fast,default,1,"A,B",baseline,12.900,11.300,13206.00,19.6324,37fe12f80589c7821460b5b2887e573f6dd7737fd2c7a0b9caea0d5de562785f,false,nominal,nominal,0.00,,,GLIMMER_BLOCK_SPARSE=0
 2027-01-02T01:41:54Z,sprint-v09-glimmer-blocksparse-smoke,3e5a8b7,Apple M1 Pro (32GB),glimmer-fast,default,1,"A,B",candidate,,,,0.0102,e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,false,nominal,nominal,0.00,,warpgrid-glimmer-block-sparse-deep-ctx-attn,generate --glimmer-fast --block-sparse --prompt Explain why binary search runs in O(log n) time and write a concise Rust implementation. --max-tokens 32 --temperature 0
+2027-01-02T02:44:34Z,sprint-v09-dspine2-short-combo,28f5718,Apple M1 Pro (32GB),pups-fast,default,1,"baseline,dspine2-q4-full,dspine2-q8-full",baseline,413.580,68.280,1238.00,9.2085,,na,nominal,nominal,0.00,,,PUPS_DSPINE2=0
+2027-01-02T02:44:45Z,sprint-v09-dspine2-short-combo,28f5718,Apple M1 Pro (32GB),pups-fast,default,1,"baseline,dspine2-q4-full,dspine2-q8-full",dspine2-q4-full,416.160,50.450,1230.00,13.5030,,na,nominal,nominal,0.00,,warpgrid-dspine2-zero-draft-kv-pups-drafter,PUPS_DSPINE2=1;PUPS_DSPINE2_FULL_LM=1
+2027-01-02T02:45:01Z,sprint-v09-dspine2-short-combo,28f5718,Apple M1 Pro (32GB),pups-fast,default,1,"baseline,dspine2-q4-full,dspine2-q8-full",dspine2-q8-full,410.190,48.880,1248.00,13.8663,,na,nominal,nominal,0.00,,warpgrid-dspine2-zero-draft-kv-pups-drafter,PUPS_DSPINE2=1;PUPS_DSPINE2_FULL_LM=1;PUPS_DSPINE2_Q8=1
+2027-01-02T02:45:17Z,sprint-v09-dspine2-short-combo,28f5718,Apple M1 Pro (32GB),pups-fast,default,2,"dspine2-q4-full,dspine2-q8-full,baseline",dspine2-q4-full,417.460,50.610,1226.00,13.3503,,na,nominal,nominal,224.57,,warpgrid-dspine2-zero-draft-kv-pups-drafter,PUPS_DSPINE2=1;PUPS_DSPINE2_FULL_LM=1
+2027-01-02T02:45:32Z,sprint-v09-dspine2-short-combo,28f5718,Apple M1 Pro (32GB),pups-fast,default,2,"dspine2-q4-full,dspine2-q8-full,baseline",dspine2-q8-full,409.710,49.030,1250.00,13.5463,,na,nominal,nominal,-8.00,,warpgrid-dspine2-zero-draft-kv-pups-drafter,PUPS_DSPINE2=1;PUPS_DSPINE2_FULL_LM=1;PUPS_DSPINE2_Q8=1
+2027-01-02T02:45:48Z,sprint-v09-dspine2-short-combo,28f5718,Apple M1 Pro (32GB),pups-fast,default,2,"dspine2-q4-full,dspine2-q8-full,baseline",baseline,406.460,69.780,1260.00,9.1694,,na,nominal,nominal,-8.00,,,PUPS_DSPINE2=0
+2027-01-02T02:46:34Z,sprint-v09-dspine2-longctx-3k5,28f5718,Apple M1 Pro (32GB),pups-fast,default,1,"A,B",baseline,336.900,49.960,12528.94,15.7509,d892f0ae00c20ee49c410e2a83be7df94ded02b386d920bb2c8cec86b4b827e4,false,nominal,nominal,0.00,,,"PUPS_DSPINE2=0;You are reviewing a Rust systems module. Remember the protocol constant: MAX_FRAME_MAGIC = 0x7E4B_91A3 and DEFAULT_RETRY_LIMIT = 17.
+
+```rust
+//! DFlash2 Block-Diffusion Speculative Drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`)
+//!
+//! Pure Rust + Metal implementation targeting Apple Silicon unified memory:
+//! - 5-layer causal sliding-window block-diffusion transformer (`H=2048`, `I=6144`, `Hq=16`, `Hkv=2`, `D=128`)
+//! - K=2 wrapped grouped causal dynamic convolutions (`G=128`, `GS=16`)
+//! - Constant-size circular context KV ring (`cap = 2040` tokens)
+//! - Zero-copy Q8 group-128 shortlist LM head + exact top-16 + Q8 low-rank bilinear lattice walk
+//! - Entire `append_context_hidden` or `propose_block` pass executes in ONE `MTLCommandBuffer`
+
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, anyhow, bail};
+use bytemuck::{Pod, Zeroable};
+use half::f16;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLDevice,
+};
+use rayon::prelude::*;
+
+use crate::embed_stream::EmbedTable;
+use crate::format::{DFlashSplitBufs, PupBinManifest};
+use crate::metal::{MetalContext, MtlBuffer};
+use crate::pack::{bf16_to_f32, f32_to_bf16_rne};
+#[allow(unused_imports)]
+pub use crate::prompt_lookup::{
+    BULK_COPY_DEFAULT_MIN_POS, BULK_COPY_ESCALATION_THRESHOLD, BULK_COPY_LARGE_LEN,
+    BULK_COPY_MIN_FULL_BLOCK, BULK_COPY_MIN_REMAINING, BULK_COPY_SMALL_LEN, BulkCopyTracker,
+    bulk_copy_env_enabled, parse_bulk_copy_env_str,
+};
+
+/// Number of DFlash2 decoder layers.
+pub const DFLASH_LAYERS: usize = 5;
+/// Draft block size (`1` anchor + `7` mask proposal slots).
+pub const DFLASH_BLOCK_SIZE: usize = 8;
+/// Number of speculative proposal tokens per block (`DFLASH_BLOCK_SIZE - 1`).
+pub const DFLASH_NUM_PROPOSALS: usize = 7;
+/// Constant circular context KV ring capacity (`sliding_window - block_size = 2048 - 8`).
+pub const DFLASH_RING_CAP: usize = 2040;
+/// Qwen4 mask token ID placed in proposal slots `1..8`.
+pub const DFLASH_MASK_TOKEN_ID: u32 = 248_077;
+/// Target transformer layers tapped at `post_next_hc_mix` (entering layers 20, 24, 28, 32, 36).
+pub const DFLASH_TAP_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
+
+/// Default base shortlist coverage: first `49,152` vocab rows (`3,072` 16-row tiles).
+///
+/// Empirical A/B testing on Pack-of-Pups showed `3,072` preserves high-frequency code/math tokens
+/// (`20,480..49,152`) needed for high DFlash2 acceptance (`97+ tok/s` math), while still allowing
+/// runtime tuning via `PUPS_DFLASH_SHORTLIST_TILES` (e.g. `1280` or `2048`).
+pub const SHORTLIST_BASE_TILES: usize = 3072;
+/// Minimum allowed base shortlist tile count when overriding via env or API (`1,024` vocab rows).
+pub const SHORTLIST_MIN_BASE_TILES: usize = 64;
+/// Maximum shortlist tiles supported by pre-allocated `[7, 65536]` f32 scratch (`4096 * 16 = 65536`).
+pub const SHORTLIST_MAX_TILES: usize = 4096;
+
+/// Mandatory high-vocab special tile indices always included in the shortlist.
+pub const MANDATORY_SPECIAL_TILES: [u32; 3] = [15_502, 15_503, 15_504];
+/// Mandatory Qwen4 special / control / fence token IDs whose `tid / 16` tiles are always included.
+pub const MANDATORY_SPECIAL_TOKENS: [u32; 8] = [
+    248_044, 248_046, 248_058, 248_059, 248_068, 248_069, 71_093, 52_451,
+];
+/// Qwen4 `<think>` reasoning-open token ID.
+pub const QWEN4_THINK_OPEN_ID: u32 = 248_068;
+/// Qwen4 `</think>` reasoning-close token ID.
+pub const QWEN4_THINK_CLOSE_ID: u32 = 248_069;
+
+const DFLASH_HIDDEN: usize = 2048;
+const DFLASH_INTER: usize = 6144;
+const DFLASH_NUM_Q_HEADS: usize = 16;
+const DFLASH_NUM_KV_HEADS: usize = 2;
+const DFLASH_HEAD_DIM: usize = 128;
+const DFLASH_Q_DIM: usize = DFLASH_NUM_Q_HEADS * DFLASH_HEAD_DIM; // 2048
+const DFLASH_KV_DIM: usize = 2 * DFLASH_NUM_KV_HEADS * DFLASH_HEAD_DIM; // 512
+const DFLASH_QKV_DIM: usize = DFLASH_Q_DIM + DFLASH_KV_DIM; // 2560
+const DFLASH_CONV_TAPS: usize = 2;
+const DFLASH_CONV_GROUPS: usize = 128;
+const DFLASH_CONV_GROUP_SIZE: usize = 16;
+const DFLASH_CONV_PROJ_DIM: usize = 2 * DFLASH_CONV_TAPS * DFLASH_CONV_GROUPS; // 512
+const DFLASH_SELECTOR_TOPK: usize = 16;
+const DFLASH_MAX_SPLITS: usize = 4;
+const DFLASH_DEFAULT_MAX_CHUNK: usize = 128;
+const DFLASH_MAX_UBATCH_CHUNK: usize = 128;
+const DFLASH_RMS_EPS: f32 = 1e-6;
+const DFLASH_ROPE_THETA: f64 = 10_000_000.0;
+const DFLASH_ATTN_SCALE: f32 = 0.088_388_35; // 1.0 / sqrt(128.0)
+
+// =============================================================================
+// Metal Parameter Structs (exact layout match to common.metal, q8_gemv.metal,
+// pup_moe.metal, and dflash.metal)
+// =============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EmbedQ8Params {
+    t: u32,
+    d: u32,
+    tile4: u32,
+    vocab_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RmsNormParams {
+    t: u32,
+    group_dim: u32,
+    num_groups: u32,
+    share_w: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VecAddParams {
+    count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Q8GemvParams {
+    m: u32,
+    n: u32,
+    b: u32,
+    out_f32: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Q8ShortlistParams {
+    b: u32,
+    n: u32,
+    m_active: u32,
+    valid_vocab: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Bf16MatmulParams {
+    m: u32,
+    n: u32,
+    b: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PupSwigluParams {
+    rows: u32,
+    inter: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashConvParams {
+    l: u32,
+    h: u32,
+    g: u32,
+    gs: u32,
+    taps: u32,
+    side: u32,
+    has_residual: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashRopeParams {
+    offset: i32,
+    l: u32,
+    capacity: u32,
+    write_head: u32,
+    neg_log2_step: f32,
+    eps: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashRingAttnParams {
+    ctx_len: i32,
+    cap: i32,
+    blk_len: i32,
+    is_causal: i32,
+    splits: u32,
+    scale: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashTopk16Params {
+    s: u32,
+    v_short: u32,
+    map_tiles: u32,
+    output_multiplier: f32,
+    softcap: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashLatticeParams {
+    s: u32,
+    k: u32,
+    r: u32,
+    anchor_id: u32,
+}
+
+// =============================================================================
+// Dynamic 16-Row Tile Vocabulary Shortlist
+// =============================================================================
+
+/// Resolve effective base shortlist tile count, applying an optional override (e.g. from
+/// `PUPS_DFLASH_SHORTLIST_TILES`) clamped safely to `[SHORTLIST_MIN_BASE_TILES, SHORTLIST_MAX_TILES]`
+/// and `max_tile_id`.
+#[inline]
+pub fn resolve_shortlist_base_tiles(override_tiles: Option<usize>, max_tile_id: usize) -> usize {
+    let requested = override_tiles.unwrap_or(SHORTLIST_BASE_TILES);
+    let upper = SHORTLIST_MAX_TILES.min(max_tile_id).max(1);
+    let lower = SHORTLIST_MIN_BASE_TILES.min(upper);
+    requested.clamp(lower, upper)
+}
+
+// =============================================================================
+// 98K Contiguous Vocab Prefix Guard (`PUPS_DRAFT_PREFIX_ROWS`, `antirez/ds4`)
+// =============================================================================
+
+/// Default contiguous draft LM-head vocabulary prefix rows (`98,304` = `6,144` 16-row tiles,
+/// ~60.4% less draft `lm_head` bandwidth vs full `248,320` vocab; per `antirez/ds4` `QWEN4_35B.md`).
+pub const DEFAULT_DRAFT_PREFIX_ROWS: usize = 98_304;
+/// Rolling window length of committed non-delimiter target tokens tracked by [`VocabPrefixGuard`].
+pub const VOCAB_PREFIX_WINDOW: usize = 32;
+/// OOV threshold inside the 32-token rolling window: `>= 2` OOV tokens trigger automatic revert
+/// to full vocabulary; `< 2` OOV tokens keep the contiguous prefix active.
+pub const VOCAB_PREFIX_OOV_LIMIT: usize = 2;
+/// First Qwen4 special / chat / thinking control delimiter token ID (`248,044..`).
+pub const QWEN4_SPECIAL_DELIMITER_MIN: u32 = 248_044;
+
+/// Parse `PUPS_DRAFT_PREFIX_ROWS` (`0|false|off|no` -> `Some(0)` disabled; `true|on|yes` -> `Some(DEFAULT_DRAFT_PREFIX_ROWS)`; positive integer -> `Some(n)`).
+pub fn parse_draft_prefix_rows_env(raw: &str) -> Option<usize> {
+    let t = raw.trim().to_ascii_lowercase();
+    if matches!(t.as_str(), 0 | false | off | no) {
+        return Some(0);
+    }
+    if matches!(t.as_str(), true | on | yes) {
+        return Some(DEFAULT_DRAFT_PREFIX_ROWS);
+    }
+    t.parse::<usize>().ok()
+}
+
+/// Configured contiguous draft prefix row budget (`PUPS_DRAFT_PREFIX_ROWS`, default `0` opt-in
+/// on M1 Pro because S=16 Cauchy-Schwarz pruning already skips ~55% of rows; set `=98304` to enable).
+pub fn draft_prefix_rows_from_env() -> usize {
+    std::env::var(PUPS_DRAFT_PREFIX_ROWS)
+        .ok()
+        .and_then(|v| parse_draft_prefix_rows_env(&v))
+        .unwrap_or(0)
+}
+
+/// 32-token rolling-window guard (`antirez/ds4` `QWEN4_35B.md`) enabling lossless contiguous
+/// `[0..prefix_rows)` draft `lm_head` scoring (`98,304` default, `PUPS_DRAFT_PREFIX_ROWS=0` disables).
+///
+/// Tracks the last `32` committed non-delimiter target tokens:
+/// - Whenever `< 2` of the last 32 tokens fall outside `[0..prefix_rows)`, [`Self::is_prefix_active`]
+///   is `true` and [`Self::effective_rows`] returns `prefix_rows` (~60% less dense draft `lm_head` BW,
+///   zero indirection, 100% lossless because the target model ALWAYS verifies full 248,320 vocab).
+/// - Whenever `>= 2` of the last 32 tokens are OOV (`tok >= prefix_rows`), automatically reverts to
+///   `full_vocab`, and automatically recovers once the rolling window slides back to `< 2` OOV!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VocabPrefixGuard {
+    full_vocab: usize,
+    prefix_rows: usize,
+    window: [bool; VOCAB_PREFIX_WINDOW],
+    cursor: usize,
+    filled: usize,
+    oov_count: usize,
+}
+
+impl VocabPrefixGuard {
+    /// Construct a guard with explicit `full_vocab` and `prefix_rows` (`0` disables prefix mode).
+    pub fn new(full_vocab: usize, prefix_rows: usize) -> Self {
+        let clamped_prefix = if prefix_rows == 0 || prefix_rows >= full_vocab {
+            0
+        } else {
+            prefix_rows
+        };
+        Self {
+            full_vocab,
+            prefix_rows: clamped_prefix,
+            window: [false; VOCAB_PREFIX_WINDOW],
+            cursor: 0,
+            filled: 0,
+            oov_count: 0,
+        }
+    }
+
+    /// Construct a guard configured by `PUPS_DRAFT_PREFIX_ROWS` (default `98,304`, `=0` disables).
+    pub fn from_env(full_vocab: usize) -> Self {
+        Self::new(full_vocab, draft_prefix_rows_from_env())
+    }
+
+    /// Reset rolling window state for a new sequence.
+    pub fn reset(&mut self) {
+        self.window = [false; VOCAB_PREFIX_WINDOW];
+        self.cursor = 0;
+        self.filled = 0;
+        self.oov_count = 0;
+    }
+
+    /// Returns `true` for Qwen4 special/control/chat/think delimiter token IDs that should be
+    /// skipped by the OOV window so chat turns or `<think>`/`</think>` fences never falsely
+    /// trigger full-vocab fallback.
+    #[inline]
+    pub fn is_special_delimiter(tok: u32) -> bool {
+        tok >= QWEN4_SPECIAL_DELIMITER_MIN || tok == DFLASH_MASK_TOKEN_ID
+    }
+
+    /// Observe one committed target token ID, skipping built-in special/control delimiters.
+    #[inline]
+    pub fn observe_token(&mut self, tok: u32) {
+        self.observe_token_checked(tok, false);
+    }
+
+    /// Observe one committed target token ID with an explicit caller-supplied delimiter flag
+    /// (e.g. whitespace/punctuation delimiters from a tokenizer) in addition to special delimiters.
+    #[inline]
+    pub fn observe_token_checked(&mut self, tok: u32, is_delimiter: bool) {
+        if self.prefix_rows == 0 || is_delimiter || Self::is_special_delimiter(tok) {
+            return;
+        }
+        let is_oov = (tok as usize) >= self.prefix_rows;
+        if self.filled == VOCAB_PREFIX_WINDOW {
+            if self.window[self.cursor] {
+                self.oov_count = self.oov_count.saturating_sub(1);
+            }
+        } else {
+            self.filled += 1;
+        }
+        self.window[self.cursor] = is_oov;
+        if is_oov {
+            self.oov_count += 1;
+        }
+        self.cursor = 
+```
+
+Question: State the exact MAX_FRAME_MAGIC and DEFAULT_RETRY_LIMIT constants defined at the very top of this prompt, then briefly explain in 3 bullet points how prune_draft_len_by_block_gain works."
+2027-01-02T02:46:52Z,sprint-v09-dspine2-longctx-3k5,28f5718,Apple M1 Pro (32GB),pups-fast,default,1,"A,B",candidate,337.300,42.870,12514.08,17.0501,55d1e97e2853cde4a619860c9f20cbdaeb2d7001838269f59d23009f57529e77,false,nominal,nominal,0.00,,warpgrid-dspine2-zero-draft-kv-pups-drafter,"PUPS_DSPINE2=1;PUPS_DSPINE2_FULL_LM=1;You are reviewing a Rust systems module. Remember the protocol constant: MAX_FRAME_MAGIC = 0x7E4B_91A3 and DEFAULT_RETRY_LIMIT = 17.
+
+```rust
+//! DFlash2 Block-Diffusion Speculative Drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`)
+//!
+//! Pure Rust + Metal implementation targeting Apple Silicon unified memory:
+//! - 5-layer causal sliding-window block-diffusion transformer (`H=2048`, `I=6144`, `Hq=16`, `Hkv=2`, `D=128`)
+//! - K=2 wrapped grouped causal dynamic convolutions (`G=128`, `GS=16`)
+//! - Constant-size circular context KV ring (`cap = 2040` tokens)
+//! - Zero-copy Q8 group-128 shortlist LM head + exact top-16 + Q8 low-rank bilinear lattice walk
+//! - Entire `append_context_hidden` or `propose_block` pass executes in ONE `MTLCommandBuffer`
+
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, anyhow, bail};
+use bytemuck::{Pod, Zeroable};
+use half::f16;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLDevice,
+};
+use rayon::prelude::*;
+
+use crate::embed_stream::EmbedTable;
+use crate::format::{DFlashSplitBufs, PupBinManifest};
+use crate::metal::{MetalContext, MtlBuffer};
+use crate::pack::{bf16_to_f32, f32_to_bf16_rne};
+#[allow(unused_imports)]
+pub use crate::prompt_lookup::{
+    BULK_COPY_DEFAULT_MIN_POS, BULK_COPY_ESCALATION_THRESHOLD, BULK_COPY_LARGE_LEN,
+    BULK_COPY_MIN_FULL_BLOCK, BULK_COPY_MIN_REMAINING, BULK_COPY_SMALL_LEN, BulkCopyTracker,
+    bulk_copy_env_enabled, parse_bulk_copy_env_str,
+};
+
+/// Number of DFlash2 decoder layers.
+pub const DFLASH_LAYERS: usize = 5;
+/// Draft block size (`1` anchor + `7` mask proposal slots).
+pub const DFLASH_BLOCK_SIZE: usize = 8;
+/// Number of speculative proposal tokens per block (`DFLASH_BLOCK_SIZE - 1`).
+pub const DFLASH_NUM_PROPOSALS: usize = 7;
+/// Constant circular context KV ring capacity (`sliding_window - block_size = 2048 - 8`).
+pub const DFLASH_RING_CAP: usize = 2040;
+/// Qwen4 mask token ID placed in proposal slots `1..8`.
+pub const DFLASH_MASK_TOKEN_ID: u32 = 248_077;
+/// Target transformer layers tapped at `post_next_hc_mix` (entering layers 20, 24, 28, 32, 36).
+pub const DFLASH_TAP_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
+
+/// Default base shortlist coverage: first `49,152` vocab rows (`3,072` 16-row tiles).
+///
+/// Empirical A/B testing on Pack-of-Pups showed `3,072` preserves high-frequency code/math tokens
+/// (`20,480..49,152`) needed for high DFlash2 acceptance (`97+ tok/s` math), while still allowing
+/// runtime tuning via `PUPS_DFLASH_SHORTLIST_TILES` (e.g. `1280` or `2048`).
+pub const SHORTLIST_BASE_TILES: usize = 3072;
+/// Minimum allowed base shortlist tile count when overriding via env or API (`1,024` vocab rows).
+pub const SHORTLIST_MIN_BASE_TILES: usize = 64;
+/// Maximum shortlist tiles supported by pre-allocated `[7, 65536]` f32 scratch (`4096 * 16 = 65536`).
+pub const SHORTLIST_MAX_TILES: usize = 4096;
+
+/// Mandatory high-vocab special tile indices always included in the shortlist.
+pub const MANDATORY_SPECIAL_TILES: [u32; 3] = [15_502, 15_503, 15_504];
+/// Mandatory Qwen4 special / control / fence token IDs whose `tid / 16` tiles are always included.
+pub const MANDATORY_SPECIAL_TOKENS: [u32; 8] = [
+    248_044, 248_046, 248_058, 248_059, 248_068, 248_069, 71_093, 52_451,
+];
+/// Qwen4 `<think>` reasoning-open token ID.
+pub const QWEN4_THINK_OPEN_ID: u32 = 248_068;
+/// Qwen4 `</think>` reasoning-close token ID.
+pub const QWEN4_THINK_CLOSE_ID: u32 = 248_069;
+
+const DFLASH_HIDDEN: usize = 2048;
+const DFLASH_INTER: usize = 6144;
+const DFLASH_NUM_Q_HEADS: usize = 16;
+const DFLASH_NUM_KV_HEADS: usize = 2;
+const DFLASH_HEAD_DIM: usize = 128;
+const DFLASH_Q_DIM: usize = DFLASH_NUM_Q_HEADS * DFLASH_HEAD_DIM; // 2048
+const DFLASH_KV_DIM: usize = 2 * DFLASH_NUM_KV_HEADS * DFLASH_HEAD_DIM; // 512
+const DFLASH_QKV_DIM: usize = DFLASH_Q_DIM + DFLASH_KV_DIM; // 2560
+const DFLASH_CONV_TAPS: usize = 2;
+const DFLASH_CONV_GROUPS: usize = 128;
+const DFLASH_CONV_GROUP_SIZE: usize = 16;
+const DFLASH_CONV_PROJ_DIM: usize = 2 * DFLASH_CONV_TAPS * DFLASH_CONV_GROUPS; // 512
+const DFLASH_SELECTOR_TOPK: usize = 16;
+const DFLASH_MAX_SPLITS: usize = 4;
+const DFLASH_DEFAULT_MAX_CHUNK: usize = 128;
+const DFLASH_MAX_UBATCH_CHUNK: usize = 128;
+const DFLASH_RMS_EPS: f32 = 1e-6;
+const DFLASH_ROPE_THETA: f64 = 10_000_000.0;
+const DFLASH_ATTN_SCALE: f32 = 0.088_388_35; // 1.0 / sqrt(128.0)
+
+// =============================================================================
+// Metal Parameter Structs (exact layout match to common.metal, q8_gemv.metal,
+// pup_moe.metal, and dflash.metal)
+// =============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EmbedQ8Params {
+    t: u32,
+    d: u32,
+    tile4: u32,
+    vocab_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RmsNormParams {
+    t: u32,
+    group_dim: u32,
+    num_groups: u32,
+    share_w: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VecAddParams {
+    count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Q8GemvParams {
+    m: u32,
+    n: u32,
+    b: u32,
+    out_f32: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Q8ShortlistParams {
+    b: u32,
+    n: u32,
+    m_active: u32,
+    valid_vocab: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Bf16MatmulParams {
+    m: u32,
+    n: u32,
+    b: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PupSwigluParams {
+    rows: u32,
+    inter: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashConvParams {
+    l: u32,
+    h: u32,
+    g: u32,
+    gs: u32,
+    taps: u32,
+    side: u32,
+    has_residual: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashRopeParams {
+    offset: i32,
+    l: u32,
+    capacity: u32,
+    write_head: u32,
+    neg_log2_step: f32,
+    eps: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashRingAttnParams {
+    ctx_len: i32,
+    cap: i32,
+    blk_len: i32,
+    is_causal: i32,
+    splits: u32,
+    scale: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashTopk16Params {
+    s: u32,
+    v_short: u32,
+    map_tiles: u32,
+    output_multiplier: f32,
+    softcap: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashLatticeParams {
+    s: u32,
+    k: u32,
+    r: u32,
+    anchor_id: u32,
+}
+
+// =============================================================================
+// Dynamic 16-Row Tile Vocabulary Shortlist
+// =============================================================================
+
+/// Resolve effective base shortlist tile count, applying an optional override (e.g. from
+/// `PUPS_DFLASH_SHORTLIST_TILES`) clamped safely to `[SHORTLIST_MIN_BASE_TILES, SHORTLIST_MAX_TILES]`
+/// and `max_tile_id`.
+#[inline]
+pub fn resolve_shortlist_base_tiles(override_tiles: Option<usize>, max_tile_id: usize) -> usize {
+    let requested = override_tiles.unwrap_or(SHORTLIST_BASE_TILES);
+    let upper = SHORTLIST_MAX_TILES.min(max_tile_id).max(1);
+    let lower = SHORTLIST_MIN_BASE_TILES.min(upper);
+    requested.clamp(lower, upper)
+}
+
+// =============================================================================
+// 98K Contiguous Vocab Prefix Guard (`PUPS_DRAFT_PREFIX_ROWS`, `antirez/ds4`)
+// =============================================================================
+
+/// Default contiguous draft LM-head vocabulary prefix rows (`98,304` = `6,144` 16-row tiles,
+/// ~60.4% less draft `lm_head` bandwidth vs full `248,320` vocab; per `antirez/ds4` `QWEN4_35B.md`).
+pub const DEFAULT_DRAFT_PREFIX_ROWS: usize = 98_304;
+/// Rolling window length of committed non-delimiter target tokens tracked by [`VocabPrefixGuard`].
+pub const VOCAB_PREFIX_WINDOW: usize = 32;
+/// OOV threshold inside the 32-token rolling window: `>= 2` OOV tokens trigger automatic revert
+/// to full vocabulary; `< 2` OOV tokens keep the contiguous prefix active.
+pub const VOCAB_PREFIX_OOV_LIMIT: usize = 2;
+/// First Qwen4 special / chat / thinking control delimiter token ID (`248,044..`).
+pub const QWEN4_SPECIAL_DELIMITER_MIN: u32 = 248_044;
+
+/// Parse `PUPS_DRAFT_PREFIX_ROWS` (`0|false|off|no` -> `Some(0)` disabled; `true|on|yes` -> `Some(DEFAULT_DRAFT_PREFIX_ROWS)`; positive integer -> `Some(n)`).
+pub fn parse_draft_prefix_rows_env(raw: &str) -> Option<usize> {
+    let t = raw.trim().to_ascii_lowercase();
+    if matches!(t.as_str(), 0 | false | off | no) {
+        return Some(0);
+    }
+    if matches!(t.as_str(), true | on | yes) {
+        return Some(DEFAULT_DRAFT_PREFIX_ROWS);
+    }
+    t.parse::<usize>().ok()
+}
+
+/// Configured contiguous draft prefix row budget (`PUPS_DRAFT_PREFIX_ROWS`, default `0` opt-in
+/// on M1 Pro because S=16 Cauchy-Schwarz pruning already skips ~55% of rows; set `=98304` to enable).
+pub fn draft_prefix_rows_from_env() -> usize {
+    std::env::var(PUPS_DRAFT_PREFIX_ROWS)
+        .ok()
+        .and_then(|v| parse_draft_prefix_rows_env(&v))
+        .unwrap_or(0)
+}
+
+/// 32-token rolling-window guard (`antirez/ds4` `QWEN4_35B.md`) enabling lossless contiguous
+/// `[0..prefix_rows)` draft `lm_head` scoring (`98,304` default, `PUPS_DRAFT_PREFIX_ROWS=0` disables).
+///
+/// Tracks the last `32` committed non-delimiter target tokens:
+/// - Whenever `< 2` of the last 32 tokens fall outside `[0..prefix_rows)`, [`Self::is_prefix_active`]
+///   is `true` and [`Self::effective_rows`] returns `prefix_rows` (~60% less dense draft `lm_head` BW,
+///   zero indirection, 100% lossless because the target model ALWAYS verifies full 248,320 vocab).
+/// - Whenever `>= 2` of the last 32 tokens are OOV (`tok >= prefix_rows`), automatically reverts to
+///   `full_vocab`, and automatically recovers once the rolling window slides back to `< 2` OOV!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VocabPrefixGuard {
+    full_vocab: usize,
+    prefix_rows: usize,
+    window: [bool; VOCAB_PREFIX_WINDOW],
+    cursor: usize,
+    filled: usize,
+    oov_count: usize,
+}
+
+impl VocabPrefixGuard {
+    /// Construct a guard with explicit `full_vocab` and `prefix_rows` (`0` disables prefix mode).
+    pub fn new(full_vocab: usize, prefix_rows: usize) -> Self {
+        let clamped_prefix = if prefix_rows == 0 || prefix_rows >= full_vocab {
+            0
+        } else {
+            prefix_rows
+        };
+        Self {
+            full_vocab,
+            prefix_rows: clamped_prefix,
+            window: [false; VOCAB_PREFIX_WINDOW],
+            cursor: 0,
+            filled: 0,
+            oov_count: 0,
+        }
+    }
+
+    /// Construct a guard configured by `PUPS_DRAFT_PREFIX_ROWS` (default `98,304`, `=0` disables).
+    pub fn from_env(full_vocab: usize) -> Self {
+        Self::new(full_vocab, draft_prefix_rows_from_env())
+    }
+
+    /// Reset rolling window state for a new sequence.
+    pub fn reset(&mut self) {
+        self.window = [false; VOCAB_PREFIX_WINDOW];
+        self.cursor = 0;
+        self.filled = 0;
+        self.oov_count = 0;
+    }
+
+    /// Returns `true` for Qwen4 special/control/chat/think delimiter token IDs that should be
+    /// skipped by the OOV window so chat turns or `<think>`/`</think>` fences never falsely
+    /// trigger full-vocab fallback.
+    #[inline]
+    pub fn is_special_delimiter(tok: u32) -> bool {
+        tok >= QWEN4_SPECIAL_DELIMITER_MIN || tok == DFLASH_MASK_TOKEN_ID
+    }
+
+    /// Observe one committed target token ID, skipping built-in special/control delimiters.
+    #[inline]
+    pub fn observe_token(&mut self, tok: u32) {
+        self.observe_token_checked(tok, false);
+    }
+
+    /// Observe one committed target token ID with an explicit caller-supplied delimiter flag
+    /// (e.g. whitespace/punctuation delimiters from a tokenizer) in addition to special delimiters.
+    #[inline]
+    pub fn observe_token_checked(&mut self, tok: u32, is_delimiter: bool) {
+        if self.prefix_rows == 0 || is_delimiter || Self::is_special_delimiter(tok) {
+            return;
+        }
+        let is_oov = (tok as usize) >= self.prefix_rows;
+        if self.filled == VOCAB_PREFIX_WINDOW {
+            if self.window[self.cursor] {
+                self.oov_count = self.oov_count.saturating_sub(1);
+            }
+        } else {
+            self.filled += 1;
+        }
+        self.window[self.cursor] = is_oov;
+        if is_oov {
+            self.oov_count += 1;
+        }
+        self.cursor = 
+```
+
+Question: State the exact MAX_FRAME_MAGIC and DEFAULT_RETRY_LIMIT constants defined at the very top of this prompt, then briefly explain in 3 bullet points how prune_draft_len_by_block_gain works."
+2027-01-02T02:47:11Z,sprint-v09-dspine2-longctx-3k5,28f5718,Apple M1 Pro (32GB),pups-fast,default,2,"B,A",candidate,338.100,42.560,12484.47,16.6914,55d1e97e2853cde4a619860c9f20cbdaeb2d7001838269f59d23009f57529e77,false,nominal,nominal,0.00,,warpgrid-dspine2-zero-draft-kv-pups-drafter,"PUPS_DSPINE2=1;PUPS_DSPINE2_FULL_LM=1;You are reviewing a Rust systems module. Remember the protocol constant: MAX_FRAME_MAGIC = 0x7E4B_91A3 and DEFAULT_RETRY_LIMIT = 17.
+
+```rust
+//! DFlash2 Block-Diffusion Speculative Drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`)
+//!
+//! Pure Rust + Metal implementation targeting Apple Silicon unified memory:
+//! - 5-layer causal sliding-window block-diffusion transformer (`H=2048`, `I=6144`, `Hq=16`, `Hkv=2`, `D=128`)
+//! - K=2 wrapped grouped causal dynamic convolutions (`G=128`, `GS=16`)
+//! - Constant-size circular context KV ring (`cap = 2040` tokens)
+//! - Zero-copy Q8 group-128 shortlist LM head + exact top-16 + Q8 low-rank bilinear lattice walk
+//! - Entire `append_context_hidden` or `propose_block` pass executes in ONE `MTLCommandBuffer`
+
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, anyhow, bail};
+use bytemuck::{Pod, Zeroable};
+use half::f16;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLDevice,
+};
+use rayon::prelude::*;
+
+use crate::embed_stream::EmbedTable;
+use crate::format::{DFlashSplitBufs, PupBinManifest};
+use crate::metal::{MetalContext, MtlBuffer};
+use crate::pack::{bf16_to_f32, f32_to_bf16_rne};
+#[allow(unused_imports)]
+pub use crate::prompt_lookup::{
+    BULK_COPY_DEFAULT_MIN_POS, BULK_COPY_ESCALATION_THRESHOLD, BULK_COPY_LARGE_LEN,
+    BULK_COPY_MIN_FULL_BLOCK, BULK_COPY_MIN_REMAINING, BULK_COPY_SMALL_LEN, BulkCopyTracker,
+    bulk_copy_env_enabled, parse_bulk_copy_env_str,
+};
+
+/// Number of DFlash2 decoder layers.
+pub const DFLASH_LAYERS: usize = 5;
+/// Draft block size (`1` anchor + `7` mask proposal slots).
+pub const DFLASH_BLOCK_SIZE: usize = 8;
+/// Number of speculative proposal tokens per block (`DFLASH_BLOCK_SIZE - 1`).
+pub const DFLASH_NUM_PROPOSALS: usize = 7;
+/// Constant circular context KV ring capacity (`sliding_window - block_size = 2048 - 8`).
+pub const DFLASH_RING_CAP: usize = 2040;
+/// Qwen4 mask token ID placed in proposal slots `1..8`.
+pub const DFLASH_MASK_TOKEN_ID: u32 = 248_077;
+/// Target transformer layers tapped at `post_next_hc_mix` (entering layers 20, 24, 28, 32, 36).
+pub const DFLASH_TAP_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
+
+/// Default base shortlist coverage: first `49,152` vocab rows (`3,072` 16-row tiles).
+///
+/// Empirical A/B testing on Pack-of-Pups showed `3,072` preserves high-frequency code/math tokens
+/// (`20,480..49,152`) needed for high DFlash2 acceptance (`97+ tok/s` math), while still allowing
+/// runtime tuning via `PUPS_DFLASH_SHORTLIST_TILES` (e.g. `1280` or `2048`).
+pub const SHORTLIST_BASE_TILES: usize = 3072;
+/// Minimum allowed base shortlist tile count when overriding via env or API (`1,024` vocab rows).
+pub const SHORTLIST_MIN_BASE_TILES: usize = 64;
+/// Maximum shortlist tiles supported by pre-allocated `[7, 65536]` f32 scratch (`4096 * 16 = 65536`).
+pub const SHORTLIST_MAX_TILES: usize = 4096;
+
+/// Mandatory high-vocab special tile indices always included in the shortlist.
+pub const MANDATORY_SPECIAL_TILES: [u32; 3] = [15_502, 15_503, 15_504];
+/// Mandatory Qwen4 special / control / fence token IDs whose `tid / 16` tiles are always included.
+pub const MANDATORY_SPECIAL_TOKENS: [u32; 8] = [
+    248_044, 248_046, 248_058, 248_059, 248_068, 248_069, 71_093, 52_451,
+];
+/// Qwen4 `<think>` reasoning-open token ID.
+pub const QWEN4_THINK_OPEN_ID: u32 = 248_068;
+/// Qwen4 `</think>` reasoning-close token ID.
+pub const QWEN4_THINK_CLOSE_ID: u32 = 248_069;
+
+const DFLASH_HIDDEN: usize = 2048;
+const DFLASH_INTER: usize = 6144;
+const DFLASH_NUM_Q_HEADS: usize = 16;
+const DFLASH_NUM_KV_HEADS: usize = 2;
+const DFLASH_HEAD_DIM: usize = 128;
+const DFLASH_Q_DIM: usize = DFLASH_NUM_Q_HEADS * DFLASH_HEAD_DIM; // 2048
+const DFLASH_KV_DIM: usize = 2 * DFLASH_NUM_KV_HEADS * DFLASH_HEAD_DIM; // 512
+const DFLASH_QKV_DIM: usize = DFLASH_Q_DIM + DFLASH_KV_DIM; // 2560
+const DFLASH_CONV_TAPS: usize = 2;
+const DFLASH_CONV_GROUPS: usize = 128;
+const DFLASH_CONV_GROUP_SIZE: usize = 16;
+const DFLASH_CONV_PROJ_DIM: usize = 2 * DFLASH_CONV_TAPS * DFLASH_CONV_GROUPS; // 512
+const DFLASH_SELECTOR_TOPK: usize = 16;
+const DFLASH_MAX_SPLITS: usize = 4;
+const DFLASH_DEFAULT_MAX_CHUNK: usize = 128;
+const DFLASH_MAX_UBATCH_CHUNK: usize = 128;
+const DFLASH_RMS_EPS: f32 = 1e-6;
+const DFLASH_ROPE_THETA: f64 = 10_000_000.0;
+const DFLASH_ATTN_SCALE: f32 = 0.088_388_35; // 1.0 / sqrt(128.0)
+
+// =============================================================================
+// Metal Parameter Structs (exact layout match to common.metal, q8_gemv.metal,
+// pup_moe.metal, and dflash.metal)
+// =============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EmbedQ8Params {
+    t: u32,
+    d: u32,
+    tile4: u32,
+    vocab_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RmsNormParams {
+    t: u32,
+    group_dim: u32,
+    num_groups: u32,
+    share_w: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VecAddParams {
+    count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Q8GemvParams {
+    m: u32,
+    n: u32,
+    b: u32,
+    out_f32: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Q8ShortlistParams {
+    b: u32,
+    n: u32,
+    m_active: u32,
+    valid_vocab: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Bf16MatmulParams {
+    m: u32,
+    n: u32,
+    b: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PupSwigluParams {
+    rows: u32,
+    inter: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashConvParams {
+    l: u32,
+    h: u32,
+    g: u32,
+    gs: u32,
+    taps: u32,
+    side: u32,
+    has_residual: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashRopeParams {
+    offset: i32,
+    l: u32,
+    capacity: u32,
+    write_head: u32,
+    neg_log2_step: f32,
+    eps: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashRingAttnParams {
+    ctx_len: i32,
+    cap: i32,
+    blk_len: i32,
+    is_causal: i32,
+    splits: u32,
+    scale: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashTopk16Params {
+    s: u32,
+    v_short: u32,
+    map_tiles: u32,
+    output_multiplier: f32,
+    softcap: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashLatticeParams {
+    s: u32,
+    k: u32,
+    r: u32,
+    anchor_id: u32,
+}
+
+// =============================================================================
+// Dynamic 16-Row Tile Vocabulary Shortlist
+// =============================================================================
+
+/// Resolve effective base shortlist tile count, applying an optional override (e.g. from
+/// `PUPS_DFLASH_SHORTLIST_TILES`) clamped safely to `[SHORTLIST_MIN_BASE_TILES, SHORTLIST_MAX_TILES]`
+/// and `max_tile_id`.
+#[inline]
+pub fn resolve_shortlist_base_tiles(override_tiles: Option<usize>, max_tile_id: usize) -> usize {
+    let requested = override_tiles.unwrap_or(SHORTLIST_BASE_TILES);
+    let upper = SHORTLIST_MAX_TILES.min(max_tile_id).max(1);
+    let lower = SHORTLIST_MIN_BASE_TILES.min(upper);
+    requested.clamp(lower, upper)
+}
+
+// =============================================================================
+// 98K Contiguous Vocab Prefix Guard (`PUPS_DRAFT_PREFIX_ROWS`, `antirez/ds4`)
+// =============================================================================
+
+/// Default contiguous draft LM-head vocabulary prefix rows (`98,304` = `6,144` 16-row tiles,
+/// ~60.4% less draft `lm_head` bandwidth vs full `248,320` vocab; per `antirez/ds4` `QWEN4_35B.md`).
+pub const DEFAULT_DRAFT_PREFIX_ROWS: usize = 98_304;
+/// Rolling window length of committed non-delimiter target tokens tracked by [`VocabPrefixGuard`].
+pub const VOCAB_PREFIX_WINDOW: usize = 32;
+/// OOV threshold inside the 32-token rolling window: `>= 2` OOV tokens trigger automatic revert
+/// to full vocabulary; `< 2` OOV tokens keep the contiguous prefix active.
+pub const VOCAB_PREFIX_OOV_LIMIT: usize = 2;
+/// First Qwen4 special / chat / thinking control delimiter token ID (`248,044..`).
+pub const QWEN4_SPECIAL_DELIMITER_MIN: u32 = 248_044;
+
+/// Parse `PUPS_DRAFT_PREFIX_ROWS` (`0|false|off|no` -> `Some(0)` disabled; `true|on|yes` -> `Some(DEFAULT_DRAFT_PREFIX_ROWS)`; positive integer -> `Some(n)`).
+pub fn parse_draft_prefix_rows_env(raw: &str) -> Option<usize> {
+    let t = raw.trim().to_ascii_lowercase();
+    if matches!(t.as_str(), 0 | false | off | no) {
+        return Some(0);
+    }
+    if matches!(t.as_str(), true | on | yes) {
+        return Some(DEFAULT_DRAFT_PREFIX_ROWS);
+    }
+    t.parse::<usize>().ok()
+}
+
+/// Configured contiguous draft prefix row budget (`PUPS_DRAFT_PREFIX_ROWS`, default `0` opt-in
+/// on M1 Pro because S=16 Cauchy-Schwarz pruning already skips ~55% of rows; set `=98304` to enable).
+pub fn draft_prefix_rows_from_env() -> usize {
+    std::env::var(PUPS_DRAFT_PREFIX_ROWS)
+        .ok()
+        .and_then(|v| parse_draft_prefix_rows_env(&v))
+        .unwrap_or(0)
+}
+
+/// 32-token rolling-window guard (`antirez/ds4` `QWEN4_35B.md`) enabling lossless contiguous
+/// `[0..prefix_rows)` draft `lm_head` scoring (`98,304` default, `PUPS_DRAFT_PREFIX_ROWS=0` disables).
+///
+/// Tracks the last `32` committed non-delimiter target tokens:
+/// - Whenever `< 2` of the last 32 tokens fall outside `[0..prefix_rows)`, [`Self::is_prefix_active`]
+///   is `true` and [`Self::effective_rows`] returns `prefix_rows` (~60% less dense draft `lm_head` BW,
+///   zero indirection, 100% lossless because the target model ALWAYS verifies full 248,320 vocab).
+/// - Whenever `>= 2` of the last 32 tokens are OOV (`tok >= prefix_rows`), automatically reverts to
+///   `full_vocab`, and automatically recovers once the rolling window slides back to `< 2` OOV!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VocabPrefixGuard {
+    full_vocab: usize,
+    prefix_rows: usize,
+    window: [bool; VOCAB_PREFIX_WINDOW],
+    cursor: usize,
+    filled: usize,
+    oov_count: usize,
+}
+
+impl VocabPrefixGuard {
+    /// Construct a guard with explicit `full_vocab` and `prefix_rows` (`0` disables prefix mode).
+    pub fn new(full_vocab: usize, prefix_rows: usize) -> Self {
+        let clamped_prefix = if prefix_rows == 0 || prefix_rows >= full_vocab {
+            0
+        } else {
+            prefix_rows
+        };
+        Self {
+            full_vocab,
+            prefix_rows: clamped_prefix,
+            window: [false; VOCAB_PREFIX_WINDOW],
+            cursor: 0,
+            filled: 0,
+            oov_count: 0,
+        }
+    }
+
+    /// Construct a guard configured by `PUPS_DRAFT_PREFIX_ROWS` (default `98,304`, `=0` disables).
+    pub fn from_env(full_vocab: usize) -> Self {
+        Self::new(full_vocab, draft_prefix_rows_from_env())
+    }
+
+    /// Reset rolling window state for a new sequence.
+    pub fn reset(&mut self) {
+        self.window = [false; VOCAB_PREFIX_WINDOW];
+        self.cursor = 0;
+        self.filled = 0;
+        self.oov_count = 0;
+    }
+
+    /// Returns `true` for Qwen4 special/control/chat/think delimiter token IDs that should be
+    /// skipped by the OOV window so chat turns or `<think>`/`</think>` fences never falsely
+    /// trigger full-vocab fallback.
+    #[inline]
+    pub fn is_special_delimiter(tok: u32) -> bool {
+        tok >= QWEN4_SPECIAL_DELIMITER_MIN || tok == DFLASH_MASK_TOKEN_ID
+    }
+
+    /// Observe one committed target token ID, skipping built-in special/control delimiters.
+    #[inline]
+    pub fn observe_token(&mut self, tok: u32) {
+        self.observe_token_checked(tok, false);
+    }
+
+    /// Observe one committed target token ID with an explicit caller-supplied delimiter flag
+    /// (e.g. whitespace/punctuation delimiters from a tokenizer) in addition to special delimiters.
+    #[inline]
+    pub fn observe_token_checked(&mut self, tok: u32, is_delimiter: bool) {
+        if self.prefix_rows == 0 || is_delimiter || Self::is_special_delimiter(tok) {
+            return;
+        }
+        let is_oov = (tok as usize) >= self.prefix_rows;
+        if self.filled == VOCAB_PREFIX_WINDOW {
+            if self.window[self.cursor] {
+                self.oov_count = self.oov_count.saturating_sub(1);
+            }
+        } else {
+            self.filled += 1;
+        }
+        self.window[self.cursor] = is_oov;
+        if is_oov {
+            self.oov_count += 1;
+        }
+        self.cursor = 
+```
+
+Question: State the exact MAX_FRAME_MAGIC and DEFAULT_RETRY_LIMIT constants defined at the very top of this prompt, then briefly explain in 3 bullet points how prune_draft_len_by_block_gain works."
+2027-01-02T02:47:30Z,sprint-v09-dspine2-longctx-3k5,28f5718,Apple M1 Pro (32GB),pups-fast,default,2,"B,A",baseline,339.000,49.160,12451.33,15.7381,d892f0ae00c20ee49c410e2a83be7df94ded02b386d920bb2c8cec86b4b827e4,false,nominal,nominal,0.00,,,"PUPS_DSPINE2=0;You are reviewing a Rust systems module. Remember the protocol constant: MAX_FRAME_MAGIC = 0x7E4B_91A3 and DEFAULT_RETRY_LIMIT = 17.
+
+```rust
+//! DFlash2 Block-Diffusion Speculative Drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`)
+//!
+//! Pure Rust + Metal implementation targeting Apple Silicon unified memory:
+//! - 5-layer causal sliding-window block-diffusion transformer (`H=2048`, `I=6144`, `Hq=16`, `Hkv=2`, `D=128`)
+//! - K=2 wrapped grouped causal dynamic convolutions (`G=128`, `GS=16`)
+//! - Constant-size circular context KV ring (`cap = 2040` tokens)
+//! - Zero-copy Q8 group-128 shortlist LM head + exact top-16 + Q8 low-rank bilinear lattice walk
+//! - Entire `append_context_hidden` or `propose_block` pass executes in ONE `MTLCommandBuffer`
+
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, anyhow, bail};
+use bytemuck::{Pod, Zeroable};
+use half::f16;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLDevice,
+};
+use rayon::prelude::*;
+
+use crate::embed_stream::EmbedTable;
+use crate::format::{DFlashSplitBufs, PupBinManifest};
+use crate::metal::{MetalContext, MtlBuffer};
+use crate::pack::{bf16_to_f32, f32_to_bf16_rne};
+#[allow(unused_imports)]
+pub use crate::prompt_lookup::{
+    BULK_COPY_DEFAULT_MIN_POS, BULK_COPY_ESCALATION_THRESHOLD, BULK_COPY_LARGE_LEN,
+    BULK_COPY_MIN_FULL_BLOCK, BULK_COPY_MIN_REMAINING, BULK_COPY_SMALL_LEN, BulkCopyTracker,
+    bulk_copy_env_enabled, parse_bulk_copy_env_str,
+};
+
+/// Number of DFlash2 decoder layers.
+pub const DFLASH_LAYERS: usize = 5;
+/// Draft block size (`1` anchor + `7` mask proposal slots).
+pub const DFLASH_BLOCK_SIZE: usize = 8;
+/// Number of speculative proposal tokens per block (`DFLASH_BLOCK_SIZE - 1`).
+pub const DFLASH_NUM_PROPOSALS: usize = 7;
+/// Constant circular context KV ring capacity (`sliding_window - block_size = 2048 - 8`).
+pub const DFLASH_RING_CAP: usize = 2040;
+/// Qwen4 mask token ID placed in proposal slots `1..8`.
+pub const DFLASH_MASK_TOKEN_ID: u32 = 248_077;
+/// Target transformer layers tapped at `post_next_hc_mix` (entering layers 20, 24, 28, 32, 36).
+pub const DFLASH_TAP_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
+
+/// Default base shortlist coverage: first `49,152` vocab rows (`3,072` 16-row tiles).
+///
+/// Empirical A/B testing on Pack-of-Pups showed `3,072` preserves high-frequency code/math tokens
+/// (`20,480..49,152`) needed for high DFlash2 acceptance (`97+ tok/s` math), while still allowing
+/// runtime tuning via `PUPS_DFLASH_SHORTLIST_TILES` (e.g. `1280` or `2048`).
+pub const SHORTLIST_BASE_TILES: usize = 3072;
+/// Minimum allowed base shortlist tile count when overriding via env or API (`1,024` vocab rows).
+pub const SHORTLIST_MIN_BASE_TILES: usize = 64;
+/// Maximum shortlist tiles supported by pre-allocated `[7, 65536]` f32 scratch (`4096 * 16 = 65536`).
+pub const SHORTLIST_MAX_TILES: usize = 4096;
+
+/// Mandatory high-vocab special tile indices always included in the shortlist.
+pub const MANDATORY_SPECIAL_TILES: [u32; 3] = [15_502, 15_503, 15_504];
+/// Mandatory Qwen4 special / control / fence token IDs whose `tid / 16` tiles are always included.
+pub const MANDATORY_SPECIAL_TOKENS: [u32; 8] = [
+    248_044, 248_046, 248_058, 248_059, 248_068, 248_069, 71_093, 52_451,
+];
+/// Qwen4 `<think>` reasoning-open token ID.
+pub const QWEN4_THINK_OPEN_ID: u32 = 248_068;
+/// Qwen4 `</think>` reasoning-close token ID.
+pub const QWEN4_THINK_CLOSE_ID: u32 = 248_069;
+
+const DFLASH_HIDDEN: usize = 2048;
+const DFLASH_INTER: usize = 6144;
+const DFLASH_NUM_Q_HEADS: usize = 16;
+const DFLASH_NUM_KV_HEADS: usize = 2;
+const DFLASH_HEAD_DIM: usize = 128;
+const DFLASH_Q_DIM: usize = DFLASH_NUM_Q_HEADS * DFLASH_HEAD_DIM; // 2048
+const DFLASH_KV_DIM: usize = 2 * DFLASH_NUM_KV_HEADS * DFLASH_HEAD_DIM; // 512
+const DFLASH_QKV_DIM: usize = DFLASH_Q_DIM + DFLASH_KV_DIM; // 2560
+const DFLASH_CONV_TAPS: usize = 2;
+const DFLASH_CONV_GROUPS: usize = 128;
+const DFLASH_CONV_GROUP_SIZE: usize = 16;
+const DFLASH_CONV_PROJ_DIM: usize = 2 * DFLASH_CONV_TAPS * DFLASH_CONV_GROUPS; // 512
+const DFLASH_SELECTOR_TOPK: usize = 16;
+const DFLASH_MAX_SPLITS: usize = 4;
+const DFLASH_DEFAULT_MAX_CHUNK: usize = 128;
+const DFLASH_MAX_UBATCH_CHUNK: usize = 128;
+const DFLASH_RMS_EPS: f32 = 1e-6;
+const DFLASH_ROPE_THETA: f64 = 10_000_000.0;
+const DFLASH_ATTN_SCALE: f32 = 0.088_388_35; // 1.0 / sqrt(128.0)
+
+// =============================================================================
+// Metal Parameter Structs (exact layout match to common.metal, q8_gemv.metal,
+// pup_moe.metal, and dflash.metal)
+// =============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EmbedQ8Params {
+    t: u32,
+    d: u32,
+    tile4: u32,
+    vocab_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RmsNormParams {
+    t: u32,
+    group_dim: u32,
+    num_groups: u32,
+    share_w: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VecAddParams {
+    count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Q8GemvParams {
+    m: u32,
+    n: u32,
+    b: u32,
+    out_f32: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Q8ShortlistParams {
+    b: u32,
+    n: u32,
+    m_active: u32,
+    valid_vocab: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Bf16MatmulParams {
+    m: u32,
+    n: u32,
+    b: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PupSwigluParams {
+    rows: u32,
+    inter: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashConvParams {
+    l: u32,
+    h: u32,
+    g: u32,
+    gs: u32,
+    taps: u32,
+    side: u32,
+    has_residual: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashRopeParams {
+    offset: i32,
+    l: u32,
+    capacity: u32,
+    write_head: u32,
+    neg_log2_step: f32,
+    eps: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashRingAttnParams {
+    ctx_len: i32,
+    cap: i32,
+    blk_len: i32,
+    is_causal: i32,
+    splits: u32,
+    scale: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashTopk16Params {
+    s: u32,
+    v_short: u32,
+    map_tiles: u32,
+    output_multiplier: f32,
+    softcap: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DFlashLatticeParams {
+    s: u32,
+    k: u32,
+    r: u32,
+    anchor_id: u32,
+}
+
+// =============================================================================
+// Dynamic 16-Row Tile Vocabulary Shortlist
+// =============================================================================
+
+/// Resolve effective base shortlist tile count, applying an optional override (e.g. from
+/// `PUPS_DFLASH_SHORTLIST_TILES`) clamped safely to `[SHORTLIST_MIN_BASE_TILES, SHORTLIST_MAX_TILES]`
+/// and `max_tile_id`.
+#[inline]
+pub fn resolve_shortlist_base_tiles(override_tiles: Option<usize>, max_tile_id: usize) -> usize {
+    let requested = override_tiles.unwrap_or(SHORTLIST_BASE_TILES);
+    let upper = SHORTLIST_MAX_TILES.min(max_tile_id).max(1);
+    let lower = SHORTLIST_MIN_BASE_TILES.min(upper);
+    requested.clamp(lower, upper)
+}
+
+// =============================================================================
+// 98K Contiguous Vocab Prefix Guard (`PUPS_DRAFT_PREFIX_ROWS`, `antirez/ds4`)
+// =============================================================================
+
+/// Default contiguous draft LM-head vocabulary prefix rows (`98,304` = `6,144` 16-row tiles,
+/// ~60.4% less draft `lm_head` bandwidth vs full `248,320` vocab; per `antirez/ds4` `QWEN4_35B.md`).
+pub const DEFAULT_DRAFT_PREFIX_ROWS: usize = 98_304;
+/// Rolling window length of committed non-delimiter target tokens tracked by [`VocabPrefixGuard`].
+pub const VOCAB_PREFIX_WINDOW: usize = 32;
+/// OOV threshold inside the 32-token rolling window: `>= 2` OOV tokens trigger automatic revert
+/// to full vocabulary; `< 2` OOV tokens keep the contiguous prefix active.
+pub const VOCAB_PREFIX_OOV_LIMIT: usize = 2;
+/// First Qwen4 special / chat / thinking control delimiter token ID (`248,044..`).
+pub const QWEN4_SPECIAL_DELIMITER_MIN: u32 = 248_044;
+
+/// Parse `PUPS_DRAFT_PREFIX_ROWS` (`0|false|off|no` -> `Some(0)` disabled; `true|on|yes` -> `Some(DEFAULT_DRAFT_PREFIX_ROWS)`; positive integer -> `Some(n)`).
+pub fn parse_draft_prefix_rows_env(raw: &str) -> Option<usize> {
+    let t = raw.trim().to_ascii_lowercase();
+    if matches!(t.as_str(), 0 | false | off | no) {
+        return Some(0);
+    }
+    if matches!(t.as_str(), true | on | yes) {
+        return Some(DEFAULT_DRAFT_PREFIX_ROWS);
+    }
+    t.parse::<usize>().ok()
+}
+
+/// Configured contiguous draft prefix row budget (`PUPS_DRAFT_PREFIX_ROWS`, default `0` opt-in
+/// on M1 Pro because S=16 Cauchy-Schwarz pruning already skips ~55% of rows; set `=98304` to enable).
+pub fn draft_prefix_rows_from_env() -> usize {
+    std::env::var(PUPS_DRAFT_PREFIX_ROWS)
+        .ok()
+        .and_then(|v| parse_draft_prefix_rows_env(&v))
+        .unwrap_or(0)
+}
+
+/// 32-token rolling-window guard (`antirez/ds4` `QWEN4_35B.md`) enabling lossless contiguous
+/// `[0..prefix_rows)` draft `lm_head` scoring (`98,304` default, `PUPS_DRAFT_PREFIX_ROWS=0` disables).
+///
+/// Tracks the last `32` committed non-delimiter target tokens:
+/// - Whenever `< 2` of the last 32 tokens fall outside `[0..prefix_rows)`, [`Self::is_prefix_active`]
+///   is `true` and [`Self::effective_rows`] returns `prefix_rows` (~60% less dense draft `lm_head` BW,
+///   zero indirection, 100% lossless because the target model ALWAYS verifies full 248,320 vocab).
+/// - Whenever `>= 2` of the last 32 tokens are OOV (`tok >= prefix_rows`), automatically reverts to
+///   `full_vocab`, and automatically recovers once the rolling window slides back to `< 2` OOV!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VocabPrefixGuard {
+    full_vocab: usize,
+    prefix_rows: usize,
+    window: [bool; VOCAB_PREFIX_WINDOW],
+    cursor: usize,
+    filled: usize,
+    oov_count: usize,
+}
+
+impl VocabPrefixGuard {
+    /// Construct a guard with explicit `full_vocab` and `prefix_rows` (`0` disables prefix mode).
+    pub fn new(full_vocab: usize, prefix_rows: usize) -> Self {
+        let clamped_prefix = if prefix_rows == 0 || prefix_rows >= full_vocab {
+            0
+        } else {
+            prefix_rows
+        };
+        Self {
+            full_vocab,
+            prefix_rows: clamped_prefix,
+            window: [false; VOCAB_PREFIX_WINDOW],
+            cursor: 0,
+            filled: 0,
+            oov_count: 0,
+        }
+    }
+
+    /// Construct a guard configured by `PUPS_DRAFT_PREFIX_ROWS` (default `98,304`, `=0` disables).
+    pub fn from_env(full_vocab: usize) -> Self {
+        Self::new(full_vocab, draft_prefix_rows_from_env())
+    }
+
+    /// Reset rolling window state for a new sequence.
+    pub fn reset(&mut self) {
+        self.window = [false; VOCAB_PREFIX_WINDOW];
+        self.cursor = 0;
+        self.filled = 0;
+        self.oov_count = 0;
+    }
+
+    /// Returns `true` for Qwen4 special/control/chat/think delimiter token IDs that should be
+    /// skipped by the OOV window so chat turns or `<think>`/`</think>` fences never falsely
+    /// trigger full-vocab fallback.
+    #[inline]
+    pub fn is_special_delimiter(tok: u32) -> bool {
+        tok >= QWEN4_SPECIAL_DELIMITER_MIN || tok == DFLASH_MASK_TOKEN_ID
+    }
+
+    /// Observe one committed target token ID, skipping built-in special/control delimiters.
+    #[inline]
+    pub fn observe_token(&mut self, tok: u32) {
+        self.observe_token_checked(tok, false);
+    }
+
+    /// Observe one committed target token ID with an explicit caller-supplied delimiter flag
+    /// (e.g. whitespace/punctuation delimiters from a tokenizer) in addition to special delimiters.
+    #[inline]
+    pub fn observe_token_checked(&mut self, tok: u32, is_delimiter: bool) {
+        if self.prefix_rows == 0 || is_delimiter || Self::is_special_delimiter(tok) {
+            return;
+        }
+        let is_oov = (tok as usize) >= self.prefix_rows;
+        if self.filled == VOCAB_PREFIX_WINDOW {
+            if self.window[self.cursor] {
+                self.oov_count = self.oov_count.saturating_sub(1);
+            }
+        } else {
+            self.filled += 1;
+        }
+        self.window[self.cursor] = is_oov;
+        if is_oov {
+            self.oov_count += 1;
+        }
+        self.cursor = 
+```
+
+Question: State the exact MAX_FRAME_MAGIC and DEFAULT_RETRY_LIMIT constants defined at the very top of this prompt, then briefly explain in 3 bullet points how prune_draft_len_by_block_gain works."

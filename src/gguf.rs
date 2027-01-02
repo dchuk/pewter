@@ -347,6 +347,7 @@ pub enum GgmlType {
     IQ1_M = 29,
     BF16 = 30,
     Q2_0 = 42,
+    PhaseQ3 = 44,
 }
 
 impl GgmlType {
@@ -376,17 +377,49 @@ impl GgmlType {
             29 => Ok(Self::IQ1_M),
             30 => Ok(Self::BF16),
             42 => Ok(Self::Q2_0),
+            44 => Ok(Self::PhaseQ3),
             other => bail!("Unsupported GGML tensor type ID {other}"),
         }
     }
 
-    /// Number of scalar elements encoded per block (`1`, `32`, or `256`).
+    /// Canonical GGML type name string.
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "F32",
+            Self::F16 => "F16",
+            Self::Q4_0 => "Q4_0",
+            Self::Q4_1 => "Q4_1",
+            Self::Q5_0 => "Q5_0",
+            Self::Q5_1 => "Q5_1",
+            Self::Q8_0 => "Q8_0",
+            Self::Q2_K => "Q2_K",
+            Self::Q3_K => "Q3_K",
+            Self::Q4_K => "Q4_K",
+            Self::Q5_K => "Q5_K",
+            Self::Q6_K => "Q6_K",
+            Self::IQ2_XXS => "IQ2_XXS",
+            Self::IQ2_XS => "IQ2_XS",
+            Self::IQ3_XXS => "IQ3_XXS",
+            Self::IQ1_S => "IQ1_S",
+            Self::IQ4_NL => "IQ4_NL",
+            Self::IQ3_S => "IQ3_S",
+            Self::IQ2_S => "IQ2_S",
+            Self::IQ4_XS => "IQ4_XS",
+            Self::IQ1_M => "IQ1_M",
+            Self::BF16 => "BF16",
+            Self::Q2_0 => "Q2_0",
+            Self::PhaseQ3 => "PHASE_Q3",
+        }
+    }
+
+    /// Number of scalar elements encoded per block (`1`, `32`, `64`, or `256`).
     #[inline]
     pub const fn block_elems(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::IQ4_NL => 32,
-            Self::Q2_0 => 64,
+            Self::Q2_0 | Self::PhaseQ3 => 64,
             Self::Q2_K
             | Self::Q3_K
             | Self::Q4_K
@@ -419,6 +452,7 @@ impl GgmlType {
             Self::Q4_1 => 20,
             Self::Q5_0 => 22,
             Self::Q5_1 => 24,
+            Self::PhaseQ3 => 26,
             Self::Q8_0 => 34,
             Self::IQ1_S => 50,
             Self::IQ1_M => 56,
@@ -463,6 +497,7 @@ impl GgmlType {
                 | Self::IQ1_S
                 | Self::IQ1_M
                 | Self::Q2_0
+                | Self::PhaseQ3
         )
     }
 
@@ -481,6 +516,7 @@ impl GgmlType {
                 | Self::IQ2_XS
                 | Self::IQ2_XXS
                 | Self::IQ1_M
+                | Self::PhaseQ3
         )
     }
 
@@ -3012,9 +3048,57 @@ pub fn dequant_row_f32(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<()> 
                 }
             }
         }
+        GgmlType::PhaseQ3 => {
+            let n_blocks = cols / 64;
+            for b in 0..n_blocks {
+                let blk = &src[b * 26..(b + 1) * 26];
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let ql = &blk[2..18];
+                let qh = &blk[18..26];
+                let dst = &mut out[b * 64..(b + 1) * 64];
+                for j in 0..64usize {
+                    let lo = (ql[j >> 2] >> ((j & 3) << 1)) & 3;
+                    let hi = (qh[j >> 3] >> (j & 7)) & 1;
+                    dst[j] = d * PHASE_Q3_LEVELS[(lo | (hi << 2)) as usize];
+                }
+            }
+        }
         other => bail!("dequant_row_f32 does not support GGML type {other:?}"),
     }
     Ok(())
+}
+
+/// Optimal 3-bit Gaussian Lloyd-Max reconstruction levels for `PhaseWeight H64+Stein`
+/// (`GGML_TYPE_PHASE_Q3 = 44`, 26 bytes / 64 weights = 3.25 bpw).
+pub const PHASE_Q3_LEVELS: [f32; 8] = [
+    -2.1519457, -1.3439092, -0.7560052, -0.2450942, 0.2450942, 0.7560052, 1.3439092, 2.1519457,
+];
+
+/// In-place pure Sylvester 64-element Walsh-Hadamard transform scaled by `1/8 = 0.125`
+/// (no sign flips, involutory `H64^2 = I`), applied to each 64-element block of `x`.
+pub fn fwht_64_cpu(x: &mut [f32]) {
+    assert!(
+        x.len().is_multiple_of(64),
+        "fwht_64_cpu requires slice length ({}) to be a multiple of 64",
+        x.len()
+    );
+    for chunk in x.chunks_exact_mut(64) {
+        let mut step = 1usize;
+        while step < 64 {
+            for i in (0..64).step_by(step * 2) {
+                for j in 0..step {
+                    let a = chunk[i + j];
+                    let b = chunk[i + j + step];
+                    chunk[i + j] = a + b;
+                    chunk[i + j + step] = a - b;
+                }
+            }
+            step *= 2;
+        }
+        for v in chunk.iter_mut() {
+            *v *= 0.125;
+        }
+    }
 }
 
 /// Exact GGML row dequantizer into round-to-nearest-even `bf16` (`u16`) covering all types

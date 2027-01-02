@@ -7,6 +7,8 @@ mod checkpoint;
 #[allow(dead_code)]
 mod dflash;
 #[allow(dead_code)]
+mod dspine2;
+#[allow(dead_code)]
 mod download;
 #[allow(dead_code)]
 mod embed_stream;
@@ -84,6 +86,10 @@ use crate::checkpoint::{
 use crate::dflash::{
     CopyOnlyFastPath, DFlashAdaptiveController, DFlashDrafter, DFlashRingState, DFlashShortlist,
     compute_top1_prob, verify_greedy, verify_greedy_k,
+};
+use crate::dspine2::{
+    DSPINE2_NUM_PROPOSALS, DSpine2Drafter, DSpine2Scratch, dspine2_env_config,
+    verify_dspine2_sampled,
 };
 use crate::embed_stream::EmbedMode;
 use crate::engram::EngramMode;
@@ -235,6 +241,9 @@ enum Command {
         expert_cache_mib: Option<usize>,
         #[arg(long)]
         dflash: bool,
+        /// Opt-in DSpine2 zero-draft-KV drafter (`tencent/Qwen4-35B-A3B-DSpine2-b8`, auto-discovered in HF Hub cache or explicit path; also via `PUPS_DSPINE2=1|<PATH>`)
+        #[arg(long, num_args = 0..=1, value_name = "PATH")]
+        dspine2: Option<Option<PathBuf>>,
         #[arg(long)]
         no_adaptive_draft: bool,
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
@@ -261,6 +270,9 @@ enum Command {
         expert_cache_mib: Option<usize>,
         #[arg(long)]
         dflash: bool,
+        /// Opt-in DSpine2 zero-draft-KV drafter (`tencent/Qwen4-35B-A3B-DSpine2-b8`, auto-discovered in HF Hub cache or explicit path; also via `PUPS_DSPINE2=1|<PATH>`)
+        #[arg(long, num_args = 0..=1, value_name = "PATH")]
+        dspine2: Option<Option<PathBuf>>,
         #[arg(long)]
         no_adaptive_draft: bool,
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
@@ -346,6 +358,9 @@ enum Command {
         expert_cache_mib: Option<usize>,
         #[arg(long)]
         dflash: bool,
+        /// Opt-in DSpine2 zero-draft-KV drafter (`tencent/Qwen4-35B-A3B-DSpine2-b8`, auto-discovered in HF Hub cache or explicit path; also via `PUPS_DSPINE2=1|<PATH>`)
+        #[arg(long, num_args = 0..=1, value_name = "PATH")]
+        dspine2: Option<Option<PathBuf>>,
         #[arg(long)]
         no_adaptive_draft: bool,
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
@@ -431,6 +446,9 @@ enum Command {
         expert_cache_mib: Option<usize>,
         #[arg(long)]
         dflash: bool,
+        /// Opt-in DSpine2 zero-draft-KV drafter (`tencent/Qwen4-35B-A3B-DSpine2-b8`, auto-discovered in HF Hub cache or explicit path; also via `PUPS_DSPINE2=1|<PATH>`)
+        #[arg(long, num_args = 0..=1, value_name = "PATH")]
+        dspine2: Option<Option<PathBuf>>,
         #[arg(long)]
         no_adaptive_draft: bool,
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
@@ -519,6 +537,9 @@ enum Command {
         expert_cache_mib: Option<usize>,
         #[arg(long)]
         dflash: bool,
+        /// Opt-in DSpine2 zero-draft-KV drafter (`tencent/Qwen4-35B-A3B-DSpine2-b8`, auto-discovered in HF Hub cache or explicit path; also via `PUPS_DSPINE2=1|<PATH>`)
+        #[arg(long, num_args = 0..=1, value_name = "PATH")]
+        dspine2: Option<Option<PathBuf>>,
         #[arg(long)]
         no_adaptive_draft: bool,
         /// DFlash2 per-token confidence truncation threshold p_min (omit for auto SLRU-adaptive; 0.0 disables)
@@ -770,6 +791,18 @@ fn apply_runtime_feature_flags(
     Ok(())
 }
 
+fn apply_dspine2_flag(dspine2: Option<Option<PathBuf>>) {
+    if let Some(opt_path) = dspine2 {
+        // SAFETY: invoked at CLI entry before spawning worker threads.
+        unsafe {
+            match opt_path {
+                Some(p) => std::env::set_var("PUPS_DSPINE2", p),
+                None => std::env::set_var("PUPS_DSPINE2", "1"),
+            }
+        }
+    }
+}
+
 fn resolve_inkling_model_path(path: &Path) -> Option<PathBuf> {
     let s = path.to_string_lossy();
     if s.eq_ignore_ascii_case("inkling")
@@ -931,6 +964,8 @@ struct RuntimeBundle {
     drafter: Option<DFlashDrafter>,
     df_ring: Option<DFlashRingState>,
     df_shortlist: Option<DFlashShortlist>,
+    dspine2: Option<DSpine2Drafter>,
+    dspine2_scratch: Option<DSpine2Scratch>,
     adaptive_draft: bool,
     /// Optional `--dflash-p-min` override (`None` = auto via `adaptive_slru_p_min`, `Some(0.0)` = disabled, `Some(p > 0.0)` = fixed threshold).
     dflash_p_min: Option<f32>,
@@ -989,13 +1024,17 @@ impl RuntimeBundle {
         quiet_stderr: bool,
     ) -> Result<Self> {
         let t0 = Instant::now();
+        let ds2_cfg = dspine2_env_config();
+        let use_dspine2 = ds2_cfg.is_some();
+        let engine_dflash = enable_dflash && !use_dspine2;
+        let state_spec = enable_dflash || use_dspine2;
         let engine = PupEngine::new_full(
             pupbin,
             engram_mode,
             embed_mode,
             expert_cache_mib,
             max_seq,
-            enable_dflash,
+            engine_dflash,
         )?;
         let kv_gpu_tokens = std::env::var("PEWTER_KV_GPU_TOKENS")
             .ok()
@@ -1006,8 +1045,11 @@ impl RuntimeBundle {
             max_seq,
             kv_gpu_tokens,
             engine.manifest.vocab_size,
-            enable_dflash,
+            state_spec,
         )?;
+        if use_dspine2 {
+            state.enable_dspine2(&engine.ctx.device)?;
+        }
         // Start in decode-only scratch capacity (`two_scratch_` reclamation: saves ~72.7 MB idle/decode!).
         let _ = state.reclaim_prefill_scratch(&engine.ctx.device)?;
         let _ = sysmon::release_free_host_memory();
@@ -1019,7 +1061,28 @@ impl RuntimeBundle {
 
         let (lm_head_bits, lm_q_or_ql_off, lm_qh_off, lm_s_off) = engine.lm_head_offsets();
 
-        let (drafter, df_ring, df_shortlist) = if enable_dflash {
+        let (drafter, df_ring, df_shortlist, dspine2, dspine2_scratch) = if let Some(ds2_path) = ds2_cfg {
+            let t_ds2 = Instant::now();
+            let ds2 = DSpine2Drafter::load_for_engine(&engine, ds2_path.as_deref())?;
+            let ds2_scratch = DSpine2Scratch::new(&engine.ctx.device)?;
+            let sl = DFlashShortlist::new(&engine.ctx.device, engine.manifest.valid_vocab)?;
+            if !quiet_stderr {
+                let mb = (ds2.weights_buf.len()
+                    + ds2.tok_to_core_buf.len()
+                    + ds2_scratch.resident_bytes()) as f64
+                    / (1024.0 * 1024.0);
+                eprintln!(
+                    "[dspine2] Loaded {} in {:.1} ms (q{}, {} tensors, {:.1} MB, lm={})",
+                    ds2.checkpoint_path.display(),
+                    t_ds2.elapsed().as_secs_f64() * 1000.0,
+                    ds2.quant_bits,
+                    ds2.tensor_count,
+                    mb,
+                    if ds2.use_full_lm { "full-248k" } else { "shortlist-49k" },
+                );
+            }
+            (None, None, Some(sl), Some(ds2), Some(ds2_scratch))
+        } else if enable_dflash {
             let dr = if let Some(split) = engine.dflash_split.clone() {
                 DFlashDrafter::from_split_ssd(&engine.manifest, split)?
             } else if let Some(df_buf) = engine.dflash_buf.clone() {
@@ -1029,9 +1092,9 @@ impl RuntimeBundle {
             };
             let ring = DFlashRingState::with_max_chunk(&engine.ctx.device, 512)?;
             let sl = DFlashShortlist::new(&engine.ctx.device, engine.manifest.valid_vocab)?;
-            (Some(dr), Some(ring), Some(sl))
+            (Some(dr), Some(ring), Some(sl), None, None)
         } else {
-            (None, None, None)
+            (None, None, None, None, None)
         };
 
         // Pin immutable long-lived weight buffers in the Metal 4 Residency Set.
@@ -1049,11 +1112,23 @@ impl RuntimeBundle {
             if let Some(ref df_b) = engine.dflash_buf {
                 res_bufs.push(df_b);
             }
+            if let Some(ref ds2) = dspine2 {
+                res_bufs.push(&ds2.weights_buf);
+                res_bufs.push(&ds2.tok_to_core_buf);
+            }
             engine.ctx.register_resident(&res_bufs);
         }
 
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let active_gb = engine.active_ram_bytes(&state) as f64 / 1e9;
+        let ds2_bytes = dspine2
+            .as_ref()
+            .map(|d| d.weights_buf.len() + d.tok_to_core_buf.len())
+            .unwrap_or(0)
+            + dspine2_scratch
+                .as_ref()
+                .map(|s| s.resident_bytes())
+                .unwrap_or(0);
+        let active_gb = (engine.active_ram_bytes(&state) + ds2_bytes) as f64 / 1e9;
         let (phys_gb, rss_gb) = macos_memory_gb();
         if !quiet_stderr {
             eprintln!(
@@ -1075,14 +1150,16 @@ impl RuntimeBundle {
                 } else {
                     "resident".to_string()
                 },
-                if drafter.is_some() {
+                if let Some(ref ds2) = dspine2 {
+                    format!("dspine2(B=7,q{})", ds2.quant_bits)
+                } else if drafter.is_some() {
                     if adaptive_draft {
-                        "on(L=4..8)"
+                        "on(L=4..8)".to_string()
                     } else {
-                        "on(L=8)"
+                        "on(L=8)".to_string()
                     }
                 } else {
-                    "off"
+                    "off".to_string()
                 },
                 max_seq,
                 active_gb,
@@ -1113,6 +1190,8 @@ impl RuntimeBundle {
             drafter,
             df_ring,
             df_shortlist,
+            dspine2,
+            dspine2_scratch,
             adaptive_draft,
             dflash_p_min: None,
             thinking_answer_room: crate::think_leash::thinking_answer_room_from_env(),
@@ -1141,9 +1220,15 @@ impl RuntimeBundle {
                 self.checkpoint_bank.total_restores(),
                 self.checkpoint_bank.total_bytes() as f64 / (1024.0 * 1024.0),
             );
+            let ds2_bytes = self
+                .dspine2
+                .as_ref()
+                .map(|d| d.weights_buf.len() + d.tok_to_core_buf.len())
+                .unwrap_or(0);
             let weights_gb = (self.engine.shared_buf.len()
                 + self.engine.expert_store.resident_bytes()
-                + self.engine.dflash_buf.as_ref().map(|b| b.len()).unwrap_or(0))
+                + self.engine.dflash_buf.as_ref().map(|b| b.len()).unwrap_or(0)
+                + ds2_bytes)
                 as f64
                 / 1e9;
             let kv_gb = (self.state.scratch.max_seq as f64) * 6.08 / (1024.0 * 1024.0);
@@ -1175,12 +1260,23 @@ impl RuntimeBundle {
             embed_mode: format!("{:?}", self.engine.embed.mode),
             engram_mode: format!("{:?}", self.engram_mode),
             experts_mode,
-            dflash_enabled: self.drafter.is_some(),
+            dflash_enabled: self.drafter.is_some() || self.dspine2.is_some(),
             adaptive_draft: self.adaptive_draft,
             max_seq: self.state.scratch.max_seq,
             kv_cache_mb,
             load_ms: self.load_ms,
-            metal_active_gb: self.engine.active_ram_bytes(&self.state) as f64 / 1e9,
+            metal_active_gb: (self.engine.active_ram_bytes(&self.state)
+                + self
+                    .dspine2
+                    .as_ref()
+                    .map(|d| d.weights_buf.len() + d.tok_to_core_buf.len())
+                    .unwrap_or(0)
+                + self
+                    .dspine2_scratch
+                    .as_ref()
+                    .map(|s| s.resident_bytes())
+                    .unwrap_or(0)) as f64
+                / 1e9,
             metal_max_working_set_gb: self.engine.ctx.max_working_set_bytes() as f64 / 1e9,
             bind_addr: bind_addr.to_string(),
             stuck_mode: stuck_mode.to_string(),
@@ -1229,7 +1325,7 @@ impl RuntimeBundle {
             let _ = self.engine.flush_pending_gdn(&mut self.state);
             anyhow::bail!(server::CLIENT_DISCONNECTED_ERR);
         }
-        if use_dflash
+        if (use_dflash || self.dspine2.is_some())
             && let Some(ref mut sl) = self.df_shortlist
         {
             sl.observe_tokens(slice);
@@ -1246,8 +1342,9 @@ impl RuntimeBundle {
         // in the circular draft ring, so skip tap capture & draft `fc`/KV projection on eclipsed chunks!
         let dflash_tail_start = n.saturating_sub(crate::dflash::DFLASH_RING_CAP);
         // Ephemeral DFlash2 prefill taps buffer (allocated only for the duration of prefill,
-        // freeing 10.5–21.0 MB immediately upon returning to decode!).
-        let ephemeral_taps = if use_dflash && n > 0 {
+        // freeing 10.5–21.0 MB immediately upon returning to decode!). Not needed for DSpine2!
+        let use_dflash_ring = use_dflash && self.drafter.is_some();
+        let ephemeral_taps = if use_dflash_ring && n > 0 {
             let cap_toks = n.min(chunk_sz);
             Some(MtlBuffer::alloc(&self.engine.ctx.device, cap_toks * 10240 * 2)?)
         } else {
@@ -1306,7 +1403,7 @@ impl RuntimeBundle {
             } else {
                 LogitsMode::None
             };
-            let need_taps_this_chunk = use_dflash && end > dflash_tail_start;
+            let need_taps_this_chunk = use_dflash_ring && end > dflash_tail_start;
             let tap_arg = if need_taps_this_chunk {
                 ephemeral_taps.as_ref().map(|b| (b, 0usize))
             } else {
@@ -1949,7 +2046,7 @@ impl RuntimeBundle {
         let t_resume = Instant::now();
         let resume_tok = match self.prefill_slice_cancellable(
             &prefill_tokens,
-            use_dflash && self.drafter.is_some(),
+            use_dflash && (self.drafter.is_some() || self.dspine2.is_some()),
             true,
             sampling,
             penalties,
@@ -2788,6 +2885,274 @@ impl RuntimeBundle {
                 }
                 rb_cb.waitUntilCompleted();
             }
+        } else if (use_dflash || self.dspine2.is_some())
+            && self.dspine2.is_some()
+            && grammar.is_none()
+            && logprobs_top_k.is_none()
+            && active_penalties.is_none()
+        {
+            // DSpine2 Zero-Draft-KV Speculative Decoding Loop (`B = 7` proposals per cycle)
+            if let Some(ref mut sl) = self.df_shortlist {
+                sl.observe_tokens(&[cur_tok]);
+            }
+            let is_bounded_slru = !self.engine.expert_store.is_resident();
+            let mut prev_slru_stats: (u64, u64, u64) = match self.engine.expert_store {
+                crate::expert_cache::ExpertStore::BoundedSlru(ref c) => c.stats(),
+                _ => (0, 0, 0),
+            };
+            let mut ema_acc: f64 = 5.0;
+            let mut ema_alpha: f64 = 0.78;
+            let mut ema_miss: f64 = if is_bounded_slru { 0.45 } else { 0.0 };
+            let mut ema_pf_hit: f64 = 0.25;
+            let disable_copy_fp = std::env::var("PUPS_DSPINE2_NO_COPY")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+                .unwrap_or(false);
+            let mut copy_fp = CopyOnlyFastPath::new();
+            let global_sam_ref = self.global_sam.clone();
+            let try_copy_draft = |fed: &[u32], cur: u32, max_k: usize, cf: &CopyOnlyFastPath| -> Option<([u32; 7], usize)> {
+                if disable_copy_fp || cf.is_in_backoff() || max_k == 0 {
+                    return None;
+                }
+                let mut ctx = Vec::with_capacity(fed.len() + 1);
+                ctx.extend_from_slice(fed);
+                ctx.push(cur);
+                if let Some(win) = cf.propose_copy_only_window(&ctx, max_k.min(7)) {
+                    let mut arr = [0u32; 7];
+                    let n = win.len().min(7);
+                    arr[..n].copy_from_slice(&win[..n]);
+                    return Some((arr, n));
+                }
+                if let Some((pl_drafts, pl_len)) = propose_prompt_lookup(fed, cur, max_k)
+                    && pl_len >= 3.min(max_k)
+                {
+                    return Some((pl_drafts, pl_len));
+                }
+                if let Some(ref gsam) = global_sam_ref
+                    && gsam.is_enabled()
+                    && let Some(g_win) = gsam.propose_suffix(&ctx, max_k.min(7))
+                    && g_win.len() >= 3.min(max_k)
+                {
+                    let mut arr = [0u32; 7];
+                    let n = g_win.len().min(7);
+                    arr[..n].copy_from_slice(&g_win[..n]);
+                    return Some((arr, n));
+                }
+                None
+            };
+            let choose_ds2_k = |adaptive: bool,
+                                bounded: bool,
+                                alpha: f64,
+                                miss_rate: f64,
+                                pf_hit: f64,
+                                is_pl: bool|
+             -> usize {
+                if !adaptive || !bounded || miss_rate < 0.30 {
+                    return DSPINE2_NUM_PROPOSALS;
+                }
+                let draft_ms = if is_pl { 0.0 } else { 4.5 };
+                let io_eff = miss_rate * (1.0 - 0.5 * pf_hit).clamp(0.35, 1.0) * 0.18;
+                let candidates: &[usize] = if alpha < 0.28 && miss_rate > 0.50 {
+                    &[1, 2, 3, 4, 5, 7]
+                } else {
+                    &[2, 3, 4, 5, 7]
+                };
+                let mut best_k = 4usize;
+                let mut best_tps = -1.0f64;
+                for &k in candidates {
+                    let mut expected_keep = 1.0f64;
+                    let mut pow_a = alpha;
+                    for _ in 0..k {
+                        expected_keep += pow_a;
+                        pow_a *= alpha;
+                    }
+                    let t_gpu = 24.0 + 3.2 * (k as f64) + draft_ms;
+                    let unique_experts = 40.0 * (8.0 + 4.8 * (k as f64));
+                    let t_cyc = t_gpu + unique_experts * io_eff;
+                    let tps = expected_keep / t_cyc;
+                    if tps > best_tps {
+                        best_tps = tps;
+                        best_k = k;
+                    }
+                }
+                best_k
+            };
+
+            while generated.len() < max_tokens {
+                cycles += 1;
+                copy_fp.tick_round();
+
+                let (k_draft, drafts, sampled_draft, used_copy) = if is_greedy {
+                    let max_k_pl = choose_ds2_k(
+                        self.adaptive_draft,
+                        is_bounded_slru,
+                        ema_alpha,
+                        ema_miss,
+                        ema_pf_hit,
+                        true,
+                    );
+                    if let Some((pl_drafts, pl_len)) =
+                        try_copy_draft(&self.fed_tokens, cur_tok, max_k_pl, &copy_fp)
+                    {
+                        (pl_len.min(max_k_pl).max(1), pl_drafts, None, true)
+                    } else {
+                        let k = choose_ds2_k(
+                            self.adaptive_draft,
+                            is_bounded_slru,
+                            ema_alpha,
+                            ema_miss,
+                            ema_pf_hit,
+                            false,
+                        );
+                        let ds2 = self.dspine2.as_ref().unwrap();
+                        let ds2_scratch = self.dspine2_scratch.as_mut().unwrap();
+                        let sl = self.df_shortlist.as_mut().unwrap();
+                        let d = ds2.propose_block(
+                            &self.engine,
+                            &self.state,
+                            ds2_scratch,
+                            sl,
+                            cur_tok,
+                        )?;
+                        (k, d, None, false)
+                    }
+                } else {
+                    let k = choose_ds2_k(
+                        self.adaptive_draft,
+                        is_bounded_slru,
+                        ema_alpha,
+                        ema_miss,
+                        ema_pf_hit,
+                        false,
+                    );
+                    let ds2 = self.dspine2.as_ref().unwrap();
+                    let ds2_scratch = self.dspine2_scratch.as_mut().unwrap();
+                    let sl = self.df_shortlist.as_mut().unwrap();
+                    let sd = ds2.propose_block_sampled(
+                        &self.engine,
+                        &self.state,
+                        ds2_scratch,
+                        sl,
+                        cur_tok,
+                        sampling,
+                        rng,
+                    )?;
+                    let toks = sd.tokens;
+                    (k, toks, Some(sd), false)
+                };
+
+                let verify_len = 1 + k_draft;
+                total_drafted += k_draft;
+
+                let mut verify_toks = [0u32; 8];
+                verify_toks[0] = cur_tok;
+                verify_toks[1..verify_len].copy_from_slice(&drafts[..k_draft]);
+
+                let taps_buf = self.state.scratch.taps_buf.clone();
+                let out = self.engine.forward_step(
+                    &mut self.state,
+                    &verify_toks[..verify_len],
+                    LogitsMode::AllTokens,
+                    Some((&taps_buf, 0)),
+                    true,
+                )?;
+                let (n_acc, next_tok) = if is_greedy {
+                    verify_greedy_k(&drafts[..k_draft], &out.argmax_ids)
+                } else {
+                    let sd = sampled_draft.as_ref().unwrap();
+                    let target_logits = out.logits_slice(&self.state, vocab_stride);
+                    verify_dspine2_sampled(
+                        &drafts[..k_draft],
+                        &sd.cand_ids,
+                        &sd.cand_probs,
+                        target_logits,
+                        vocab_stride,
+                        valid_vocab,
+                        sampling,
+                        rng,
+                    )
+                };
+                let keep = n_acc + 1;
+                total_accepted += n_acc;
+                if used_copy {
+                    copy_fp.record_copy_outcome(k_draft, n_acc);
+                }
+
+                let trials = (n_acc + 1).min(k_draft).max(1);
+                let alpha_cyc = (n_acc as f64) / (trials as f64);
+                ema_alpha = (0.75 * ema_alpha + 0.25 * alpha_cyc).clamp(0.05, 0.96);
+                ema_acc = 0.7 * ema_acc + 0.3 * (n_acc as f64);
+                if let crate::expert_cache::ExpertStore::BoundedSlru(ref c) =
+                    self.engine.expert_store
+                {
+                    let cur = c.stats();
+                    let dh = cur.0.saturating_sub(prev_slru_stats.0);
+                    let dm = cur.1.saturating_sub(prev_slru_stats.1);
+                    let dp = cur.2.saturating_sub(prev_slru_stats.2);
+                    prev_slru_stats = cur;
+                    let tot = dh + dm;
+                    if tot > 0 {
+                        let m_cyc = (dm as f64) / (tot as f64);
+                        ema_miss = 0.70 * ema_miss + 0.30 * m_cyc;
+                    }
+                    if dm > 0 {
+                        let pf_cyc = (dp as f64) / (dm as f64);
+                        ema_pf_hit = 0.70 * ema_pf_hit + 0.30 * pf_cyc;
+                    }
+                }
+
+                let mut emitted = Vec::with_capacity(keep);
+                for &d in &drafts[..n_acc] {
+                    emitted.push(d);
+                }
+                emitted.push(next_tok);
+                if let Some(ref mut sl) = self.df_shortlist {
+                    sl.observe_tokens(&emitted);
+                }
+
+                let mut hit_eos = false;
+                let mut emitted_kept = 0usize;
+                for tok in emitted {
+                    if generated.len() >= max_tokens {
+                        break;
+                    }
+                    generated.push(tok);
+                    emitted_kept += 1;
+                    let keep_going = on_token(tok, None);
+                    if !keep_going || (stop_on_eos && self.tokenizer.is_eos(tok)) {
+                        hit_eos = true;
+                        break;
+                    }
+                }
+                let final_keep = compute_spec_final_keep(
+                    keep,
+                    emitted_kept,
+                    hit_eos || generated.len() >= max_tokens,
+                );
+
+                // Roll back QSA/GDN/PLE + update DSpine2 target hooks + eagerly replay gdn[26,29].
+                // Must wait before next `propose_block` so `gdn[26,29].ssm_state` are committed!
+                let rb_cb = self
+                    .engine
+                    .rollback_async(&mut self.state, verify_len, final_keep)?;
+                self.fed_tokens.extend_from_slice(&verify_toks[..final_keep]);
+                cur_tok = next_tok;
+
+                if let Some(ref store) = self.telemetry {
+                    let dt = t0.elapsed().as_secs_f64().max(1e-6);
+                    let live_tps = generated.len().saturating_sub(1) as f64 / dt;
+                    store.record_decode_tick(
+                        live_tps,
+                        self.fed_tokens.len(),
+                        Some((n_acc, k_draft, verify_len, ema_acc)),
+                    );
+                }
+                self.sync_slru_telemetry();
+                rb_cb.waitUntilCompleted();
+
+                if hit_eos || generated.len() >= max_tokens {
+                    break;
+                }
+            }
         } else {
             let mut pen_counts: HashMap<u32, u32> = if active_penalties.is_some() {
                 let mut m = HashMap::with_capacity(max_tokens.min(512));
@@ -3072,7 +3437,7 @@ impl InferenceBackend for PupsServerBackend {
         // (only the prefill's first token is emitted; TensorFold #7057) or when penalties are active.
         let penalties_opt = req.penalties.is_active().then_some(&req.penalties);
         let use_df = req.use_dflash
-            && guard.drafter.is_some()
+            && (guard.drafter.is_some() || guard.dspine2.is_some())
             && grammar_st.is_none()
             && !req.logprobs
             && penalties_opt.is_none()
@@ -3332,7 +3697,8 @@ fn run_parity(
         max_seq,
     )?;
     bundle.dflash_p_min = dflash_p_min;
-    let (first_tok, pp_sec) = bundle.prefill(&ref_data.prompt_ids, use_dflash)?;
+    let use_spec = use_dflash || bundle.dspine2.is_some();
+    let (first_tok, pp_sec) = bundle.prefill(&ref_data.prompt_ids, use_spec)?;
 
     // Inspect prefill top-5 logits from scratch.logits_f32
     let vocab = bundle.engine.manifest.vocab_size;
@@ -3359,7 +3725,7 @@ fn run_parity(
     );
 
     let stats =
-        bundle.decode_greedy(first_tok, ref_data.gen_ids.len(), use_dflash, false, |_| {})?;
+        bundle.decode_greedy(first_tok, ref_data.gen_ids.len(), use_spec, false, |_| {})?;
     let got_ids = stats.tokens;
     let dec_sec = stats.elapsed_sec;
     let cycles = stats.cycles;
@@ -3406,8 +3772,9 @@ fn run_bench_inner(
     if let Some(ref store) = bundle.telemetry {
         store.log_event("BENCH", "Warming up Apple Silicon Metal pipelines...".into(), "info");
     }
-    let (w_tok, _) = bundle.prefill(&[785, 6722, 315, 9625, 374], use_dflash)?;
-    let _ = bundle.decode_greedy(w_tok, 8, use_dflash, false, |_| {})?;
+    let use_spec = use_dflash || bundle.dspine2.is_some();
+    let (w_tok, _) = bundle.prefill(&[785, 6722, 315, 9625, 374], use_spec)?;
+    let _ = bundle.decode_greedy(w_tok, 8, use_spec, false, |_| {})?;
     if let Some(ref store) = bundle.telemetry {
         store.reset_session_stats();
     }
@@ -3420,7 +3787,7 @@ fn run_bench_inner(
         pp_ids.extend_from_slice(&base_ids);
     }
     pp_ids.truncate(pp_len);
-    let (_, pp_sec) = bundle.prefill(&pp_ids, use_dflash)?;
+    let (_, pp_sec) = bundle.prefill(&pp_ids, use_spec)?;
     let pp_tps = pp_len as f64 / pp_sec;
     if let Some(ref store) = bundle.telemetry {
         store.set_idle();
@@ -3451,14 +3818,16 @@ fn run_bench_inner(
         println!("========================================================================");
         println!(
             "pewter Pack-of-Pups Benchmark — {} (engram={:?}, experts={}, max_seq={})",
-            if use_dflash {
+            if let Some(ref ds2) = bundle.dspine2 {
+                format!("DSpine2(B=7, q{}, kv=tq4)", ds2.quant_bits)
+            } else if use_dflash {
                 if adaptive_draft {
-                    "DFlash2(L=4..8 adaptive, kv=tq4)"
+                    "DFlash2(L=4..8 adaptive, kv=tq4)".to_string()
                 } else {
-                    "DFlash2(L=8 fixed, kv=tq4)"
+                    "DFlash2(L=8 fixed, kv=tq4)".to_string()
                 }
             } else {
-                "Standalone (kv=tq4)"
+                "Standalone (kv=tq4)".to_string()
             },
             engram,
             if let Some(mib) = expert_cache_mib {
@@ -3472,18 +3841,26 @@ fn run_bench_inner(
     }
 
     let mut tps_sum = 0.0f64;
+    let mut ds2_tot_cycles = 0usize;
+    let mut ds2_tot_acc = 0usize;
+    let mut ds2_tot_drafted = 0usize;
+    let mut ds2_tot_dec = 0usize;
     for (label, prompt) in domains {
         let chat = bundle
             .tokenizer
             .apply_chat_template(&[("user".to_string(), prompt.to_string())], true)?;
         let ids = bundle.tokenizer.encode(&chat, false)?;
-        let (first_tok, d_pp_sec) = bundle.prefill(&ids, use_dflash)?;
-        let stats = bundle.decode_greedy(first_tok, tg_len, use_dflash, false, |_| {})?;
+        let (first_tok, d_pp_sec) = bundle.prefill(&ids, use_spec)?;
+        let stats = bundle.decode_greedy(first_tok, tg_len, use_spec, false, |_| {})?;
         let n_dec = stats.tokens.len().saturating_sub(1);
         let tps = n_dec as f64 / stats.elapsed_sec.max(1e-9);
         tps_sum += tps;
+        ds2_tot_cycles += stats.cycles;
+        ds2_tot_acc += stats.total_accepted;
+        ds2_tot_drafted += stats.total_drafted;
+        ds2_tot_dec += n_dec;
         if let Some(ref store) = bundle.telemetry {
-            let df_summary = if use_dflash {
+            let df_summary = if use_spec {
                 Some((stats.cycles, stats.total_accepted, stats.total_drafted))
             } else {
                 None
@@ -3501,7 +3878,7 @@ fn run_bench_inner(
             );
         }
         if !quiet {
-            if use_dflash {
+            if use_spec {
                 let emit = (n_dec as f64) / (stats.cycles.max(1) as f64);
                 let acc_pct =
                     100.0 * (stats.total_accepted as f64) / (stats.total_drafted.max(1) as f64);
@@ -3515,7 +3892,17 @@ fn run_bench_inner(
             }
         }
     }
-    let active_gb = bundle.engine.active_ram_bytes(&bundle.state) as f64 / 1e9;
+    let ds2_bytes = bundle
+        .dspine2
+        .as_ref()
+        .map(|d| d.weights_buf.len() + d.tok_to_core_buf.len())
+        .unwrap_or(0)
+        + bundle
+            .dspine2_scratch
+            .as_ref()
+            .map(|s| s.resident_bytes())
+            .unwrap_or(0);
+    let active_gb = (bundle.engine.active_ram_bytes(&bundle.state) + ds2_bytes) as f64 / 1e9;
     let (phys_gb, rss_gb) = macos_memory_gb();
     if let Some(ref store) = bundle.telemetry {
         store.set_idle();
@@ -3532,6 +3919,14 @@ fn run_bench_inner(
     }
     if !quiet {
         println!("  3-Domain Mean (tg{tg_len})     : {:8.2} tok/s", tps_sum / 3.0);
+        if bundle.dspine2.is_some() && ds2_tot_cycles > 0 {
+            let mal = (ds2_tot_dec as f64) / (ds2_tot_cycles as f64);
+            let acc_pct = 100.0 * (ds2_tot_acc as f64) / (ds2_tot_drafted.max(1) as f64);
+            println!(
+                "  [dspine2] Mean MAL        : {:8.2} tok/cyc  (acc={acc_pct:.1}%, accepted={ds2_tot_acc}/{ds2_tot_drafted})",
+                mal
+            );
+        }
         if let crate::expert_cache::ExpertStore::BoundedSlru(ref c) = bundle.engine.expert_store {
             println!(
                 "  SLRU Expert Cache Hit Rate: {:7.1}%  (prefetch_hits={}, {:.1}% of misses)",
@@ -3682,6 +4077,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             embed: "ssd".to_string(),
             expert_cache_mib: None,
             dflash: false,
+            dspine2: None,
             no_adaptive_draft: false,
             dflash_p_min: None,
             max_seq: None,
@@ -3714,6 +4110,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             embed: "ssd".to_string(),
             expert_cache_mib: None,
             dflash: false,
+            dspine2: None,
             no_adaptive_draft: false,
             dflash_p_min: None,
             max_seq: None,
@@ -3786,6 +4183,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             embed: "ssd".to_string(),
             expert_cache_mib: None,
             dflash: false,
+            dspine2: None,
             no_adaptive_draft: false,
             dflash_p_min: None,
             max_seq: None,
@@ -3909,10 +4307,12 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             embed,
             expert_cache_mib,
             dflash,
+            dspine2,
             no_adaptive_draft,
             dflash_p_min,
             max_seq,
         } => {
+            apply_dspine2_flag(dspine2);
             run_parity(
                 &pupbin,
                 &ref_json,
@@ -3934,6 +4334,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             embed,
             expert_cache_mib,
             dflash,
+            dspine2,
             no_adaptive_draft,
             dflash_p_min,
             max_seq,
@@ -3967,6 +4368,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 neural_selector.as_deref(),
                 draft_vocab.as_deref(),
             )?;
+            apply_dspine2_flag(dspine2);
             if encrypt_cache {
                 // SAFETY: set before spawning worker threads.
                 unsafe {
@@ -4062,7 +4464,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let ids = bundle.tokenizer.encode(&text_in, false)?;
             let sampling = SamplingParams { temperature, top_p };
             let mut rng = Rng64::from_entropy();
-            let use_df = dflash && max_tokens > 1;
+            let use_df = (dflash || bundle.dspine2.is_some()) && max_tokens > 1;
             let (first_tok, pp_sec, _) =
                 bundle.prefill_impl(&ids, use_df, false, None, sampling, &mut rng, None)?;
             let mut printed = String::new();
@@ -4102,6 +4504,15 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 stats.tokens.len(),
                 n_dec as f64 / stats.elapsed_sec.max(1e-6),
             );
+            if bundle.dspine2.is_some() && stats.cycles > 0 {
+                let mal = (n_dec as f64) / (stats.cycles as f64);
+                let acc_pct =
+                    100.0 * (stats.total_accepted as f64) / (stats.total_drafted.max(1) as f64);
+                eprintln!(
+                    "[dspine2] MAL={mal:.2} tok/cyc | acc={acc_pct:.1}% ({}/{}) | cycles={}",
+                    stats.total_accepted, stats.total_drafted, stats.cycles
+                );
+            }
         }
         Command::Chat {
             pupbin,
@@ -4111,6 +4522,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             embed,
             expert_cache_mib,
             dflash,
+            dspine2,
             no_adaptive_draft,
             dflash_p_min,
             max_seq,
@@ -4143,6 +4555,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 neural_selector.as_deref(),
                 draft_vocab.as_deref(),
             )?;
+            apply_dspine2_flag(dspine2);
             if encrypt_cache {
                 // SAFETY: set before spawning worker threads.
                 unsafe {
@@ -4255,7 +4668,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 history.push(("user".to_string(), line));
                 let prompt = bundle.tokenizer.apply_chat_template(&history, thinking)?;
                 let ids = bundle.tokenizer.encode(&prompt, false)?;
-                let use_df = dflash && max_tokens > 1;
+                let use_df = (dflash || bundle.dspine2.is_some()) && max_tokens > 1;
                 let (first_tok, _, _) = bundle.prefill_cached_with_sampling(
                     &ids,
                     use_df,
@@ -4311,6 +4724,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             embed,
             expert_cache_mib,
             dflash,
+            dspine2,
             no_adaptive_draft,
             dflash_p_min,
             max_seq,
@@ -4340,6 +4754,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 neural_selector.as_deref(),
                 draft_vocab.as_deref(),
             )?;
+            apply_dspine2_flag(dspine2);
             if encrypt_cache {
                 // SAFETY: set before spawning worker threads.
                 unsafe {
@@ -4531,6 +4946,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             embed,
             expert_cache_mib,
             dflash,
+            dspine2,
             no_adaptive_draft,
             dflash_p_min,
             max_seq,
@@ -4574,6 +4990,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 neural_selector.as_deref(),
                 draft_vocab.as_deref(),
             )?;
+            apply_dspine2_flag(dspine2);
             if encrypt_cache {
                 // SAFETY: set before spawning worker threads.
                 unsafe {
