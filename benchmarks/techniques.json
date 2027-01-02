@@ -4950,6 +4950,184 @@
       "experiment_ids": [
         "v010-nemochonk-opt-pack"
       ]
+    },
+    {
+      "id": "nemochonk-tier1-prefill-pack",
+      "title": "NemoChonk Tier 1 Prefill Pack: Tiled FP32/BF16 MMA + Router-Mixer Overlap + Compact Wave Tiles + Parallel sX||sW Staging",
+      "category": "kernel",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "NEMOCHONK_DENSE_MMA_PREFILL=1",
+        "NEMOCHONK_PREFILL_ROUTER_OVERLAP=1",
+        "NEMOCHONK_COMPACT_WAVE_TILES=1",
+        "NEMOCHONK_GROUPED_FAST_STAGE=1"
+      ],
+      "source": "pewter + zach0028/oxil + RustingStrata",
+      "source_url": "https://github.com/dchuk/pewter",
+      "mechanism": "Replaces 1-row-per-SG F32/BF16 router/dense GEMVs with simdgroup_float8x8/half8x8 tiled MMA for rows>8 (stopping 512x re-reads of 176 MB F32 routers), splits prefill CB-1 right after shortcut_moe_pos1 router+group_build so Wave 0 NVMe preads overlap all 28 layers of GDP/DSA mixer+shared+Pass-1 hits, compacts per-wave active tile lists (-81% to -85% empty TGs), and stages sX||sW in parallel across 128 threads.",
+      "measured": "M1 Pro --nemochonk-fast paired A/B (v010-nemochonk-t1-t2-combo, v010-nemochonk-t12-nocap-fast): pp512 69.62 -> 85.78 tok/s (peak 86.84 tok/s, +23.24%, 2/2 wins, TTFT -18.82%, wall -8.47%; +84.1% vs initial 46.60 baseline); --nemochonk-low-ram pp512 64.56 -> 75.15 tok/s (+16.41%, 2/2 wins); 1/1 exact SHA-256 6a7bd9eb.",
+      "effort": "medium",
+      "files": [
+        "shaders/nemochonk.metal",
+        "src/nemochonk.rs"
+      ],
+      "synergies": [
+        "nemochonk-pingpong-prefill-and-coalesce-io",
+        "nemochonk-tier2-decode-pack"
+      ],
+      "conflicts": [],
+      "revisit_when": "Tune BM/BN tiles for Apple9+/Apple10 M5 NAX.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-t1-t2-combo",
+        "v010-nemochonk-t12-nocap-fast",
+        "v010-nemochonk-t12-final-lowram",
+        "v010-nemochonk-t12-final-parity"
+      ]
+    },
+    {
+      "id": "nemochonk-tier2-decode-pack",
+      "title": "NemoChonk Tier 2 Decode Pack: 1-Dispatch Fused T=1 GDP + Branchless XOR Signs + Register IQ4_NL + Nontemporal Cold-Miss Loads",
+      "category": "kernel",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "NEMOCHONK_FUSED_GDP=1",
+        "NEMOCHONK_BRANCHLESS_SIGNS=1",
+        "NEMOCHONK_NONTEMPORAL_MISS=1"
+      ],
+      "source": "ashhart/TensorFold + OraLLMCompress/ora-vllm + trymirai/uzu",
+      "source_url": "https://github.com/dchuk/pewter",
+      "mechanism": "Fuses ncg_conv_silu + ncg_recurrence + ncg_gate_norm into 1 dispatch (ncg_fused_step_1, eliminating 64 dispatches/barriers & ~2.2 MB DRAM traffic/tok), replaces ternary IQ sign branches with IEEE-754 sign-bit XOR + register-only IQ4_NL bit-table, and uses __builtin_nontemporal_load for one-shot Pass-2 cold-miss experts to protect Apple Silicon SLC.",
+      "measured": "M1 Pro Tier 2 ablation: each shaved 2.5-2.9 s (-5.3% to -6.1% wall) off bench; stacked with Tier 1 delivered +4.13% cold generate decode (13.81 -> 14.38 tok/s, -22.87% wall, 1/1 exact SHA-256 6a7bd9eb) and -8.47% bench wall time.",
+      "effort": "medium",
+      "files": [
+        "shaders/nemochonk.metal",
+        "src/nemochonk.rs"
+      ],
+      "synergies": [
+        "nemochonk-tier1-prefill-pack"
+      ],
+      "conflicts": [],
+      "revisit_when": "Test AGX3 BypassL1L2 nontemporal variant on Apple9+/M5.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-t12-nocap-fast",
+        "v010-nemochonk-t12-final-parity"
+      ]
+    },
+    {
+      "id": "nemochonk-gdp-wy8-prefill",
+      "title": "NemoChonk Opt-In Chunk-8 WY Block-Parallel FP32 MMA GDP Prefill (ncg_recurrence_wy8)",
+      "category": "kernel",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "apple9",
+        "apple10"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "NEMOCHONK_GDP_WY8=1 (opt-in)"
+      ],
+      "source": "KyaniteLabs/SandRunes + Anemll/anemll-forge",
+      "source_url": "https://github.com/KyaniteLabs/SandRunes",
+      "mechanism": "Executes 8-token chunks (24x24 Householder-3 WY inverse + simdgroup_float8x8 MMA) in 27.4 KiB TG SRAM instead of sequential token-by-token GDP recurrence.",
+      "measured": "GPU parity passed (<1e-3), but M1 Pro Apple7 (v010-nemochonk-t1-t2-combo): +15.65% pp vs +19.68% tier1-core (-4.0 pp vs sequential register-resident ncg_recurrence due to 27.4 KiB TG SRAM occupancy drop on Apple7) -> kept opt-in.",
+      "effort": "large",
+      "files": [
+        "shaders/nemochonk.metal",
+        "src/nemochonk.rs"
+      ],
+      "synergies": [],
+      "conflicts": [],
+      "revisit_when": "Re-test on Apple9+ Dynamic Caching (M3/M4/M5) and >=2K prompts.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-t1-t2-combo"
+      ]
+    },
+    {
+      "id": "nemochonk-cauchy-iq4xs-lmhead",
+      "title": "NemoChonk Opt-In Two-Phase S=16 Sorted 0-ULP Cauchy-Schwarz Pruned IQ4_XS lm_head",
+      "category": "kernel",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "NEMOCHONK_CAUCHY_LM_HEAD=1 (opt-in)"
+      ],
+      "source": "andginja/spark.cu",
+      "source_url": "https://github.com/andginja/spark.cu",
+      "mechanism": "Precomputes and caches exact L2 norms of all 262,144 IQ4_XS output.weight rows and runs Two-Phase Cauchy-Schwarz upper-bound pruning for T=1 greedy argmax.",
+      "measured": "0-ULP GPU parity verified (8/8 exact argmax), but M1 Pro live stage profiler showed final_wait rose 10.3 -> 14.8 ms (+4.5 ms/tok, +3.0 s bench wall) because indirect gathers on non-reordered GGUF IQ4_XS rows break sequential DRAM bursts -> flipped opt-in (0 load overhead when off).",
+      "effort": "medium",
+      "files": [
+        "shaders/nemochonk.metal",
+        "src/nemochonk.rs"
+      ],
+      "synergies": [],
+      "conflicts": [],
+      "revisit_when": "Revisit only if output.weight is physically reordered by norm in a packed container (like .pupbin).",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-t1-t2-combo"
+      ]
+    },
+    {
+      "id": "nemochonk-absorb-coact-and-cost-cap",
+      "title": "NemoChonk Opt-In Bypass-Slot Absorption, L->L+1 Co-Activation Prefetch & SLRU Verify Width Cap",
+      "category": "streaming",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "NEMOCHONK_ABSORB_BYPASS=1",
+        "NEMOCHONK_COACT_PREFETCH=1",
+        "NEMOCHONK_MOE_COST_CAP=1"
+      ],
+      "source": "Neroued/ninfer + NakliTechie/mlx-nvme",
+      "source_url": "https://github.com/Neroued/ninfer",
+      "mechanism": "Absorbs unused prefill transient slots into persistent SLRU during decode (+1.1 pp hit rate, 81.3%->82.4%), prefetches top-2 predicted cold L+1 experts via 216 KiB CoactTable, and caps ContextCopy verify width by live SLRU hit rate.",
+      "measured": "M1 Pro ablation: absorb lifted SLRU hit +1.1 pp but added +3.0 s across multi-turn bench prefills when transient slots were reclaimed; moe_cost_cap capped --nemochonk-fast ContextCopy K to 4..8 (-5.7% spec tg vs uncapped K<=15); coact was neutral (-0.7 s) -> all 3 kept opt-in for long single-turn decodes or slow external SSDs.",
+      "effort": "medium",
+      "files": [
+        "src/nemochonk.rs"
+      ],
+      "synergies": [],
+      "conflicts": [],
+      "revisit_when": "Test absorb on >=512-token single-turn decodes and coact/cost-cap on slow external USB/Thunderbolt NVMe.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-t1-t2-combo",
+        "v010-nemochonk-t12-final-fast",
+        "v010-nemochonk-t12-nocap-fast"
+      ]
     }
   ],
   "combinations": [
@@ -5422,6 +5600,32 @@
         "v010-nemochonk-opt-pack",
         "v010-nemochonk-opt-parity",
         "v010-nemochonk-tune-sweep"
+      ]
+    },
+    {
+      "id": "combo-v010-nemochonk-tier1-tier2",
+      "title": "NemoChonk Tier 1 Prefill Pack x Tier 2 Decode Pack x WY8 / Cauchy / Absorb / Cost-Cap",
+      "techniques": [
+        "nemochonk-tier1-prefill-pack",
+        "nemochonk-tier2-decode-pack",
+        "nemochonk-gdp-wy8-prefill",
+        "nemochonk-cauchy-iq4xs-lmhead",
+        "nemochonk-absorb-coact-and-cost-cap"
+      ],
+      "models": [
+        "nemochonk"
+      ],
+      "chip": "Apple M1 Pro (32GB)",
+      "status": "mixed",
+      "individual_results": "tier1-core: +19.68% pp512 / +11.96% tg (2/2 wins); tier1+wy8: +15.65% pp (-4 pp vs core); fused-gdp/branchless/nt-miss: -5.3% to -6.1% wall each; cauchy: +4.5 ms/tok indirect-gather tax; absorb: +1.1 pp SLRU hit but +3.0 s multi-turn churn; cost-cap: -5.7% ContextCopy on 80.5% hit --nemochonk-fast.",
+      "combined_result": "Optimal default stack (tier1-core + fused-gdp + branchless + nt-miss; wy8/cauchy/absorb/coact/cost-cap opt-in): --nemochonk-fast pp512 69.62 -> 85.78 tok/s (+23.24%, peak 86.84, 2/2 wins, +84.1% vs initial 46.60 baseline), TTFT -18.82%, wall -8.47%; --nemochonk-low-ram pp512 64.56 -> 75.15 tok/s (+16.41%, 2/2 wins); cold generate +20.66% pp / +4.13% decode / -22.87% wall, 1/1 exact SHA-256 6a7bd9eb.",
+      "recommendation": "Promote Tier 1 core + fused-gdp + branchless + nt-miss default-ON; keep wy8, cauchy, absorb, coact, and moe_cost_cap opt-in.",
+      "experiment_ids": [
+        "v010-nemochonk-t1-t2-combo",
+        "v010-nemochonk-t12-final-fast",
+        "v010-nemochonk-t12-final-lowram",
+        "v010-nemochonk-t12-nocap-fast",
+        "v010-nemochonk-t12-final-parity"
       ]
     }
   ]

@@ -58,7 +58,7 @@ use crate::gguf::{
 use crate::memory_plan::{auto_metal_cache_budget_bytes, live_metal_recommended_working_set_bytes};
 use crate::metal::{MetalContext, MtlBuffer, UmaSentinel, uma_sentinel_enabled};
 use crate::prompt_lookup::{
-    ContextCopyWindow, GlobalSamCache, SuffixAutomatonDrafter,
+    ContextCopyWindow, GlobalSamCache, GlobalSamConfig, SuffixAutomatonDrafter,
 };
 use crate::sampling::{Rng64, SamplingParams, sample_from_logits};
 use crate::server::{
@@ -346,6 +346,179 @@ pub fn nemochonk_tg_lut_enabled() -> bool {
 #[inline]
 pub fn nemochonk_ane_prefill_enabled() -> bool {
     nc_env_bool("NEMOCHONK_ANE_PREFILL", false)
+}
+
+/// Tiled MMA prefill GEMM for F32 & BF16 dense matrices (`ffn_gate_inp`, `attn_k/v`, `ssm_alpha/beta`,
+/// `indexer.proj/attn_k/attn_q_b`) when `rows > 8`. Default `true`; set `NEMOCHONK_DENSE_MMA_PREFILL=0` to revert.
+#[inline]
+pub fn nemochonk_dense_mma_prefill_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_DENSE_MMA_PREFILL", true)
+}
+
+/// Prefill `shortcut_moe_pos1` router-mixer overlap: split CB-1 (`router + latent + group_build + sentinel`),
+/// then launch CB-2 (`mixer + shared_expert + Pass-1 resident hits`) concurrently with Wave 0 NVMe reads.
+/// Default `true`; set `NEMOCHONK_PREFILL_ROUTER_OVERLAP=0` to revert.
+#[inline]
+pub fn nemochonk_prefill_router_overlap_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_PREFILL_ROUTER_OVERLAP", true)
+}
+
+/// Compact per-wave active tile indirection for Pass-1 hits & transient prefill waves (eliminates ~95% empty TGs).
+/// Default `true`; set `NEMOCHONK_COMPACT_WAVE_TILES=0` to revert.
+#[inline]
+pub fn nemochonk_compact_wave_tiles_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_COMPACT_WAVE_TILES", true)
+}
+
+/// Parallel `sX || sW` staging with vectorized `uint4` loads & hoisted row pointers in grouped MoE MMA kernels.
+/// Default `true`; set `NEMOCHONK_GROUPED_FAST_STAGE=0` to revert.
+#[inline]
+pub fn nemochonk_grouped_fast_stage_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_GROUPED_FAST_STAGE", true)
+}
+
+/// Opt-in Chunk-8 WY block-parallel FP32 MMA GDP prefill kernel (`ncg_recurrence_wy8`).
+/// Default `false` for A/B testing; set `NEMOCHONK_GDP_WY8=1` to enable.
+#[inline]
+pub fn nemochonk_gdp_wy8_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_GDP_WY8", false)
+}
+
+/// Dynamic decode-time bypass slot absorption: expand persistent SLRU slots into unused prefill
+/// transient slots during `rows <= 8` decode (`+14..+22` extra slots/layer at 0 B extra RAM),
+/// cleanly releasing back before `rows > 8` prefill. Opt-in default `false` (helps long single-turn
+/// decodes, adds eviction churn across multi-turn prefills); set `NEMOCHONK_ABSORB_BYPASS=1` to enable.
+#[inline]
+pub fn nemochonk_absorb_bypass_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_ABSORB_BYPASS", false)
+}
+
+/// Two-Phase `S=16` sorted 0-ULP Cauchy-Schwarz pruned `IQ4_XS` `lm_head` for `T=1` greedy argmax.
+/// Opt-in default `false` on M1 Pro (indirect row gathers on non-reordered `IQ4_XS` `output.weight`
+/// add `+4.5 ms/tok` vs sequential `iq_iq4xs_lm_head_t1`); set `NEMOCHONK_CAUCHY_LM_HEAD=1` to enable.
+#[inline]
+pub fn nemochonk_cauchy_lm_head_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_CAUCHY_LM_HEAD", false)
+}
+
+/// Fused 1-dispatch `T=1` GDP (`ncg_fused_step_1`, combining conv1d+SiLU, Householder-3 recurrence,
+/// and Mamba2 gated RMSNorm). Default `true`; set `NEMOCHONK_FUSED_GDP=0` to revert.
+#[inline]
+pub fn nemochonk_fused_gdp_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_FUSED_GDP", true)
+}
+
+/// Branchless IEEE-754 sign-bit XOR in IQ grid dequant/dot (`nc_dot4_grid_f32` / `nc_dequant4_grid_col`).
+/// Default `true`; set `NEMOCHONK_BRANCHLESS_SIGNS=0` to revert.
+#[inline]
+pub fn nemochonk_branchless_signs_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_BRANCHLESS_SIGNS", true)
+}
+
+/// Nontemporal (`__builtin_nontemporal_load`) weight loads for Pass-2 cold-miss decode experts
+/// (avoids polluting Apple Silicon SLC with one-shot streamed experts). Default `true`; set `NEMOCHONK_NONTEMPORAL_MISS=0` to revert.
+#[inline]
+pub fn nemochonk_nontemporal_miss_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_NONTEMPORAL_MISS", true)
+}
+
+/// Opt-in online `L -> L+1` expert co-activation prefetch during `T=1` decode.
+/// Default `false` for A/B testing; set `NEMOCHONK_COACT_PREFETCH=1` to enable.
+#[inline]
+pub fn nemochonk_coact_prefetch_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_COACT_PREFETCH", false)
+}
+
+/// Opt-in SLRU-aware ContextCopy speculative verify width cap based on live decode SLRU hit rate.
+/// Default `false` (`--nemochonk-fast` at `80.5%` SLRU hit prefers uncapped `K<=15` for Code/Math);
+/// set `NEMOCHONK_MOE_COST_CAP=1` on slow SSDs or tight SLRU caches to bound cold-miss spikes.
+#[inline]
+pub fn nemochonk_moe_cost_cap_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_MOE_COST_CAP", false)
+}
+
+/// Compute the SLRU-aware maximum speculative draft width (`K`) for NemoChonk ContextCopy decode.
+/// - Full-resident or `NEMOCHONK_MOE_COST_CAP=0`: uncapped (`15`).
+/// - First 8 decode steps (`decode_step < 8`): warm-up cap of `4`.
+/// - Live SLRU hit rate `>= 0.85 -> 15`, `>= 0.72 -> 8`, else `4`.
+#[inline]
+pub fn nemochonk_slru_verify_width_cap(
+    is_full_resident: bool,
+    cost_cap_enabled: bool,
+    decode_step: usize,
+    live_hit_rate: f64,
+) -> usize {
+    if is_full_resident || !cost_cap_enabled {
+        return NEMOCHONK_MAX_VERIFY_T - 1;
+    }
+    if decode_step < 8 {
+        return 4;
+    }
+    if live_hit_rate >= 0.85 {
+        15
+    } else if live_hit_rate >= 0.72 {
+        8
+    } else {
+        4
+    }
+}
+
+/// Lightweight opt-in stage timing breakdown in `forward_tokens` (`NEMOCHONK_PROFILE_STAGES`).
+/// `0` (default): off (zero overhead); `1`: zero-stall pipeline profile; `2`: isolated per-stage GPU micro-profile.
+#[inline]
+pub fn nemochonk_profile_stages_level() -> u8 {
+    std::env::var("NEMOCHONK_PROFILE_STAGES")
+        .ok()
+        .and_then(|v| {
+            let s = v.trim().to_ascii_lowercase();
+            if matches!(s.as_str(), "0" | "false" | "off" | "no" | "") {
+                Some(0)
+            } else if let Ok(n) = s.parse::<u8>() {
+                Some(n)
+            } else {
+                Some(1)
+            }
+        })
+        .unwrap_or(0)
+}
+
+#[inline]
+fn build_active_tile_list(tile_experts: &[u32], slot_map: &[u32], dst: &mut [u32]) -> usize {
+    let n_exp = slot_map.len();
+    let mut n = 0usize;
+    for (t, &e) in tile_experts.iter().enumerate() {
+        let eu = e as usize;
+        if eu < n_exp && slot_map[eu] != UNMAPPED_SLOT {
+            dst[n] = t as u32;
+            n += 1;
+        }
+    }
+    n
+}
+
+#[derive(Default)]
+struct NcStageProfile {
+    embed_ms: f64,
+    cb1_wait_ms: f64,
+    cpu_plan_ms: f64,
+    nvme_io_ms: f64,
+    gpu_wait_ms: f64,
+    final_wait_ms: f64,
+    // Isolated per-stage timings when `NEMOCHONK_PROFILE_STAGES=2`
+    gdp_ms: f64,
+    dsa_ms: f64,
+    dense_ffn_ms: f64,
+    router_ms: f64,
+    shared_ms: f64,
+    pass1_ms: f64,
+    waves_gpu_ms: f64,
+    combine_ms: f64,
+    lm_head_ms: f64,
+    // Counters
+    n_waves: usize,
+    n_cold_exps: usize,
+    total_actual_tiles: usize,
+    total_active_tiles: usize,
 }
 
 /// Returns `true` when foreground high-priority NVMe I/O is currently active.
@@ -1496,6 +1669,8 @@ struct SlruSlotMeta {
 /// Pure per-layer W-TinyLFU + 2-zone `STAGE`/`HOT` SLRU + transient bypass controller.
 pub struct MoeLayerSlruPolicy {
     pub geom: MoeLayerGeom,
+    pub base_persist_slots: usize,
+    pub base_transient_slots: usize,
     pub persist_slots: usize,
     pub transient_slots: usize,
     pub total_slots: usize,
@@ -1521,6 +1696,8 @@ impl MoeLayerSlruPolicy {
         };
         Self {
             geom,
+            base_persist_slots: p_slots,
+            base_transient_slots: t_slots,
             persist_slots: p_slots,
             transient_slots: t_slots,
             total_slots: p_slots + t_slots,
@@ -1543,6 +1720,113 @@ impl MoeLayerSlruPolicy {
             evictions: 0,
             bypass_loads: 0,
         }
+    }
+
+    /// Dynamically absorb unused prefill transient bypass slots into persistent SLRU storage
+    /// during `T <= 8` decode (`0 B` extra RAM!). Leaves `min(10, base_transient_slots)` transient
+    /// slots reserved for single-token miss overflow when `base_persist_slots < n_expert`.
+    pub fn absorb_bypass_for_decode(&mut self) {
+        if self.base_persist_slots >= self.geom.n_expert || self.base_transient_slots == 0 {
+            return;
+        }
+        let decode_transient_reserve = self.base_transient_slots.min(10);
+        let target_persist = self
+            .total_slots
+            .saturating_sub(decode_transient_reserve)
+            .min(self.geom.n_expert);
+        if target_persist <= self.persist_slots {
+            return;
+        }
+        let empty = SlruSlotMeta {
+            expert: u16::MAX,
+            is_hot: false,
+            resident_hits: 0,
+            last_used: 0,
+        };
+        self.slots.resize(target_persist, empty);
+        self.persist_slots = target_persist;
+        self.transient_slots = self.total_slots - target_persist;
+    }
+
+    /// Cleanly evict any decode-absorbed slots (`idx >= base_persist_slots`) from `expert_to_slot`
+    /// and restore `persist_slots = base_persist_slots`, `transient_slots = base_transient_slots`
+    /// before `T > 8` prefill ping-pong waves run.
+    pub fn release_bypass_for_prefill(&mut self) {
+        if self.persist_slots <= self.base_persist_slots {
+            return;
+        }
+        for idx in self.base_persist_slots..self.persist_slots {
+            let e = self.slots[idx].expert;
+            if e != u16::MAX {
+                let eu = e as usize;
+                if eu < self.expert_to_slot.len() && self.expert_to_slot[eu] == idx as u32 {
+                    self.expert_to_slot[eu] = UNMAPPED_SLOT;
+                }
+            }
+        }
+        self.slots.truncate(self.base_persist_slots);
+        self.persist_slots = self.base_persist_slots;
+        self.transient_slots = self.base_transient_slots;
+    }
+
+    /// Pick a persistent slot suitable for speculative co-activation prefetch:
+    /// prefers FREE persistent slots, then lowest-score `STAGE` (never evicts `HOT` slots).
+    pub fn pick_prefetch_slot(&self, exclude_slots: &[usize]) -> Option<usize> {
+        if self.persist_slots == 0 {
+            return None;
+        }
+        if let Some(empty_s) = (0..self.persist_slots)
+            .find(|&s| !exclude_slots.contains(&s) && self.slots[s].expert == u16::MAX)
+        {
+            return Some(empty_s);
+        }
+        let mut best_stage: Option<(usize, f32, u64)> = None;
+        for s in 0..self.persist_slots {
+            if exclude_slots.contains(&s) {
+                continue;
+            }
+            let meta = self.slots[s];
+            if meta.is_hot || meta.expert == u16::MAX {
+                continue;
+            }
+            let sc = self.score(meta.expert as usize);
+            let better = match best_stage {
+                None => true,
+                Some((_, bsc, blu)) => sc < bsc || (sc == bsc && meta.last_used < blu),
+            };
+            if better {
+                best_stage = Some((s, sc, meta.last_used));
+            }
+        }
+        best_stage.map(|(s, _, _)| s)
+    }
+
+    /// Commit a prefetched cold expert into persistent slot `persist_slot` (`STAGE`), safely
+    /// unmapping any evicted `STAGE` occupant.
+    pub fn commit_prefetch_expert(&mut self, expert_id: u32, persist_slot: usize) {
+        let eu = expert_id as usize;
+        if eu >= self.geom.n_expert
+            || persist_slot >= self.persist_slots
+            || self.expert_to_slot[eu] != UNMAPPED_SLOT
+        {
+            return;
+        }
+        let prev_e = self.slots[persist_slot].expert;
+        if prev_e != u16::MAX {
+            let pe = prev_e as usize;
+            if pe < self.expert_to_slot.len() && self.expert_to_slot[pe] == persist_slot as u32 {
+                self.expert_to_slot[pe] = UNMAPPED_SLOT;
+            }
+            self.evictions += 1;
+        }
+        self.clock += 1;
+        self.slots[persist_slot] = SlruSlotMeta {
+            expert: expert_id as u16,
+            is_hot: false,
+            resident_hits: 0,
+            last_used: self.clock,
+        };
+        self.expert_to_slot[eu] = persist_slot as u32;
     }
 
     #[inline]
@@ -1977,6 +2261,135 @@ enum MoeLayerBacking {
     },
 }
 
+/// Compact 4-slot heavy-hitter entry tracking the top co-activated `L+1` experts
+/// for a single layer `L` expert (16 bytes -> 27 * 512 * 16 B = 216 KiB < 256 KiB CPU RAM!).
+#[derive(Debug, Clone, Copy, Default)]
+struct CoactEntry {
+    id: [u16; 4],
+    cnt: [u16; 4],
+}
+
+/// Lightweight per-layer online `L -> L+1` expert co-activation predictor (`< 256 KB` total RAM).
+pub struct CoactTable {
+    n_pairs: usize,
+    n_expert: usize,
+    entries: Vec<CoactEntry>,
+}
+
+impl CoactTable {
+    pub fn new(n_layers: usize, n_expert: usize) -> Self {
+        let n_pairs = n_layers.saturating_sub(1);
+        Self {
+            n_pairs,
+            n_expert,
+            entries: vec![
+                CoactEntry {
+                    id: [u16::MAX; 4],
+                    cnt: [0; 4],
+                };
+                n_pairs * n_expert
+            ],
+        }
+    }
+
+    /// Approximate CPU memory footprint of the co-activation table in bytes.
+    #[cfg(test)]
+    pub fn byte_size(&self) -> usize {
+        self.entries.len() * std::mem::size_of::<CoactEntry>()
+    }
+
+    /// Record co-activation between layer `prev_moe` experts and the top-4 highest-weight
+    /// `prev_moe + 1` experts (`ncm_router_topk10` emits `curr_ids` in descending score order).
+    pub fn observe(&mut self, prev_moe: usize, prev_ids: &[u32], curr_ids: &[u32]) {
+        if prev_moe >= self.n_pairs || self.n_expert == 0 {
+            return;
+        }
+        let base = prev_moe * self.n_expert;
+        let top_curr = &curr_ids[..curr_ids.len().min(4)];
+        for &ep in prev_ids {
+            let epu = ep as usize;
+            if epu >= self.n_expert {
+                continue;
+            }
+            let entry = &mut self.entries[base + epu];
+            for &ec in top_curr {
+                if (ec as usize) >= self.n_expert {
+                    continue;
+                }
+                let ec16 = ec as u16;
+                if let Some(pos) = entry.id.iter().position(|&id| id == ec16) {
+                    entry.cnt[pos] = entry.cnt[pos].saturating_add(1);
+                    if entry.cnt[pos] >= 512 {
+                        for c in &mut entry.cnt {
+                            *c >>= 1;
+                        }
+                    }
+                    // Keep slots sorted descending by count.
+                    let mut p = pos;
+                    while p > 0 && entry.cnt[p] > entry.cnt[p - 1] {
+                        entry.id.swap(p, p - 1);
+                        entry.cnt.swap(p, p - 1);
+                        p -= 1;
+                    }
+                } else if let Some(empty) = entry.cnt.iter().position(|&c| c == 0) {
+                    entry.id[empty] = ec16;
+                    entry.cnt[empty] = 1;
+                } else {
+                    // Replace/decay minimum-count slot (slot 3).
+                    if entry.cnt[3] <= 1 {
+                        entry.id[3] = ec16;
+                        entry.cnt[3] = 1;
+                    } else {
+                        entry.cnt[3] -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Predict up to `max_k` highest-confidence currently-cold `L+1` experts given `L`'s `curr_ids`.
+    pub fn predict_cold(
+        &self,
+        curr_moe: usize,
+        curr_ids: &[u32],
+        next_expert_to_slot: &[u32],
+        max_k: usize,
+    ) -> Vec<u32> {
+        if curr_moe >= self.n_pairs || max_k == 0 || self.n_expert == 0 {
+            return Vec::new();
+        }
+        let base = curr_moe * self.n_expert;
+        let mut cands: Vec<(u32, u32)> = Vec::with_capacity(curr_ids.len() * 4);
+        for &ep in curr_ids {
+            let epu = ep as usize;
+            if epu >= self.n_expert {
+                continue;
+            }
+            let entry = self.entries[base + epu];
+            for slot in 0..4 {
+                let cid = entry.id[slot];
+                let cnt = entry.cnt[slot];
+                if cid == u16::MAX || cnt < 2 {
+                    continue;
+                }
+                let cu = cid as usize;
+                if cu >= next_expert_to_slot.len() || next_expert_to_slot[cu] != UNMAPPED_SLOT {
+                    continue;
+                }
+                if let Some(existing) = cands.iter_mut().find(|(id, _)| *id == cid as u32) {
+                    existing.1 = existing.1.saturating_add(cnt as u32);
+                } else {
+                    cands.push((cid as u32, cnt as u32));
+                }
+            }
+        }
+        // Require minimum aggregate confidence >= 4 before spending NVMe bandwidth.
+        cands.retain(|&(_, score)| score >= 4);
+        cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        cands.into_iter().take(max_k).map(|(id, _)| id).collect()
+    }
+}
+
 /// Per-layer exact-stride W-TinyLFU SLRU / Full-Resident expert weight manager for all 28 MoE layers.
 pub struct NemoChonkExpertCache {
     layers: Vec<MoeLayerBacking>,
@@ -1986,6 +2399,7 @@ pub struct NemoChonkExpertCache {
     total_slab_bytes: usize,
     profile_path: Option<PathBuf>,
     pub profile_loaded: bool,
+    coact: CoactTable,
 }
 
 /// Plan per-layer exact-stride persistent + transient slot counts across all `geoms`
@@ -2106,6 +2520,14 @@ impl NemoChonkExpertCache {
                     geom: g,
                 });
             }
+            let n_l = layers.len();
+            let n_e = layers
+                .first()
+                .map(|l| match l {
+                    MoeLayerBacking::FullResident { geom, .. } => geom.n_expert,
+                    MoeLayerBacking::SlruSlab { policy, .. } => policy.geom.n_expert,
+                })
+                .unwrap_or(512);
             return Ok(Self {
                 layers,
                 is_full_resident: true,
@@ -2114,6 +2536,7 @@ impl NemoChonkExpertCache {
                 total_slab_bytes,
                 profile_path,
                 profile_loaded: false,
+                coact: CoactTable::new(n_l, n_e),
             });
         }
 
@@ -2136,6 +2559,14 @@ impl NemoChonkExpertCache {
             layers.push(MoeLayerBacking::SlruSlab { slab, policy });
         }
 
+        let n_l = layers.len();
+        let n_e = layers
+            .first()
+            .map(|l| match l {
+                MoeLayerBacking::FullResident { geom, .. } => geom.n_expert,
+                MoeLayerBacking::SlruSlab { policy, .. } => policy.geom.n_expert,
+            })
+            .unwrap_or(512);
         let mut cache = Self {
             layers,
             is_full_resident: false,
@@ -2144,6 +2575,7 @@ impl NemoChonkExpertCache {
             total_slab_bytes,
             profile_path,
             profile_loaded: false,
+            coact: CoactTable::new(n_l, n_e),
         };
         cache.profile_loaded = cache.load_profile().unwrap_or(false);
         Ok(cache)
@@ -2556,10 +2988,84 @@ impl NemoChonkExpertCache {
         true
     }
 
-    /// Aggregate SLRU hit rate across all 28 MoE layers (`1.0` in Full-Resident mode).
-    pub fn hit_rate(&self) -> f64 {
+    /// Dynamically absorb unused prefill transient slots into persistent SLRU slots across all layers
+    /// for `T <= 8` decode (`0 B` extra RAM).
+    pub fn absorb_bypass_for_decode(&mut self) {
         if self.is_full_resident {
-            return 1.0;
+            return;
+        }
+        for l in &mut self.layers {
+            if let MoeLayerBacking::SlruSlab { policy, .. } = l {
+                policy.absorb_bypass_for_decode();
+            }
+        }
+    }
+
+    /// Cleanly release absorbed slots back to the transient bypass bank before `T > 8` prefill.
+    pub fn release_bypass_for_prefill(&mut self) {
+        if self.is_full_resident {
+            return;
+        }
+        for l in &mut self.layers {
+            if let MoeLayerBacking::SlruSlab { policy, .. } = l {
+                policy.release_bypass_for_prefill();
+            }
+        }
+    }
+
+    /// Record online `L -> L+1` co-activation during `T=1` decode.
+    pub fn observe_coactivation(&mut self, prev_moe: usize, prev_ids: &[u32], curr_ids: &[u32]) {
+        if self.is_full_resident {
+            return;
+        }
+        self.coact.observe(prev_moe, prev_ids, curr_ids);
+    }
+
+    /// Predict up to `max_k` highest-confidence cold experts in `curr_moe + 1` and assign them
+    /// available/evictable `STAGE` persistent SLRU slots (`(exp_id, dst_slot)`).
+    pub fn plan_coact_prefetch(
+        &self,
+        curr_moe: usize,
+        curr_ids: &[u32],
+        max_k: usize,
+    ) -> Vec<(u32, u32)> {
+        if self.is_full_resident {
+            return Vec::new();
+        }
+        let next_moe = curr_moe + 1;
+        let Some(MoeLayerBacking::SlruSlab { policy, .. }) = self.layers.get(next_moe) else {
+            return Vec::new();
+        };
+        let cold_preds = self
+            .coact
+            .predict_cold(curr_moe, curr_ids, &policy.expert_to_slot, max_k);
+        if cold_preds.is_empty() {
+            return Vec::new();
+        }
+        let mut chosen_slots: Vec<usize> = Vec::with_capacity(cold_preds.len());
+        let mut plan: Vec<(u32, u32)> = Vec::with_capacity(cold_preds.len());
+        for e in cold_preds {
+            if let Some(ps) = policy.pick_prefetch_slot(&chosen_slots) {
+                chosen_slots.push(ps);
+                plan.push((e, ps as u32));
+            }
+        }
+        plan
+    }
+
+    /// Commit prefetched `L+1` experts into `expert_to_slot` & SLRU metadata after NVMe `pread`.
+    pub fn commit_coact_prefetch(&mut self, next_moe: usize, loaded: &[(u32, u32)]) {
+        if let Some(MoeLayerBacking::SlruSlab { policy, .. }) = self.layers.get_mut(next_moe) {
+            for &(e, ps) in loaded {
+                policy.commit_prefetch_expert(e, ps as usize);
+            }
+        }
+    }
+
+    /// Aggregate SLRU `(hits, misses)` counters across all MoE layers.
+    pub fn hit_miss_counts(&self) -> (u64, u64) {
+        if self.is_full_resident {
+            return (1, 0);
         }
         let mut hits = 0u64;
         let mut misses = 0u64;
@@ -2569,6 +3075,15 @@ impl NemoChonkExpertCache {
                 misses += policy.misses;
             }
         }
+        (hits, misses)
+    }
+
+    /// Aggregate SLRU hit rate across all 28 MoE layers (`1.0` in Full-Resident mode).
+    pub fn hit_rate(&self) -> f64 {
+        if self.is_full_resident {
+            return 1.0;
+        }
+        let (hits, misses) = self.hit_miss_counts();
         let tot = hits + misses;
         if tot == 0 {
             1.0
@@ -2861,6 +3376,32 @@ struct NcgGateNormParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct NcgFusedStep1Params {
+    n_heads: u32,
+    dk: u32,
+    dv: u32,
+    j_order: u32,
+    q_dim: u32,
+    k_dim: u32,
+    c_total: u32,
+    l2_eps: f32,
+    rms_eps: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct NcCauchyParams {
+    vocab_size: u32,
+    dim: u32,
+    k_seed: u32,
+    n_blocks: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct NcaKvAppendParams {
     rows: u32,
     dim: u32,
@@ -2965,9 +3506,11 @@ struct NcmMoeParams {
     n_out: u32,
     k_used: u32,
     use_slot_map: u32,
-    pad0: u32,
+    use_active_tiles: u32,
     exp_stride: u64,
     extra_off: u64,
+    active_tile_count: u32,
+    fast_stage: u32,
 }
 
 #[repr(C)]
@@ -3206,15 +3749,18 @@ struct NcScratch {
     grp_tile_start: MtlBuffer,
     grp_tile_count: MtlBuffer,
     grp_meta: MtlBuffer,
-    // Split-Pass SLRU slot maps & double-buffered prefill wave slot maps + UMA sentinel
-    slot_map_hit: MtlBuffer,       // u32 [512]
-    slot_map_miss: MtlBuffer,      // u32 [512]
-    slot_map_wave: [MtlBuffer; 2], // 2x u32 [512] (2 KiB each) for ping-pong prefill overlap
+    // Split-Pass SLRU slot maps & double-buffered prefill wave slot maps + compact active tile lists + UMA sentinel
+    slot_map_hit: MtlBuffer,          // u32 [512]
+    slot_map_miss: MtlBuffer,         // u32 [512]
+    slot_map_wave: [MtlBuffer; 2],    // 2x u32 [512] (2 KiB each) for ping-pong prefill overlap
+    active_tiles_hit: MtlBuffer,      // u32 [max_tiles] (~4 KiB)
+    active_tiles_wave: [MtlBuffer; 2],// 2x u32 [max_tiles] (~4 KiB each) for ping-pong prefill waves
     sentinel: UmaSentinel,
     sentinel_seq: u32,
     // Readout & logits
     logits: MtlBuffer,         // FP32 [logit_rows, vocab]
     argmax_id: MtlBuffer,      // u32  [MAX_VERIFY_T]
+    cauchy_state: MtlBuffer,   // 16 B header + 4096 x 8 B candidate pairs (Apple7-native 32-bit atomics)
 }
 
 impl NcScratch {
@@ -3309,10 +3855,16 @@ impl NcScratch {
                 MtlBuffer::alloc(device, hp.n_expert * 4)?,
                 MtlBuffer::alloc(device, hp.n_expert * 4)?,
             ],
+            active_tiles_hit: MtlBuffer::alloc(device, max_tiles * 4)?,
+            active_tiles_wave: [
+                MtlBuffer::alloc(device, max_tiles * 4)?,
+                MtlBuffer::alloc(device, max_tiles * 4)?,
+            ],
             sentinel: UmaSentinel::new(device)?,
             sentinel_seq: 0,
             logits: MtlBuffer::alloc(device, logit_rows * hp.vocab_size * 4)?,
             argmax_id: MtlBuffer::alloc(device, NEMOCHONK_MAX_VERIFY_T * 4)?,
+            cauchy_state: MtlBuffer::alloc(device, NC_CAUCHY_STATE_BYTES)?,
         })
     }
 
@@ -3366,8 +3918,12 @@ impl NcScratch {
             + self.slot_map_miss.len()
             + self.slot_map_wave[0].len()
             + self.slot_map_wave[1].len()
+            + self.active_tiles_hit.len()
+            + self.active_tiles_wave[0].len()
+            + self.active_tiles_wave[1].len()
             + self.logits.len()
             + self.argmax_id.len()
+            + self.cauchy_state.len()
     }
 }
 
@@ -3564,6 +4120,306 @@ fn nc_iq_smallb_rows_tgs(dtype: GgmlType) -> (usize, usize) {
     }
 }
 
+/// Returns `true` for the 5 IQ grid formats that use `nc_dot4_grid_f32` sign flips.
+#[inline]
+fn nc_moe_is_grid_iq(dtype: GgmlType) -> bool {
+    matches!(
+        dtype,
+        GgmlType::IQ3_S
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ2_XXS
+    )
+}
+
+const NC_CAUCHY_NORM_MAGIC: &[u8; 8] = b"NCLM0001";
+const NC_KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Compute exact FP32 L2 row norms `||w_i||_2` for an `IQ4_XS` weight matrix `[vocab_size, dim]`
+/// in parallel via `rayon`, returning `(perm_ids, sorted_norms, block_max_norm)` sorted
+/// descending by `||w_i||_2` (tie-break ascending by original row ID).
+pub fn compute_iq4xs_row_norms_f32(
+    w_bytes: &[u8],
+    vocab_size: usize,
+    dim: usize,
+) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
+    let n_sb = dim / 256;
+    let row_bytes = n_sb * 136;
+    let mut pairs: Vec<(u32, f32)> = (0..vocab_size)
+        .into_par_iter()
+        .map(|row| {
+            let src = &w_bytes[row * row_bytes..(row + 1) * row_bytes];
+            let mut ss = 0.0f64;
+            for sb in 0..n_sb {
+                let blk = &src[sb * 136..(sb + 1) * 136];
+                let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32() as f64;
+                let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+                let scales_l = &blk[4..8];
+                let qs = &blk[8..136];
+                for ib in 0..8usize {
+                    let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
+                        | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+                    let dl = d * ((ls - 32) as f64);
+                    let dl2 = dl * dl;
+                    let q = &qs[ib * 16..(ib + 1) * 16];
+                    let mut q_ss = 0i64;
+                    for &qb in q {
+                        let v0 = NC_KVALUES_IQ4NL[(qb & 0x0F) as usize] as i64;
+                        let v1 = NC_KVALUES_IQ4NL[(qb >> 4) as usize] as i64;
+                        q_ss += v0 * v0 + v1 * v1;
+                    }
+                    ss += dl2 * (q_ss as f64);
+                }
+            }
+            (row as u32, ss.sqrt() as f32)
+        })
+        .collect();
+
+    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut perm_ids = Vec::with_capacity(vocab_size);
+    let mut sorted_norms = Vec::with_capacity(vocab_size);
+    for (id, nrm) in pairs {
+        perm_ids.push(id);
+        sorted_norms.push(nrm);
+    }
+
+    let n_blocks = vocab_size.div_ceil(16);
+    let mut block_max_norm = Vec::with_capacity(n_blocks);
+    for b in 0..n_blocks {
+        let s = b * 16;
+        let e = (s + 16).min(vocab_size);
+        let mx = sorted_norms[s..e].iter().copied().fold(0.0f32, f32::max);
+        block_max_norm.push(mx);
+    }
+    (perm_ids, sorted_norms, block_max_norm)
+}
+
+const NC_CAUCHY_MAX_CANDS: usize = 4096;
+const NC_CAUCHY_STATE_BYTES: usize = 16 + NC_CAUCHY_MAX_CANDS * 8;
+
+#[inline]
+fn nc_cauchy_ordered_u32_to_f32(o: u32) -> f32 {
+    let mask = if (o & 0x8000_0000) != 0 {
+        0x8000_0000u32
+    } else {
+        0xFFFF_FFFFu32
+    };
+    f32::from_bits(o ^ mask)
+}
+
+#[inline]
+fn nc_cauchy_read_winner(state_buf: &MtlBuffer) -> (u32, f32) {
+    let hdr = state_buf.as_slice::<u32>(4);
+    let n_cands = (hdr[1] as usize).min(NC_CAUCHY_MAX_CANDS);
+    if n_cands == 0 {
+        return (0, f32::NEG_INFINITY);
+    }
+    let words = state_buf.as_slice::<u32>(4 + n_cands * 2);
+    let cands = &words[4..];
+    let mut best_ord = 0u32;
+    let mut best_idx = u32::MAX;
+    for i in 0..n_cands {
+        let ord = cands[i * 2];
+        let idx = cands[i * 2 + 1];
+        if ord > best_ord || (ord == best_ord && idx < best_idx) {
+            best_ord = ord;
+            best_idx = idx;
+        }
+    }
+    if best_idx == u32::MAX {
+        (0, f32::NEG_INFINITY)
+    } else {
+        (best_idx, nc_cauchy_ordered_u32_to_f32(best_ord))
+    }
+}
+
+/// GPU-resident sorted row-norm index for Two-Phase `S=16` 0-ULP Cauchy-Schwarz `IQ4_XS` `lm_head`.
+struct NcCauchyLmHead {
+    perm_ids: MtlBuffer,       // u32 [vocab_size]
+    sorted_norms: MtlBuffer,   // f32 [vocab_size]
+    block_max_norm: MtlBuffer, // f32 [vocab_size.div_ceil(16)]
+    vocab_size: usize,
+    dim: usize,
+    k_seed: usize,
+    n_blocks: usize,
+}
+
+impl NcCauchyLmHead {
+    fn from_host_arrays(
+        device: &ProtocolObject<dyn MTLDevice>,
+        perm_ids: &[u32],
+        sorted_norms: &[f32],
+        block_max_norm: &[f32],
+        vocab_size: usize,
+        dim: usize,
+        k_seed_override: Option<usize>,
+    ) -> Result<Self> {
+        let default_k_seed = (vocab_size / 32).clamp(256, 4096).min(vocab_size) & !15;
+        let k_seed = k_seed_override
+            .unwrap_or(default_k_seed)
+            .min(vocab_size);
+        let k_seed = if k_seed < vocab_size {
+            (k_seed & !15).max(16.min(vocab_size))
+        } else {
+            vocab_size
+        };
+        let n_blocks = block_max_norm.len();
+        Ok(Self {
+            perm_ids: MtlBuffer::from_slice(device, perm_ids)?,
+            sorted_norms: MtlBuffer::from_slice(device, sorted_norms)?,
+            block_max_norm: MtlBuffer::from_slice(device, block_max_norm)?,
+            vocab_size,
+            dim,
+            k_seed,
+            n_blocks,
+        })
+    }
+
+    fn cache_path(gguf: &GgufFile, tensor_abs_off: u64, vocab_size: usize, dim: usize) -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        let (mtime_s, mtime_ns) = fs::metadata(&gguf.path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos() as u64))
+            .unwrap_or((0, 0));
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for v in [
+            gguf.file_size,
+            mtime_s,
+            mtime_ns,
+            tensor_abs_off,
+            vocab_size as u64,
+            dim as u64,
+        ] {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Some(
+            PathBuf::from(home)
+                .join(".cache/pewter")
+                .join(format!("nemochonk_lm_norms_{h:016x}.bin")),
+        )
+    }
+
+    fn try_load_cache(
+        path: &Path,
+        vocab_size: usize,
+        dim: usize,
+    ) -> Option<(Vec<u32>, Vec<f32>, Vec<f32>)> {
+        let data = fs::read(path).ok()?;
+        let n_blocks = vocab_size.div_ceil(16);
+        let expected_len = 20 + vocab_size * 4 + vocab_size * 4 + n_blocks * 4;
+        if data.len() != expected_len || &data[0..8] != NC_CAUCHY_NORM_MAGIC {
+            return None;
+        }
+        let v = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
+        let d = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
+        let nb = u32::from_le_bytes(data[16..20].try_into().ok()?) as usize;
+        if v != vocab_size || d != dim || nb != n_blocks {
+            return None;
+        }
+        let mut off = 20usize;
+        let mut perm_ids = vec![0u32; vocab_size];
+        bytemuck::cast_slice_mut::<u32, u8>(&mut perm_ids)
+            .copy_from_slice(&data[off..off + vocab_size * 4]);
+        off += vocab_size * 4;
+        let mut sorted_norms = vec![0.0f32; vocab_size];
+        bytemuck::cast_slice_mut::<f32, u8>(&mut sorted_norms)
+            .copy_from_slice(&data[off..off + vocab_size * 4]);
+        off += vocab_size * 4;
+        let mut block_max_norm = vec![0.0f32; n_blocks];
+        bytemuck::cast_slice_mut::<f32, u8>(&mut block_max_norm)
+            .copy_from_slice(&data[off..off + n_blocks * 4]);
+        Some((perm_ids, sorted_norms, block_max_norm))
+    }
+
+    fn save_cache(
+        path: &Path,
+        vocab_size: usize,
+        dim: usize,
+        perm_ids: &[u32],
+        sorted_norms: &[f32],
+        block_max_norm: &[f32],
+    ) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let n_blocks = block_max_norm.len();
+        let mut bytes = Vec::with_capacity(20 + (vocab_size * 2 + n_blocks) * 4);
+        bytes.extend_from_slice(NC_CAUCHY_NORM_MAGIC);
+        bytes.extend_from_slice(&(vocab_size as u32).to_le_bytes());
+        bytes.extend_from_slice(&(dim as u32).to_le_bytes());
+        bytes.extend_from_slice(&(n_blocks as u32).to_le_bytes());
+        bytes.extend_from_slice(bytemuck::cast_slice(perm_ids));
+        bytes.extend_from_slice(bytemuck::cast_slice(sorted_norms));
+        bytes.extend_from_slice(bytemuck::cast_slice(block_max_norm));
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            && f.write_all(&bytes).is_ok()
+        {
+            let _ = fs::rename(&tmp, path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    fn load_or_build(
+        device: &ProtocolObject<dyn MTLDevice>,
+        gguf: &GgufFile,
+        output_weight: &MappedMetalSlice,
+        tensor_abs_off: u64,
+        vocab_size: usize,
+        dim: usize,
+    ) -> Result<Self> {
+        let cache_p = Self::cache_path(gguf, tensor_abs_off, vocab_size, dim);
+        if let Some(ref p) = cache_p
+            && let Some((perm_ids, sorted_norms, block_max_norm)) =
+                Self::try_load_cache(p, vocab_size, dim)
+        {
+            return Self::from_host_arrays(
+                device,
+                &perm_ids,
+                &sorted_norms,
+                &block_max_norm,
+                vocab_size,
+                dim,
+                None,
+            );
+        }
+        let full = output_weight
+            .buf
+            .as_slice::<u8>(output_weight.inner_offset + output_weight.byte_len);
+        let w_bytes = &full[output_weight.inner_offset..output_weight.inner_offset + output_weight.byte_len];
+        let (perm_ids, sorted_norms, block_max_norm) =
+            compute_iq4xs_row_norms_f32(w_bytes, vocab_size, dim);
+        if let Some(ref p) = cache_p {
+            Self::save_cache(p, vocab_size, dim, &perm_ids, &sorted_norms, &block_max_norm);
+        }
+        Self::from_host_arrays(
+            device,
+            &perm_ids,
+            &sorted_norms,
+            &block_max_norm,
+            vocab_size,
+            dim,
+            None,
+        )
+    }
+
+    fn byte_len(&self) -> usize {
+        self.perm_ids.len() + self.sorted_norms.len() + self.block_max_norm.len()
+    }
+}
+
 // =============================================================================
 // NemoChonkEngine: Zero-Copy Weight Mapping + Split-Pass Execution
 // =============================================================================
@@ -3577,6 +4433,7 @@ pub struct NemoChonkEngine {
     output_norm: MappedMetalSlice,
     output_weight: MappedMetalSlice,
     output_weight_dtype: GgmlType,
+    cauchy_lm_head: Option<NcCauchyLmHead>,
     blocks: Vec<NcBlockWeights>,
     experts: Arc<Mutex<NemoChonkExpertCache>>,
     fg_active: Arc<AtomicUsize>,
@@ -3624,9 +4481,27 @@ impl NemoChonkEngine {
         let (hc_head_read, _) = map_single("hc_head_read.weight")?;
         let (output_norm, _) = map_single("output_norm.weight")?;
         let (output_weight, output_weight_dtype) = map_single("output.weight")?;
+        let cauchy_lm_head = if nemochonk_cauchy_lm_head_enabled()
+            && output_weight_dtype == GgmlType::IQ4_XS
+            && hp.dim.is_multiple_of(256)
+        {
+            let out_abs_off = gguf.abs_offset(gguf.tensor("output.weight")?);
+            Some(NcCauchyLmHead::load_or_build(
+                &ctx.device,
+                &gguf,
+                &output_weight,
+                out_abs_off,
+                hp.vocab_size,
+                hp.dim,
+            )?)
+        } else {
+            None
+        };
 
-        let mut mapped_dense_bytes =
-            hc_head_read.byte_len + output_norm.byte_len + output_weight.byte_len;
+        let mut mapped_dense_bytes = hc_head_read.byte_len
+            + output_norm.byte_len
+            + output_weight.byte_len
+            + cauchy_lm_head.as_ref().map_or(0, |c| c.byte_len());
         let mut blocks = Vec::with_capacity(hp.n_blocks);
         let mut moe_geoms: Vec<MoeLayerGeom> = Vec::with_capacity(hp.n_moe_blocks);
 
@@ -3823,6 +4698,11 @@ impl NemoChonkEngine {
         res_bufs.push(&hc_head_read.buf);
         res_bufs.push(&output_norm.buf);
         res_bufs.push(&output_weight.buf);
+        if let Some(ref c) = cauchy_lm_head {
+            res_bufs.push(&c.perm_ids);
+            res_bufs.push(&c.sorted_norms);
+            res_bufs.push(&c.block_max_norm);
+        }
         for blk in &blocks {
             for sl in &blk.dense_slices {
                 res_bufs.push(&sl.buf);
@@ -3871,6 +4751,7 @@ impl NemoChonkEngine {
                 output_norm,
                 output_weight,
                 output_weight_dtype,
+                cauchy_lm_head,
                 blocks,
                 experts,
                 fg_active,
@@ -3903,6 +4784,13 @@ impl NemoChonkEngine {
 
     pub fn slru_hit_rate(&self) -> f64 {
         self.experts.lock().map(|e| e.hit_rate()).unwrap_or(1.0)
+    }
+
+    pub fn slru_hit_miss_counts(&self) -> (u64, u64) {
+        self.experts
+            .lock()
+            .map(|e| e.hit_miss_counts())
+            .unwrap_or((1, 0))
     }
 
     pub fn ane_prefill_active(&self) -> bool {
@@ -3950,15 +4838,27 @@ impl NemoChonkEngine {
                     rows: rows as u32,
                     pad0: 0,
                 };
-                let pso = self.ctx.pipeline("nc_f32_mat_bf16_to_bf16")?;
-                MetalContext::dispatch_2d(
-                    enc,
-                    pso,
-                    &[(x_buf, x_off), (w_buf, w_loc.off), (y_buf, y_off)],
-                    &[(3, bytemuck::bytes_of(&p))],
-                    (m.div_ceil(4), rows, 1),
-                    (128, 1, 1),
-                );
+                if rows > 8 && nemochonk_dense_mma_prefill_enabled() {
+                    let pso = self.ctx.pipeline("nc_f32_mat_bf16_to_bf16_mma")?;
+                    MetalContext::dispatch_2d(
+                        enc,
+                        pso,
+                        &[(x_buf, x_off), (w_buf, w_loc.off), (y_buf, y_off)],
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(32), rows.div_ceil(32), 1),
+                        (128, 1, 1),
+                    );
+                } else {
+                    let pso = self.ctx.pipeline("nc_f32_mat_bf16_to_bf16")?;
+                    MetalContext::dispatch_2d(
+                        enc,
+                        pso,
+                        &[(x_buf, x_off), (w_buf, w_loc.off), (y_buf, y_off)],
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(4), rows, 1),
+                        (128, 1, 1),
+                    );
+                }
                 return Ok(());
             }
             GgmlType::BF16 => {
@@ -3968,15 +4868,27 @@ impl NemoChonkEngine {
                     rows: rows as u32,
                     pad0: 0,
                 };
-                let pso = self.ctx.pipeline("nc_bf16_mat_bf16_to_bf16")?;
-                MetalContext::dispatch_2d(
-                    enc,
-                    pso,
-                    &[(x_buf, x_off), (w_buf, w_loc.off), (y_buf, y_off)],
-                    &[(3, bytemuck::bytes_of(&p))],
-                    (m.div_ceil(4), rows, 1),
-                    (128, 1, 1),
-                );
+                if rows > 8 && m >= 16 && nemochonk_dense_mma_prefill_enabled() {
+                    let pso = self.ctx.pipeline("nc_bf16_mat_bf16_to_bf16_mma")?;
+                    MetalContext::dispatch_2d(
+                        enc,
+                        pso,
+                        &[(x_buf, x_off), (w_buf, w_loc.off), (y_buf, y_off)],
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(32), rows.div_ceil(32), 1),
+                        (128, 1, 1),
+                    );
+                } else {
+                    let pso = self.ctx.pipeline("nc_bf16_mat_bf16_to_bf16")?;
+                    MetalContext::dispatch_2d(
+                        enc,
+                        pso,
+                        &[(x_buf, x_off), (w_buf, w_loc.off), (y_buf, y_off)],
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(4), rows, 1),
+                        (128, 1, 1),
+                    );
+                }
                 return Ok(());
             }
             GgmlType::Q8_0 => {
@@ -4204,15 +5116,27 @@ impl NemoChonkEngine {
                     rows: rows as u32,
                     pad0: 0,
                 };
-                let pso = self.ctx.pipeline("nc_f32_mat_bf16_to_f32")?;
-                MetalContext::dispatch_2d(
-                    enc,
-                    pso,
-                    &[(x_buf, 0), (w_buf, w_loc.off), (y_f32, 0)],
-                    &[(3, bytemuck::bytes_of(&p))],
-                    (m.div_ceil(4), rows, 1),
-                    (128, 1, 1),
-                );
+                if rows > 8 && nemochonk_dense_mma_prefill_enabled() {
+                    let pso = self.ctx.pipeline("nc_f32_mat_bf16_to_f32_mma")?;
+                    MetalContext::dispatch_2d(
+                        enc,
+                        pso,
+                        &[(x_buf, 0), (w_buf, w_loc.off), (y_f32, 0)],
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(32), rows.div_ceil(32), 1),
+                        (128, 1, 1),
+                    );
+                } else {
+                    let pso = self.ctx.pipeline("nc_f32_mat_bf16_to_f32")?;
+                    MetalContext::dispatch_2d(
+                        enc,
+                        pso,
+                        &[(x_buf, 0), (w_buf, w_loc.off), (y_f32, 0)],
+                        &[(3, bytemuck::bytes_of(&p))],
+                        (m.div_ceil(4), rows, 1),
+                        (128, 1, 1),
+                    );
+                }
                 Ok(())
             }
             GgmlType::BF16 => {
@@ -4415,6 +5339,77 @@ impl NemoChonkEngine {
         Ok(())
     }
 
+    /// Encode Two-Phase `S=16` sorted 0-ULP Cauchy-Schwarz pruned `IQ4_XS` `lm_head` (`T = 1` greedy).
+    fn encode_lm_head_cauchy_t1(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        cauchy: &NcCauchyLmHead,
+        x_buf: &ProtocolObject<dyn MTLBuffer>,
+        state_buf: &ProtocolObject<dyn MTLBuffer>,
+    ) -> Result<()> {
+        let cp = NcCauchyParams {
+            vocab_size: cauchy.vocab_size as u32,
+            dim: cauchy.dim as u32,
+            k_seed: cauchy.k_seed as u32,
+            n_blocks: cauchy.n_blocks as u32,
+        };
+        let cp_bytes = bytemuck::bytes_of(&cp);
+
+        // Prep: compute ||x||_2 and zero state_u32 + candidate count
+        MetalContext::dispatch_1d(
+            enc,
+            self.ctx.pipeline("nc_iq4xs_lm_head_cauchy_prep")?,
+            &[(x_buf, 0), (state_buf, 0), (state_buf, 0), (state_buf, 16)],
+            &[(4, cp_bytes)],
+            (1, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(enc);
+
+        // Phase 1: evaluate top `k_seed` highest-norm rows to seed `(best_val, best_idx)`
+        if cauchy.k_seed > 0 {
+            MetalContext::dispatch_1d(
+                enc,
+                self.ctx.pipeline("nc_iq4xs_lm_head_cauchy_p1")?,
+                &[
+                    (x_buf, 0),
+                    (self.output_weight.buf.raw(), self.output_weight.inner_offset),
+                    (cauchy.perm_ids.raw(), 0),
+                    (state_buf, 0),
+                    (state_buf, 16),
+                ],
+                &[(5, cp_bytes)],
+                (cauchy.k_seed.div_ceil(16), 1, 1),
+                (64, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+        }
+
+        // Phase 2: sorted 16-row TG Cauchy-Schwarz pruned sweep over remaining rows
+        let rem = cauchy.vocab_size.saturating_sub(cauchy.k_seed);
+        if rem > 0 {
+            MetalContext::dispatch_1d(
+                enc,
+                self.ctx.pipeline("nc_iq4xs_lm_head_cauchy_p2")?,
+                &[
+                    (x_buf, 0),
+                    (self.output_weight.buf.raw(), self.output_weight.inner_offset),
+                    (cauchy.perm_ids.raw(), 0),
+                    (cauchy.sorted_norms.raw(), 0),
+                    (cauchy.block_max_norm.raw(), 0),
+                    (state_buf, 0),
+                    (state_buf, 0),
+                    (state_buf, 16),
+                ],
+                &[(8, cp_bytes)],
+                (rem.div_ceil(16), 1, 1),
+                (64, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+        }
+        Ok(())
+    }
+
     // -------------------------------------------------------------------------
     // Mixer Encoders (GDP & DSA)
     // -------------------------------------------------------------------------
@@ -4475,90 +5470,163 @@ impl NemoChonkEngine {
                 self.encode_dense_proj_bf16(enc, sc.norm_x.raw(), 0, blk.raw_buf(gw.ssm_beta), gw.ssm_beta, sc.gdp_beta.raw(), 0, hp.gdp_j * hp.gdp_heads, hp.dim, rows)?;
                 MetalContext::barrier_all(enc);
 
-                let (ver_conv_buf, ver_snap_buf) = if verify_mode {
-                    let vc = verify_cap.expect("verify_cap allocated");
-                    (vc.conv_raw[*gdp_idx].raw(), vc.s_snap[*gdp_idx].raw())
+                if rows == 1
+                    && !verify_mode
+                    && hp.gdp_dk == 128
+                    && hp.gdp_dv == 64
+                    && hp.gdp_j == 3
+                    && nemochonk_fused_gdp_enabled()
+                {
+                    // Fused 1-dispatch T=1 GDP (`ncg_conv_silu` + `ncg_recurrence` + `ncg_gate_norm`):
+                    // eliminates 2 dispatches, 2 barriers, and 73 KB DRAM round-trip per GDP layer!
+                    let fp = NcgFusedStep1Params {
+                        n_heads: hp.gdp_heads as u32,
+                        dk: hp.gdp_dk as u32,
+                        dv: hp.gdp_dv as u32,
+                        j_order: hp.gdp_j as u32,
+                        q_dim: q_dim as u32,
+                        k_dim: k_dim as u32,
+                        c_total: hp.gdp_c_total as u32,
+                        l2_eps: hp.ln_eps,
+                        rms_eps: hp.rms_eps,
+                        pad0: 0,
+                        pad1: 0,
+                        pad2: 0,
+                    };
+                    MetalContext::dispatch_1d(
+                        enc,
+                        self.ctx.pipeline("ncg_fused_step_1")?,
+                        &[
+                            (sc.gdp_q.raw(), 0),
+                            (sc.gdp_k.raw(), 0),
+                            (sc.gdp_v.raw(), 0),
+                            (sc.gdp_z.raw(), 0),
+                            (sc.gdp_alpha.raw(), 0),
+                            (sc.gdp_beta.raw(), 0),
+                            (blk.raw_buf(gw.ssm_conv1d), gw.ssm_conv1d.off),
+                            (blk.raw_buf(gw.ssm_a), gw.ssm_a.off),
+                            (blk.raw_buf(gw.ssm_dt_bias), gw.ssm_dt_bias.off),
+                            (blk.raw_buf(gw.ssm_norm), gw.ssm_norm.off),
+                            (gst.conv_state.raw(), 0),
+                            (gst.s_state.raw(), 0),
+                            (sc.gdp_gated.raw(), 0),
+                        ],
+                        &[(13, bytemuck::bytes_of(&fp))],
+                        (hp.gdp_heads, 1, 1),
+                        (512, 1, 1),
+                    );
+                    MetalContext::barrier_all(enc);
                 } else {
-                    (gst.conv_state.raw(), gst.s_state.raw())
-                };
+                    let (ver_conv_buf, ver_snap_buf) = if verify_mode {
+                        let vc = verify_cap.expect("verify_cap allocated");
+                        (vc.conv_raw[*gdp_idx].raw(), vc.s_snap[*gdp_idx].raw())
+                    } else {
+                        (gst.conv_state.raw(), gst.s_state.raw())
+                    };
 
-                let cp = NcgConvParams {
-                    rows: rows as u32,
-                    q_dim: q_dim as u32,
-                    k_dim: k_dim as u32,
-                    v_dim: v_dim as u32,
-                    c_total: hp.gdp_c_total as u32,
-                    capture_ver: u32::from(verify_mode),
-                    pad0: 0,
-                    pad1: 0,
-                };
-                MetalContext::dispatch_1d(
-                    enc,
-                    self.ctx.pipeline("ncg_conv_silu")?,
-                    &[
-                        (sc.gdp_q.raw(), 0),
-                        (sc.gdp_k.raw(), 0),
-                        (sc.gdp_v.raw(), 0),
-                        (blk.raw_buf(gw.ssm_conv1d), gw.ssm_conv1d.off),
-                        (gst.conv_state.raw(), 0),
-                        (sc.gdp_qkv_conv.raw(), 0),
-                        (ver_conv_buf, 0),
-                    ],
-                    &[(7, bytemuck::bytes_of(&cp))],
-                    (hp.gdp_c_total.div_ceil(256), 1, 1),
-                    (256, 1, 1),
-                );
-                MetalContext::barrier_all(enc);
+                    let cp = NcgConvParams {
+                        rows: rows as u32,
+                        q_dim: q_dim as u32,
+                        k_dim: k_dim as u32,
+                        v_dim: v_dim as u32,
+                        c_total: hp.gdp_c_total as u32,
+                        capture_ver: u32::from(verify_mode),
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    MetalContext::dispatch_1d(
+                        enc,
+                        self.ctx.pipeline("ncg_conv_silu")?,
+                        &[
+                            (sc.gdp_q.raw(), 0),
+                            (sc.gdp_k.raw(), 0),
+                            (sc.gdp_v.raw(), 0),
+                            (blk.raw_buf(gw.ssm_conv1d), gw.ssm_conv1d.off),
+                            (gst.conv_state.raw(), 0),
+                            (sc.gdp_qkv_conv.raw(), 0),
+                            (ver_conv_buf, 0),
+                        ],
+                        &[(7, bytemuck::bytes_of(&cp))],
+                        (hp.gdp_c_total.div_ceil(256), 1, 1),
+                        (256, 1, 1),
+                    );
+                    MetalContext::barrier_all(enc);
 
-                let sp = NcgStepParams {
-                    rows: rows as u32,
-                    n_heads: hp.gdp_heads as u32,
-                    dk: hp.gdp_dk as u32,
-                    dv: hp.gdp_dv as u32,
-                    j_order: hp.gdp_j as u32,
-                    c_total: hp.gdp_c_total as u32,
-                    l2_eps: hp.ln_eps,
-                    capture_snap: u32::from(verify_mode),
-                };
-                MetalContext::dispatch_1d(
-                    enc,
-                    self.ctx.pipeline("ncg_recurrence")?,
-                    &[
-                        (sc.gdp_qkv_conv.raw(), 0),
-                        (sc.gdp_alpha.raw(), 0),
-                        (sc.gdp_beta.raw(), 0),
-                        (blk.raw_buf(gw.ssm_a), gw.ssm_a.off),
-                        (blk.raw_buf(gw.ssm_dt_bias), gw.ssm_dt_bias.off),
-                        (gst.s_state.raw(), 0),
-                        (sc.gdp_y.raw(), 0),
-                        (ver_snap_buf, 0),
-                    ],
-                    &[(8, bytemuck::bytes_of(&sp))],
-                    (hp.gdp_heads, 1, 1),
-                    (512, 1, 1),
-                );
-                MetalContext::barrier_all(enc);
+                    let sp = NcgStepParams {
+                        rows: rows as u32,
+                        n_heads: hp.gdp_heads as u32,
+                        dk: hp.gdp_dk as u32,
+                        dv: hp.gdp_dv as u32,
+                        j_order: hp.gdp_j as u32,
+                        c_total: hp.gdp_c_total as u32,
+                        l2_eps: hp.ln_eps,
+                        capture_snap: u32::from(verify_mode),
+                    };
+                    if !verify_mode
+                        && rows >= 8
+                        && hp.gdp_dk == 128
+                        && hp.gdp_dv == 64
+                        && hp.gdp_j == 3
+                        && nemochonk_gdp_wy8_enabled()
+                    {
+                        MetalContext::dispatch_1d(
+                            enc,
+                            self.ctx.pipeline("ncg_recurrence_wy8")?,
+                            &[
+                                (sc.gdp_qkv_conv.raw(), 0),
+                                (sc.gdp_alpha.raw(), 0),
+                                (sc.gdp_beta.raw(), 0),
+                                (blk.raw_buf(gw.ssm_a), gw.ssm_a.off),
+                                (blk.raw_buf(gw.ssm_dt_bias), gw.ssm_dt_bias.off),
+                                (gst.s_state.raw(), 0),
+                                (sc.gdp_y.raw(), 0),
+                            ],
+                            &[(7, bytemuck::bytes_of(&sp))],
+                            (hp.gdp_heads, 1, 1),
+                            (256, 1, 1),
+                        );
+                    } else {
+                        MetalContext::dispatch_1d(
+                            enc,
+                            self.ctx.pipeline("ncg_recurrence")?,
+                            &[
+                                (sc.gdp_qkv_conv.raw(), 0),
+                                (sc.gdp_alpha.raw(), 0),
+                                (sc.gdp_beta.raw(), 0),
+                                (blk.raw_buf(gw.ssm_a), gw.ssm_a.off),
+                                (blk.raw_buf(gw.ssm_dt_bias), gw.ssm_dt_bias.off),
+                                (gst.s_state.raw(), 0),
+                                (sc.gdp_y.raw(), 0),
+                                (ver_snap_buf, 0),
+                            ],
+                            &[(8, bytemuck::bytes_of(&sp))],
+                            (hp.gdp_heads, 1, 1),
+                            (512, 1, 1),
+                        );
+                    }
+                    MetalContext::barrier_all(enc);
 
-                let gnp = NcgGateNormParams {
-                    rows: rows as u32,
-                    n_heads: hp.gdp_heads as u32,
-                    dv: hp.gdp_dv as u32,
-                    eps: hp.rms_eps,
-                };
-                MetalContext::dispatch_2d(
-                    enc,
-                    self.ctx.pipeline("ncg_gate_norm")?,
-                    &[
-                        (sc.gdp_y.raw(), 0),
-                        (sc.gdp_z.raw(), 0),
-                        (blk.raw_buf(gw.ssm_norm), gw.ssm_norm.off),
-                        (sc.gdp_gated.raw(), 0),
-                    ],
-                    &[(4, bytemuck::bytes_of(&gnp))],
-                    (hp.gdp_heads, rows, 1),
-                    (32, 1, 1),
-                );
-                MetalContext::barrier_all(enc);
+                    let gnp = NcgGateNormParams {
+                        rows: rows as u32,
+                        n_heads: hp.gdp_heads as u32,
+                        dv: hp.gdp_dv as u32,
+                        eps: hp.rms_eps,
+                    };
+                    MetalContext::dispatch_2d(
+                        enc,
+                        self.ctx.pipeline("ncg_gate_norm")?,
+                        &[
+                            (sc.gdp_y.raw(), 0),
+                            (sc.gdp_z.raw(), 0),
+                            (blk.raw_buf(gw.ssm_norm), gw.ssm_norm.off),
+                            (sc.gdp_gated.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&gnp))],
+                        (hp.gdp_heads, rows, 1),
+                        (32, 1, 1),
+                    );
+                    MetalContext::barrier_all(enc);
+                }
 
                 self.encode_dense_proj_bf16(
                     enc,
@@ -5022,6 +6090,8 @@ impl NemoChonkEngine {
         rows: usize,
         use_grouped: bool,
         max_tiles: usize,
+        active_tiles: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
+        nontemporal: bool,
     ) -> Result<()> {
         let hp = &self.hp;
         let geom = exp_cache.geom(moe_idx);
@@ -5030,15 +6100,25 @@ impl NemoChonkEngine {
         let up_suf = nc_moe_quant_suffix(geom.up_dtype)?;
         let dn_suf = nc_moe_quant_suffix(geom.down_dtype)?;
 
+        let branchless_signs = nemochonk_branchless_signs_enabled();
+        let fast_stage = u32::from(nemochonk_grouped_fast_stage_enabled())
+            | (u32::from(!branchless_signs) << 1);
+        let (use_active_tiles, active_tile_count) = match active_tiles {
+            Some((_, n)) => (1u32, n as u32),
+            None => (0u32, 0u32),
+        };
+
         let up_p = NcmMoeParams {
             rows: rows as u32,
             k_dim: hp.latent_dim as u32,
             n_out: hp.exp_ffn_dim as u32,
             k_used: hp.n_expert_used as u32,
             use_slot_map: u32::from(use_slot_map),
-            pad0: 0,
+            use_active_tiles,
             exp_stride: up_stride,
             extra_off: 0,
+            active_tile_count,
+            fast_stage,
         };
         let dn_p = NcmMoeParams {
             rows: rows as u32,
@@ -5046,9 +6126,11 @@ impl NemoChonkEngine {
             n_out: hp.latent_dim as u32,
             k_used: hp.n_expert_used as u32,
             use_slot_map: u32::from(use_slot_map),
-            pad0: 0,
+            use_active_tiles,
             exp_stride: dn_stride,
             extra_off: dn_extra,
+            active_tile_count,
+            fast_stage,
         };
 
         let use_tg_lut = nemochonk_tg_lut_enabled();
@@ -5064,6 +6146,13 @@ impl NemoChonkEngine {
         };
 
         if use_grouped {
+            let (at_buf, grid_y) = match active_tiles {
+                Some((buf, n)) => (buf, n),
+                None => (sc.active_tiles_hit.raw(), max_tiles),
+            };
+            if grid_y == 0 {
+                return Ok(());
+            }
             let pso_up = self
                 .ctx
                 .pipeline(&format!("ncm_moe_up_{up_suf}_grouped{up_tg}"))?;
@@ -5085,9 +6174,10 @@ impl NemoChonkEngine {
                     (sc.grp_meta.raw(), 0),
                     (slot_map_buf, 0),
                     (sc.moe_h.raw(), 0),
+                    (at_buf, 0),
                 ],
-                &[(11, bytemuck::bytes_of(&up_p))],
-                (hp.exp_ffn_dim.div_ceil(32), max_tiles, 1),
+                &[(12, bytemuck::bytes_of(&up_p))],
+                (hp.exp_ffn_dim.div_ceil(32), grid_y, 1),
                 (128, 1, 1),
             );
             MetalContext::barrier_all(enc);
@@ -5106,18 +6196,32 @@ impl NemoChonkEngine {
                     (sc.grp_meta.raw(), 0),
                     (slot_map_buf, 0),
                     (sc.moe_y_slot.raw(), 0),
+                    (at_buf, 0),
                 ],
-                &[(11, bytemuck::bytes_of(&dn_p))],
-                (hp.latent_dim.div_ceil(32), max_tiles, 1),
+                &[(12, bytemuck::bytes_of(&dn_p))],
+                (hp.latent_dim.div_ceil(32), grid_y, 1),
                 (128, 1, 1),
             );
         } else {
+            let decode_var = |dtype: GgmlType, tg_s: &str| -> &'static str {
+                if nontemporal {
+                    "_nt"
+                } else if !branchless_signs && nc_moe_is_grid_iq(dtype) {
+                    "_ls"
+                } else if !tg_s.is_empty() {
+                    "_tg"
+                } else {
+                    ""
+                }
+            };
+            let up_var = decode_var(geom.up_dtype, up_tg);
+            let dn_var = decode_var(geom.down_dtype, dn_tg);
             let pso_up = self
                 .ctx
-                .pipeline(&format!("ncm_moe_up_{up_suf}_decode{up_tg}"))?;
+                .pipeline(&format!("ncm_moe_up_{up_suf}_decode{up_var}"))?;
             let pso_dn = self
                 .ctx
-                .pipeline(&format!("ncm_moe_down_{dn_suf}_decode{dn_tg}"))?;
+                .pipeline(&format!("ncm_moe_down_{dn_suf}_decode{dn_var}"))?;
             MetalContext::dispatch_3d(
                 enc,
                 pso_up,
@@ -5263,21 +6367,46 @@ impl NemoChonkEngine {
 
         let pos0 = state.seq_pos;
         let hp = &self.hp;
+        let prof_lvl = nemochonk_profile_stages_level();
+        let t_fwd_start = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+        let mut prof = NcStageProfile::default();
 
         // 0. Stream BF16 embeddings from SSD + 2-way CPU hot-row cache directly into `emb_bf16`
         {
+            let t0 = if prof_lvl > 0 { Some(Instant::now()) } else { None };
             let dst = state.scratch.emb_bf16.as_mut_slice::<u16>(rows * hp.dim);
             let mut cache = self
                 .embed_cache
                 .lock()
                 .map_err(|_| anyhow!("embed_cache mutex poisoned"))?;
             cache.gather_bf16(&self.ssd, tokens, dst)?;
+            if let Some(s) = t0 {
+                prof.embed_ms += s.elapsed().as_secs_f64() * 1e3;
+            }
         }
 
         let is_full_res = self.is_full_resident();
         let use_grouped = rows > 8;
         let max_tiles = (rows * hp.n_expert_used).div_ceil(NEMOCHONK_MOE_TILE_BT) + hp.n_expert;
         let use_uma = uma_sentinel_enabled();
+        let use_router_overlap = nemochonk_prefill_router_overlap_enabled();
+        let use_compact_tiles = nemochonk_compact_wave_tiles_enabled();
+        let use_nontemp_miss = nemochonk_nontemporal_miss_enabled();
+        let use_coact_prefetch =
+            !is_full_res && rows == 1 && !verify_mode && nemochonk_coact_prefetch_enabled();
+
+        if !is_full_res {
+            let mut exp_cache = self
+                .experts
+                .lock()
+                .map_err(|_| anyhow!("experts mutex poisoned"))?;
+            if !use_grouped && nemochonk_absorb_bypass_enabled() {
+                exp_cache.absorb_bypass_for_decode();
+            } else {
+                exp_cache.release_bypass_for_prefill();
+            }
+        }
+        let mut prev_moe_routed: Option<(usize, Vec<u32>)> = None;
 
         let mut cb = self.ctx.new_command_buffer();
         let mut enc = MetalContext::new_concurrent_encoder(&cb);
@@ -5311,6 +6440,16 @@ impl NemoChonkEngine {
         for (b_idx, blk) in self.blocks.iter().enumerate() {
             match &blk.ffn {
                 NcFfnWeights::None => {
+                    let t_m = if prof_lvl >= 2 {
+                        enc.endEncoding();
+                        cb.commit();
+                        crate::metal::wait_command_buffer_if(&cb, is_full_res);
+                        cb = self.ctx.new_command_buffer();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
                     self.encode_mixer(
                         &enc,
                         blk,
@@ -5324,8 +6463,30 @@ impl NemoChonkEngine {
                         pos0,
                         verify_mode,
                     )?;
+                    if let Some(s) = t_m {
+                        enc.endEncoding();
+                        cb.commit();
+                        crate::metal::wait_command_buffer_if(&cb, is_full_res);
+                        let dt = s.elapsed().as_secs_f64() * 1e3;
+                        match blk.spec.mixer {
+                            NemoChonkMixerKind::Gdp { .. } => prof.gdp_ms += dt,
+                            NemoChonkMixerKind::Dsa { .. } => prof.dsa_ms += dt,
+                        }
+                        cb = self.ctx.new_command_buffer();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                    }
                 }
                 NcFfnWeights::Dense(dfw) => {
+                    let t_m = if prof_lvl >= 2 {
+                        enc.endEncoding();
+                        cb.commit();
+                        crate::metal::wait_command_buffer_if(&cb, is_full_res);
+                        cb = self.ctx.new_command_buffer();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
                     self.encode_mixer(
                         &enc,
                         blk,
@@ -5339,6 +6500,21 @@ impl NemoChonkEngine {
                         pos0,
                         verify_mode,
                     )?;
+                    let t_f = if let Some(s) = t_m {
+                        enc.endEncoding();
+                        cb.commit();
+                        crate::metal::wait_command_buffer_if(&cb, is_full_res);
+                        let dt = s.elapsed().as_secs_f64() * 1e3;
+                        match blk.spec.mixer {
+                            NemoChonkMixerKind::Gdp { .. } => prof.gdp_ms += dt,
+                            NemoChonkMixerKind::Dsa { .. } => prof.dsa_ms += dt,
+                        }
+                        cb = self.ctx.new_command_buffer();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
 
                     let rp = NcrReadParams {
                         rows: rows as u32,
@@ -5510,6 +6686,14 @@ impl NemoChonkEngine {
                         (256, 1, 1),
                     );
                     MetalContext::barrier_all(&enc);
+                    if let Some(s) = t_f {
+                        enc.endEncoding();
+                        cb.commit();
+                        crate::metal::wait_command_buffer_if(&cb, is_full_res);
+                        prof.dense_ffn_ms += s.elapsed().as_secs_f64() * 1e3;
+                        cb = self.ctx.new_command_buffer();
+                        enc = MetalContext::new_concurrent_encoder(&cb);
+                    }
                 }
                 NcFfnWeights::LatentMoe(mw) => {
                     if is_full_res {
@@ -5572,6 +6756,8 @@ impl NemoChonkEngine {
                                 rows,
                                 use_grouped,
                                 max_tiles,
+                                None,
+                                false,
                             )?;
                         }
                         // 4. Combine + latent_up + merge (streams_b -> streams_a)
@@ -5596,6 +6782,7 @@ impl NemoChonkEngine {
                         cb.commit();
 
                         // Wait for router top-10 IDs with 0 syscalls via lock-free UMA sentinel!
+                        let t_w1 = if prof_lvl > 0 { Some(Instant::now()) } else { None };
                         if use_uma {
                             if !state.scratch.sentinel.spin_wait_value(expected_seq, 5000) {
                                 crate::metal::wait_command_buffer_if(&cb, false);
@@ -5603,7 +6790,11 @@ impl NemoChonkEngine {
                         } else {
                             crate::metal::wait_command_buffer_if(&cb, false);
                         }
+                        if let Some(s) = t_w1 {
+                            prof.cb1_wait_ms += s.elapsed().as_secs_f64() * 1e3;
+                        }
 
+                        let t_pl = if prof_lvl > 0 { Some(Instant::now()) } else { None };
                         let total_slots = rows * hp.n_expert_used;
                         let routed_ids: Vec<u32> =
                             state.scratch.topk_ids.as_slice::<u32>(total_slots).to_vec();
@@ -5613,6 +6804,12 @@ impl NemoChonkEngine {
                                 .experts
                                 .lock()
                                 .map_err(|_| anyhow!("experts mutex poisoned"))?;
+                            if use_coact_prefetch
+                                && let Some((prev_moe, ref prev_ids)) = prev_moe_routed
+                                && prev_moe + 1 == mw.moe_idx
+                            {
+                                exp_cache.observe_coactivation(prev_moe, prev_ids, &routed_ids);
+                            }
                             let hit_map = state
                                 .scratch
                                 .slot_map_hit
@@ -5628,6 +6825,10 @@ impl NemoChonkEngine {
                                 miss_map,
                             )
                         };
+                        if let Some(s) = t_pl {
+                            prof.cpu_plan_ms += s.elapsed().as_secs_f64() * 1e3;
+                            prof.n_cold_exps += cold_loads.len();
+                        }
 
                         // CB-2: Immediately launch GDP/DSA mixer + shared_expert + Pass-1 Resident hits!
                         // GPU runs ALL of this in parallel while CPU reads ONLY cold misses from NVMe!
@@ -5662,6 +6863,8 @@ impl NemoChonkEngine {
                                 rows,
                                 false,
                                 0,
+                                None,
+                                false,
                             )?;
                         }
                         enc2.endEncoding();
@@ -5669,11 +6872,15 @@ impl NemoChonkEngine {
 
                         // Concurrently on CPU: offset-sorted parallel QD=4..8 F_NOCACHE pread of cold misses!
                         if !cold_loads.is_empty() {
+                            let t_io = if prof_lvl > 0 { Some(Instant::now()) } else { None };
                             let exp_cache = self
                                 .experts
                                 .lock()
                                 .map_err(|_| anyhow!("experts mutex poisoned"))?;
                             exp_cache.load_misses_parallel(mw.moe_idx, &cold_loads, &self.ssd)?;
+                            if let Some(s) = t_io {
+                                prof.nvme_io_ms += s.elapsed().as_secs_f64() * 1e3;
+                            }
                         }
 
                         // CB-3: Pass-2 Cold miss experts + combine + latent_up + hc_ffn_write (`B -> A`)!
@@ -5694,14 +6901,71 @@ impl NemoChonkEngine {
                                 rows,
                                 false,
                                 0,
+                                None,
+                                use_nontemp_miss,
                             )?;
                         }
                         self.encode_moe_combine_and_write(&enc, blk, mw, &state.scratch, rows)?;
+
+                        // Opt-in online `L -> L+1` co-activation prefetch (`NEMOCHONK_COACT_PREFETCH=1`):
+                        // Commit CB-3 immediately so GPU runs Pass-2 + combine + write while CPU
+                        // streams up to 2 highest-confidence cold `L+1` experts into layer `L+1`'s slab!
+                        if use_coact_prefetch {
+                            let next_moe = mw.moe_idx + 1;
+                            let prefetch_plan = {
+                                let exp_cache = self
+                                    .experts
+                                    .lock()
+                                    .map_err(|_| anyhow!("experts mutex poisoned"))?;
+                                exp_cache.plan_coact_prefetch(mw.moe_idx, &routed_ids, 2)
+                            };
+                            if !prefetch_plan.is_empty() {
+                                enc.endEncoding();
+                                cb.commit();
+                                {
+                                    let exp_cache = self
+                                        .experts
+                                        .lock()
+                                        .map_err(|_| anyhow!("experts mutex poisoned"))?;
+                                    exp_cache.load_misses_parallel(
+                                        next_moe,
+                                        &prefetch_plan,
+                                        &self.ssd,
+                                    )?;
+                                }
+                                {
+                                    let mut exp_cache = self
+                                        .experts
+                                        .lock()
+                                        .map_err(|_| anyhow!("experts mutex poisoned"))?;
+                                    exp_cache.commit_coact_prefetch(next_moe, &prefetch_plan);
+                                }
+                                cb = self.ctx.new_command_buffer();
+                                enc = MetalContext::new_concurrent_encoder(&cb);
+                            }
+                            prev_moe_routed = Some((mw.moe_idx, routed_ids));
+                        }
                     } else {
                         // =================================================================
                         // Prefill (T > 8) SLRU Transient-Bypass Wave Streaming:
-                        //   NEVER evicts hot decode experts from persistent SLRU slots!
+                        //   - `NEMOCHONK_PREFILL_ROUTER_OVERLAP=1` (default): CB-1 runs ONLY
+                        //     router + latent_down + group_build + UMA sentinel; CB-2 runs
+                        //     mixer + shared_expert + Pass-1 hits CONCURRENTLY with Wave 0 NVMe!
+                        //   - `NEMOCHONK_COMPACT_WAVE_TILES=1` (default): compact per-wave
+                        //     active tile indirection eliminates ~95% empty threadgroups!
+                        //   - NEVER evicts hot decode experts from persistent SLRU slots!
                         // =================================================================
+                        let t_rtr = if prof_lvl >= 2 {
+                            enc.endEncoding();
+                            cb.commit();
+                            crate::metal::wait_command_buffer_if(&cb, false);
+                            cb = self.ctx.new_command_buffer();
+                            enc = MetalContext::new_concurrent_encoder(&cb);
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
+
                         self.encode_moe_router_and_latent(&enc, blk, mw, &state.scratch, rows, None)?;
                         let gp = NcmGroupBuildParams {
                             total_slots: (rows * hp.n_expert_used) as u32,
@@ -5726,24 +6990,100 @@ impl NemoChonkEngine {
                             (256, 1, 1),
                         );
                         MetalContext::barrier_all(&enc);
-                        self.encode_mixer(
-                            &enc,
-                            blk,
-                            &state.scratch,
-                            &state.gdp,
-                            &state.dsa,
-                            state.verify_cap.as_ref(),
-                            state.scratch.streams_a.raw(),
-                            state.scratch.streams_b.raw(),
-                            rows,
-                            pos0,
-                            verify_mode,
-                        )?;
-                        self.encode_shared_expert(&enc, blk, mw, &state.scratch, rows)?;
-                        enc.endEncoding();
-                        cb.commit();
-                        crate::metal::wait_command_buffer_if(&cb, false);
 
+                        if use_router_overlap {
+                            // CB-1 ends immediately after group_build + UMA sentinel (0-syscall wakeup!).
+                            let expected_seq = if use_uma {
+                                state.scratch.sentinel_seq =
+                                    state.scratch.sentinel_seq.wrapping_add(1).max(1);
+                                let seq = state.scratch.sentinel_seq;
+                                let sp = NcmSentinelParams {
+                                    value: seq,
+                                    pad0: 0,
+                                    pad1: 0,
+                                    pad2: 0,
+                                };
+                                MetalContext::dispatch_1d(
+                                    &enc,
+                                    self.ctx.pipeline("ncm_signal_sentinel")?,
+                                    &[(state.scratch.sentinel.raw_buffer(), 0)],
+                                    &[(1, bytemuck::bytes_of(&sp))],
+                                    (1, 1, 1),
+                                    (1, 1, 1),
+                                );
+                                Some(seq)
+                            } else {
+                                None
+                            };
+                            enc.endEncoding();
+                            cb.commit();
+
+                            let t_w1 = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+                            if let Some(seq) = expected_seq {
+                                if !state.scratch.sentinel.spin_wait_value(seq, 5000) {
+                                    crate::metal::wait_command_buffer_if(&cb, false);
+                                }
+                            } else {
+                                crate::metal::wait_command_buffer_if(&cb, false);
+                            }
+                            if let Some(s) = t_w1 {
+                                prof.cb1_wait_ms += s.elapsed().as_secs_f64() * 1e3;
+                            }
+                            if let Some(s) = t_rtr {
+                                prof.router_ms += s.elapsed().as_secs_f64() * 1e3;
+                            }
+                        } else {
+                            // Legacy non-overlapped CB-1 (`NEMOCHONK_PREFILL_ROUTER_OVERLAP=0`)
+                            if let Some(s) = t_rtr {
+                                enc.endEncoding();
+                                cb.commit();
+                                crate::metal::wait_command_buffer_if(&cb, false);
+                                prof.router_ms += s.elapsed().as_secs_f64() * 1e3;
+                                cb = self.ctx.new_command_buffer();
+                                enc = MetalContext::new_concurrent_encoder(&cb);
+                            }
+                            let t_m = if prof_lvl >= 2 { Some(Instant::now()) } else { None };
+                            self.encode_mixer(
+                                &enc,
+                                blk,
+                                &state.scratch,
+                                &state.gdp,
+                                &state.dsa,
+                                state.verify_cap.as_ref(),
+                                state.scratch.streams_a.raw(),
+                                state.scratch.streams_b.raw(),
+                                rows,
+                                pos0,
+                                verify_mode,
+                            )?;
+                            if let Some(s) = t_m {
+                                enc.endEncoding();
+                                cb.commit();
+                                crate::metal::wait_command_buffer_if(&cb, false);
+                                let dt = s.elapsed().as_secs_f64() * 1e3;
+                                match blk.spec.mixer {
+                                    NemoChonkMixerKind::Gdp { .. } => prof.gdp_ms += dt,
+                                    NemoChonkMixerKind::Dsa { .. } => prof.dsa_ms += dt,
+                                }
+                                cb = self.ctx.new_command_buffer();
+                                enc = MetalContext::new_concurrent_encoder(&cb);
+                            }
+                            let t_sh = if prof_lvl >= 2 { Some(Instant::now()) } else { None };
+                            self.encode_shared_expert(&enc, blk, mw, &state.scratch, rows)?;
+                            enc.endEncoding();
+                            cb.commit();
+                            let t_w1 = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+                            crate::metal::wait_command_buffer_if(&cb, false);
+                            if let Some(s) = t_w1 {
+                                prof.cb1_wait_ms += s.elapsed().as_secs_f64() * 1e3;
+                            }
+                            if let Some(s) = t_sh {
+                                prof.shared_ms += s.elapsed().as_secs_f64() * 1e3;
+                            }
+                        }
+
+                        // CPU SLRU planning + wave schedule + compact active tile list for Pass-1 hits
+                        let t_pl = if prof_lvl > 0 { Some(Instant::now()) } else { None };
                         let total_slots = rows * hp.n_expert_used;
                         let routed_ids: Vec<u32> =
                             state.scratch.topk_ids.as_slice::<u32>(total_slots).to_vec();
@@ -5768,7 +7108,26 @@ impl NemoChonkEngine {
                             )
                         };
 
+                        let n_hit_active = if n_hits > 0 && actual_tiles > 0 {
+                            if use_compact_tiles {
+                                let te =
+                                    state.scratch.grp_tile_expert.as_slice::<u32>(actual_tiles);
+                                let hm =
+                                    state.scratch.slot_map_hit.as_slice::<u32>(hp.n_expert);
+                                let dst = state
+                                    .scratch
+                                    .active_tiles_hit
+                                    .as_mut_slice::<u32>(actual_tiles);
+                                build_active_tile_list(te, hm, dst)
+                            } else {
+                                actual_tiles
+                            }
+                        } else {
+                            0
+                        };
+
                         let use_pingpong = nemochonk_prefill_pingpong_enabled() && trans_cap >= 16;
+                        let n_cold_this = admitted_loads.len() + transient_cold.len();
                         let waves = build_prefill_waves(
                             admitted_loads,
                             transient_cold,
@@ -5776,24 +7135,200 @@ impl NemoChonkEngine {
                             trans_cap,
                             use_pingpong,
                         );
+                        if let Some(s) = t_pl {
+                            prof.cpu_plan_ms += s.elapsed().as_secs_f64() * 1e3;
+                            prof.n_waves += waves.len();
+                            prof.n_cold_exps += n_cold_this;
+                            if n_hit_active > 0 {
+                                prof.total_actual_tiles += actual_tiles;
+                                prof.total_active_tiles += n_hit_active;
+                            }
+                        }
 
-                        if use_pingpong {
-                            // Double-buffered Ping-Pong Wave Streaming + Pass-1 GPU/NVMe Overlap:
-                            //   - Commit Pass-1 (`cb_h`) WITHOUT waiting yet;
-                            //   - Concurrently load Wave 0 into `bank 0` (+ new free persist slots);
-                            //   - Wait `cb_h`, commit `cb_w0` WITHOUT waiting yet;
-                            //   - Concurrently load Wave 1 into `bank 1`, wait `cb_w0`, commit `cb_w1`, etc.!
+                        if use_router_overlap && waves.is_empty() && prof_lvl < 2 {
+                            // Fast path: 100% SLRU hits! Fuse mixer + shared_expert + Pass-1 hits +
+                            // combine right into a single open CB with ZERO extra wait or split!
+                            cb = self.ctx.new_command_buffer();
+                            enc = MetalContext::new_concurrent_encoder(&cb);
+                            self.encode_mixer(
+                                &enc,
+                                blk,
+                                &state.scratch,
+                                &state.gdp,
+                                &state.dsa,
+                                state.verify_cap.as_ref(),
+                                state.scratch.streams_a.raw(),
+                                state.scratch.streams_b.raw(),
+                                rows,
+                                pos0,
+                                verify_mode,
+                            )?;
+                            self.encode_shared_expert(&enc, blk, mw, &state.scratch, rows)?;
+                            if n_hit_active > 0 {
+                                let exp_cache = self
+                                    .experts
+                                    .lock()
+                                    .map_err(|_| anyhow!("experts mutex poisoned"))?;
+                                let hit_at = if use_compact_tiles {
+                                    Some((state.scratch.active_tiles_hit.raw(), n_hit_active))
+                                } else {
+                                    None
+                                };
+                                self.encode_routed_experts_pass(
+                                    &enc,
+                                    &exp_cache,
+                                    mw.moe_idx,
+                                    &state.scratch,
+                                    state.scratch.slot_map_hit.raw(),
+                                    true,
+                                    rows,
+                                    true,
+                                    actual_tiles,
+                                    hit_at,
+                                    false,
+                                )?;
+                            }
+                            self.encode_moe_combine_and_write(&enc, blk, mw, &state.scratch, rows)?;
+                        } else {
                             let mut in_flight: Option<
                                 objc2::rc::Retained<ProtocolObject<dyn MTLCommandBuffer>>,
                             > = None;
 
-                            if n_hits > 0 && actual_tiles > 0 {
+                            if use_router_overlap {
+                                if prof_lvl >= 2 {
+                                    // Isolated per-stage GPU micro-profile (`NEMOCHONK_PROFILE_STAGES=2`)
+                                    let t_m = Instant::now();
+                                    let cb_m = self.ctx.new_command_buffer();
+                                    let enc_m = MetalContext::new_concurrent_encoder(&cb_m);
+                                    self.encode_mixer(
+                                        &enc_m,
+                                        blk,
+                                        &state.scratch,
+                                        &state.gdp,
+                                        &state.dsa,
+                                        state.verify_cap.as_ref(),
+                                        state.scratch.streams_a.raw(),
+                                        state.scratch.streams_b.raw(),
+                                        rows,
+                                        pos0,
+                                        verify_mode,
+                                    )?;
+                                    enc_m.endEncoding();
+                                    cb_m.commit();
+                                    crate::metal::wait_command_buffer_if(&cb_m, false);
+                                    let dt = t_m.elapsed().as_secs_f64() * 1e3;
+                                    match blk.spec.mixer {
+                                        NemoChonkMixerKind::Gdp { .. } => prof.gdp_ms += dt,
+                                        NemoChonkMixerKind::Dsa { .. } => prof.dsa_ms += dt,
+                                    }
+
+                                    let t_sh = Instant::now();
+                                    let cb_s = self.ctx.new_command_buffer();
+                                    let enc_s = MetalContext::new_concurrent_encoder(&cb_s);
+                                    self.encode_shared_expert(&enc_s, blk, mw, &state.scratch, rows)?;
+                                    enc_s.endEncoding();
+                                    cb_s.commit();
+                                    crate::metal::wait_command_buffer_if(&cb_s, false);
+                                    prof.shared_ms += t_sh.elapsed().as_secs_f64() * 1e3;
+
+                                    if n_hit_active > 0 {
+                                        let t_p1 = Instant::now();
+                                        let cb_h = self.ctx.new_command_buffer();
+                                        let enc_h = MetalContext::new_concurrent_encoder(&cb_h);
+                                        let exp_cache = self
+                                            .experts
+                                            .lock()
+                                            .map_err(|_| anyhow!("experts mutex poisoned"))?;
+                                        let hit_at = if use_compact_tiles {
+                                            Some((state.scratch.active_tiles_hit.raw(), n_hit_active))
+                                        } else {
+                                            None
+                                        };
+                                        self.encode_routed_experts_pass(
+                                            &enc_h,
+                                            &exp_cache,
+                                            mw.moe_idx,
+                                            &state.scratch,
+                                            state.scratch.slot_map_hit.raw(),
+                                            true,
+                                            rows,
+                                            true,
+                                            actual_tiles,
+                                            hit_at,
+                                            false,
+                                        )?;
+                                        enc_h.endEncoding();
+                                        cb_h.commit();
+                                        crate::metal::wait_command_buffer_if(&cb_h, false);
+                                        prof.pass1_ms += t_p1.elapsed().as_secs_f64() * 1e3;
+                                    }
+                                } else {
+                                    // CB-2 (`cb_mix`): Launch mixer + shared_expert + Pass-1 resident hits
+                                    // WITHOUT waiting — GPU executes ALL of this while CPU loads Wave 0 from NVMe!
+                                    let cb_mix = self.ctx.new_command_buffer();
+                                    let enc_mix = MetalContext::new_concurrent_encoder(&cb_mix);
+                                    self.encode_mixer(
+                                        &enc_mix,
+                                        blk,
+                                        &state.scratch,
+                                        &state.gdp,
+                                        &state.dsa,
+                                        state.verify_cap.as_ref(),
+                                        state.scratch.streams_a.raw(),
+                                        state.scratch.streams_b.raw(),
+                                        rows,
+                                        pos0,
+                                        verify_mode,
+                                    )?;
+                                    self.encode_shared_expert(
+                                        &enc_mix,
+                                        blk,
+                                        mw,
+                                        &state.scratch,
+                                        rows,
+                                    )?;
+                                    if n_hit_active > 0 {
+                                        let exp_cache = self
+                                            .experts
+                                            .lock()
+                                            .map_err(|_| anyhow!("experts mutex poisoned"))?;
+                                        let hit_at = if use_compact_tiles {
+                                            Some((state.scratch.active_tiles_hit.raw(), n_hit_active))
+                                        } else {
+                                            None
+                                        };
+                                        self.encode_routed_experts_pass(
+                                            &enc_mix,
+                                            &exp_cache,
+                                            mw.moe_idx,
+                                            &state.scratch,
+                                            state.scratch.slot_map_hit.raw(),
+                                            true,
+                                            rows,
+                                            true,
+                                            actual_tiles,
+                                            hit_at,
+                                            false,
+                                        )?;
+                                    }
+                                    enc_mix.endEncoding();
+                                    cb_mix.commit();
+                                    in_flight = Some(cb_mix);
+                                }
+                            } else if n_hit_active > 0 {
+                                // Non-overlapped Pass-1 hits (committed without wait when ping-pong is ON)
+                                let t_p1 = if prof_lvl >= 2 { Some(Instant::now()) } else { None };
                                 let cb_h = self.ctx.new_command_buffer();
                                 let enc_h = MetalContext::new_concurrent_encoder(&cb_h);
                                 let exp_cache = self
                                     .experts
                                     .lock()
                                     .map_err(|_| anyhow!("experts mutex poisoned"))?;
+                                let hit_at = if use_compact_tiles {
+                                    Some((state.scratch.active_tiles_hit.raw(), n_hit_active))
+                                } else {
+                                    None
+                                };
                                 self.encode_routed_experts_pass(
                                     &enc_h,
                                     &exp_cache,
@@ -5804,155 +7339,276 @@ impl NemoChonkEngine {
                                     rows,
                                     true,
                                     actual_tiles,
+                                    hit_at,
+                                    false,
                                 )?;
                                 enc_h.endEncoding();
                                 cb_h.commit();
-                                in_flight = Some(cb_h);
-                            }
-
-                            for (w_idx, wave_loads) in waves.iter().enumerate() {
-                                let p = w_idx & 1;
-                                {
-                                    let wave_map = state.scratch.slot_map_wave[p]
-                                        .as_mut_slice::<u32>(hp.n_expert);
-                                    wave_map.fill(UNMAPPED_SLOT);
-                                    for &(e, slot) in wave_loads {
-                                        wave_map[e as usize] = slot;
+                                if use_pingpong && prof_lvl < 2 {
+                                    in_flight = Some(cb_h);
+                                } else {
+                                    let t_w = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+                                    crate::metal::wait_command_buffer_if(&cb_h, false);
+                                    if let Some(s) = t_w {
+                                        prof.gpu_wait_ms += s.elapsed().as_secs_f64() * 1e3;
+                                    }
+                                    if let Some(s) = t_p1 {
+                                        prof.pass1_ms += s.elapsed().as_secs_f64() * 1e3;
                                     }
                                 }
-                                {
-                                    let exp_cache = self
-                                        .experts
-                                        .lock()
-                                        .map_err(|_| anyhow!("experts mutex poisoned"))?;
-                                    exp_cache.load_misses_parallel(
-                                        mw.moe_idx,
-                                        wave_loads,
-                                        &self.ssd,
-                                    )?;
+                            }
+
+                            if use_pingpong && prof_lvl < 2 {
+                                // Double-buffered Ping-Pong Wave Streaming + GPU/NVMe Overlap:
+                                //   - CPU loads Wave 0 into `bank 0` while `cb_mix` (or `cb_h`) runs on GPU;
+                                //   - Wait `in_flight`, commit `cb_w0` WITHOUT waiting yet;
+                                //   - CPU loads Wave 1 into `bank 1`, wait `cb_w0`, commit `cb_w1`, etc.!
+                                for (w_idx, wave_loads) in waves.iter().enumerate() {
+                                    let p = w_idx & 1;
+                                    let n_wave_active = {
+                                        let t_m = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+                                        let wave_map = state.scratch.slot_map_wave[p]
+                                            .as_mut_slice::<u32>(hp.n_expert);
+                                        wave_map.fill(UNMAPPED_SLOT);
+                                        for &(e, slot) in wave_loads {
+                                            wave_map[e as usize] = slot;
+                                        }
+                                        let na = if actual_tiles > 0 {
+                                            if use_compact_tiles {
+                                                let te = state
+                                                    .scratch
+                                                    .grp_tile_expert
+                                                    .as_slice::<u32>(actual_tiles);
+                                                let dst = state.scratch.active_tiles_wave[p]
+                                                    .as_mut_slice::<u32>(actual_tiles);
+                                                build_active_tile_list(te, wave_map, dst)
+                                            } else {
+                                                actual_tiles
+                                            }
+                                        } else {
+                                            0
+                                        };
+                                        if let Some(s) = t_m {
+                                            prof.cpu_plan_ms += s.elapsed().as_secs_f64() * 1e3;
+                                            if na > 0 {
+                                                prof.total_actual_tiles += actual_tiles;
+                                                prof.total_active_tiles += na;
+                                            }
+                                        }
+                                        na
+                                    };
+                                    {
+                                        let t_io = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+                                        let exp_cache = self
+                                            .experts
+                                            .lock()
+                                            .map_err(|_| anyhow!("experts mutex poisoned"))?;
+                                        exp_cache.load_misses_parallel(
+                                            mw.moe_idx,
+                                            wave_loads,
+                                            &self.ssd,
+                                        )?;
+                                        if let Some(s) = t_io {
+                                            prof.nvme_io_ms += s.elapsed().as_secs_f64() * 1e3;
+                                        }
+                                    }
+
+                                    // Wait on previous CB (`cb_mix`, `cb_h`, or `cb_{w-1}`) before
+                                    // committing `cb_w` — guarantees `bank[1 - p]` and `slot_map_wave[1 - p]`
+                                    // are free before Wave `w + 1` mutates them!
+                                    if let Some(prev_cb) = in_flight.take() {
+                                        let t_w = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+                                        crate::metal::wait_command_buffer_if(&prev_cb, false);
+                                        if let Some(s) = t_w {
+                                            prof.gpu_wait_ms += s.elapsed().as_secs_f64() * 1e3;
+                                        }
+                                        if let Some(err) = prev_cb.error() {
+                                            bail!(
+                                                "Metal CB failed in NemoChonk prefill wave (blk.{b_idx}): {}",
+                                                err.localizedDescription()
+                                            );
+                                        }
+                                    }
+
+                                    if n_wave_active > 0 {
+                                        let cb_w = self.ctx.new_command_buffer();
+                                        let enc_w = MetalContext::new_concurrent_encoder(&cb_w);
+                                        let exp_cache = self
+                                            .experts
+                                            .lock()
+                                            .map_err(|_| anyhow!("experts mutex poisoned"))?;
+                                        let wave_at = if use_compact_tiles {
+                                            Some((
+                                                state.scratch.active_tiles_wave[p].raw(),
+                                                n_wave_active,
+                                            ))
+                                        } else {
+                                            None
+                                        };
+                                        self.encode_routed_experts_pass(
+                                            &enc_w,
+                                            &exp_cache,
+                                            mw.moe_idx,
+                                            &state.scratch,
+                                            state.scratch.slot_map_wave[p].raw(),
+                                            true,
+                                            rows,
+                                            true,
+                                            actual_tiles,
+                                            wave_at,
+                                            false,
+                                        )?;
+                                        enc_w.endEncoding();
+                                        cb_w.commit();
+                                        in_flight = Some(cb_w);
+                                    }
                                 }
 
-                                // Wait on the previous CB (`cb_h` or `cb_{w-1}`) before committing
-                                // `cb_w` — guarantees `bank[1 - p]` and `slot_map_wave[1 - p]` are
-                                // free before Wave `w + 1` mutates them!
-                                if let Some(prev_cb) = in_flight.take() {
-                                    crate::metal::wait_command_buffer_if(&prev_cb, false);
-                                    if let Some(err) = prev_cb.error() {
+                                if let Some(last_cb) = in_flight.take() {
+                                    let t_w = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+                                    crate::metal::wait_command_buffer_if(&last_cb, false);
+                                    if let Some(s) = t_w {
+                                        prof.gpu_wait_ms += s.elapsed().as_secs_f64() * 1e3;
+                                    }
+                                    if let Some(err) = last_cb.error() {
                                         bail!(
                                             "Metal CB failed in NemoChonk prefill wave (blk.{b_idx}): {}",
                                             err.localizedDescription()
                                         );
                                     }
                                 }
-
-                                if actual_tiles > 0 {
-                                    let cb_w = self.ctx.new_command_buffer();
-                                    let enc_w = MetalContext::new_concurrent_encoder(&cb_w);
-                                    let exp_cache = self
-                                        .experts
-                                        .lock()
-                                        .map_err(|_| anyhow!("experts mutex poisoned"))?;
-                                    self.encode_routed_experts_pass(
-                                        &enc_w,
-                                        &exp_cache,
-                                        mw.moe_idx,
-                                        &state.scratch,
-                                        state.scratch.slot_map_wave[p].raw(),
-                                        true,
-                                        rows,
-                                        true,
-                                        actual_tiles,
-                                    )?;
-                                    enc_w.endEncoding();
-                                    cb_w.commit();
-                                    in_flight = Some(cb_w);
-                                }
-                            }
-
-                            if let Some(last_cb) = in_flight.take() {
-                                crate::metal::wait_command_buffer_if(&last_cb, false);
-                                if let Some(err) = last_cb.error() {
-                                    bail!(
-                                        "Metal CB failed in NemoChonk prefill wave (blk.{b_idx}): {}",
-                                        err.localizedDescription()
-                                    );
-                                }
-                            }
-                        } else {
-                            // Serial Pass-1 + transient wave fallback (`NEMOCHONK_PREFILL_PINGPONG=0` or `trans_cap < 16`)
-                            if n_hits > 0 && actual_tiles > 0 {
-                                let cb_h = self.ctx.new_command_buffer();
-                                let enc_h = MetalContext::new_concurrent_encoder(&cb_h);
-                                let exp_cache = self
-                                    .experts
-                                    .lock()
-                                    .map_err(|_| anyhow!("experts mutex poisoned"))?;
-                                self.encode_routed_experts_pass(
-                                    &enc_h,
-                                    &exp_cache,
-                                    mw.moe_idx,
-                                    &state.scratch,
-                                    state.scratch.slot_map_hit.raw(),
-                                    true,
-                                    rows,
-                                    true,
-                                    actual_tiles,
-                                )?;
-                                enc_h.endEncoding();
-                                cb_h.commit();
-                                crate::metal::wait_command_buffer_if(&cb_h, false);
-                            }
-
-                            for wave_loads in &waves {
-                                {
-                                    let miss_map = state
-                                        .scratch
-                                        .slot_map_miss
-                                        .as_mut_slice::<u32>(hp.n_expert);
-                                    miss_map.fill(UNMAPPED_SLOT);
-                                    for &(e, slot) in wave_loads {
-                                        miss_map[e as usize] = slot;
+                            } else {
+                                // Serial wave path (`NEMOCHONK_PREFILL_PINGPONG=0`, `trans_cap < 16`, or `prof_lvl >= 2`)
+                                for wave_loads in &waves {
+                                    let n_wave_active = {
+                                        let t_m = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+                                        let miss_map = state
+                                            .scratch
+                                            .slot_map_miss
+                                            .as_mut_slice::<u32>(hp.n_expert);
+                                        miss_map.fill(UNMAPPED_SLOT);
+                                        for &(e, slot) in wave_loads {
+                                            miss_map[e as usize] = slot;
+                                        }
+                                        let na = if actual_tiles > 0 {
+                                            if use_compact_tiles {
+                                                let te = state
+                                                    .scratch
+                                                    .grp_tile_expert
+                                                    .as_slice::<u32>(actual_tiles);
+                                                let dst = state.scratch.active_tiles_wave[0]
+                                                    .as_mut_slice::<u32>(actual_tiles);
+                                                build_active_tile_list(te, miss_map, dst)
+                                            } else {
+                                                actual_tiles
+                                            }
+                                        } else {
+                                            0
+                                        };
+                                        if let Some(s) = t_m {
+                                            prof.cpu_plan_ms += s.elapsed().as_secs_f64() * 1e3;
+                                            if na > 0 {
+                                                prof.total_actual_tiles += actual_tiles;
+                                                prof.total_active_tiles += na;
+                                            }
+                                        }
+                                        na
+                                    };
+                                    {
+                                        let t_io = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+                                        let exp_cache = self
+                                            .experts
+                                            .lock()
+                                            .map_err(|_| anyhow!("experts mutex poisoned"))?;
+                                        exp_cache.load_misses_parallel(
+                                            mw.moe_idx,
+                                            wave_loads,
+                                            &self.ssd,
+                                        )?;
+                                        if let Some(s) = t_io {
+                                            prof.nvme_io_ms += s.elapsed().as_secs_f64() * 1e3;
+                                        }
+                                    }
+                                    if let Some(prev_cb) = in_flight.take() {
+                                        let t_w = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+                                        crate::metal::wait_command_buffer_if(&prev_cb, false);
+                                        if let Some(s) = t_w {
+                                            prof.gpu_wait_ms += s.elapsed().as_secs_f64() * 1e3;
+                                        }
+                                        if let Some(err) = prev_cb.error() {
+                                            bail!(
+                                                "Metal CB failed in NemoChonk prefill wave (blk.{b_idx}): {}",
+                                                err.localizedDescription()
+                                            );
+                                        }
+                                    }
+                                    if n_wave_active > 0 {
+                                        let t_w = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+                                        let cb_w = self.ctx.new_command_buffer();
+                                        let enc_w = MetalContext::new_concurrent_encoder(&cb_w);
+                                        let exp_cache = self
+                                            .experts
+                                            .lock()
+                                            .map_err(|_| anyhow!("experts mutex poisoned"))?;
+                                        let wave_at = if use_compact_tiles {
+                                            Some((
+                                                state.scratch.active_tiles_wave[0].raw(),
+                                                n_wave_active,
+                                            ))
+                                        } else {
+                                            None
+                                        };
+                                        self.encode_routed_experts_pass(
+                                            &enc_w,
+                                            &exp_cache,
+                                            mw.moe_idx,
+                                            &state.scratch,
+                                            state.scratch.slot_map_miss.raw(),
+                                            true,
+                                            rows,
+                                            true,
+                                            actual_tiles,
+                                            wave_at,
+                                            false,
+                                        )?;
+                                        enc_w.endEncoding();
+                                        cb_w.commit();
+                                        crate::metal::wait_command_buffer_if(&cb_w, false);
+                                        if let Some(s) = t_w {
+                                            let dt = s.elapsed().as_secs_f64() * 1e3;
+                                            prof.gpu_wait_ms += dt;
+                                            prof.waves_gpu_ms += dt;
+                                        }
                                     }
                                 }
-                                {
-                                    let exp_cache = self
-                                        .experts
-                                        .lock()
-                                        .map_err(|_| anyhow!("experts mutex poisoned"))?;
-                                    exp_cache.load_misses_parallel(
-                                        mw.moe_idx,
-                                        wave_loads,
-                                        &self.ssd,
-                                    )?;
-                                }
-                                if actual_tiles > 0 {
-                                    let cb_w = self.ctx.new_command_buffer();
-                                    let enc_w = MetalContext::new_concurrent_encoder(&cb_w);
-                                    let exp_cache = self
-                                        .experts
-                                        .lock()
-                                        .map_err(|_| anyhow!("experts mutex poisoned"))?;
-                                    self.encode_routed_experts_pass(
-                                        &enc_w,
-                                        &exp_cache,
-                                        mw.moe_idx,
-                                        &state.scratch,
-                                        state.scratch.slot_map_miss.raw(),
-                                        true,
-                                        rows,
-                                        true,
-                                        actual_tiles,
-                                    )?;
-                                    enc_w.endEncoding();
-                                    cb_w.commit();
-                                    crate::metal::wait_command_buffer_if(&cb_w, false);
+                                if let Some(last_cb) = in_flight.take() {
+                                    let t_w = if prof_lvl > 0 { Some(Instant::now()) } else { None };
+                                    crate::metal::wait_command_buffer_if(&last_cb, false);
+                                    if let Some(s) = t_w {
+                                        prof.gpu_wait_ms += s.elapsed().as_secs_f64() * 1e3;
+                                    }
+                                    if let Some(err) = last_cb.error() {
+                                        bail!(
+                                            "Metal CB failed in NemoChonk prefill wave (blk.{b_idx}): {}",
+                                            err.localizedDescription()
+                                        );
+                                    }
                                 }
                             }
-                        }
 
-                        cb = self.ctx.new_command_buffer();
-                        enc = MetalContext::new_concurrent_encoder(&cb);
-                        self.encode_moe_combine_and_write(&enc, blk, mw, &state.scratch, rows)?;
+                            cb = self.ctx.new_command_buffer();
+                            enc = MetalContext::new_concurrent_encoder(&cb);
+                            let t_c = if prof_lvl >= 2 { Some(Instant::now()) } else { None };
+                            self.encode_moe_combine_and_write(&enc, blk, mw, &state.scratch, rows)?;
+                            if let Some(s) = t_c {
+                                enc.endEncoding();
+                                cb.commit();
+                                crate::metal::wait_command_buffer_if(&cb, false);
+                                prof.combine_ms += s.elapsed().as_secs_f64() * 1e3;
+                                cb = self.ctx.new_command_buffer();
+                                enc = MetalContext::new_concurrent_encoder(&cb);
+                            }
+                        }
                     }
                 }
             }
@@ -5974,7 +7630,18 @@ impl NemoChonkEngine {
         }
 
         // Final Readout (`ncr_read_norm` with `hc_head_read` + `output_norm`) & LM Head
+        let t_lm = if prof_lvl >= 2 {
+            enc.endEncoding();
+            cb.commit();
+            crate::metal::wait_command_buffer_if(&cb, is_full_res);
+            cb = self.ctx.new_command_buffer();
+            enc = MetalContext::new_concurrent_encoder(&cb);
+            Some(Instant::now())
+        } else {
+            None
+        };
         let mut argmax_computed = false;
+        let mut used_cauchy_argmax = false;
         if compute_logits > 0 {
             let (logit_rows, row_offset) = if compute_logits == 1 {
                 (1usize, rows - 1)
@@ -6003,39 +7670,62 @@ impl NemoChonkEngine {
             );
             MetalContext::barrier_all(&enc);
 
-            self.encode_lm_head(
-                &enc,
-                state.scratch.norm_x.raw(),
-                state.scratch.logits.raw(),
-                logit_rows,
-            )?;
-            MetalContext::barrier_all(&enc);
-
-            if greedy_argmax && logit_rows == 1 {
-                let ap = InkArgmaxParams {
-                    vocab_unpadded: hp.vocab_size as u32,
-                    pad0: 0,
-                    pad1: 0,
-                    pad2: 0,
-                };
-                MetalContext::dispatch_1d(
+            if logit_rows == 1
+                && greedy_argmax
+                && self.output_weight_dtype == GgmlType::IQ4_XS
+                && nemochonk_cauchy_lm_head_enabled()
+                && let Some(ref cauchy) = self.cauchy_lm_head
+            {
+                self.encode_lm_head_cauchy_t1(
                     &enc,
-                    self.ctx.pipeline("ink_argmax_f32")?,
-                    &[
-                        (state.scratch.logits.raw(), 0),
-                        (state.scratch.argmax_id.raw(), 0),
-                    ],
-                    &[(2, bytemuck::bytes_of(&ap))],
-                    (1, 1, 1),
-                    (256, 1, 1),
-                );
+                    cauchy,
+                    state.scratch.norm_x.raw(),
+                    state.scratch.cauchy_state.raw(),
+                )?;
+                used_cauchy_argmax = true;
                 argmax_computed = true;
+            } else {
+                self.encode_lm_head(
+                    &enc,
+                    state.scratch.norm_x.raw(),
+                    state.scratch.logits.raw(),
+                    logit_rows,
+                )?;
+                MetalContext::barrier_all(&enc);
+
+                if greedy_argmax && logit_rows == 1 {
+                    let ap = InkArgmaxParams {
+                        vocab_unpadded: hp.vocab_size as u32,
+                        pad0: 0,
+                        pad1: 0,
+                        pad2: 0,
+                    };
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        self.ctx.pipeline("ink_argmax_f32")?,
+                        &[
+                            (state.scratch.logits.raw(), 0),
+                            (state.scratch.argmax_id.raw(), 0),
+                        ],
+                        &[(2, bytemuck::bytes_of(&ap))],
+                        (1, 1, 1),
+                        (256, 1, 1),
+                    );
+                    argmax_computed = true;
+                }
             }
         }
 
         enc.endEncoding();
         cb.commit();
+        let t_wf = if prof_lvl > 0 { Some(Instant::now()) } else { None };
         crate::metal::wait_command_buffer_if(&cb, is_full_res);
+        if let Some(s) = t_wf {
+            prof.final_wait_ms += s.elapsed().as_secs_f64() * 1e3;
+        }
+        if let Some(s) = t_lm {
+            prof.lm_head_ms += s.elapsed().as_secs_f64() * 1e3;
+        }
         if let Some(err) = cb.error() {
             bail!(
                 "Metal command buffer failed in NemoChonk forward: {}",
@@ -6043,10 +7733,57 @@ impl NemoChonkEngine {
             );
         }
 
+        if let Some(t_start) = t_fwd_start {
+            let total_ms = t_start.elapsed().as_secs_f64() * 1e3;
+            let tile_pct = if prof.total_actual_tiles > 0 {
+                100.0 * prof.total_active_tiles as f64 / prof.total_actual_tiles as f64
+            } else {
+                0.0
+            };
+            if prof_lvl >= 2 {
+                eprintln!(
+                    "[nemochonk-prof L2] rows={rows} total={total_ms:.1}ms | embed={:.1} gdp={:.1} dsa={:.1} dense_ffn={:.1} router={:.1} shared={:.1} pass1={:.1} waves_gpu={:.1} nvme={:.1} combine={:.1} lm_head={:.1} plan={:.1} | waves={} cold={} tiles={}/{} ({tile_pct:.1}%)",
+                    prof.embed_ms,
+                    prof.gdp_ms,
+                    prof.dsa_ms,
+                    prof.dense_ffn_ms,
+                    prof.router_ms,
+                    prof.shared_ms,
+                    prof.pass1_ms,
+                    prof.waves_gpu_ms,
+                    prof.nvme_io_ms,
+                    prof.combine_ms,
+                    prof.lm_head_ms,
+                    prof.cpu_plan_ms,
+                    prof.n_waves,
+                    prof.n_cold_exps,
+                    prof.total_active_tiles,
+                    prof.total_actual_tiles,
+                );
+            } else {
+                eprintln!(
+                    "[nemochonk-prof L1] rows={rows} total={total_ms:.1}ms | embed={:.1} cb1_wait={:.1} plan={:.1} nvme={:.1} gpu_wait={:.1} final_wait={:.1} | waves={} cold={} tiles={}/{} ({tile_pct:.1}%)",
+                    prof.embed_ms,
+                    prof.cb1_wait_ms,
+                    prof.cpu_plan_ms,
+                    prof.nvme_io_ms,
+                    prof.gpu_wait_ms,
+                    prof.final_wait_ms,
+                    prof.n_waves,
+                    prof.n_cold_exps,
+                    prof.total_active_tiles,
+                    prof.total_actual_tiles,
+                );
+            }
+        }
+
         if !verify_mode {
             state.seq_pos += rows;
         }
-        if argmax_computed {
+        if used_cauchy_argmax {
+            let (best_idx, _) = nc_cauchy_read_winner(&state.scratch.cauchy_state);
+            Ok(Some(best_idx))
+        } else if argmax_computed {
             Ok(Some(state.scratch.argmax_id.as_slice::<u32>(1)[0]))
         } else {
             Ok(None)
@@ -6141,6 +7878,7 @@ impl NemoChonkRuntime {
         prompt_ids: &[u32],
         sampling: SamplingParams,
         rng: &mut Rng64,
+        want_logprobs: bool,
     ) -> Result<(u32, f64)> {
         if prompt_ids.is_empty() {
             bail!("Cannot prefill empty prompt");
@@ -6180,12 +7918,12 @@ impl NemoChonkRuntime {
                 &prompt_ids[offset..offset + chunk],
                 if is_last { 1 } else { 0 },
                 false,
-                is_last && greedy,
+                is_last && greedy && !want_logprobs,
             )?;
             offset += chunk;
         }
 
-        let first_tok = if greedy {
+        let first_tok = if greedy && !want_logprobs {
             last_argmax.unwrap_or_else(|| {
                 sample_from_logits(self.engine.logits_row(&self.state, 0), sampling, rng) as u32
             })
@@ -6243,19 +7981,42 @@ impl NemoChonkRuntime {
         self.sam.feed_token(cur_tok);
 
         let mut copy_win = ContextCopyWindow::default();
+        let is_full_res = self.engine.is_full_resident();
+        let cost_cap_on = nemochonk_moe_cost_cap_enabled();
+        let (base_hits, base_misses) = self.engine.slru_hit_miss_counts();
+        let mut decode_step = 0usize;
 
         while stats.tokens_generated < max_tokens && self.state.seq_pos < self.state.max_seq {
             let rem_tokens = max_tokens - stats.tokens_generated;
             let rem_ctx = self.state.max_seq - self.state.seq_pos;
 
-            // Zero-RAM ContextCopyOnly speculation (`ContextCopyWindow` 7->15 + SAM)
+            // Zero-RAM ContextCopyOnly speculation (`ContextCopyWindow` 7->15 + SAM + GlobalSAM),
+            // dynamically capped by live SLRU hit rate (`NEMOCHONK_MOE_COST_CAP`) when streaming!
             if use_spec && greedy && !want_lp && rem_tokens >= 2 && rem_ctx >= 2 {
+                let (cur_hits, cur_misses) = self.engine.slru_hit_miss_counts();
+                let dh = cur_hits.saturating_sub(base_hits);
+                let dm = cur_misses.saturating_sub(base_misses);
+                let live_hit = if dh + dm > 0 {
+                    dh as f64 / (dh + dm) as f64
+                } else {
+                    self.engine.slru_hit_rate()
+                };
+                let slru_cap = nemochonk_slru_verify_width_cap(
+                    is_full_res,
+                    cost_cap_on,
+                    decode_step,
+                    live_hit,
+                );
                 let max_k = (NEMOCHONK_MAX_VERIFY_T - 1)
+                    .min(slru_cap)
                     .min(rem_tokens.saturating_sub(1))
                     .min(rem_ctx.saturating_sub(1));
                 let draft_limit = copy_win.current_window(max_k);
                 let draft_opt = self.sam.propose(draft_limit).or_else(|| {
                     self.global_sam.as_ref().and_then(|gs| {
+                        if !gs.is_enabled() {
+                            return None;
+                        }
                         let tail_start = self.history.len().saturating_sub(64);
                         gs.propose_suffix(&self.history[tail_start..], draft_limit)
                     })
@@ -6275,6 +8036,7 @@ impl NemoChonkRuntime {
                         true,
                         false,
                     )?;
+                    decode_step += 1;
                     stats.verify_steps += 1;
                     stats.draft_proposed += k_prop;
 
@@ -6348,6 +8110,7 @@ impl NemoChonkRuntime {
                 false,
                 greedy && !want_lp,
             )?;
+            decode_step += 1;
             let next_tok = if greedy && !want_lp {
                 am.unwrap_or_else(|| {
                     sample_from_logits(self.engine.logits_row(&self.state, 0), sampling, rng) as u32
@@ -6377,6 +8140,11 @@ impl NemoChonkRuntime {
             self.sam.feed_token(cur_tok);
         }
 
+        if let Some(ref gs) = self.global_sam
+            && gs.is_enabled()
+        {
+            gs.ingest_request(&self.history);
+        }
         self.engine.save_expert_profile();
         stats.decode_sec = t_start.elapsed().as_secs_f64();
         stats.tok_per_sec = stats.tokens_generated as f64 / stats.decode_sec.max(1e-6);
@@ -6427,12 +8195,18 @@ impl NemoChonkBundle {
             );
         }
 
+        let gsam_cfg = GlobalSamConfig::from_env();
+        let global_sam = if gsam_cfg.enabled {
+            Some(Arc::new(GlobalSamCache::new(gsam_cfg)))
+        } else {
+            None
+        };
         let rt = NemoChonkRuntime {
             engine,
             state,
             opts,
             load_ms,
-            global_sam: None,
+            global_sam,
             history: Vec::new(),
             sam: SuffixAutomatonDrafter::new(),
         };
@@ -6539,7 +8313,7 @@ impl NemoChonkBundle {
         if let Some(ref store) = self.telemetry {
             store.begin_prefill(prompt_len, 0);
         }
-        let (first_tok, pp_sec) = rt.prefill(&prompt_ids, sampling, &mut rng)?;
+        let (first_tok, pp_sec) = rt.prefill(&prompt_ids, sampling, &mut rng, req.logprobs)?;
         if let Some(ref store) = self.telemetry {
             store.finish_prefill(prompt_len, 0, pp_sec);
         }
@@ -6707,8 +8481,8 @@ impl NemoChonkBundle {
         };
         let mut rng = Rng64::new(42);
         // Warmup short pass before timing pp_len
-        let _ = rt.prefill(&pp_ids[..pp_len.min(64)], greedy, &mut rng)?;
-        let (_, pp_sec) = rt.prefill(&pp_ids, greedy, &mut rng)?;
+        let _ = rt.prefill(&pp_ids[..pp_len.min(64)], greedy, &mut rng, false)?;
+        let (_, pp_sec) = rt.prefill(&pp_ids, greedy, &mut rng, false)?;
         let pp_tps = pp_len as f64 / pp_sec.max(1e-6);
         if !quiet {
             println!("  Prefill pp{pp_len} : {pp_tps:8.2} tok/s  ({pp_sec:.3} s)");
@@ -6741,7 +8515,7 @@ impl NemoChonkBundle {
                 Some("off"),
                 false,
             )?;
-            let (first_tok, _) = rt.prefill(&ids, greedy, &mut rng)?;
+            let (first_tok, _) = rt.prefill(&ids, greedy, &mut rng, false)?;
             let st = rt.decode(
                 first_tok,
                 tg_len,
@@ -6779,7 +8553,7 @@ impl NemoChonkBundle {
                     Some("off"),
                     false,
                 )?;
-                let (first_tok, _) = rt.prefill(&ids, greedy, &mut rng)?;
+                let (first_tok, _) = rt.prefill(&ids, greedy, &mut rng, false)?;
                 let st = rt.decode(
                     first_tok,
                     tg_len,
@@ -6911,7 +8685,7 @@ pub fn run_generate(
 
     let sampling = SamplingParams { temperature, top_p };
     let mut rng = Rng64::from_entropy();
-    let (first_tok, pp_sec) = rt.prefill(&prompt_ids, sampling, &mut rng)?;
+    let (first_tok, pp_sec) = rt.prefill(&prompt_ids, sampling, &mut rng, false)?;
 
     let mut dec = NemoChonkStreamDecoder::new(thinking);
     let stdout = io::stdout();
@@ -7014,7 +8788,7 @@ pub fn run_chat(
             configured_effort.as_deref(),
             thinking,
         )?;
-        let (first_tok, _) = rt.prefill(&prompt_ids, sampling, &mut rng)?;
+        let (first_tok, _) = rt.prefill(&prompt_ids, sampling, &mut rng, false)?;
 
         print!("NemoChonk> ");
         io::stdout().flush()?;
@@ -8211,9 +9985,11 @@ mod tests {
                 n_out: i_dim as u32,
                 k_used: k_test as u32,
                 use_slot_map: 1,
-                pad0: 0,
+                use_active_tiles: 0,
                 exp_stride: stride as u64,
                 extra_off: 0,
+                active_tile_count: 0,
+                fast_stage: 1,
             };
             let dn_p_slru = NcmMoeParams {
                 rows: rows_t as u32,
@@ -8221,9 +9997,11 @@ mod tests {
                 n_out: l_dim as u32,
                 k_used: k_test as u32,
                 use_slot_map: 1,
-                pad0: 0,
+                use_active_tiles: 0,
                 exp_stride: stride as u64,
                 extra_off: up_exp_b as u64,
+                active_tile_count: 0,
+                fast_stage: 1,
             };
             let up_p_res = NcmMoeParams { use_slot_map: 0, ..up_p_slru };
             let dn_p_res = NcmMoeParams { use_slot_map: 0, ..dn_p_slru };
@@ -8296,9 +10074,9 @@ mod tests {
                         (lat_buf.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
                         (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
                         (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
-                        (hit_map_buf.raw(), 0), (grp_h.raw(), 0),
+                        (hit_map_buf.raw(), 0), (grp_h.raw(), 0), (grp_meta.raw(), 0),
                     ],
-                    &[(11, bytemuck::bytes_of(&up_p_res))],
+                    &[(12, bytemuck::bytes_of(&up_p_res))],
                     (i_dim.div_ceil(32), 16, 1), (128, 1, 1),
                 );
                 MetalContext::barrier_all(enc);
@@ -8308,9 +10086,9 @@ mod tests {
                         (dec_h.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
                         (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
                         (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
-                        (hit_map_buf.raw(), 0), (grp_y.raw(), 0),
+                        (hit_map_buf.raw(), 0), (grp_y.raw(), 0), (grp_meta.raw(), 0),
                     ],
-                    &[(11, bytemuck::bytes_of(&dn_p_res))],
+                    &[(12, bytemuck::bytes_of(&dn_p_res))],
                     (l_dim.div_ceil(32), 16, 1), (128, 1, 1),
                 );
             });
@@ -8830,9 +10608,11 @@ mod tests {
             n_out: i_dim as u32,
             k_used: k_u as u32,
             use_slot_map: 0,
-            pad0: 0,
+            use_active_tiles: 0,
             exp_stride: stride as u64,
             extra_off: 0,
+            active_tile_count: 0,
+            fast_stage: 1,
         };
         let dn_p_res = NcmMoeParams {
             k_dim: i_dim as u32,
@@ -8865,9 +10645,9 @@ mod tests {
                     (lat_buf.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
                     (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
                     (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
-                    (dummy_map.raw(), 0), (ref_h.raw(), 0),
+                    (dummy_map.raw(), 0), (ref_h.raw(), 0), (grp_meta.raw(), 0),
                 ],
-                &[(11, bytemuck::bytes_of(&up_p_res))],
+                &[(12, bytemuck::bytes_of(&up_p_res))],
                 (i_dim.div_ceil(32), 32, 1),
                 (128, 1, 1),
             );
@@ -8879,9 +10659,9 @@ mod tests {
                     (ref_h.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
                     (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
                     (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
-                    (dummy_map.raw(), 0), (ref_y.raw(), 0),
+                    (dummy_map.raw(), 0), (ref_y.raw(), 0), (grp_meta.raw(), 0),
                 ],
-                &[(11, bytemuck::bytes_of(&dn_p_res))],
+                &[(12, bytemuck::bytes_of(&dn_p_res))],
                 (l_dim.div_ceil(32), 32, 1),
                 (128, 1, 1),
             );
@@ -8936,9 +10716,9 @@ mod tests {
                     (lat_buf.raw(), 0), (slab_buf.raw(), 0), (iq_tbl.raw(), 0),
                     (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
                     (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
-                    (map_hit.raw(), 0), (pp_h.raw(), 0),
+                    (map_hit.raw(), 0), (pp_h.raw(), 0), (grp_meta.raw(), 0),
                 ],
-                &[(11, bytemuck::bytes_of(&up_p_slru))],
+                &[(12, bytemuck::bytes_of(&up_p_slru))],
                 (i_dim.div_ceil(32), actual_tiles, 1),
                 (128, 1, 1),
             );
@@ -8950,9 +10730,9 @@ mod tests {
                     (pp_h.raw(), 0), (slab_buf.raw(), 0), (iq_tbl.raw(), 0),
                     (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
                     (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
-                    (map_hit.raw(), 0), (pp_y.raw(), 0),
+                    (map_hit.raw(), 0), (pp_y.raw(), 0), (grp_meta.raw(), 0),
                 ],
-                &[(11, bytemuck::bytes_of(&dn_p_slru))],
+                &[(12, bytemuck::bytes_of(&dn_p_slru))],
                 (l_dim.div_ceil(32), actual_tiles, 1),
                 (128, 1, 1),
             );
@@ -8984,9 +10764,9 @@ mod tests {
                     (lat_buf.raw(), 0), (slab_buf.raw(), 0), (iq_tbl.raw(), 0),
                     (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
                     (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
-                    (map_wave[p].raw(), 0), (pp_h.raw(), 0),
+                    (map_wave[p].raw(), 0), (pp_h.raw(), 0), (grp_meta.raw(), 0),
                 ],
-                &[(11, bytemuck::bytes_of(&up_p_slru))],
+                &[(12, bytemuck::bytes_of(&up_p_slru))],
                 (i_dim.div_ceil(32), actual_tiles, 1),
                 (128, 1, 1),
             );
@@ -8998,9 +10778,9 @@ mod tests {
                     (pp_h.raw(), 0), (slab_buf.raw(), 0), (iq_tbl.raw(), 0),
                     (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
                     (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
-                    (map_wave[p].raw(), 0), (pp_y.raw(), 0),
+                    (map_wave[p].raw(), 0), (pp_y.raw(), 0), (grp_meta.raw(), 0),
                 ],
-                &[(11, bytemuck::bytes_of(&dn_p_slru))],
+                &[(12, bytemuck::bytes_of(&dn_p_slru))],
                 (l_dim.div_ceil(32), actual_tiles, 1),
                 (128, 1, 1),
             );
@@ -9093,6 +10873,7 @@ mod tests {
                 total_slab_bytes,
                 profile_path: None,
                 profile_loaded: false,
+                coact: CoactTable::new(1, 512),
             }
         };
 
@@ -9325,9 +11106,11 @@ mod tests {
                 n_out: i_dim as u32,
                 k_used: k_test as u32,
                 use_slot_map: 1,
-                pad0: 0,
+                use_active_tiles: 0,
                 exp_stride: stride as u64,
                 extra_off: 0,
+                active_tile_count: 0,
+                fast_stage: 1,
             };
             let dn_p = NcmMoeParams {
                 k_dim: i_dim as u32,
@@ -9388,9 +11171,9 @@ mod tests {
                                 (lat_buf.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
                                 (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
                                 (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
-                                (map_b.raw(), 0), (out_h.raw(), 0),
+                                (map_b.raw(), 0), (out_h.raw(), 0), (grp_meta.raw(), 0),
                             ],
-                            &[(11, bytemuck::bytes_of(&up_p))],
+                            &[(12, bytemuck::bytes_of(&up_p))],
                             (i_dim.div_ceil(32), actual_tiles, 1),
                             (128, 1, 1),
                         );
@@ -9403,9 +11186,9 @@ mod tests {
                                 (out_h.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
                                 (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
                                 (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
-                                (map_b.raw(), 0), (out_y.raw(), 0),
+                                (map_b.raw(), 0), (out_y.raw(), 0), (grp_meta.raw(), 0),
                             ],
-                            &[(11, bytemuck::bytes_of(&dn_p))],
+                            &[(12, bytemuck::bytes_of(&dn_p))],
                             (l_dim.div_ceil(32), actual_tiles, 1),
                             (128, 1, 1),
                         );
@@ -9446,5 +11229,1152 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 11: Tiled Dense F32 & BF16 MMA Prefill GEMM GPU Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_dense_mma_prefill_f32_and_bf16_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let mut seed = 0x55AA_1234_9876_FEDC_u64;
+
+        let shapes = [
+            (512usize, 3072usize, 64usize),
+            (24usize, 3072usize, 37usize),
+            (4usize, 3072usize, 37usize),
+            (72usize, 3072usize, 37usize),
+            (53usize, 1029usize, 19usize), // non-multiple of 32/16 on all axes
+        ];
+
+        for &(m, k, rows) in &shapes {
+            let x_bf16: Vec<u16> = (0..rows * k)
+                .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.12))
+                .collect();
+            let w_f32: Vec<f32> = (0..m * k)
+                .map(|_| lcg_f32(&mut seed) * 0.12)
+                .collect();
+            let w_bf16: Vec<u16> = w_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+
+            let x_buf = MtlBuffer::from_slice(dev, &x_bf16).unwrap();
+            let wf_buf = MtlBuffer::from_slice(dev, &w_f32).unwrap();
+            let wb_buf = MtlBuffer::from_slice(dev, &w_bf16).unwrap();
+
+            let y_f32_ref = MtlBuffer::alloc(dev, rows * m * 4).unwrap();
+            let y_f32_mma = MtlBuffer::alloc(dev, rows * m * 4).unwrap();
+            let y_fb_ref = MtlBuffer::alloc(dev, rows * m * 2).unwrap();
+            let y_fb_mma = MtlBuffer::alloc(dev, rows * m * 2).unwrap();
+            let y_bb_ref = MtlBuffer::alloc(dev, rows * m * 2).unwrap();
+            let y_bb_mma = MtlBuffer::alloc(dev, rows * m * 2).unwrap();
+
+            let p = NcDenseMatParams {
+                m: m as u32,
+                k: k as u32,
+                rows: rows as u32,
+                pad0: 0,
+            };
+
+            run_cb(&ctx, |enc| {
+                // F32 -> F32: scalar vs MMA
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("nc_f32_mat_bf16_to_f32").unwrap(),
+                    &[(x_buf.raw(), 0), (wf_buf.raw(), 0), (y_f32_ref.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(4), rows, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("nc_f32_mat_bf16_to_f32_mma").unwrap(),
+                    &[(x_buf.raw(), 0), (wf_buf.raw(), 0), (y_f32_mma.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(32), rows.div_ceil(32), 1),
+                    (128, 1, 1),
+                );
+                // F32 -> BF16: scalar vs MMA
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("nc_f32_mat_bf16_to_bf16").unwrap(),
+                    &[(x_buf.raw(), 0), (wf_buf.raw(), 0), (y_fb_ref.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(4), rows, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("nc_f32_mat_bf16_to_bf16_mma").unwrap(),
+                    &[(x_buf.raw(), 0), (wf_buf.raw(), 0), (y_fb_mma.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(32), rows.div_ceil(32), 1),
+                    (128, 1, 1),
+                );
+                // BF16 -> BF16: scalar vs MMA
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("nc_bf16_mat_bf16_to_bf16").unwrap(),
+                    &[(x_buf.raw(), 0), (wb_buf.raw(), 0), (y_bb_ref.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(4), rows, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("nc_bf16_mat_bf16_to_bf16_mma").unwrap(),
+                    &[(x_buf.raw(), 0), (wb_buf.raw(), 0), (y_bb_mma.raw(), 0)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(32), rows.div_ceil(32), 1),
+                    (128, 1, 1),
+                );
+            });
+
+            let f_ref = y_f32_ref.as_slice::<f32>(rows * m);
+            let f_mma = y_f32_mma.as_slice::<f32>(rows * m);
+            let mut max_f32 = 0.0f32;
+            for i in 0..rows * m {
+                max_f32 = max_f32.max((f_ref[i] - f_mma[i]).abs());
+            }
+            assert!(
+                max_f32 < 1e-4,
+                "nc_f32_mat_bf16_to_f32_mma mismatch for ({m},{k},{rows}): max_abs={max_f32}"
+            );
+
+            let fb_ref = y_fb_ref.as_slice::<u16>(rows * m);
+            let fb_mma = y_fb_mma.as_slice::<u16>(rows * m);
+            let mut max_fb = 0.0f32;
+            for i in 0..rows * m {
+                max_fb = max_fb.max((bf16_to_f32(fb_ref[i]) - bf16_to_f32(fb_mma[i])).abs());
+            }
+            assert!(
+                max_fb < 1e-2,
+                "nc_f32_mat_bf16_to_bf16_mma mismatch for ({m},{k},{rows}): max_abs={max_fb}"
+            );
+
+            let bb_ref = y_bb_ref.as_slice::<u16>(rows * m);
+            let bb_mma = y_bb_mma.as_slice::<u16>(rows * m);
+            let mut max_bb = 0.0f32;
+            for i in 0..rows * m {
+                max_bb = max_bb.max((bf16_to_f32(bb_ref[i]) - bf16_to_f32(bb_mma[i])).abs());
+            }
+            assert!(
+                max_bb < 1e-2,
+                "nc_bf16_mat_bf16_to_bf16_mma mismatch for ({m},{k},{rows}): max_abs={max_bb}"
+            );
+            eprintln!(
+                "  dense MMA ({m:3}x{k:4}, rows={rows:2}): f32->f32 max_abs={max_f32:.2e}, f32->bf16 max_abs={max_fb:.2e}, bf16->bf16 max_abs={max_bb:.2e}"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 12: Compact Wave Active Tile List + Fast Parallel sX||sW Staging Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_compact_wave_tiles_and_fast_stage_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let iq_tbl = MtlBuffer::from_slice(dev, &build_iq_tables_gpu_bytes()).unwrap();
+        let mut seed = 0x7711_2233_4455_6677_u64;
+
+        let (l_dim, i_dim, n_e_test, k_test, rows_t) = (256usize, 256usize, 16usize, 4usize, 12usize);
+        let total_slots = rows_t * k_test;
+        let lat_bf16: Vec<u16> = (0..rows_t * l_dim)
+            .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.35))
+            .collect();
+        let mut t_ids = Vec::with_capacity(total_slots);
+        for r in 0..rows_t {
+            for ki in 0..k_test {
+                t_ids.push(((r * 3 + ki * 5) % n_e_test) as u32);
+            }
+        }
+        let lat_buf = MtlBuffer::from_slice(dev, &lat_bf16).unwrap();
+        let ids_buf = MtlBuffer::from_slice(dev, &t_ids).unwrap();
+
+        let grp_slots = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+        let grp_toks = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+        let grp_exp = MtlBuffer::alloc(dev, 128 * 4).unwrap();
+        let grp_st = MtlBuffer::alloc(dev, 128 * 4).unwrap();
+        let grp_cnt = MtlBuffer::alloc(dev, 128 * 4).unwrap();
+        let grp_meta = MtlBuffer::alloc(dev, 16).unwrap();
+        let gbp = NcmGroupBuildParams {
+            total_slots: total_slots as u32,
+            n_expert: n_e_test as u32,
+            tile_bt: 32,
+            k_used: k_test as u32,
+        };
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ncm_moe_group_build").unwrap(),
+                &[
+                    (ids_buf.raw(), 0), (grp_slots.raw(), 0), (grp_toks.raw(), 0),
+                    (grp_exp.raw(), 0), (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&gbp))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+        });
+        let actual_tiles = grp_meta.as_slice::<u32>(1)[0] as usize;
+        assert!(actual_tiles > 0);
+        let tile_experts = grp_exp.as_slice::<u32>(actual_tiles).to_vec();
+
+        // Partition 16 experts across 3 disjoint wave slot maps (5 + 5 + 6)
+        let wave_ranges = [0..5usize, 5..10usize, 10..16usize];
+        let mut wave_maps = Vec::new();
+        let mut wave_active_bufs = Vec::new();
+        let mut wave_active_lens = Vec::new();
+        let mut sum_active = 0usize;
+        for range in &wave_ranges {
+            let mut m = vec![UNMAPPED_SLOT; n_e_test];
+            for e in range.clone() {
+                m[e] = e as u32;
+            }
+            let mut active = vec![0u32; actual_tiles];
+            let n_act = build_active_tile_list(&tile_experts, &m, &mut active);
+            sum_active += n_act;
+            wave_maps.push(MtlBuffer::from_slice(dev, &m).unwrap());
+            wave_active_bufs.push(MtlBuffer::from_slice(dev, &active).unwrap());
+            wave_active_lens.push(n_act);
+        }
+        assert_eq!(sum_active, actual_tiles, "disjoint waves must cover every tile exactly once");
+
+        for &dt in &[GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::IQ2_S, GgmlType::Q4_K] {
+            let suf = nc_moe_quant_suffix(dt).unwrap();
+            let up_rb = dt.row_bytes(l_dim);
+            let dn_rb = dt.row_bytes(i_dim);
+            let up_exp_b = i_dim * up_rb;
+            let dn_exp_b = l_dim * dn_rb;
+            let stride = up_exp_b + dn_exp_b;
+            let blk_b = dt.block_bytes();
+
+            let mut raw_exp = vec![0u8; n_e_test * stride];
+            for e in 0..n_e_test {
+                for r in 0..i_dim {
+                    let off = e * stride + r * up_rb;
+                    raw_exp[off..off + 2]
+                        .copy_from_slice(&f16::from_f32(0.02 + 0.002 * e as f32).to_le_bytes());
+                    for j in 2..blk_b {
+                        raw_exp[off + j] = (lcg_next(&mut seed) & 0xFF) as u8;
+                    }
+                }
+                for r in 0..l_dim {
+                    let off = e * stride + up_exp_b + r * dn_rb;
+                    raw_exp[off..off + 2]
+                        .copy_from_slice(&f16::from_f32(0.015 + 0.002 * e as f32).to_le_bytes());
+                    for j in 2..blk_b {
+                        raw_exp[off + j] = (lcg_next(&mut seed) & 0xFF) as u8;
+                    }
+                }
+            }
+            let raw_buf = MtlBuffer::from_slice(dev, &raw_exp).unwrap();
+            let leg_h = MtlBuffer::alloc(dev, total_slots * i_dim * 2).unwrap();
+            let leg_y = MtlBuffer::alloc(dev, total_slots * l_dim * 4).unwrap();
+            let opt_h = MtlBuffer::alloc(dev, total_slots * i_dim * 2).unwrap();
+            let opt_y = MtlBuffer::alloc(dev, total_slots * l_dim * 4).unwrap();
+
+            let pso_up = ctx.pipeline(&format!("ncm_moe_up_{suf}_grouped")).unwrap();
+            let pso_dn = ctx.pipeline(&format!("ncm_moe_down_{suf}_grouped")).unwrap();
+
+            run_cb(&ctx, |enc| {
+                // Legacy path: full `actual_tiles` grid + `fast_stage = 0`
+                let up_leg = NcmMoeParams {
+                    rows: rows_t as u32,
+                    k_dim: l_dim as u32,
+                    n_out: i_dim as u32,
+                    k_used: k_test as u32,
+                    use_slot_map: 1,
+                    use_active_tiles: 0,
+                    exp_stride: stride as u64,
+                    extra_off: 0,
+                    active_tile_count: 0,
+                    fast_stage: 0,
+                };
+                let dn_leg = NcmMoeParams {
+                    k_dim: i_dim as u32,
+                    n_out: l_dim as u32,
+                    extra_off: up_exp_b as u64,
+                    ..up_leg
+                };
+                for w in 0..wave_maps.len() {
+                    MetalContext::dispatch_2d(
+                        enc, pso_up,
+                        &[
+                            (lat_buf.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
+                            (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
+                            (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
+                            (wave_maps[w].raw(), 0), (leg_h.raw(), 0), (grp_meta.raw(), 0),
+                        ],
+                        &[(12, bytemuck::bytes_of(&up_leg))],
+                        (i_dim.div_ceil(32), actual_tiles, 1),
+                        (128, 1, 1),
+                    );
+                }
+                MetalContext::barrier_all(enc);
+                for w in 0..wave_maps.len() {
+                    MetalContext::dispatch_2d(
+                        enc, pso_dn,
+                        &[
+                            (leg_h.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
+                            (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
+                            (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
+                            (wave_maps[w].raw(), 0), (leg_y.raw(), 0), (grp_meta.raw(), 0),
+                        ],
+                        &[(12, bytemuck::bytes_of(&dn_leg))],
+                        (l_dim.div_ceil(32), actual_tiles, 1),
+                        (128, 1, 1),
+                    );
+                }
+                MetalContext::barrier_all(enc);
+
+                // Optimized path: compact `active_tiles` + `fast_stage = 1`
+                for w in 0..wave_maps.len() {
+                    let n_act = wave_active_lens[w];
+                    if n_act == 0 {
+                        continue;
+                    }
+                    let up_opt = NcmMoeParams {
+                        use_active_tiles: 1,
+                        active_tile_count: n_act as u32,
+                        fast_stage: 1,
+                        ..up_leg
+                    };
+                    MetalContext::dispatch_2d(
+                        enc, pso_up,
+                        &[
+                            (lat_buf.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
+                            (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
+                            (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
+                            (wave_maps[w].raw(), 0), (opt_h.raw(), 0), (wave_active_bufs[w].raw(), 0),
+                        ],
+                        &[(12, bytemuck::bytes_of(&up_opt))],
+                        (i_dim.div_ceil(32), n_act, 1),
+                        (128, 1, 1),
+                    );
+                }
+                MetalContext::barrier_all(enc);
+                for w in 0..wave_maps.len() {
+                    let n_act = wave_active_lens[w];
+                    if n_act == 0 {
+                        continue;
+                    }
+                    let dn_opt = NcmMoeParams {
+                        use_active_tiles: 1,
+                        active_tile_count: n_act as u32,
+                        fast_stage: 1,
+                        ..dn_leg
+                    };
+                    MetalContext::dispatch_2d(
+                        enc, pso_dn,
+                        &[
+                            (opt_h.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
+                            (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
+                            (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
+                            (wave_maps[w].raw(), 0), (opt_y.raw(), 0), (wave_active_bufs[w].raw(), 0),
+                        ],
+                        &[(12, bytemuck::bytes_of(&dn_opt))],
+                        (l_dim.div_ceil(32), n_act, 1),
+                        (128, 1, 1),
+                    );
+                }
+            });
+
+            assert_eq!(
+                opt_h.as_slice::<u16>(total_slots * i_dim),
+                leg_h.as_slice::<u16>(total_slots * i_dim),
+                "Compact active-tile + fast_stage UP mismatch for {dt:?}"
+            );
+            let ly = leg_y.as_slice::<f32>(total_slots * l_dim);
+            let oy = opt_y.as_slice::<f32>(total_slots * l_dim);
+            for i in 0..ly.len() {
+                assert_eq!(
+                    oy[i].to_bits(),
+                    ly[i].to_bits(),
+                    "Compact active-tile + fast_stage DOWN bit mismatch for {dt:?} at {i}: opt={} leg={}",
+                    oy[i],
+                    ly[i]
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 13: Chunk-8 WY Block-Parallel FP32 MMA GDP Prefill (`ncg_recurrence_wy8`) Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_gdp_wy8_chunk_parallel_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let mut seed = 0xCAFE_BABE_1357_2468_u64;
+
+        let (h_cnt, dk, dv, j_ord) = (24usize, 128usize, 64usize, 3usize);
+        let q_dim = h_cnt * dk;
+        let k_dim = j_ord * h_cnt * dk;
+        let v_dim = j_ord * h_cnt * dv;
+        let c_total = q_dim + k_dim + v_dim;
+        let z_dim = h_cnt * dv;
+        let s_elems = h_cnt * dv * dk;
+
+        for &rows in &[32usize, 19usize] {
+            let qkv: Vec<f32> = (0..rows * c_total)
+                .map(|_| lcg_f32(&mut seed) * 0.5)
+                .collect();
+            let alpha: Vec<u16> = (0..rows * h_cnt)
+                .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.8))
+                .collect();
+            let beta: Vec<u16> = (0..rows * j_ord * h_cnt)
+                .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 1.2))
+                .collect();
+            let ssm_a: Vec<f32> = (0..h_cnt)
+                .map(|_| -(0.05 + 0.35 * lcg_f32(&mut seed).abs()))
+                .collect();
+            let dt_bias: Vec<f32> = (0..h_cnt)
+                .map(|_| lcg_f32(&mut seed) * 0.5)
+                .collect();
+            let init_s: Vec<f32> = (0..s_elems)
+                .map(|_| lcg_f32(&mut seed) * 0.15)
+                .collect();
+
+            let qkv_buf = MtlBuffer::from_slice(dev, &qkv).unwrap();
+            let alpha_buf = MtlBuffer::from_slice(dev, &alpha).unwrap();
+            let beta_buf = MtlBuffer::from_slice(dev, &beta).unwrap();
+            let ssm_a_buf = MtlBuffer::from_slice(dev, &ssm_a).unwrap();
+            let dt_b_buf = MtlBuffer::from_slice(dev, &dt_bias).unwrap();
+            let s_ref = MtlBuffer::from_slice(dev, &init_s).unwrap();
+            let s_wy8 = MtlBuffer::from_slice(dev, &init_s).unwrap();
+            let y_ref = MtlBuffer::alloc(dev, rows * z_dim * 4).unwrap();
+            let y_wy8 = MtlBuffer::alloc(dev, rows * z_dim * 4).unwrap();
+
+            let sp = NcgStepParams {
+                rows: rows as u32,
+                n_heads: h_cnt as u32,
+                dk: dk as u32,
+                dv: dv as u32,
+                j_order: j_ord as u32,
+                c_total: c_total as u32,
+                l2_eps: 1e-6,
+                capture_snap: 0,
+            };
+
+            run_cb(&ctx, |enc| {
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ncg_recurrence").unwrap(),
+                    &[
+                        (qkv_buf.raw(), 0),
+                        (alpha_buf.raw(), 0),
+                        (beta_buf.raw(), 0),
+                        (ssm_a_buf.raw(), 0),
+                        (dt_b_buf.raw(), 0),
+                        (s_ref.raw(), 0),
+                        (y_ref.raw(), 0),
+                        (s_ref.raw(), 0),
+                    ],
+                    &[(8, bytemuck::bytes_of(&sp))],
+                    (h_cnt, 1, 1),
+                    (512, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ncg_recurrence_wy8").unwrap(),
+                    &[
+                        (qkv_buf.raw(), 0),
+                        (alpha_buf.raw(), 0),
+                        (beta_buf.raw(), 0),
+                        (ssm_a_buf.raw(), 0),
+                        (dt_b_buf.raw(), 0),
+                        (s_wy8.raw(), 0),
+                        (y_wy8.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&sp))],
+                    (h_cnt, 1, 1),
+                    (256, 1, 1),
+                );
+            });
+
+            let yr = y_ref.as_slice::<f32>(rows * z_dim);
+            let yw = y_wy8.as_slice::<f32>(rows * z_dim);
+            let mut max_y = 0.0f32;
+            for i in 0..rows * z_dim {
+                max_y = max_y.max((yr[i] - yw[i]).abs());
+            }
+            assert!(
+                max_y < 1e-3,
+                "ncg_recurrence_wy8 y_out mismatch for rows={rows}: max_abs={max_y}"
+            );
+
+            let sr = s_ref.as_slice::<f32>(s_elems);
+            let sw = s_wy8.as_slice::<f32>(s_elems);
+            let mut max_s = 0.0f32;
+            for i in 0..s_elems {
+                max_s = max_s.max((sr[i] - sw[i]).abs());
+            }
+            assert!(
+                max_s < 1e-3,
+                "ncg_recurrence_wy8 state_s mismatch for rows={rows}: max_abs={max_s}"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 14: Dynamic Decode-Time Bypass Slot Absorption Round-Trip (`NEMOCHONK_ABSORB_BYPASS`)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_slru_absorb_and_release_bypass_roundtrip() {
+        let dt = GgmlType::IQ3_XXS;
+        let up_b = 4096 * dt.row_bytes(768);
+        let dn_b = 768 * dt.row_bytes(4096);
+        let geom = MoeLayerGeom {
+            block_idx: 3,
+            up_dtype: dt,
+            down_dtype: dt,
+            up_file_off: 0,
+            down_file_off: (up_b * 512) as u64,
+            up_exp_bytes: up_b,
+            down_exp_bytes: dn_b,
+            n_expert: 512,
+        };
+
+        // Start with 10 base persistent slots + 32 base transient slots (total = 42).
+        let mut pol = MoeLayerSlruPolicy::new(geom, 10, 32);
+        assert_eq!(pol.base_persist_slots, 10);
+        assert_eq!(pol.base_transient_slots, 32);
+        assert_eq!(pol.persist_slots, 10);
+        assert_eq!(pol.transient_slots, 32);
+        assert_eq!(pol.total_slots, 42);
+
+        let mut hit_map = vec![UNMAPPED_SLOT; 512];
+        let mut miss_map = vec![UNMAPPED_SLOT; 512];
+
+        // Seed 10 base persistent slots with hot experts 0..10.
+        for _ in 0..3 {
+            let _ = pol.plan_decode_split_pass(&(0..10).collect::<Vec<u32>>(), &mut hit_map, &mut miss_map);
+        }
+        assert_eq!(pol.occupied_persist_slots(), 10);
+
+        // 1. Absorb unused prefill transient slots for decode: 32 -> reserve 10, absorb +22 -> persist=32!
+        pol.absorb_bypass_for_decode();
+        assert_eq!(pol.persist_slots, 32);
+        assert_eq!(pol.transient_slots, 10);
+        assert_eq!(pol.persist_slots + pol.transient_slots, pol.total_slots);
+        assert_eq!(pol.free_persist_slots(), 22);
+
+        // Admit 16 new decode experts (100..116) into the absorbed slots (10..26).
+        let new_exps: Vec<u32> = (100..116).collect();
+        let (h0, loads0) = pol.plan_decode_split_pass(&new_exps[..8], &mut hit_map, &mut miss_map);
+        assert_eq!(h0, 0);
+        assert_eq!(loads0.len(), 8);
+        assert!(loads0.iter().all(|&(_, s)| (10..32).contains(&s)));
+        let (h1, loads1) = pol.plan_decode_split_pass(&new_exps[8..], &mut hit_map, &mut miss_map);
+        assert_eq!(h1, 0);
+        assert_eq!(loads1.len(), 8);
+        assert!(loads1.iter().all(|&(_, s)| (10..32).contains(&s)));
+
+        // Re-accessing absorbed experts MUST hit 100% with zero loads!
+        let (h2, loads2) = pol.plan_decode_split_pass(&new_exps[..10], &mut hit_map, &mut miss_map);
+        assert_eq!(h2, 10);
+        assert!(loads2.is_empty());
+
+        // 2. Release before prefill (`rows > 8`): evict slots >= 10, preserve base slots 0..10!
+        pol.release_bypass_for_prefill();
+        assert_eq!(pol.persist_slots, 10);
+        assert_eq!(pol.transient_slots, 32);
+        for (e, &slot) in pol.expert_to_slot.iter().enumerate() {
+            if slot != UNMAPPED_SLOT {
+                assert!(
+                    (slot as usize) < pol.base_persist_slots,
+                    "stale absorbed slot {slot} left for expert {e} after release!"
+                );
+            }
+        }
+        for e in 0..10usize {
+            assert_ne!(pol.expert_to_slot[e], UNMAPPED_SLOT, "base hot expert {e} must remain resident");
+        }
+        for e in 100..116usize {
+            assert_eq!(pol.expert_to_slot[e], UNMAPPED_SLOT, "absorbed expert {e} must be unmapped after release");
+        }
+
+        // 3. Prefill bypass waves run cleanly with all 32 transient slots intact!
+        let prefill_exps: Vec<u32> = (200..264).chain(0..4).collect();
+        let (pf_hits, admitted, cold) = pol.plan_prefill_bypass_with_admit(&prefill_exps, &mut hit_map, true);
+        assert_eq!(pf_hits, 4);
+        assert!(admitted.is_empty(), "base persistent slots are full so prefill must not evict");
+        assert_eq!(cold.len(), 64);
+        let waves = build_prefill_waves(admitted, cold, pol.persist_slots, pol.transient_slots, true);
+        assert_eq!(waves.len(), 4, "64 cold / 16 ping-pong bank_cap == 4 waves");
+        for w in &waves {
+            for &(_, s) in w {
+                assert!((10..42).contains(&s), "transient wave slot {s} out of bounds 10..42");
+            }
+        }
+
+        // 4. Re-absorb for next decode phase -> 22 free absorbed slots immediately usable again!
+        pol.absorb_bypass_for_decode();
+        assert_eq!(pol.persist_slots, 32);
+        assert_eq!(pol.transient_slots, 10);
+        assert_eq!(pol.free_persist_slots(), 22);
+        let (h3, loads3) = pol.plan_decode_split_pass(&[300, 301, 302, 303], &mut hit_map, &mut miss_map);
+        assert_eq!(h3, 0);
+        assert_eq!(loads3.len(), 4);
+        for &(_, s) in &loads3 {
+            assert!((10..32).contains(&s));
+        }
+        let (h4, loads4) = pol.plan_decode_split_pass(&[300, 301, 302, 303], &mut hit_map, &mut miss_map);
+        assert_eq!(h4, 4);
+        assert!(loads4.is_empty());
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 15: Two-Phase S=16 Sorted 0-ULP Cauchy-Schwarz IQ4_XS LM Head GPU Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_cauchy_iq4xs_lm_head_0ulp_parity() {
+        let mut ctx = MetalContext::new().expect("MetalContext::new");
+        ctx.compile_library(
+            &[
+                ("iq_gemv", include_str!("../shaders/iq_gemv.metal")),
+                ("nemochonk", include_str!("../shaders/nemochonk.metal")),
+            ],
+            None,
+        )
+        .expect("compile iq_gemv + nemochonk");
+        let dev = &ctx.device;
+
+        let vocab = 4096usize;
+        let dim = 3072usize;
+        let n_sb = dim / 256;
+        let row_bytes = n_sb * 136;
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+
+        // Build synthetic IQ4_XS weights [4096, 3072] with realistic Zipfian row norms:
+        // top rows have large d (~0.08..0.15), tail rows decay like 1 / (1 + rank/64)^0.8
+        let mut w_raw = vec![0u8; vocab * row_bytes];
+        for row in 0..vocab {
+            let zipf = 1.0f32 / (1.0f32 + (row as f32) / 64.0f32).powf(0.8);
+            let base_d = 0.002f32 + 0.08f32 * zipf;
+            for sb in 0..n_sb {
+                let off = row * row_bytes + sb * 136;
+                let d_val = base_d * (0.7 + 0.6 * lcg_f32(&mut seed).abs());
+                w_raw[off..off + 2].copy_from_slice(&f16::from_f32(d_val).to_le_bytes());
+                for j in 2..136 {
+                    w_raw[off + j] = (lcg_next(&mut seed) & 0xFF) as u8;
+                }
+            }
+        }
+
+        // Verify `compute_iq4xs_row_norms_f32` matches exact `dequant_row_f32` L2 norms!
+        let (perm_ids, sorted_norms, block_max_norm) =
+            compute_iq4xs_row_norms_f32(&w_raw, vocab, dim);
+        let mut tmp_f32 = vec![0.0f32; dim];
+        for &check_idx in &[0usize, 1, 17, 255, 1024, vocab - 1] {
+            let orig_r = perm_ids[check_idx] as usize;
+            dequant_row_f32(
+                GgmlType::IQ4_XS,
+                &w_raw[orig_r * row_bytes..(orig_r + 1) * row_bytes],
+                &mut tmp_f32,
+            )
+            .unwrap();
+            let exact_norm = tmp_f32.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt() as f32;
+            assert!(
+                (sorted_norms[check_idx] - exact_norm).abs() <= 1e-4 * exact_norm.max(1.0),
+                "IQ4_XS norm mismatch at sorted={check_idx} orig={orig_r}: got={} exact={exact_norm}",
+                sorted_norms[check_idx]
+            );
+        }
+        // Verify sorted descending order and block_max_norm
+        for i in 1..vocab {
+            assert!(sorted_norms[i - 1] >= sorted_norms[i]);
+        }
+        for (b, &bm) in block_max_norm.iter().enumerate() {
+            assert_eq!(bm, sorted_norms[b * 16]);
+        }
+
+        let w_buf = MtlBuffer::from_slice(dev, &w_raw).unwrap();
+        let iq_tbl = MtlBuffer::from_slice(dev, &build_iq_tables_gpu_bytes()).unwrap();
+        let cauchy = NcCauchyLmHead::from_host_arrays(
+            dev,
+            &perm_ids,
+            &sorted_norms,
+            &block_max_norm,
+            vocab,
+            dim,
+            Some(256), // evaluate 256 seed rows in P1, 3840 rows in P2 so pruning is heavily exercised!
+        )
+        .unwrap();
+        let logits_ref = MtlBuffer::alloc(dev, vocab * 4).unwrap();
+        let cauchy_state = MtlBuffer::alloc(dev, NC_CAUCHY_STATE_BYTES).unwrap();
+
+        let pso_ref = ctx.pipeline("iq_iq4xs_lm_head_t1").unwrap();
+        let pso_prep = ctx.pipeline("nc_iq4xs_lm_head_cauchy_prep").unwrap();
+        let pso_p1 = ctx.pipeline("nc_iq4xs_lm_head_cauchy_p1").unwrap();
+        let pso_p2 = ctx.pipeline("nc_iq4xs_lm_head_cauchy_p2").unwrap();
+
+        let lm_p = Q4kGemvParams {
+            m: vocab as u32,
+            n: dim as u32,
+            b: 1,
+            out_f32: 1,
+            logit_scale: 0.0,
+            softcap: 0.0,
+            pad0: 0,
+            pad1: 0,
+        };
+        let cp = NcCauchyParams {
+            vocab_size: vocab as u32,
+            dim: dim as u32,
+            k_seed: cauchy.k_seed as u32,
+            n_blocks: cauchy.n_blocks as u32,
+        };
+
+        for trial in 0..8usize {
+            // Mix random vectors and vectors aligned with both top-norm and mid-norm rows!
+            let mut x_f32: Vec<f32> = (0..dim).map(|_| lcg_f32(&mut seed) * 0.5).collect();
+            if trial % 2 == 1 {
+                let target_sorted = if trial == 1 { 5 } else if trial == 3 { 400 } else { 1200 };
+                let target_r = perm_ids[target_sorted] as usize;
+                dequant_row_f32(
+                    GgmlType::IQ4_XS,
+                    &w_raw[target_r * row_bytes..(target_r + 1) * row_bytes],
+                    &mut tmp_f32,
+                )
+                .unwrap();
+                for c in 0..dim {
+                    x_f32[c] += tmp_f32[c] * 0.25;
+                }
+            }
+            let x_bf16: Vec<u16> = x_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+            let x_buf = MtlBuffer::from_slice(dev, &x_bf16).unwrap();
+
+            run_cb(&ctx, |enc| {
+                // Full reference `iq_iq4xs_lm_head_t1`
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_ref,
+                    &[(x_buf.raw(), 0), (w_buf.raw(), 0), (logits_ref.raw(), 0), (iq_tbl.raw(), 0)],
+                    &[(4, bytemuck::bytes_of(&lm_p))],
+                    (vocab.div_ceil(16), 1, 1),
+                    (64, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+
+                // Two-phase Cauchy IQ4_XS LM head
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_prep,
+                    &[(x_buf.raw(), 0), (cauchy_state.raw(), 0), (cauchy_state.raw(), 0), (cauchy_state.raw(), 16)],
+                    &[(4, bytemuck::bytes_of(&cp))],
+                    (1, 1, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_p1,
+                    &[(x_buf.raw(), 0), (w_buf.raw(), 0), (cauchy.perm_ids.raw(), 0), (cauchy_state.raw(), 0), (cauchy_state.raw(), 16)],
+                    &[(5, bytemuck::bytes_of(&cp))],
+                    (cauchy.k_seed.div_ceil(16), 1, 1),
+                    (64, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso_p2,
+                    &[
+                        (x_buf.raw(), 0),
+                        (w_buf.raw(), 0),
+                        (cauchy.perm_ids.raw(), 0),
+                        (cauchy.sorted_norms.raw(), 0),
+                        (cauchy.block_max_norm.raw(), 0),
+                        (cauchy_state.raw(), 0),
+                        (cauchy_state.raw(), 0),
+                        (cauchy_state.raw(), 16),
+                    ],
+                    &[(8, bytemuck::bytes_of(&cp))],
+                    ((vocab - cauchy.k_seed).div_ceil(16), 1, 1),
+                    (64, 1, 1),
+                );
+            });
+
+            let ref_logits = logits_ref.as_slice::<f32>(vocab);
+            let mut ref_best_i = 0u32;
+            let mut ref_best_v = f32::NEG_INFINITY;
+            for (i, &v) in ref_logits.iter().enumerate() {
+                if !v.is_nan() && (v > ref_best_v || (v == ref_best_v && (i as u32) < ref_best_i)) {
+                    ref_best_v = v;
+                    ref_best_i = i as u32;
+                }
+            }
+
+            let (got_best_i, got_best_v) = nc_cauchy_read_winner(&cauchy_state);
+
+            assert_eq!(
+                got_best_i, ref_best_i,
+                "Cauchy IQ4_XS argmax mismatch on trial {trial}: got=({got_best_i}, {got_best_v}) ref=({ref_best_i}, {ref_best_v})"
+            );
+            assert!(
+                (got_best_v - ref_best_v).abs() < 1e-5,
+                "Cauchy IQ4_XS winning logit mismatch on trial {trial}: got={got_best_v} ref={ref_best_v}"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 16: Fused 1-Dispatch T=1 GDP (`ncg_fused_step_1`) Live GPU Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_fused_gdp_step1_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let (h_cnt, dk, dv, j_ord, n_steps) = (24usize, 128usize, 64usize, 3usize, 4usize);
+        let q_dim = h_cnt * dk;
+        let k_dim = j_ord * h_cnt * dk;
+        let v_dim = j_ord * h_cnt * dv;
+        let z_dim = h_cnt * dv;
+        let c_total = q_dim + k_dim + v_dim;
+        let s_elems = h_cnt * dv * dk;
+        let mut seed = 0xF00D_CAFE_1234_9876u64;
+
+        let conv_w: Vec<f32> = (0..c_total * 4).map(|_| lcg_f32(&mut seed) * 0.25).collect();
+        let ssm_a: Vec<f32> = (0..h_cnt).map(|_| -(0.1 + lcg_f32(&mut seed).abs())).collect();
+        let dt_bias: Vec<f32> = (0..h_cnt).map(|_| lcg_f32(&mut seed) * 0.5).collect();
+        let ssm_norm: Vec<f32> = (0..z_dim).map(|_| 0.8 + 0.3 * lcg_f32(&mut seed)).collect();
+        let init_conv: Vec<u16> = (0..3 * c_total).map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.2)).collect();
+        let init_s: Vec<f32> = (0..s_elems).map(|_| lcg_f32(&mut seed) * 0.1).collect();
+
+        let cw_buf = MtlBuffer::from_slice(dev, &conv_w).unwrap();
+        let sa_buf = MtlBuffer::from_slice(dev, &ssm_a).unwrap();
+        let dt_buf = MtlBuffer::from_slice(dev, &dt_bias).unwrap();
+        let sn_buf = MtlBuffer::from_slice(dev, &ssm_norm).unwrap();
+
+        let conv_ref = MtlBuffer::from_slice(dev, &init_conv).unwrap();
+        let s_ref = MtlBuffer::from_slice(dev, &init_s).unwrap();
+        let qkv_conv_ref = MtlBuffer::alloc(dev, c_total * 4).unwrap();
+        let y_ref = MtlBuffer::alloc(dev, z_dim * 4).unwrap();
+        let gated_ref = MtlBuffer::alloc(dev, z_dim * 2).unwrap();
+
+        let conv_fus = MtlBuffer::from_slice(dev, &init_conv).unwrap();
+        let s_fus = MtlBuffer::from_slice(dev, &init_s).unwrap();
+        let gated_fus = MtlBuffer::alloc(dev, z_dim * 2).unwrap();
+
+        let cp = NcgConvParams {
+            rows: 1,
+            q_dim: q_dim as u32,
+            k_dim: k_dim as u32,
+            v_dim: v_dim as u32,
+            c_total: c_total as u32,
+            capture_ver: 0,
+            pad0: 0,
+            pad1: 0,
+        };
+        let sp = NcgStepParams {
+            rows: 1,
+            n_heads: h_cnt as u32,
+            dk: dk as u32,
+            dv: dv as u32,
+            j_order: j_ord as u32,
+            c_total: c_total as u32,
+            l2_eps: 1e-6,
+            capture_snap: 0,
+        };
+        let gnp = NcgGateNormParams {
+            rows: 1,
+            n_heads: h_cnt as u32,
+            dv: dv as u32,
+            eps: 1e-5,
+        };
+        let fp = NcgFusedStep1Params {
+            n_heads: h_cnt as u32,
+            dk: dk as u32,
+            dv: dv as u32,
+            j_order: j_ord as u32,
+            q_dim: q_dim as u32,
+            k_dim: k_dim as u32,
+            c_total: c_total as u32,
+            l2_eps: 1e-6,
+            rms_eps: 1e-5,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+
+        for step in 0..n_steps {
+            let q_bf16: Vec<u16> = (0..q_dim).map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.5)).collect();
+            let k_bf16: Vec<u16> = (0..k_dim).map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.5)).collect();
+            let v_bf16: Vec<u16> = (0..v_dim).map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.5)).collect();
+            let z_bf16: Vec<u16> = (0..z_dim).map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.5)).collect();
+            let alpha_bf16: Vec<u16> = (0..h_cnt).map(|_| f32_to_bf16_rne(lcg_f32(&mut seed))).collect();
+            let beta_bf16: Vec<u16> = (0..j_ord * h_cnt).map(|_| f32_to_bf16_rne(lcg_f32(&mut seed))).collect();
+
+            let q_buf = MtlBuffer::from_slice(dev, &q_bf16).unwrap();
+            let k_buf = MtlBuffer::from_slice(dev, &k_bf16).unwrap();
+            let v_buf = MtlBuffer::from_slice(dev, &v_bf16).unwrap();
+            let z_buf = MtlBuffer::from_slice(dev, &z_bf16).unwrap();
+            let alpha_buf = MtlBuffer::from_slice(dev, &alpha_bf16).unwrap();
+            let beta_buf = MtlBuffer::from_slice(dev, &beta_bf16).unwrap();
+
+            run_cb(&ctx, |enc| {
+                // Reference 3-dispatch sequence
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ncg_conv_silu").unwrap(),
+                    &[
+                        (q_buf.raw(), 0), (k_buf.raw(), 0), (v_buf.raw(), 0),
+                        (cw_buf.raw(), 0), (conv_ref.raw(), 0), (qkv_conv_ref.raw(), 0), (conv_ref.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&cp))],
+                    (c_total.div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ncg_recurrence").unwrap(),
+                    &[
+                        (qkv_conv_ref.raw(), 0), (alpha_buf.raw(), 0), (beta_buf.raw(), 0),
+                        (sa_buf.raw(), 0), (dt_buf.raw(), 0), (s_ref.raw(), 0), (y_ref.raw(), 0), (s_ref.raw(), 0),
+                    ],
+                    &[(8, bytemuck::bytes_of(&sp))],
+                    (h_cnt, 1, 1),
+                    (512, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ncg_gate_norm").unwrap(),
+                    &[(y_ref.raw(), 0), (z_buf.raw(), 0), (sn_buf.raw(), 0), (gated_ref.raw(), 0)],
+                    &[(4, bytemuck::bytes_of(&gnp))],
+                    (h_cnt, 1, 1),
+                    (32, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+
+                // Fused 1-dispatch kernel
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ncg_fused_step_1").unwrap(),
+                    &[
+                        (q_buf.raw(), 0), (k_buf.raw(), 0), (v_buf.raw(), 0), (z_buf.raw(), 0),
+                        (alpha_buf.raw(), 0), (beta_buf.raw(), 0), (cw_buf.raw(), 0),
+                        (sa_buf.raw(), 0), (dt_buf.raw(), 0), (sn_buf.raw(), 0),
+                        (conv_fus.raw(), 0), (s_fus.raw(), 0), (gated_fus.raw(), 0),
+                    ],
+                    &[(13, bytemuck::bytes_of(&fp))],
+                    (h_cnt, 1, 1),
+                    (512, 1, 1),
+                );
+            });
+
+            assert_eq!(
+                conv_fus.as_slice::<u16>(3 * c_total),
+                conv_ref.as_slice::<u16>(3 * c_total),
+                "ncg_fused_step_1 conv_state mismatch at decode step {step}"
+            );
+
+            let sr = s_ref.as_slice::<f32>(s_elems);
+            let sf = s_fus.as_slice::<f32>(s_elems);
+            let mut max_s = 0.0f32;
+            for i in 0..s_elems {
+                max_s = max_s.max((sr[i] - sf[i]).abs());
+            }
+            assert!(
+                max_s < 1e-4,
+                "ncg_fused_step_1 state_s mismatch at step {step}: max_abs={max_s}"
+            );
+
+            let gr = gated_ref.as_slice::<u16>(z_dim);
+            let gf = gated_fus.as_slice::<u16>(z_dim);
+            let mut max_g = 0.0f32;
+            for i in 0..z_dim {
+                max_g = max_g.max((bf16_to_f32(gr[i]) - bf16_to_f32(gf[i])).abs());
+            }
+            assert!(
+                max_g < 1e-4,
+                "ncg_fused_step_1 gdp_norm_out mismatch at step {step}: max_abs={max_g}"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 17: Branchless Sign XOR, Nontemporal Miss, CoactTable & Cost-Cap Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_branchless_nt_coact_and_cost_cap_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let iq_tbl = MtlBuffer::from_slice(dev, &build_iq_tables_gpu_bytes()).unwrap();
+        let mut seed = 0x7777_8888_9999_AAAAu64;
+
+        let (rows, k_used, l_dim, i_dim) = (1usize, 4usize, 256usize, 256usize);
+        let x_bf16: Vec<u16> = (0..rows * l_dim)
+            .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.5))
+            .collect();
+        let topk_ids: Vec<u32> = vec![0, 1, 2, 3];
+        let slot_map: Vec<u32> = vec![0, 1, 2, 3];
+        let x_buf = MtlBuffer::from_slice(dev, &x_bf16).unwrap();
+        let ids_buf = MtlBuffer::from_slice(dev, &topk_ids).unwrap();
+        let sm_buf = MtlBuffer::from_slice(dev, &slot_map).unwrap();
+
+        // 1. Verify 0-ULP bit-exact parity across branchless XOR (default), legacy ternary (_ls),
+        //    and nontemporal cold-miss (_nt) decode kernels!
+        for &dt in &[
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+            GgmlType::IQ2_S,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ4_XS,
+        ] {
+            let suf = nc_moe_quant_suffix(dt).unwrap();
+            let blk_b = dt.block_bytes();
+            let up_exp_b = i_dim * dt.row_bytes(l_dim);
+            let dn_exp_b = l_dim * dt.row_bytes(i_dim);
+            let stride = up_exp_b + dn_exp_b;
+            let mut raw = vec![0u8; k_used * stride];
+            for e in 0..k_used {
+                for r in 0..i_dim {
+                    let off = e * stride + r * blk_b;
+                    raw[off..off + 2].copy_from_slice(&f16::from_f32(0.03).to_le_bytes());
+                    for j in 2..blk_b {
+                        raw[off + j] = (lcg_next(&mut seed) & 0xFF) as u8;
+                    }
+                }
+                for r in 0..l_dim {
+                    let off = e * stride + up_exp_b + r * blk_b;
+                    raw[off..off + 2].copy_from_slice(&f16::from_f32(0.02).to_le_bytes());
+                    for j in 2..blk_b {
+                        raw[off + j] = (lcg_next(&mut seed) & 0xFF) as u8;
+                    }
+                }
+            }
+            let w_buf = MtlBuffer::from_slice(dev, &raw).unwrap();
+            let h_def = MtlBuffer::alloc(dev, k_used * i_dim * 2).unwrap();
+            let y_def = MtlBuffer::alloc(dev, k_used * l_dim * 4).unwrap();
+            let h_nt = MtlBuffer::alloc(dev, k_used * i_dim * 2).unwrap();
+            let y_nt = MtlBuffer::alloc(dev, k_used * l_dim * 4).unwrap();
+            let h_ls = MtlBuffer::alloc(dev, k_used * i_dim * 2).unwrap();
+            let y_ls = MtlBuffer::alloc(dev, k_used * l_dim * 4).unwrap();
+
+            let up_p = NcmMoeParams {
+                rows: rows as u32,
+                k_dim: l_dim as u32,
+                n_out: i_dim as u32,
+                k_used: k_used as u32,
+                use_slot_map: 1,
+                use_active_tiles: 0,
+                exp_stride: stride as u64,
+                extra_off: 0,
+                active_tile_count: 0,
+                fast_stage: 0,
+            };
+            let dn_p = NcmMoeParams {
+                k_dim: i_dim as u32,
+                n_out: l_dim as u32,
+                extra_off: up_exp_b as u64,
+                ..up_p
+            };
+
+            let is_grid = nc_moe_is_grid_iq(dt);
+            run_cb(&ctx, |enc| {
+                // Default (branchless XOR + IQ4_NL register bit-table)
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(&format!("ncm_moe_up_{suf}_decode")).unwrap(),
+                    &[(x_buf.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (h_def.raw(), 0)],
+                    &[(6, bytemuck::bytes_of(&up_p))],
+                    (i_dim.div_ceil(16), k_used, rows),
+                    (128, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(&format!("ncm_moe_down_{suf}_decode")).unwrap(),
+                    &[(h_def.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (y_def.raw(), 0)],
+                    &[(6, bytemuck::bytes_of(&dn_p))],
+                    (l_dim.div_ceil(16), k_used, rows),
+                    (128, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+
+                // Nontemporal cold-miss variant (_nt)
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(&format!("ncm_moe_up_{suf}_decode_nt")).unwrap(),
+                    &[(x_buf.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (h_nt.raw(), 0)],
+                    &[(6, bytemuck::bytes_of(&up_p))],
+                    (i_dim.div_ceil(16), k_used, rows),
+                    (128, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(&format!("ncm_moe_down_{suf}_decode_nt")).unwrap(),
+                    &[(h_nt.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (y_nt.raw(), 0)],
+                    &[(6, bytemuck::bytes_of(&dn_p))],
+                    (l_dim.div_ceil(16), k_used, rows),
+                    (128, 1, 1),
+                );
+
+                if is_grid {
+                    MetalContext::barrier_all(enc);
+                    MetalContext::dispatch_3d(
+                        enc,
+                        ctx.pipeline(&format!("ncm_moe_up_{suf}_decode_ls")).unwrap(),
+                        &[(x_buf.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (h_ls.raw(), 0)],
+                        &[(6, bytemuck::bytes_of(&up_p))],
+                        (i_dim.div_ceil(16), k_used, rows),
+                        (128, 1, 1),
+                    );
+                    MetalContext::barrier_all(enc);
+                    MetalContext::dispatch_3d(
+                        enc,
+                        ctx.pipeline(&format!("ncm_moe_down_{suf}_decode_ls")).unwrap(),
+                        &[(h_ls.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (y_ls.raw(), 0)],
+                        &[(6, bytemuck::bytes_of(&dn_p))],
+                        (l_dim.div_ceil(16), k_used, rows),
+                        (128, 1, 1),
+                    );
+                }
+            });
+
+            assert_eq!(h_def.as_slice::<u16>(k_used * i_dim), h_nt.as_slice::<u16>(k_used * i_dim), "{dt:?} _nt UP mismatch");
+            assert_eq!(y_def.as_slice::<u32>(k_used * l_dim), y_nt.as_slice::<u32>(k_used * l_dim), "{dt:?} _nt DOWN mismatch");
+            if is_grid {
+                assert_eq!(h_def.as_slice::<u16>(k_used * i_dim), h_ls.as_slice::<u16>(k_used * i_dim), "{dt:?} branchless vs legacy UP mismatch");
+                let yd = y_def.as_slice::<f32>(k_used * l_dim);
+                let yl = y_ls.as_slice::<f32>(k_used * l_dim);
+                for i in 0..yd.len() {
+                    let tol = 1e-5 * yd[i].abs().max(1.0);
+                    assert!(
+                        (yd[i] - yl[i]).abs() <= tol,
+                        "{dt:?} branchless vs legacy DOWN mismatch at {i}: def={} ls={} (diff={})",
+                        yd[i],
+                        yl[i],
+                        (yd[i] - yl[i]).abs()
+                    );
+                }
+            }
+        }
+
+        // 2. Verify CoactTable footprint (< 256 KB) and online L -> L+1 cold prediction!
+        let mut coact = CoactTable::new(28, 512);
+        assert!(coact.byte_size() < 256 * 1024, "CoactTable must stay < 256 KB, got {}", coact.byte_size());
+        for _ in 0..5 {
+            coact.observe(0, &[10, 20, 30], &[77, 88, 99]);
+        }
+        let mut next_map = vec![UNMAPPED_SLOT; 512];
+        next_map[77] = 0; // 77 is already resident -> must NOT be predicted as cold!
+        let preds = coact.predict_cold(0, &[10, 20, 30], &next_map, 2);
+        assert_eq!(preds.len(), 2);
+        assert!(preds.contains(&88) && preds.contains(&99));
+
+        // 3. Verify SLRU-aware verify width cap (`NEMOCHONK_MOE_COST_CAP`)!
+        assert_eq!(nemochonk_slru_verify_width_cap(true, true, 0, 0.30), 15);
+        assert_eq!(nemochonk_slru_verify_width_cap(false, false, 0, 0.30), 15);
+        assert_eq!(nemochonk_slru_verify_width_cap(false, true, 0, 0.99), 4);
+        assert_eq!(nemochonk_slru_verify_width_cap(false, true, 7, 0.99), 4);
+        assert_eq!(nemochonk_slru_verify_width_cap(false, true, 8, 0.90), 15);
+        assert_eq!(nemochonk_slru_verify_width_cap(false, true, 8, 0.78), 8);
+        assert_eq!(nemochonk_slru_verify_width_cap(false, true, 8, 0.55), 4);
     }
 }
