@@ -38,7 +38,7 @@ VALID_CATEGORIES = (
     "tooling",
 )
 
-VALID_MODELS = ("pups", "glimmer", "inkling", "neutrino", "all")
+VALID_MODELS = ("pups", "glimmer", "inkling", "neutrino", "nemochonk", "all")
 VALID_CHIPS = ("apple7", "apple8", "apple9", "apple10", "all")
 VALID_STATUSES = ("discovered", "queued", "accepted", "opt-in", "rejected", "superseded")
 VALID_EFFORTS = ("small", "medium", "large")
@@ -49,6 +49,7 @@ MODEL_LABELS = {
     "glimmer": "Muse Glimmer",
     "inkling": "Inkling-2-Mini",
     "neutrino": "Neutrino-2",
+    "nemochonk": "NemoChonk 95B",
     "all": "All Models",
 }
 

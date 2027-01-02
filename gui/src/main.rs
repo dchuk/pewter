@@ -308,6 +308,7 @@ impl PewterApp {
         let selected_family = match default_preset.map(|p| p.family_slug.as_str()) {
             Some("glimmer") => FamilyKey::Glimmer,
             Some("inkling") => FamilyKey::Inkling,
+            Some("nemochonk") => FamilyKey::NemoChonk,
             Some("neutrino") => FamilyKey::Neutrino,
             _ => FamilyKey::Pups,
         };

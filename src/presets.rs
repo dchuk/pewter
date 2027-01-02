@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use crate::glimmer;
 use crate::inkling;
+use crate::nemochonk;
 use crate::neutrino;
 use crate::sysmon::SysMonitor;
 
@@ -18,6 +19,7 @@ pub enum ModelFamily {
     PackOfPups,
     MuseGlimmer,
     Inkling2,
+    NemoChonk,
     Neutrino2,
 }
 
@@ -27,6 +29,7 @@ impl ModelFamily {
             Self::PackOfPups => "Pack-of-Pups 35B MoE",
             Self::MuseGlimmer => "Muse Glimmer 1.5-30B",
             Self::Inkling2 => "Inkling-2-Mini 26.4B",
+            Self::NemoChonk => "Mistral 5 NemoChonk 95B-A7B",
             Self::Neutrino2 => "Neutrino-2 26.4B",
         }
     }
@@ -56,6 +59,12 @@ pub enum PresetId {
     /// Inkling-2-Mini 26.4B GSQ-RCO-IQ2_S native Metal + Hybrid ANE prefill (~8.5 GB Metal / 0.15 GB Phys, ~19.8 tok/s on M1 Pro)
     #[value(name = "inkling-fast", alias = "inkling_fast")]
     InklingFast,
+    /// Mistral 5 NemoChonk 95B-A7B GSQ-RCO-IQ3_XXS auto-sized SLRU (~17 GiB on 32 GB Mac / full resident on 48+ GB) + Hybrid ANE
+    #[value(name = "nemochonk-fast", alias = "nemochonk_fast")]
+    NemoChonkFast,
+    /// Mistral 5 NemoChonk 95B-A7B GSQ-RCO-IQ3_XXS 5 GiB SLRU (~8.0 GB Metal, fits 16 GB Macs)
+    #[value(name = "nemochonk-low-ram", alias = "nemochonk_low_ram")]
+    NemoChonkLowRam,
     /// Neutrino-2 26.4B k4v2 + EAGLE-3 Tree16, 32K ctx (~5.5 GB RAM, ~27-30 tok/s on M1 Pro)
     #[value(name = "neutrino-fast", alias = "neutrino_fast")]
     NeutrinoFast,
@@ -269,6 +278,56 @@ pub const ALL_PRESETS: &[PresetSpec] = &[
         prefer_q4h: false,
     },
     PresetSpec {
+        id: PresetId::NemoChonkFast,
+        slug: "nemochonk-fast",
+        flag: "--nemochonk-fast",
+        family: ModelFamily::NemoChonk,
+        title: "Mistral 5 NemoChonk 95B-A7B",
+        mode_tag: "Fast · Auto SLRU + Ping-Pong Prefill + Split-Pass MoE",
+        ram_summary: "~20.5 GB Metal (Auto SLRU)",
+        speed_summary: "15.3–19.0 tok/s · 73 pp",
+        description: "Mistral 5 NemoChonk Nano 95B-A7B (GSQ-RCO IQ3_XXS) with auto-sized W-TinyLFU SLRU (full zero-copy resident on 48+ GB), prefill SLRU admission, ping-pong prefill, and Split-Pass MoE overlap.",
+        min_system_ram_gb: 16,
+        hf_repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        download_size_summary: "~34.5 GiB (GSQ-RCO-IQ3_XXS)",
+        dflash: false,
+        context_copy_only: true,
+        visible: true,
+        engram: "ssd",
+        embed: "ssd",
+        expert_cache_mib: None,
+        layer_cache_mib: None,
+        kv_mode: None,
+        kv_blk_skip: false,
+        default_max_seq: 8192,
+        prefer_q4h: false,
+    },
+    PresetSpec {
+        id: PresetId::NemoChonkLowRam,
+        slug: "nemochonk-low-ram",
+        flag: "--nemochonk-low-ram",
+        family: ModelFamily::NemoChonk,
+        title: "Mistral 5 NemoChonk 95B-A7B",
+        mode_tag: "Low RAM · 5 GiB SLRU + Split-Pass MoE",
+        ram_summary: "~8.6 GB Metal (5G SLRU)",
+        speed_summary: "10.7–12.8 tok/s · 66 pp",
+        description: "Mistral 5 NemoChonk Nano 95B-A7B with 5 GiB exact-stride SLRU expert cache, Split-Pass MoE overlap, and SSD-streamed embeddings (~8.6 GB Metal RAM, 1.0 s load). Fits 16 GB Macs.",
+        min_system_ram_gb: 16,
+        hf_repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        download_size_summary: "~34.5 GiB (GSQ-RCO-IQ3_XXS)",
+        dflash: false,
+        context_copy_only: true,
+        visible: true,
+        engram: "ssd",
+        embed: "ssd",
+        expert_cache_mib: Some(5120),
+        layer_cache_mib: None,
+        kv_mode: None,
+        kv_blk_skip: false,
+        default_max_seq: 8192,
+        prefer_q4h: false,
+    },
+    PresetSpec {
         id: PresetId::NeutrinoFast,
         slug: "neutrino-fast",
         flag: "--neutrino-fast",
@@ -371,6 +430,14 @@ pub struct PresetArgs {
     #[arg(long = "inkling-fast", alias = "inkling_fast")]
     pub inkling_fast: bool,
 
+    /// Shorthand for `--preset nemochonk-fast` (Mistral 5 NemoChonk 95B-A7B auto SLRU / full resident)
+    #[arg(long = "nemochonk-fast", alias = "nemochonk_fast")]
+    pub nemochonk_fast: bool,
+
+    /// Shorthand for `--preset nemochonk-low-ram` (Mistral 5 NemoChonk 95B-A7B 5 GiB SLRU, ~8.0 GB Metal)
+    #[arg(long = "nemochonk-low-ram", alias = "nemochonk_low_ram")]
+    pub nemochonk_low_ram: bool,
+
     /// Shorthand for `--preset neutrino-fast` (Neutrino-2 26.4B k4v2 + EAGLE-3, ~5.5 GB)
     #[arg(long = "neutrino-fast", alias = "neutrino_fast")]
     pub neutrino_fast: bool,
@@ -395,6 +462,8 @@ impl PresetArgs {
             (self.glimmer_fast, PresetId::GlimmerFast),
             (self.glimmer_low_ram, PresetId::GlimmerLowRam),
             (self.inkling_fast, PresetId::InklingFast),
+            (self.nemochonk_fast, PresetId::NemoChonkFast),
+            (self.nemochonk_low_ram, PresetId::NemoChonkLowRam),
             (self.neutrino_fast, PresetId::NeutrinoFast),
             (self.neutrino_compact, PresetId::NeutrinoCompact),
         ];
@@ -541,6 +610,22 @@ pub fn format_preset_ram_summary(spec: &PresetSpec, model_path: &Path, installed
             return format!("~{est_metal_gb:.1} GB Metal ({quant_tag})");
         }
     }
+    if spec.id == PresetId::NemoChonkFast {
+        let sys_ram = crate::memory_plan::detect_system_ram_bytes();
+        let plan = crate::memory_plan::plan_preset_memory_for_ram(
+            spec,
+            model_path,
+            installed,
+            spec.default_max_seq,
+            None,
+            sys_ram,
+        );
+        let gb = plan.total_metal_gb();
+        if gb >= 34.0 {
+            return format!("~{gb:.1} GB Metal (Resident)");
+        }
+        return format!("~{gb:.1} GB Metal (Auto)");
+    }
     spec.ram_summary.to_string()
 }
 
@@ -573,6 +658,13 @@ pub fn resolve_preset_model(spec: &PresetSpec) -> (PathBuf, bool) {
                 (p, true)
             } else {
                 (PathBuf::from("inkling"), false)
+            }
+        }
+        ModelFamily::NemoChonk => {
+            if let Some(p) = nemochonk::discover_nemochonk_gguf() {
+                (p, true)
+            } else {
+                (PathBuf::from("nemochonk"), false)
             }
         }
         ModelFamily::Neutrino2 => {
@@ -789,6 +881,32 @@ pub fn estimate_preset_tps(spec: &PresetSpec, chip_model: &str, gpu_cores: u32) 
         PresetId::InklingFast => {
             format!("~{:.1} tok/s", 19.7 * eff_scale)
         }
+        PresetId::NemoChonkFast => {
+            let sys_ram = crate::memory_plan::detect_system_ram_bytes();
+            let usable = ((sys_ram as u128) * 70 / 100) as u64;
+            let fixed_est = 2_950_000_000u64;
+            let budget = crate::memory_plan::auto_metal_cache_budget_bytes(usable, fixed_est, None);
+            let all_exp = 32_750_000_000u64;
+            let residency = (budget as f64 / all_exp as f64).clamp(0.0, 1.0);
+            let t_dram_ms = 35.0 / eff_scale;
+            if residency >= 0.99 {
+                format!("~{:.1} tok/s (resident)", 1000.0 / t_dram_ms)
+            } else {
+                let hit = predict_slru_hit_rate(residency);
+                let t_nvme_ms = 110.0 * (1.0 - hit);
+                let tps = 1000.0 / (t_dram_ms + t_nvme_ms);
+                format!("~{:.1} tok/s ({:.0}% hit)", tps, hit * 100.0)
+            }
+        }
+        PresetId::NemoChonkLowRam => {
+            let mib = spec.expert_cache_mib.unwrap_or(5120) as f64;
+            let residency = (mib / 31_232.0).clamp(0.0, 1.0);
+            let hit = predict_slru_hit_rate(residency);
+            let t_dram_ms = 35.0 / eff_scale;
+            let t_nvme_ms = 110.0 * (1.0 - hit);
+            let tps = 1000.0 / (t_dram_ms + t_nvme_ms);
+            format!("~{:.1} tok/s ({:.0}% hit)", tps, hit * 100.0)
+        }
         PresetId::NeutrinoFast | PresetId::NeutrinoCompact => {
             format!("~{:.0} tok/s", 27.0 * eff_scale)
         }
@@ -850,6 +968,7 @@ pub fn build_presets_catalog_json() -> PresetsCatalogJson {
                 ModelFamily::PackOfPups => "pups",
                 ModelFamily::MuseGlimmer => "glimmer",
                 ModelFamily::Inkling2 => "inkling",
+                ModelFamily::NemoChonk => "nemochonk",
                 ModelFamily::Neutrino2 => "neutrino",
             };
             let ram_summary = format_preset_ram_summary(spec, &path, installed);
@@ -928,7 +1047,7 @@ pub fn print_presets_output(as_json: bool) {
     );
     println!("========================================================================================================================");
     println!(
-        "{:<18} {:<10} {:<26} {:<22} {}",
+        "{:<21} {:<10} {:<26} {:<22} {}",
         "FLAG", "STATUS", "RAM FOOTPRINT", "THIS MAC EST.", "MODE"
     );
     println!("------------------------------------------------------------------------------------------------------------------------");
@@ -938,15 +1057,15 @@ pub fn print_presets_output(as_json: bool) {
         let ram = format_preset_ram_summary(spec, &path, installed);
         let est = estimate_preset_tps(spec, &chip, hw.gpu_cores);
         println!(
-            "{:<18} {:<10} {:<26} {:<22} {} — {}",
+            "{:<21} {:<10} {:<26} {:<22} {} — {}",
             spec.flag, status, ram, est, spec.title, spec.mode_tag
         );
     }
     println!("========================================================================================================================");
     println!("Examples:");
-    println!("  pewter download glimmer-fast              # download into shared ~/.cache/huggingface/hub/");
+    println!("  pewter download nemochonk-fast            # download into shared ~/.cache/huggingface/hub/");
     println!("  pewter serve --pups-low-ram --tui         # or --pups_low_ram");
-    println!("  pewter chat --glimmer-low-ram");
+    println!("  pewter chat --nemochonk-fast");
     println!("  pewter launch claude --neutrino-fast");
     println!("  pewter                                    # interactive TUI model & mode picker");
 }
@@ -1078,7 +1197,7 @@ mod tests {
     fn presets_catalog_json_exposes_16k_aligned_kv_and_planned_metal_gb() {
         let cat = build_presets_catalog_json();
         assert_eq!(cat.presets.len(), visible_presets().count());
-        assert_eq!(cat.presets.len(), 7);
+        assert_eq!(cat.presets.len(), 9);
         for item in &cat.presets {
             assert!(
                 item.kv_bytes_per_4k > 0
@@ -1087,7 +1206,7 @@ mod tests {
                 item.slug
             );
             assert!(
-                item.planned_metal_gb >= 2.0 && item.planned_metal_gb <= 25.0,
+                item.planned_metal_gb >= 2.0 && item.planned_metal_gb <= 45.0,
                 "planned_metal_gb={} out of sane range for {}",
                 item.planned_metal_gb,
                 item.slug
@@ -1096,5 +1215,45 @@ mod tests {
         let gf = cat.presets.iter().find(|p| p.slug == "glimmer-fast").unwrap();
         let gl = cat.presets.iter().find(|p| p.slug == "glimmer-low-ram").unwrap();
         assert!(gf.planned_metal_gb > gl.planned_metal_gb);
+
+        let nf = cat.presets.iter().find(|p| p.slug == "nemochonk-fast").unwrap();
+        let nl = cat.presets.iter().find(|p| p.slug == "nemochonk-low-ram").unwrap();
+        assert_eq!(nf.family_slug, "nemochonk");
+        assert_eq!(nl.family_slug, "nemochonk");
+        assert_eq!(nf.default_max_seq, 8192);
+        assert_eq!(nl.expert_cache_mib, Some(5120));
+    }
+
+    #[test]
+    fn nemochonk_presets_resolve_and_apply_overrides() {
+        let fast = PresetArgs {
+            nemochonk_fast: true,
+            ..Default::default()
+        };
+        assert_eq!(fast.resolve().unwrap(), Some(PresetId::NemoChonkFast));
+
+        let low = PresetArgs {
+            nemochonk_low_ram: true,
+            ..Default::default()
+        };
+        assert_eq!(low.resolve().unwrap(), Some(PresetId::NemoChonkLowRam));
+
+        let resolved_low = apply_preset_overrides(
+            None,
+            Some(PresetId::NemoChonkLowRam),
+            Path::new("default.pupbin"),
+            false,
+            "ssd",
+            "ssd",
+            None,
+            None,
+            None,
+            false,
+            None,
+            4096,
+        );
+        assert_eq!(resolved_low.expert_cache_mib, Some(5120));
+        assert_eq!(resolved_low.max_seq, 8192);
+        assert!(resolved_low.context_copy_only);
     }
 }

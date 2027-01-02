@@ -170,6 +170,18 @@ pub const INKLING_KV_BYTES_PER_4K: u64 = align_16k(385_875_968);
 /// Inkling-2-Mini activation & short-conv history scratch (~96 MiB).
 const INKLING_SCRATCH_BYTES: u64 = 96 * MIB;
 
+// ---- Mistral 5 NemoChonk Nano 95B-A7B (GSQ-RCO-IQ3_XXS) constants ----
+/// Pinned dense weights + output head + norms (excluding 1.5 GiB SSD-streamed `token_embd` & 28 MoE layers, ~2.65 GB).
+const NEMOCHONK_DENSE_WEIGHTS_BYTES: u64 = 2_650_000_000;
+/// All 28 Latent Shortcut-MoE layers (512E × IQ3_XXS, ~30.5 GiB / 32.75 GB).
+const NEMOCHONK_ALL_EXPERTS_BYTES: u64 = 32_750_000_000;
+/// 32 GDP recurrent state buffers (conv1d + FP32 SSM state, ~27.1 MiB, 16 KiB aligned).
+const NEMOCHONK_GDP_STATE_BYTES: u64 = align_16k(28_409_856);
+/// 8 DSA MQA-16 KV + FP8 indexer cache per 4K tokens (8 * 4096 * 1156 B = 36.125 MiB, exact 16 KiB multiple).
+pub const NEMOCHONK_KV_BYTES_PER_4K: u64 = align_16k(37_879_808);
+/// NemoChonk decode/verify activation & logits scratch (~160 MiB).
+const NEMOCHONK_SCRATCH_BYTES: u64 = 160 * MIB;
+
 // ---- Neutrino-2 26.4B constants ----
 /// Neutrino-2 compressed looped target + EAGLE-3 draft weights (~5.15 GB).
 const NEUTRINO_WEIGHTS_BYTES: u64 = 5_150_000_000;
@@ -230,6 +242,7 @@ pub fn kv_bytes_per_4k(spec: &PresetSpec) -> u64 {
         ModelFamily::PackOfPups => PUPS_QSA_KV_BYTES_PER_4K,
         ModelFamily::MuseGlimmer => GLIMMER_KV_BYTES_PER_4K,
         ModelFamily::Inkling2 => INKLING_KV_BYTES_PER_4K,
+        ModelFamily::NemoChonk => NEMOCHONK_KV_BYTES_PER_4K,
         ModelFamily::Neutrino2 => match spec.kv_mode.unwrap_or("k4v2") {
             "k3v2" => NEUTRINO_KV_K3V2_BYTES_PER_4K,
             "k2qjl" => NEUTRINO_KV_K2QJL_BYTES_PER_4K,
@@ -427,6 +440,38 @@ pub fn plan_preset_memory_for_ram(
             let dflash = 0;
             let scratch = align_16k(INKLING_SCRATCH_BYTES);
             let dirty = align_16k(kv.saturating_add(scratch));
+            (weights, kv, dflash, scratch, dirty)
+        }
+        ModelFamily::NemoChonk => {
+            let dsa_kv = scale_kv_for_seq(per_4k, seq);
+            let kv = align_16k(dsa_kv.saturating_add(NEMOCHONK_GDP_STATE_BYTES));
+            let dflash = 0;
+            let scratch = align_16k(NEMOCHONK_SCRATCH_BYTES);
+            let usable_ws = ((sys_ram_bytes as u128) * 70 / 100) as u64;
+            let base_kv = align_16k(
+                scale_kv_for_seq(per_4k, spec.default_max_seq)
+                    .saturating_add(NEMOCHONK_GDP_STATE_BYTES),
+            );
+            let fixed_base = NEMOCHONK_DENSE_WEIGHTS_BYTES
+                .saturating_add(base_kv)
+                .saturating_add(scratch);
+            let cache_bytes = if let Some(cache_mib) = spec.expert_cache_mib {
+                let requested = (cache_mib as u64).saturating_mul(MIB);
+                requested.min(NEMOCHONK_ALL_EXPERTS_BYTES)
+            } else {
+                auto_metal_cache_budget_bytes(usable_ws, fixed_base, None)
+                    .min(NEMOCHONK_ALL_EXPERTS_BYTES)
+            };
+            let weights = align_16k(NEMOCHONK_DENSE_WEIGHTS_BYTES.saturating_add(cache_bytes));
+            let is_full_resident =
+                spec.expert_cache_mib.is_none() && cache_bytes >= NEMOCHONK_ALL_EXPERTS_BYTES;
+            let dirty = if is_full_resident {
+                // Full-resident zero-copy mmap keeps weights clean file-backed pages.
+                align_16k(kv.saturating_add(scratch))
+            } else {
+                // SLRU expert pool is anonymous Metal buffers + KV/GDP + scratch.
+                align_16k(cache_bytes.saturating_add(kv).saturating_add(scratch))
+            };
             (weights, kv, dflash, scratch, dirty)
         }
         ModelFamily::Neutrino2 => {

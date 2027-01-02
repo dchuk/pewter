@@ -285,7 +285,7 @@ pub fn run_model_picker(locked_action: Option<PickerAction>) -> Result<Option<Pi
                 KeyCode::Left | KeyCode::Char('h') => {
                     state.focus = FocusPane::Models;
                 }
-                KeyCode::Char(c) if ('1'..='8').contains(&c) => {
+                KeyCode::Char(c) if ('1'..='9').contains(&c) => {
                     let idx = (c as usize) - ('1' as usize);
                     if idx < state.entries.len() {
                         state.model_idx = idx;
@@ -399,11 +399,11 @@ fn draw_models_pane(f: &mut Frame<'_>, area: Rect, state: &PickerState, focused:
                 badge,
                 Span::raw(" "),
                 Span::styled(
-                    format!("{:<17}", e.spec.flag),
+                    format!("{:<20}", e.spec.flag),
                     Style::default().fg(C_PURPLE).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("{:<24}", e.spec.title),
+                    format!("{:<28}", e.spec.title),
                     Style::default().fg(if e.installed { C_TEXT } else { C_MUTED }),
                 ),
                 Span::styled(
@@ -421,9 +421,9 @@ fn draw_models_pane(f: &mut Frame<'_>, area: Rect, state: &PickerState, focused:
 
     let border_color = if focused { C_CYAN } else { C_BORDER };
     let title = if state.locked_action.is_some() {
-        " 1. Model & Preset (↑/↓ or 1-8, Enter to run) "
+        " 1. Model & Preset (↑/↓ or 1-9, Enter to run) "
     } else {
-        " 1. Model & Preset (↑/↓ or 1-8, Enter → Action) "
+        " 1. Model & Preset (↑/↓ or 1-9, Enter → Action) "
     };
     let list = List::new(items)
         .block(
@@ -539,9 +539,9 @@ fn draw_details(f: &mut Frame<'_>, area: Rect, state: &PickerState) {
 
 fn draw_footer(f: &mut Frame<'_>, area: Rect, state: &PickerState) {
     let nav = if state.locked_action.is_some() {
-        "  ↑/↓ or j/k: Select model   1-8: Quick jump   Enter: Run   q/Esc: Cancel"
+        "  ↑/↓ or j/k: Select model   1-9: Quick jump   Enter: Run   q/Esc: Cancel"
     } else {
-        "  ↑/↓ or j/k: Navigate   ←/→ or Tab: Switch pane   1-8: Quick jump   Enter: Confirm   q/Esc: Quit"
+        "  ↑/↓ or j/k: Navigate   ←/→ or Tab: Switch pane   1-9: Quick jump   Enter: Confirm   q/Esc: Quit"
     };
     let p = Paragraph::new(Line::from(Span::styled(nav, Style::default().fg(C_MUTED))));
     f.render_widget(p, area);

@@ -77,6 +77,7 @@ pub enum FamilyKey {
     Pups,
     Glimmer,
     Inkling,
+    NemoChonk,
     Neutrino,
 }
 
@@ -85,6 +86,7 @@ impl FamilyKey {
         FamilyKey::Pups,
         FamilyKey::Glimmer,
         FamilyKey::Inkling,
+        FamilyKey::NemoChonk,
         FamilyKey::Neutrino,
     ];
 
@@ -93,6 +95,7 @@ impl FamilyKey {
             Self::Pups => "pups",
             Self::Glimmer => "glimmer",
             Self::Inkling => "inkling",
+            Self::NemoChonk => "nemochonk",
             Self::Neutrino => "neutrino",
         }
     }
@@ -102,6 +105,7 @@ impl FamilyKey {
             Self::Pups => "Pack-of-Pups 35B MoE",
             Self::Glimmer => "Muse Glimmer 1.5-30B",
             Self::Inkling => "Inkling-2-Mini 26.4B",
+            Self::NemoChonk => "Mistral 5 NemoChonk 95B-A7B",
             Self::Neutrino => "Neutrino-2 26.4B",
         }
     }
@@ -111,6 +115,7 @@ impl FamilyKey {
             Self::Pups => "LoyalAI · Ternary MoE + GDN/QSA + DFlash-2",
             Self::Glimmer => "Meta / Ora · Dense 52L Ora-2.5bpw / Q4_K + DFlash-2",
             Self::Inkling => "ISTA-DASLab · Apache-2.0 Looped 48L MoE + Hybrid ANE",
+            Self::NemoChonk => "Mistral / ISTA-DASLab · 95B-A7B 512E MoE + GDP/DSA + SLRU",
             Self::Neutrino => "Fermion Research · Looped 26.4B + Fermion-KV 32K",
         }
     }
@@ -120,6 +125,7 @@ impl FamilyKey {
             Self::Pups => "3.3 – 12.0 GB Metal",
             Self::Glimmer => "8.5 – 10.2 GB Metal",
             Self::Inkling => "8.5 GB Metal",
+            Self::NemoChonk => "8.0 – 35.5 GB Metal",
             Self::Neutrino => "5.5 GB Resident",
         }
     }
@@ -129,6 +135,7 @@ impl FamilyKey {
             Self::Pups => "Fastest all-around coding & reasoning MoE with 3 clear tiers for 8 GB, 16 GB, and 24–32+ GB Macs.",
             Self::Glimmer => "Strong 30B dense model with Hybrid ANE prefill: 10.2 GB w/ DFlash-2 or 8.5 GB ContextCopy (no drafter).",
             Self::Inkling => "Open Apache-2.0 looped 26.4B MoE (GSQ-RCO IQ2_S) in pure Rust + Metal + Hybrid GPU||ANE prefill.",
+            Self::NemoChonk => "Mistral 5 NemoChonk Nano 95B-A7B (GSQ-RCO IQ3_XXS) with auto-sized SLRU / full resident and Hybrid GPU||ANE prefill.",
             Self::Neutrino => "Compact 32K-context reasoning model with 0.08 s load and EAGLE-3 speculative decoding.",
         }
     }

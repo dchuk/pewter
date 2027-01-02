@@ -358,6 +358,15 @@ pub fn resolve_download_plan(target: &str) -> Result<DownloadPlan> {
                 pack: None,
             })
         }
+        "nemochonk" | "nemochonk-fast" | "nemochonk-low-ram" | "nemochonk-nano" | "mistral-5"
+        | "mistral5" => Ok(DownloadPlan {
+            target_label: normalized,
+            items: vec![HfDownloadItem {
+                repo_id: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF".to_string(),
+                files: vec!["NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf".to_string()],
+            }],
+            pack: None,
+        }),
         "neutrino" | "neutrino-fast" | "neutrino-compact" => Ok(DownloadPlan {
             target_label: normalized,
             items: vec![
@@ -394,8 +403,8 @@ pub fn resolve_download_plan(target: &str) -> Result<DownloadPlan> {
                     "Unknown download target '{raw}'. Supported targets: \
                      glimmer, glimmer-fast, glimmer-low-ram, glimmer-ora-2.5, glimmer-3.1, \
                      pups, pups-fast, pups-balanced, pups-low-ram, pups-ultra-low, \
-                     inkling, inkling-fast, neutrino, neutrino-fast, neutrino-compact, \
-                     or an explicit <org>/<repo>."
+                     inkling, inkling-fast, nemochonk, nemochonk-fast, nemochonk-low-ram, \
+                     neutrino, neutrino-fast, neutrino-compact, or an explicit <org>/<repo>."
                 );
             }
         }
@@ -744,6 +753,22 @@ mod tests {
             assert_eq!(plan.items[0].repo_id, "FermionResearch/Neutrino-2");
             assert_eq!(plan.items[1].repo_id, "FermionResearch/Neutrino-2-Draft");
             assert_eq!(plan.pack, None);
+        }
+
+        for nc in ["nemochonk", "nemochonk-fast", "nemochonk-low-ram", "--nemochonk_fast"] {
+            let plan = resolve_download_plan(nc).unwrap();
+            assert_eq!(plan.items.len(), 1);
+            assert_eq!(
+                plan.items[0].repo_id,
+                "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+            );
+            assert_eq!(
+                plan.items[0].files,
+                vec!["NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf".to_string()]
+            );
+            assert_eq!(plan.pack, None);
+            let args = build_hf_download_args(&plan.items[0]);
+            assert!(!args.iter().any(|a| a.contains("local-dir")));
         }
 
         let custom = resolve_download_plan("mlx-community/Qwen3-30B-A3B-4bit").unwrap();

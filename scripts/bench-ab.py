@@ -65,6 +65,8 @@ KNOWN_PRESETS: Tuple[str, ...] = (
     "glimmer-fast",
     "glimmer-low-ram",
     "inkling-fast",
+    "nemochonk-fast",
+    "nemochonk-low-ram",
     "neutrino-fast",
     "neutrino-compact",
 )
@@ -285,6 +287,8 @@ def detect_preset_from_cmd(cmd_tokens: Sequence[str]) -> str:
             return "glimmer"
         if "inkling" in t:
             return "inkling"
+        if "nemochonk" in t:
+            return "nemochonk"
         if "neutrino" in t:
             return "neutrino"
         if "pup" in t:

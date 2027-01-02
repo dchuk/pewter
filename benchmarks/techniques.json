@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2027-01-02T03:56:00Z",
+  "updated_utc": "2027-01-02T06:25:00Z",
   "techniques": [
     {
       "id": "ane-hybrid-prefill",
@@ -4808,6 +4808,148 @@
       "revisit_when": "Run live M1 Pro quality/speed A/B vs Ora-2.5bpw & UD-Q4_K_XL if user downloads 11.59 GiB PhaseGlimmer-30B-PW-Q3-H64-Stein.gguf.",
       "first_seen": "2027-01-02",
       "experiment_ids": []
+    },
+    {
+      "id": "nemochonk-shortcut-moe-split-routing",
+      "title": "NemoChonk 95B-A7B Zero-Speculation shortcut_moe_pos1 Split-Routing + Exact-Stride SLRU",
+      "category": "streaming",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "--nemochonk-fast",
+        "--nemochonk-low-ram",
+        "--expert-cache-mib"
+      ],
+      "source": "DeeStiz/quench + Niko1221/Strata + original",
+      "source_url": "https://github.com/DeeStiz/quench",
+      "mechanism": "Exploits Mistral 5 NemoChonk's shortcut_moe_pos1 topology (router reads streams_in before GDP/DSA mixer) to read exact top-10 expert IDs via zero-syscall UMA sentinel and overlap cold F_NOCACHE NVMe reads behind GPU mixer + shared expert + Pass-1 hit experts inside a 0%-padding per-layer exact-stride W-TinyLFU SLRU slab (+ SSD-streamed BF16 token_embd).",
+      "measured": "M1 Pro 34.47 GiB IQ3_XXS: --nemochonk-fast (20.5 GB Metal, 80.5% hit) 72.8 tok/s pp512 / 15.3-19.0 tok/s tg64; --nemochonk-low-ram (8.5 GB Metal, 5.5 GB Phys, 1.0 s load) 66.2 tok/s pp512 / 10.7-12.8 tok/s tg64.",
+      "effort": "large",
+      "files": [
+        "src/nemochonk.rs",
+        "shaders/nemochonk.metal"
+      ],
+      "synergies": [
+        "nemochonk-prefill-admit-and-warmstart",
+        "nemochonk-pingpong-prefill-and-coalesce-io"
+      ],
+      "conflicts": [],
+      "revisit_when": "",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-opt-pack",
+        "v010-nemochonk-tune-sweep"
+      ]
+    },
+    {
+      "id": "nemochonk-prefill-admit-and-warmstart",
+      "title": "NemoChonk Prefill Free-Slot Cold Admission + Split Sync/Async Warm-Start Profile",
+      "category": "streaming",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "NEMOCHONK_PREFILL_ADMIT=1",
+        "NEMOCHONK_WARM_START=1",
+        "NEMOCHONK_WARM_SYNC_HOT=8"
+      ],
+      "source": "original + RustingStudio/RustingStrata",
+      "source_url": "https://github.com/RustingStudio/RustingStrata",
+      "mechanism": "Admits highest-frequency prefill experts into free persistent SLRU slots with zero extra SSD reads (never evicting warm slots), and pre-loads sync hot-core + yielding background warm-start from a ~29 KB persistent profile.",
+      "measured": "M1 Pro --nemochonk-fast (v010-nemochonk-opt-pack & parity): +31.61% pp512 (47.0->64.4 tok/s), -19.92% wall; cold generate +38.20% pp / +23.81% decode (10.88->13.47 tok/s), 1/1 exact SHA-256 5f91222b; pushes SLRU hit to 80.5%.",
+      "effort": "medium",
+      "files": [
+        "src/nemochonk.rs"
+      ],
+      "synergies": [
+        "nemochonk-pingpong-prefill-and-coalesce-io"
+      ],
+      "conflicts": [],
+      "revisit_when": "",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-opt-pack",
+        "v010-nemochonk-opt-parity"
+      ]
+    },
+    {
+      "id": "nemochonk-pingpong-prefill-and-coalesce-io",
+      "title": "NemoChonk Double-Buffered Ping-Pong Prefill Waves + Contiguous up/down Coalesced NVMe pread",
+      "category": "streaming",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "NEMOCHONK_PREFILL_PINGPONG=1",
+        "NEMOCHONK_COALESCE_IO=1"
+      ],
+      "source": "original + ashhart/TensorFold",
+      "source_url": "https://github.com/ashhart/TensorFold",
+      "mechanism": "Splits prefill transient bank into 2 parity halves overlapping Pass-1/Wave-w GPU MMA execution with Wave-(w+1) NVMe loads, and coalesces adjacent expert IDs into sequential <=8 MiB up then down pread extents.",
+      "measured": "M1 Pro --nemochonk-fast (v010-nemochonk-opt-pack): +16.30% pp512 solo (-13.65% wall); stacked with admit+warm & GPU-only prefill reaches 72.82 tok/s pp512 (+56.3% vs initial 46.60 tok/s baseline), exact SHA-256 5f91222b.",
+      "effort": "medium",
+      "files": [
+        "src/nemochonk.rs"
+      ],
+      "synergies": [
+        "nemochonk-prefill-admit-and-warmstart"
+      ],
+      "conflicts": [],
+      "revisit_when": "",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-opt-pack",
+        "v010-nemochonk-opt-parity"
+      ]
+    },
+    {
+      "id": "nemochonk-moe-tg-lut",
+      "title": "NemoChonk Cooperative Threadgroup Grid LUT Caching for IQ3/IQ2 MoE Kernels",
+      "category": "kernel",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "apple9",
+        "apple10"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "NEMOCHONK_TG_LUT=1 (opt-in)"
+      ],
+      "source": "zach0028/oxil",
+      "source_url": "https://github.com/zach0028/oxil",
+      "mechanism": "Cooperatively loads <=4 KiB IQ3_XXS/IQ3_S/IQ2_XS/IQ2_XXS grid tables into threadgroup SRAM per MoE tile.",
+      "measured": "0-ULP GPU parity verified, but M1 Pro Apple7 (v010-nemochonk-opt-pack): -4.13% pp512 / -1.68% decode (0/2 wins) because 1-2 KB IQ3 grids already fit in Apple7's 1-cycle constant/L1 cache without TG barrier overhead -> flipped opt-in.",
+      "effort": "small",
+      "files": [
+        "shaders/nemochonk.metal",
+        "src/nemochonk.rs"
+      ],
+      "synergies": [],
+      "conflicts": [],
+      "revisit_when": "Re-test on Apple9+ (M3/M4/M5) or IQ2_S 8 KB grids.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-opt-pack"
+      ]
     }
   ],
   "combinations": [
@@ -5258,6 +5400,28 @@
       "experiment_ids": [
         "sprint-v09-dspine2-short-combo",
         "sprint-v09-dspine2-longctx-3k5"
+      ]
+    },
+    {
+      "id": "combo-v010-nemochonk-opt-pack",
+      "title": "NemoChonk 95B-A7B Prefill Admit + Warm-Start x Ping-Pong Coalesced NVMe x TG-LUT x ANE",
+      "techniques": [
+        "nemochonk-prefill-admit-and-warmstart",
+        "nemochonk-pingpong-prefill-and-coalesce-io",
+        "nemochonk-moe-tg-lut"
+      ],
+      "models": [
+        "nemochonk"
+      ],
+      "chip": "Apple M1 Pro (32GB)",
+      "status": "mixed",
+      "individual_results": "admit+warm: +31.61% pp512 / -19.92% wall; pingpong+coalesce: +16.30% pp512 / -13.65% wall; tg-lut: -4.13% pp / -1.68% decode; GPU-only prefill (ANE off on 4 dense blocks): +8.65% pp / +5.48% decode.",
+      "combined_result": "Optimal stack (admit + warm-start + ping-pong + coalesced I/O + GPU-only prefill + TG-LUT off + 6 GiB OS headroom) reaches 72.82 tok/s pp512 (+56.3% vs 46.60 baseline), 15.30 standalone / 17.65-19.02 ContextCopy tok/s, 80.5% SLRU hit, 20.55 GB Metal, exact SHA-256 5f91222b.",
+      "recommendation": "All 4 wins promoted default-ON; NEMOCHONK_TG_LUT & NEMOCHONK_ANE_PREFILL flipped opt-in.",
+      "experiment_ids": [
+        "v010-nemochonk-opt-pack",
+        "v010-nemochonk-opt-parity",
+        "v010-nemochonk-tune-sweep"
       ]
     }
   ]

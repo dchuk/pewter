@@ -38,6 +38,7 @@ mod metal;
 mod model;
 #[allow(dead_code)]
 mod muse_selector;
+mod nemochonk;
 #[allow(dead_code)]
 mod neutrino;
 #[allow(dead_code)]
@@ -182,7 +183,7 @@ impl LaunchHarness {
 #[derive(Parser)]
 #[command(
     name = "pewter",
-    about = "Native Apple Silicon Rust + Metal 4.0 / 3.1 inference engine (Pack-of-Pups, Muse Glimmer 1.5-30B, Neutrino-2). Run with no arguments for the interactive TUI model & mode picker."
+    about = "Native Apple Silicon Rust + Metal 4.0 / 3.1 inference engine (Pack-of-Pups, Muse Glimmer 1.5-30B, Inkling-2-Mini, Mistral 5 NemoChonk 95B-A7B, Neutrino-2). Run with no arguments for the interactive TUI model & mode picker."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -679,7 +680,7 @@ enum Command {
     Gui,
     /// Download a model or preset into the shared HuggingFace Hub cache (`~/.cache/huggingface/hub/`)
     Download {
-        /// Preset slug, model alias (`glimmer`, `glimmer-3.1`, `pups-low-ram`, `neutrino`), or explicit `org/repo`
+        /// Preset slug, model alias (`glimmer`, `glimmer-3.1`, `pups-low-ram`, `inkling`, `nemochonk-fast`, `neutrino`), or explicit `org/repo`
         target: String,
     },
     /// Start an in-process pewter server and launch a coding agent harness (claude, pi, or opencode)
@@ -801,6 +802,52 @@ fn apply_dspine2_flag(dspine2: Option<Option<PathBuf>>) {
             }
         }
     }
+}
+
+fn is_nemochonk_shortcut(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.eq_ignore_ascii_case("nemochonk")
+        || s.eq_ignore_ascii_case("nemochonk-fast")
+        || s.eq_ignore_ascii_case("nemochonk_fast")
+        || s.eq_ignore_ascii_case("nemochonk-low-ram")
+        || s.eq_ignore_ascii_case("nemochonk_low_ram")
+        || s.eq_ignore_ascii_case("nemochonk-nano")
+        || s.eq_ignore_ascii_case("mistral-5")
+        || s.eq_ignore_ascii_case("mistral5")
+}
+
+fn resolve_nemochonk_model_path(path: &Path) -> Result<Option<PathBuf>> {
+    if is_nemochonk_shortcut(path) {
+        let found = nemochonk::discover_nemochonk_gguf().ok_or_else(|| {
+            anyhow!(
+                "Mistral 5 NemoChonk 95B-A7B GGUF not found in shared HF Hub cache. \
+                 Download it with: `pewter download nemochonk-fast` (or set NEMOCHONK_GGUF=/path/to/model.gguf)"
+            )
+        })?;
+        return Ok(Some(found));
+    }
+    if nemochonk::is_nemochonk_gguf(path) {
+        return Ok(Some(path.to_path_buf()));
+    }
+    Ok(None)
+}
+
+fn build_nemochonk_options(
+    max_seq: usize,
+    prefill_chunk: Option<usize>,
+    expert_cache_mib: Option<usize>,
+    context_copy_only: bool,
+    quiet: bool,
+) -> nemochonk::NemoChonkLoadOptions {
+    let mut opts = nemochonk::NemoChonkLoadOptions::default();
+    opts.max_seq = max_seq;
+    if let Some(pc) = prefill_chunk {
+        opts.prefill_chunk = pc.max(1);
+    }
+    opts.expert_cache_mib = expert_cache_mib;
+    opts.context_copy_only = context_copy_only || opts.context_copy_only;
+    opts.quiet = quiet;
+    opts
 }
 
 fn resolve_inkling_model_path(path: &Path) -> Option<PathBuf> {
@@ -4025,6 +4072,21 @@ fn resolve_command_config(
     let mut preset = preset_args.resolve()?;
     let mut model = explicit_model;
 
+    if preset.is_none()
+        && let Some(ref m) = model
+    {
+        let s = m.to_string_lossy();
+        if s.eq_ignore_ascii_case("nemochonk-fast") || s.eq_ignore_ascii_case("nemochonk_fast") {
+            preset = Some(presets::PresetId::NemoChonkFast);
+            model = None;
+        } else if s.eq_ignore_ascii_case("nemochonk-low-ram")
+            || s.eq_ignore_ascii_case("nemochonk_low_ram")
+        {
+            preset = Some(presets::PresetId::NemoChonkLowRam);
+            model = None;
+        }
+    }
+
     if model.is_none()
         && preset.is_none()
         && let Some(act) = locked_action
@@ -4407,6 +4469,26 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let kv_mode = rcfg.kv_mode;
             let kv_blk_skip = rcfg.kv_blk_skip;
             let max_seq = rcfg.max_seq;
+            if let Some(nc_path) = resolve_nemochonk_model_path(&pupbin)? {
+                let opts = build_nemochonk_options(
+                    max_seq,
+                    prefill_chunk,
+                    expert_cache_mib,
+                    context_copy_only,
+                    false,
+                );
+                nemochonk::run_generate(
+                    &nc_path,
+                    opts,
+                    &prompt,
+                    max_tokens,
+                    thinking,
+                    raw,
+                    temperature,
+                    top_p,
+                )?;
+                return Ok(());
+            }
             if let Some(i_path) = resolve_inkling_model_path(&pupbin) {
                 let cfg = build_inkling_config(i_path, max_seq, context_copy_only, false);
                 inkling::run_generate(cfg, &prompt, max_tokens, thinking, raw, temperature, top_p)?;
@@ -4594,6 +4676,17 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let kv_mode = rcfg.kv_mode;
             let kv_blk_skip = rcfg.kv_blk_skip;
             let max_seq = rcfg.max_seq;
+            if let Some(nc_path) = resolve_nemochonk_model_path(&pupbin)? {
+                let opts = build_nemochonk_options(
+                    max_seq,
+                    prefill_chunk,
+                    expert_cache_mib,
+                    context_copy_only,
+                    false,
+                );
+                nemochonk::run_chat(&nc_path, opts, max_tokens, thinking, temperature, top_p)?;
+                return Ok(());
+            }
             if let Some(i_path) = resolve_inkling_model_path(&pupbin) {
                 let cfg = build_inkling_config(i_path, max_seq, context_copy_only, false);
                 inkling::run_chat(cfg, max_tokens, thinking, temperature, top_p)?;
@@ -4793,6 +4886,17 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let kv_mode = rcfg.kv_mode;
             let kv_blk_skip = rcfg.kv_blk_skip;
             let max_seq = rcfg.max_seq;
+            if let Some(nc_path) = resolve_nemochonk_model_path(&pupbin)? {
+                let opts = build_nemochonk_options(
+                    max_seq,
+                    prefill_chunk,
+                    expert_cache_mib,
+                    context_copy_only,
+                    false,
+                );
+                nemochonk::run_bench(&nc_path, opts, pp_len, tg_len)?;
+                return Ok(());
+            }
             if let Some(i_path) = resolve_inkling_model_path(&pupbin) {
                 let cfg = build_inkling_config(i_path, max_seq, context_copy_only, false);
                 inkling::run_bench(cfg, pp_len, tg_len)?;
@@ -5055,7 +5159,21 @@ fn dispatch_command(cmd: Command) -> Result<()> {
                 think_leash || crate::think_leash::ThinkLeashConfig::from_env().enabled;
 
             let (backend, store): (Arc<dyn InferenceBackend>, TelemetryStore) =
-                if let Some(i_path) = resolve_inkling_model_path(&pupbin) {
+                if let Some(nc_path) = resolve_nemochonk_model_path(&pupbin)? {
+                    let opts = build_nemochonk_options(
+                        max_seq,
+                        prefill_chunk,
+                        expert_cache_mib,
+                        context_copy_only,
+                        tui,
+                    );
+                    let nb = nemochonk::NemoChonkBundle::load(&nc_path, opts)?;
+                    let store = TelemetryStore::new(
+                        nb.build_config_info(&addr, stuck_cfg.mode.as_str()),
+                    );
+                    let nb = nb.with_telemetry(store.clone());
+                    (Arc::new(nb), store)
+                } else if let Some(i_path) = resolve_inkling_model_path(&pupbin) {
                     let cfg = build_inkling_config(i_path, max_seq, context_copy_only, tui);
                     let ib = inkling::InklingBundle::load(cfg)?;
                     let store = TelemetryStore::new(
@@ -5420,7 +5538,21 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             let base_url = format!("http://{bound_addr}");
 
             let (backend, store): (Arc<dyn InferenceBackend>, TelemetryStore) =
-                if let Some(i_path) = resolve_inkling_model_path(&pupbin) {
+                if let Some(nc_path) = resolve_nemochonk_model_path(&pupbin)? {
+                    let opts = build_nemochonk_options(
+                        max_seq,
+                        prefill_chunk,
+                        expert_cache_mib,
+                        context_copy_only,
+                        false,
+                    );
+                    let nb = nemochonk::NemoChonkBundle::load(&nc_path, opts)?;
+                    let store = TelemetryStore::new(
+                        nb.build_config_info(&bound_addr, stuck_cfg.mode.as_str()),
+                    );
+                    let nb = nb.with_telemetry(store.clone());
+                    (Arc::new(nb), store)
+                } else if let Some(i_path) = resolve_inkling_model_path(&pupbin) {
                     let cfg = build_inkling_config(i_path, max_seq, context_copy_only, false);
                     let ib = inkling::InklingBundle::load(cfg)?;
                     let store = TelemetryStore::new(
@@ -5600,20 +5732,20 @@ fn default_launch_pi_dir() -> PathBuf {
 }
 
 fn resolve_launch_model_id(pupbin: &Path) -> String {
-    if resolve_glimmer_model_path(pupbin).is_some()
-        || pupbin
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("glimmer")
+    let lower = pupbin.to_string_lossy().to_ascii_lowercase();
+    if is_nemochonk_shortcut(pupbin)
+        || nemochonk::is_nemochonk_gguf(pupbin)
+        || lower.contains("nemochonk")
     {
+        return nemochonk::NEMOCHONK_MODEL_ID.to_string();
+    }
+    if resolve_inkling_model_path(pupbin).is_some() || lower.contains("inkling") {
+        return inkling::INKLING_MODEL_ID.to_string();
+    }
+    if resolve_glimmer_model_path(pupbin).is_some() || lower.contains("glimmer") {
         return "Muse-Glimmer-1.5-30B".to_string();
     }
-    if resolve_neutrino_model_path(pupbin).is_some()
-        || pupbin
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("neutrino")
-    {
+    if resolve_neutrino_model_path(pupbin).is_some() || lower.contains("neutrino") {
         return "Fermion/Neutrino-2".to_string();
     }
     "LoyalAI/Pack-of-Pups".to_string()
