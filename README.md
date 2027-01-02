@@ -48,9 +48,9 @@ One binary automatically detects and runs all five model families:
 
 ## Performance vs. Baseline (Apple M1 Pro)
 
-Measured on a 5-year-old **Apple M1 Pro (14-core GPU, 32 GB RAM, 200 GB/s DRAM)** comparing `pewter`'s early baselines against **`v0.9.0`** (all gains verified with paired alternating `A,B / B,A` and multi-arm `--combo-arm` runs in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) and [`docs/TECHNIQUES.md`](docs/TECHNIQUES.md)):
+Measured on a 5-year-old **Apple M1 Pro (14-core GPU, 32 GB RAM, 200 GB/s DRAM)** comparing `pewter`'s early baselines against **`v0.10.0`** (all gains verified with paired alternating `A,B / B,A` and multi-arm `--combo-arm` runs in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) and [`docs/TECHNIQUES.md`](docs/TECHNIQUES.md)):
 
-| Model Family & Preset | Metric | Early Baseline | `v0.9.0` Now | Stacked Improvement |
+| Model Family & Preset | Metric | Early Baseline | `v0.10.0` Now | Stacked Improvement |
 | :--- | :--- | :---: | :---: | :--- |
 | **Pack-of-Pups 35B MoE** (`--pups-fast`, `12.0 GB`) | Prompt Read (`pp512`)<br>3-Domain Write (`tg128`)<br>2K Verbatim Copy (`--bulk-copy`) | `386.0 tok/s`<br>`~61.0 tok/s`<br>`97.5 tok/s` | **`423.9 tok/s`**<br>**`71.4 tok/s`**<br>**`132.8 tok/s`** | **`+9.8%`** prefill (Hybrid ANE)<br>**`+17.1%`** write *(`block_gain` + 98K draft prefix + nontemporal loads, 5/5 wins)*<br>**`+36.1%`** file rewrites & quoting *(bit-exact)* |
 | **Pack-of-Pups 35B MoE** (`--pups-low-ram`, `3.3 GB`) | Prompt Read (`pp512`)<br>3-Domain Write (`tg128`) | `~326 tok/s`<br>`~16.5–20 tok/s` | **`361–371 tok/s`**<br>**`23.8–25.6 tok/s`** | **`+2.6%–10.0%`** prefill via coalesced Engram SSD (`PEWTER_ENGRAM_COALESCE=1`)<br>**`+38.7%`** via zero-syscall UMA sentinel spin-wait (`-22.0%` wall) |
@@ -82,7 +82,7 @@ brew install dchuk/tap/pewter
 # Cargo (crates.io — installs the `pewter` CLI binary)
 cargo install pewter-metal
 
-# Or download `Pewter-v0.9.0-aarch64-apple-darwin.zip` from GitHub Releases for the native macOS app
+# Or download `Pewter-v0.10.0-aarch64-apple-darwin.zip` from GitHub Releases for the native macOS app
 ```
 
 <details>
