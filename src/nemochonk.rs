@@ -30,6 +30,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytemuck::{Pod, Zeroable};
+use half::f16;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
@@ -58,9 +59,9 @@ use crate::gguf::{
 use crate::memory_plan::{auto_metal_cache_budget_bytes, live_metal_recommended_working_set_bytes};
 use crate::metal::{MetalContext, MtlBuffer, UmaSentinel, uma_sentinel_enabled};
 use crate::prompt_lookup::{
-    ContextCopyWindow, GlobalSamCache, GlobalSamConfig, SuffixAutomatonDrafter,
+    ContextCopyWindow, GlobalSamCache, GlobalSamConfig, PromptIndex, SuffixAutomatonDrafter,
 };
-use crate::sampling::{Rng64, SamplingParams, sample_from_logits};
+use crate::sampling::{Rng64, SamplingParams, sample_from_logits, verify_bulk_copy_stochastic};
 use crate::server::{
     CountTokensInput, GenChunk, GenRequest, InferenceBackend, TokenLogprob, compute_token_logprob,
 };
@@ -82,6 +83,15 @@ pub const NEMOCHONK_DEFAULT_PREFILL_CHUNK: usize = 512;
 
 /// Maximum speculative verify block size (`1` anchor + `15` draft tokens).
 const NEMOCHONK_MAX_VERIFY_T: usize = 16;
+
+/// Default and maximum QuarkStar MTP draft depth (`NEMOCHONK_MTP_DEPTH`, `1..=3`).
+const NEMOCHONK_DEFAULT_MTP_DEPTH: usize = 3;
+const NEMOCHONK_MAX_MTP_DEPTH: usize = 3;
+
+/// 1-Bit Sign-Packed Draft `lm_head` Screen cache magic and candidate bounds.
+const NC_LM1B_MAGIC: &[u8; 8] = b"NC1B0001";
+const NC_LM1B_K_THRESH: usize = 64;
+const NC_LM1B_MAX_CANDS: usize = 2048;
 
 /// Maximum Split-K partitions for DSA MQA-16 decode attention.
 const NEMOCHONK_MAX_ATTN_SPLITS: usize = 16;
@@ -160,6 +170,9 @@ pub struct NemoChonkBenchReport {
     pub tg_len: usize,
     pub standalone_tok_per_sec: f64,
     pub copy_spec_tok_per_sec: f64,
+    pub mtp_spec_tok_per_sec: Option<f64>,
+    pub mtp_draft_proposed: usize,
+    pub mtp_draft_accepted: usize,
     pub metal_allocated_bytes: usize,
     pub slru_hit_rate: f64,
 }
@@ -257,6 +270,96 @@ pub fn discover_nemochonk_gguf() -> Option<PathBuf> {
                     } else if lower.contains("iq3_s") {
                         1usize
                     } else if lower.contains("iq2_s") {
+                        2usize
+                    } else {
+                        3usize
+                    };
+                    (rank, lower)
+                });
+                if let Some(found) = cands.into_iter().next() {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` if `path` is a QuarkStar / Mistral 5 NemoChonk MTP GGUF containing a `nextn` block.
+pub fn is_nemochonk_mtp_gguf(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() || &magic != b"GGUF" {
+        return false;
+    }
+    let Ok(gguf) = GgufFile::open(path) else {
+        return false;
+    };
+    gguf.get_str("general.architecture") == Some("nemochonk")
+        && gguf
+            .tensor_order
+            .iter()
+            .any(|n| n.ends_with(".nextn.eh_proj.weight"))
+}
+
+/// Auto-discover a `NemoChonk-Nano-95B-A7B-Preview-MTP-IQ2_XXS-*.gguf` draft head via
+/// `$NEMOCHONK_MTP_GGUF` or the shared HuggingFace Hub cache
+/// (`models--Ninnix96--NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF`).
+pub fn discover_nemochonk_mtp_gguf() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("NEMOCHONK_MTP_GGUF") {
+        let p = PathBuf::from(raw.trim());
+        if is_nemochonk_mtp_gguf(&p) {
+            return Some(p);
+        }
+    }
+    const MTP_REPO_DIRS: &[&str] = &[
+        "models--Ninnix96--NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF",
+        "models--QuarkStar--NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF",
+        "models--ISTA-DASLab--NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF",
+    ];
+    for root in hf_hub_roots() {
+        for repo in MTP_REPO_DIRS {
+            let snaps = root.join(repo).join("snapshots");
+            let Ok(entries) = fs::read_dir(&snaps) else {
+                continue;
+            };
+            let mut snap_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            snap_dirs.sort();
+            for snap in snap_dirs.into_iter().rev() {
+                let Ok(files) = fs::read_dir(&snap) else {
+                    continue;
+                };
+                let mut cands: Vec<PathBuf> = files
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                            && is_nemochonk_mtp_gguf(p)
+                    })
+                    .collect();
+                cands.sort_by_key(|p| {
+                    let lower = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let rank = if lower.contains("350m") {
+                        0usize
+                    } else if lower.contains("500m") {
+                        1usize
+                    } else if lower.contains("800m") {
                         2usize
                     } else {
                         3usize
@@ -435,6 +538,285 @@ pub fn nemochonk_coact_prefetch_enabled() -> bool {
 #[inline]
 pub fn nemochonk_moe_cost_cap_enabled() -> bool {
     nc_env_bool("NEMOCHONK_MOE_COST_CAP", false)
+}
+
+/// Front-loaded zero-copy early-layer expert pinning (`jundot/omlx#6752` + `zach0028/oxil v0.3.14`):
+/// reserves a 28% persistent floor + transient slots on deeper dynamic SLRU layers and pins as many
+/// early MoE layers as fit sequentially to 100% zero-copy `mmap` `FullResident`.
+/// Default `true`; set `NEMOCHONK_EARLY_PIN=0` to revert to uniform per-layer SLRU.
+#[inline]
+pub fn nemochonk_early_pin_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_EARLY_PIN", true)
+}
+
+/// Layer-skew retention multiplier (`1.35x` on first 4 dynamic & last 4 MoE layers) + `1.15x`
+/// fair-cap `HOT` eviction margin (`haseebeqx/mist`).
+/// Default `true`; set `NEMOCHONK_LAYER_SKEW=0` to revert.
+#[inline]
+pub fn nemochonk_layer_skew_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_LAYER_SKEW", true)
+}
+
+/// 256 KiB striped multi-thread NVMe `pread` when `T=1` decode misses `1..=3` experts
+/// (`AmaLS367/AmaFloat 0d9d2d39`), saturating Apple NVMe queue depth (`6-8` concurrent `F_NOCACHE` reads).
+/// Default `true`; set `NEMOCHONK_STRIPED_SSD=0` to revert.
+#[inline]
+pub fn nemochonk_striped_ssd_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_STRIPED_SSD", true)
+}
+
+/// Wide `M=1024` SSD prefill chunking + windowless short-tail absorption (`rem <= 256` when
+/// `chunk + rem <= 1280`) in SLRU streaming mode (`jundot/omlx#7297` + `zach0028/oxil v0.3.14` +
+/// `beamivalice/sushi#1651/#1647`).
+/// Default `true`; set `NEMOCHONK_WIDE_PREFILL=0` to revert to fixed `512`-token chunks.
+#[inline]
+pub fn nemochonk_wide_prefill_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_WIDE_PREFILL", true)
+}
+
+/// Fused wide-residual write + next-sublayer read & RMSNorm (`ncr_write_bf16_read_norm` /
+/// `ncr_write_sum_bf16_read_norm`), eliminating 1 dispatch + 1 barrier + 2 full FP32 stream
+/// DRAM passes per fused boundary (`jundot/omlx#6827` + `cglab-public/warpgrid`).
+/// Default `true`; set `NEMOCHONK_FUSE_WIDE_RES=0` to revert.
+#[inline]
+pub fn nemochonk_fuse_wide_res_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_FUSE_WIDE_RES", true)
+}
+
+/// Lossless 0-ULP zero-skipping sparse `w2` (`ffn_down_exps`) decode GEMV exploiting
+/// `ClampedReLU2` 82–94% activation sparsity (`jundot/omlx#6827`).
+/// Default `true`; set `NEMOCHONK_SPARSE_W2=0` to revert.
+#[inline]
+pub fn nemochonk_sparse_w2_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_SPARSE_W2", true)
+}
+
+/// Opt-in Apple7/8 FP16 `half4` register-tile + single-XOR sign IQ grid decode kernels
+/// (`nc_dot4_grid_h4`, `_rt` variants for `IQ3_S`/`IQ3_XXS`/`IQ2_S`/`IQ2_XS`/`IQ2_XXS`;
+/// `paperniuk/splash#236`). Default `false` for clean A/B testing; set `NEMOCHONK_IQ_REGTILE=1` to enable.
+#[inline]
+pub fn nemochonk_iq_regtile_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_IQ_REGTILE", false)
+}
+
+/// Ragged MoE grouped MMA `trim8` padding skip: skips dead `8x8` / `16x16` simdgroup MMA
+/// blocks whenever `m_cnt <= sg_m * 16` or `m_cnt <= sg_m * 16 + 8` (`DeeStiz/quench 314974c4`).
+/// Default `true`; set `NEMOCHONK_TRIM8_MOE=0` to revert.
+#[inline]
+pub fn nemochonk_trim8_moe_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_TRIM8_MOE", true)
+}
+
+/// Fast DSA sparse MQA-16 attention (16-head-per-TG FP32 MMA tiled prefill + 1-head-per-TG
+/// Split-K `T=1` decode) + 12 KiB 2-TG/core H4 FP32 MMA causal-early-out tiled indexer
+/// (`DeeStiz/quench 888c54bd` + `haseebeqx/mist 582aca8b` + `beamivalice/sushi 1df1152e`).
+/// Default `true`; set `NEMOCHONK_FAST_DSA=0` to revert.
+#[inline]
+pub fn nemochonk_fast_dsa_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_FAST_DSA", true)
+}
+
+/// Opt-in QuarkStar 342 MB pruned `blk.40` MTP speculative draft head (`NEMOCHONK_MTP`).
+/// Default `false` for clean `NEMOCHONK_MTP=0` vs `NEMOCHONK_MTP=1` A/B & SHA-256 parity testing.
+#[inline]
+pub fn nemochonk_mtp_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_MTP", false)
+}
+
+/// Maximum MTP speculative draft depth (`NEMOCHONK_MTP_DEPTH`, `1..=3`).
+/// Auto-defaults to `3` when full-resident (`48+ GB` Macs) and `1` when SSD-streaming (`16–32 GB`
+/// Macs, avoiding cold-expert fan-out while achieving `~62–74%` MTP acceptance & `+12%` over standalone).
+#[inline]
+pub fn nemochonk_mtp_depth_for(is_full_resident: bool) -> usize {
+    let default_d = if is_full_resident {
+        NEMOCHONK_DEFAULT_MTP_DEPTH
+    } else {
+        1
+    };
+    std::env::var("NEMOCHONK_MTP_DEPTH")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default_d)
+        .clamp(1, NEMOCHONK_MAX_MTP_DEPTH)
+}
+
+/// EVICT v2 acceptance-weighted verify depth pruner (`NEMOCHONK_EVICT_V2`, default `true` when MTP is active;
+/// `zach0028/oxil evict.rs`). Dynamically selects `d in {0, 1, 2, 3}` from `wasted_mr = miss_rate_ema * (1 - accept_rate_ema)`.
+#[inline]
+pub fn nemochonk_evict_v2_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_EVICT_V2", true)
+}
+
+/// 1-Bit sign-packed draft `lm_head` screen (`NEMOCHONK_MTP_1BIT_SCREEN`, default `true` when MTP is active
+/// and `output.weight` is `IQ4_XS`): screens 262K vocab at `4.25x` lower DRAM bandwidth (`96.5 MiB` vs `428 MiB`)
+/// and exact-reranks the guaranteed global top-64 block candidates against `IQ4_XS`. Set `=0` for full exact draft `lm_head`.
+#[inline]
+pub fn nemochonk_mtp_1bit_screen_enabled() -> bool {
+    nc_env_bool("NEMOCHONK_MTP_1BIT_SCREEN", true)
+}
+
+/// EVICT v2 acceptance-weighted verify depth pruner (`zach0028/oxil evict.rs`):
+/// tracks `miss_rate_ema` and `accept_rate_ema` to compute `wasted_mr = miss_rate_ema * (1.0 - accept_rate_ema)`,
+/// dynamically selecting MTP draft depth `d in {0, 1, 2, 3}` and periodically auto-re-probing when parked.
+#[derive(Debug, Clone)]
+pub struct EvictV2Pruner {
+    enabled: bool,
+    is_full_resident: bool,
+    max_depth: usize,
+    miss_rate_ema: f64,
+    accept_rate_ema: f64,
+    rounds_observed: usize,
+    parked_steps: usize,
+    probe_interval: usize,
+}
+
+impl EvictV2Pruner {
+    pub fn new(enabled: bool, is_full_resident: bool, max_depth: usize) -> Self {
+        Self {
+            enabled,
+            is_full_resident,
+            max_depth: max_depth.clamp(1, NEMOCHONK_MAX_MTP_DEPTH),
+            miss_rate_ema: if is_full_resident { 0.0 } else { 0.12 },
+            accept_rate_ema: 0.70,
+            rounds_observed: 0,
+            parked_steps: 0,
+            probe_interval: 8,
+        }
+    }
+
+    #[inline]
+    pub fn wasted_miss_rate(&self) -> f64 {
+        self.miss_rate_ema * (1.0 - self.accept_rate_ema)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn miss_rate_ema(&self) -> f64 {
+        self.miss_rate_ema
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn accept_rate_ema(&self) -> f64 {
+        self.accept_rate_ema
+    }
+
+    /// Select MTP draft depth `d in {0, 1, 2, 3}` for the next decode round.
+    pub fn select_depth(&mut self) -> usize {
+        if !self.enabled {
+            return self.max_depth;
+        }
+        // Warm-up grace: run initial rounds to measure live acceptance & SSD miss rate.
+        if self.rounds_observed < 2 {
+            self.parked_steps = 0;
+            return if self.is_full_resident {
+                self.max_depth
+            } else {
+                self.max_depth.min(2)
+            };
+        }
+
+        let desired = if self.is_full_resident {
+            if self.accept_rate_ema >= 0.45 {
+                self.max_depth
+            } else if self.accept_rate_ema >= 0.22 {
+                self.max_depth.min(2)
+            } else if self.accept_rate_ema >= 0.08 {
+                self.max_depth.min(1)
+            } else {
+                0
+            }
+        } else {
+            let wasted = self.wasted_miss_rate();
+            if wasted <= 0.06 && self.accept_rate_ema >= 0.55 {
+                self.max_depth
+            } else if wasted <= 0.14 && self.accept_rate_ema >= 0.30 {
+                self.max_depth.min(2)
+            } else if wasted <= 0.26 && self.accept_rate_ema >= 0.12 {
+                self.max_depth.min(1)
+            } else {
+                0
+            }
+        };
+
+        if desired == 0 {
+            self.parked_steps += 1;
+            if self.parked_steps >= self.probe_interval {
+                self.parked_steps = 0;
+                1.min(self.max_depth)
+            } else {
+                0
+            }
+        } else {
+            self.parked_steps = 0;
+            desired
+        }
+    }
+
+    /// Observe one speculative verify round (`proposed` draft tokens, `accepted` accepted, SLRU `hits`/`misses`).
+    pub fn observe_verify(&mut self, proposed: usize, accepted: usize, hits: u64, misses: u64) {
+        const ALPHA: f64 = 0.25;
+        if proposed > 0 {
+            let acc = (accepted.min(proposed) as f64) / (proposed as f64);
+            self.accept_rate_ema = (1.0 - ALPHA) * self.accept_rate_ema + ALPHA * acc;
+        }
+        if !self.is_full_resident && hits + misses > 0 {
+            let mr = (misses as f64) / ((hits + misses) as f64);
+            self.miss_rate_ema = (1.0 - ALPHA) * self.miss_rate_ema + ALPHA * mr;
+        }
+        self.rounds_observed += 1;
+    }
+
+    /// Observe a standalone `T=1` step (updates `miss_rate_ema` while parked so warming SLRU can un-park).
+    pub fn observe_t1(&mut self, hits: u64, misses: u64) {
+        const ALPHA: f64 = 0.25;
+        if !self.is_full_resident && hits + misses > 0 {
+            let mr = (misses as f64) / ((hits + misses) as f64);
+            self.miss_rate_ema = (1.0 - ALPHA) * self.miss_rate_ema + ALPHA * mr;
+        }
+    }
+}
+
+/// Plan the next prefill chunk size given remaining tokens `rem`, configured `base_chunk`,
+/// `ane_on`, `is_full_resident`, and `wide_prefill`.
+#[inline]
+pub fn plan_nemochonk_prefill_chunk(
+    rem: usize,
+    base_chunk: usize,
+    ane_on: bool,
+    is_full_resident: bool,
+    wide_prefill: bool,
+) -> usize {
+    let base = base_chunk.max(1);
+    if ane_on && base >= 512 {
+        if rem >= 512 {
+            512
+        } else if rem >= 256 {
+            256
+        } else if rem >= 128 {
+            128
+        } else {
+            rem
+        }
+    } else if wide_prefill && !is_full_resident {
+        let target = if base >= 512 && rem > 512 {
+            base.max(1024)
+        } else {
+            base
+        };
+        if rem <= target {
+            rem
+        } else {
+            let tail = rem - target;
+            if tail <= 256 && target + tail <= 1280 {
+                rem
+            } else {
+                target
+            }
+        }
+    } else {
+        rem.min(base)
+    }
 }
 
 /// Compute the SLRU-aware maximum speculative draft width (`K`) for NemoChonk ContextCopy decode.
@@ -1680,6 +2062,7 @@ pub struct MoeLayerSlruPolicy {
     slow_ema: Vec<f32>,           // [n_expert]
     clock: u64,
     access_since_decay: u64,
+    layer_skew_boost: bool,
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
@@ -1715,10 +2098,28 @@ impl MoeLayerSlruPolicy {
             slow_ema: vec![0.0f32; geom.n_expert],
             clock: 0,
             access_since_decay: 0,
+            layer_skew_boost: false,
             hits: 0,
             misses: 0,
             evictions: 0,
             bypass_loads: 0,
+        }
+    }
+
+    /// Enable or disable `1.35x` layer-skew retention boost for this dynamic layer
+    /// (first 4 dynamic layers and last 4 MoE layers under `NEMOCHONK_LAYER_SKEW`).
+    #[inline]
+    pub fn set_layer_skew_boost(&mut self, boost: bool) {
+        self.layer_skew_boost = boost;
+    }
+
+    /// Active layer-skew retention multiplier (`1.35` on boosted layers when `NEMOCHONK_LAYER_SKEW=1`, else `1.0`).
+    #[inline]
+    pub fn layer_skew_mult(&self) -> f32 {
+        if self.layer_skew_boost && nemochonk_layer_skew_enabled() {
+            1.35
+        } else {
+            1.0
         }
     }
 
@@ -1831,7 +2232,7 @@ impl MoeLayerSlruPolicy {
 
     #[inline]
     pub fn score(&self, e: usize) -> f32 {
-        self.fast_ema[e] + NC_SLOW_WEIGHT * self.slow_ema[e]
+        (self.fast_ema[e] + NC_SLOW_WEIGHT * self.slow_ema[e]) * self.layer_skew_mult()
     }
 
     #[inline]
@@ -1945,12 +2346,26 @@ impl MoeLayerSlruPolicy {
                         }
                     }
 
+                    let skew_on = nemochonk_layer_skew_enabled();
+                    let victim_retention = if skew_on && self.layer_skew_boost {
+                        1.35f32
+                    } else {
+                        1.0f32
+                    };
+                    let hot_margin = if skew_on { 1.15f32 } else { 1.0f32 };
+
                     if let Some((vs, vsc, _)) = best_stage {
-                        if cand_score >= vsc || self.transient_slots == 0 || next_transient >= self.transient_slots {
+                        if cand_score >= vsc * victim_retention
+                            || self.transient_slots == 0
+                            || next_transient >= self.transient_slots
+                        {
                             chosen_persist = Some(vs);
                         }
                     } else if let Some((vs, vsc, _)) = best_hot {
-                        if cand_score > vsc || self.transient_slots == 0 || next_transient >= self.transient_slots {
+                        if cand_score > vsc * victim_retention * hot_margin
+                            || self.transient_slots == 0
+                            || next_transient >= self.transient_slots
+                        {
                             chosen_persist = Some(vs);
                         }
                     }
@@ -2403,11 +2818,34 @@ pub struct NemoChonkExpertCache {
 }
 
 /// Plan per-layer exact-stride persistent + transient slot counts across all `geoms`
-/// given a total byte `budget_bytes` (`0%` padding waste!).
+/// given a total byte `budget_bytes` (`0%` padding waste!), honoring `NEMOCHONK_EARLY_PIN`.
 pub fn plan_exact_per_layer_slru_slots(
     geoms: &[MoeLayerGeom],
     budget_bytes: u64,
     min_transient_per_layer: usize,
+) -> Vec<(usize, usize)> {
+    plan_exact_per_layer_slru_slots_with_mode(
+        geoms,
+        budget_bytes,
+        min_transient_per_layer,
+        nemochonk_early_pin_enabled(),
+    )
+}
+
+/// Explicit `early_pin` entry point for [`plan_exact_per_layer_slru_slots`].
+///
+/// When `early_pin == true` and `budget_bytes < total_all_bytes`:
+/// 1. Reserves a `28%` persistent floor (`floor_persist = (n_expert * 28) / 100`, e.g. `143/512`)
+///    plus `min_transient_per_layer` transient slots on every layer (gracefully falling back to
+///    uniform SLRU if `budget_bytes` is smaller than the floor, e.g. `--nemochonk-low-ram` 5 GiB).
+/// 2. Spends all surplus budget pinning early MoE layers `0, 1, 2, ...` sequentially to 100%
+///    full residency (`persist = n_expert`, `transient = 0`, backed by zero-copy `mmap`!).
+/// 3. Distributes any leftover budget evenly across the remaining dynamic SLRU layers.
+pub fn plan_exact_per_layer_slru_slots_with_mode(
+    geoms: &[MoeLayerGeom],
+    budget_bytes: u64,
+    min_transient_per_layer: usize,
+    early_pin: bool,
 ) -> Vec<(usize, usize)> {
     if geoms.is_empty() {
         return Vec::new();
@@ -2417,7 +2855,88 @@ pub fn plan_exact_per_layer_slru_slots(
         return geoms.iter().map(|g| (g.n_expert, 0)).collect();
     }
 
-    // Reserve transient bypass slots per layer first (clamped so we stay inside budget).
+    if early_pin {
+        let mut plan: Vec<(usize, usize)> = geoms
+            .iter()
+            .map(|g| {
+                let floor_p = (g.n_expert.saturating_mul(28)) / 100;
+                let floor_t = if floor_p >= g.n_expert {
+                    0
+                } else {
+                    min_transient_per_layer
+                        .min(g.n_expert.saturating_sub(floor_p))
+                        .max(1)
+                };
+                (floor_p.min(g.n_expert), floor_t)
+            })
+            .collect();
+        let mut used: u64 = plan
+            .iter()
+            .zip(geoms.iter())
+            .map(|(&(p, t), g)| ((p + t) as u64) * (g.exact_stride() as u64))
+            .sum();
+
+        if used <= budget_bytes {
+            // Pin early layers 0, 1, 2, ... sequentially to 100% zero-copy FullResident (n_expert, 0).
+            for (i, g) in geoms.iter().enumerate() {
+                if plan[i].0 >= g.n_expert {
+                    continue;
+                }
+                let cur_slots = plan[i].0 + plan[i].1;
+                let stride = g.exact_stride() as u64;
+                if g.n_expert <= cur_slots {
+                    let saved = ((cur_slots - g.n_expert) as u64) * stride;
+                    used = used.saturating_sub(saved);
+                    plan[i] = (g.n_expert, 0);
+                } else {
+                    let extra_bytes = ((g.n_expert - cur_slots) as u64) * stride;
+                    if used + extra_bytes <= budget_bytes {
+                        used += extra_bytes;
+                        plan[i] = (g.n_expert, 0);
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            // Distribute remaining budget evenly across the unpinned dynamic SLRU layers.
+            let dyn_stride_sum: u64 = plan
+                .iter()
+                .zip(geoms.iter())
+                .filter(|((p, _), g)| *p < g.n_expert)
+                .map(|(_, g)| g.exact_stride() as u64)
+                .sum();
+            let rem_bytes = budget_bytes.saturating_sub(used);
+            if dyn_stride_sum > 0 && rem_bytes >= dyn_stride_sum {
+                let extra_each = (rem_bytes / dyn_stride_sum) as usize;
+                for (i, g) in geoms.iter().enumerate() {
+                    if plan[i].0 < g.n_expert {
+                        let max_add = g.n_expert.saturating_sub(1).saturating_sub(plan[i].0);
+                        let add = extra_each.min(max_add);
+                        let cost = (add as u64) * (g.exact_stride() as u64);
+                        if add > 0 && used + cost <= budget_bytes {
+                            plan[i].0 += add;
+                            used += cost;
+                        }
+                    }
+                }
+            }
+            for (i, g) in geoms.iter().enumerate() {
+                if plan[i].0 + 1 < g.n_expert {
+                    let stride = g.exact_stride() as u64;
+                    if used + stride <= budget_bytes {
+                        plan[i].0 += 1;
+                        used += stride;
+                    }
+                }
+            }
+            return plan;
+        }
+        // Budget is below the 28% floor (e.g., `--nemochonk-low-ram` 5 GiB):
+        // gracefully fall through to uniform SLRU without panic or underflow.
+    }
+
+    // Uniform SLRU fallback: reserve transient bypass slots per layer first (clamped inside budget).
     let trans_cost_one: u64 = geoms.iter().map(|g| g.exact_stride() as u64).sum();
     let max_trans_total = if trans_cost_one > 0 {
         (budget_bytes / trans_cost_one) as usize
@@ -2540,26 +3059,56 @@ impl NemoChonkExpertCache {
             });
         }
 
-        // Per-Layer Exact-Stride SLRU mode!
-        // Reserve 16 transient bypass slots/layer (>= 10 for T=1 decode, fast wave streaming for prefill).
+        // Per-Layer Exact-Stride SLRU + Front-Loaded Zero-Copy Early-Layer Pinning!
+        // Reserve 16-32 transient bypass slots/layer for dynamic layers; every layer whose plan
+        // reaches `p_slots >= n_expert` uses zero-copy `mmap` `MoeLayerBacking::FullResident`
+        // (0 B dirty Phys RAM, 0 ms boot copy time, 0 CB splits, 0 NVMe reads!).
         let min_transient = if budget_bytes >= 8 * 1024 * 1024 * 1024 {
             32
         } else {
             16
         };
+        let total_moe_layers = geoms.len();
         let slot_plan = plan_exact_per_layer_slru_slots(&geoms, budget_bytes, min_transient);
+        let first_dynamic_moe = slot_plan
+            .iter()
+            .zip(geoms.iter())
+            .position(|(&(p, _), g)| p < g.n_expert)
+            .unwrap_or(total_moe_layers);
 
-        let mut layers = Vec::with_capacity(geoms.len());
+        let mut layers = Vec::with_capacity(total_moe_layers);
         let mut total_slab_bytes = 0usize;
-        for (g, (p_slots, t_slots)) in geoms.into_iter().zip(slot_plan.into_iter()) {
-            let policy = MoeLayerSlruPolicy::new(g, p_slots, t_slots);
-            let slab_bytes = policy.total_slots * g.exact_stride();
-            let slab = MtlBuffer::alloc(device, slab_bytes.max(4096))?;
-            total_slab_bytes += slab.len();
-            layers.push(MoeLayerBacking::SlruSlab { slab, policy });
+        let mut pinned_layers = 0usize;
+        for (moe_idx, (g, (p_slots, t_slots))) in
+            geoms.into_iter().zip(slot_plan.into_iter()).enumerate()
+        {
+            if p_slots >= g.n_expert {
+                let up_len = g.up_exp_bytes * g.n_expert;
+                let dn_len = g.down_exp_bytes * g.n_expert;
+                let up_slice = gguf.map_range_metal(g.up_file_off, up_len, device)?;
+                let down_slice = gguf.map_range_metal(g.down_file_off, dn_len, device)?;
+                total_slab_bytes += up_slice.byte_len + down_slice.byte_len;
+                pinned_layers += 1;
+                layers.push(MoeLayerBacking::FullResident {
+                    up_slice,
+                    down_slice,
+                    geom: g,
+                });
+            } else {
+                let is_skew_boosted = (moe_idx >= first_dynamic_moe
+                    && moe_idx < first_dynamic_moe + 4)
+                    || (moe_idx + 4 >= total_moe_layers);
+                let mut policy = MoeLayerSlruPolicy::new(g, p_slots, t_slots);
+                policy.set_layer_skew_boost(is_skew_boosted);
+                let slab_bytes = policy.total_slots * g.exact_stride();
+                let slab = MtlBuffer::alloc(device, slab_bytes.max(4096))?;
+                total_slab_bytes += slab.len();
+                layers.push(MoeLayerBacking::SlruSlab { slab, policy });
+            }
         }
 
         let n_l = layers.len();
+        let all_full = pinned_layers == n_l;
         let n_e = layers
             .first()
             .map(|l| match l {
@@ -2569,7 +3118,7 @@ impl NemoChonkExpertCache {
             .unwrap_or(512);
         let mut cache = Self {
             layers,
-            is_full_resident: false,
+            is_full_resident: all_full,
             io_pool,
             base_qd,
             total_slab_bytes,
@@ -2577,7 +3126,9 @@ impl NemoChonkExpertCache {
             profile_loaded: false,
             coact: CoactTable::new(n_l, n_e),
         };
-        cache.profile_loaded = cache.load_profile().unwrap_or(false);
+        if !all_full {
+            cache.profile_loaded = cache.load_profile().unwrap_or(false);
+        }
         Ok(cache)
     }
 
@@ -2589,6 +3140,31 @@ impl NemoChonkExpertCache {
     #[inline]
     pub fn num_layers(&self) -> usize {
         self.layers.len()
+    }
+
+    /// Returns `true` if MoE layer `moe_idx` is 100% resident via zero-copy `mmap` (`FullResident`).
+    #[inline]
+    pub fn is_layer_resident(&self, moe_idx: usize) -> bool {
+        matches!(
+            self.layers.get(moe_idx),
+            Some(MoeLayerBacking::FullResident { .. })
+        )
+    }
+
+    /// Number of MoE layers pinned to 100% zero-copy `FullResident`.
+    #[inline]
+    pub fn pinned_layer_count(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|l| matches!(l, MoeLayerBacking::FullResident { .. }))
+            .count()
+    }
+
+    /// Snapshot per-layer zero-copy residency flags for lock-free per-layer dispatch in `forward_tokens`.
+    pub fn layer_residency_mask(&self) -> Vec<bool> {
+        (0..self.layers.len())
+            .map(|i| self.is_layer_resident(i))
+            .collect()
     }
 
     pub fn geom(&self, moe_idx: usize) -> MoeLayerGeom {
@@ -2703,7 +3279,8 @@ impl NemoChonkExpertCache {
 
     /// Stream `(expert_id, dst_slot)` cold misses directly into `slab[dst_slot]` using
     /// offset-sorted parallel `F_NOCACHE` `pread` with thermal QD backoff, `HighPrioIoGuard`,
-    /// and optional two-phase contiguous extent coalescing (`NEMOCHONK_COALESCE_IO`).
+    /// optional two-phase contiguous extent coalescing (`NEMOCHONK_COALESCE_IO`), and
+    /// 256 KiB striped multi-thread reads for `1..=3` misses (`NEMOCHONK_STRIPED_SSD`).
     pub fn load_misses_parallel(
         &self,
         moe_idx: usize,
@@ -2726,6 +3303,27 @@ impl NemoChonkExpertCache {
         ssd: &GgufSsdReader,
         coalesce: bool,
     ) -> Result<()> {
+        self.load_misses_parallel_with_opts(
+            moe_idx,
+            misses,
+            ssd,
+            coalesce,
+            nemochonk_striped_ssd_enabled(),
+        )
+    }
+
+    /// Explicit `(coalesce, striped)` entry point for [`Self::load_misses_parallel`] (used by unit tests & A/B).
+    pub fn load_misses_parallel_with_opts(
+        &self,
+        moe_idx: usize,
+        misses: &[(u32, u32)],
+        ssd: &GgufSsdReader,
+        coalesce: bool,
+        striped: bool,
+    ) -> Result<()> {
+        const NC_STRIPE_BYTES: usize = 256 * 1024;
+        const NC_STRIPE_ALIGN: u64 = 16 * 1024;
+
         if misses.is_empty() {
             return Ok(());
         }
@@ -2838,6 +3436,75 @@ impl NemoChonkExpertCache {
                 geom.up_exp_bytes,
             )?;
             return Ok(());
+        }
+
+        // 256 KiB striped multi-thread NVMe reads (`NEMOCHONK_STRIPED_SSD`, `AmaFloat 0d9d2d39`):
+        // when `T=1` decode misses only `1..=3` experts, split each `up` and `down` extent into
+        // 256 KiB pieces (16 KiB aligned except tail) to saturate Apple NVMe queue depth!
+        if striped && sorted.len() <= 3 {
+            let mut pieces: Vec<(u64, usize, usize)> = Vec::with_capacity(sorted.len() * 12);
+            let mut push_extent = |file_base: u64, dst_base: usize, total_len: usize| {
+                let mut rel = 0usize;
+                while rel < total_len {
+                    let rem = total_len - rel;
+                    let cur_off = file_base + (rel as u64);
+                    let piece_len = if rem <= NC_STRIPE_BYTES {
+                        rem
+                    } else if rel == 0 {
+                        let aligned_end = (cur_off + NC_STRIPE_BYTES as u64) & !(NC_STRIPE_ALIGN - 1);
+                        if aligned_end > cur_off {
+                            ((aligned_end - cur_off) as usize).min(rem)
+                        } else {
+                            NC_STRIPE_BYTES.min(rem)
+                        }
+                    } else {
+                        NC_STRIPE_BYTES
+                    };
+                    pieces.push((cur_off, dst_base + rel, piece_len));
+                    rel += piece_len;
+                }
+            };
+
+            for &(e, dst_slot) in &sorted {
+                let slot_byte = (dst_slot as usize) * stride;
+                let up_off = geom.up_file_off + (e as u64) * (geom.up_exp_bytes as u64);
+                let dn_off = geom.down_file_off + (e as u64) * (geom.down_exp_bytes as u64);
+                push_extent(up_off, slab_ptr + slot_byte, geom.up_exp_bytes);
+                push_extent(
+                    dn_off,
+                    slab_ptr + slot_byte + geom.up_exp_bytes,
+                    geom.down_exp_bytes,
+                );
+            }
+
+            let exec_piece = |&(off, dst_addr, len): &(u64, usize, usize)| -> Result<()> {
+                // SAFETY: Each `(e, dst_slot)` targets a distinct slab slot validated above,
+                // and `push_extent` partitions `up` (`[0..up_exp_bytes)`) and `down`
+                // (`[up_exp_bytes..stride)`) into strictly disjoint ranges.
+                let dst = unsafe { std::slice::from_raw_parts_mut(dst_addr as *mut u8, len) };
+                ssd.pread_exact_at(off, dst)
+            };
+
+            if eff_qd <= 1 || pieces.len() <= 1 {
+                for p in &pieces {
+                    exec_piece(p)?;
+                }
+                return Ok(());
+            } else if eff_qd < self.base_qd {
+                let chunk_sz = pieces.len().div_ceil(eff_qd).max(1);
+                return self.io_pool.install(|| {
+                    pieces.par_chunks(chunk_sz).try_for_each(|chunk| {
+                        for p in chunk {
+                            exec_piece(p)?;
+                        }
+                        Ok(())
+                    })
+                });
+            } else {
+                return self
+                    .io_pool
+                    .install(|| pieces.par_iter().try_for_each(exec_piece));
+            }
         }
 
         let read_one = |e: u32, dst_slot: u32| -> Result<()> {
@@ -3108,10 +3775,15 @@ impl NemoChonkExpertCache {
         bytes.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&512u32.to_le_bytes());
         for l in &self.layers {
-            if let MoeLayerBacking::SlruSlab { policy, .. } = l {
-                for &v in policy.slow_ema().iter().take(512) {
-                    let q = (v.clamp(0.0, 64.0) * 1024.0).round() as u16;
-                    bytes.extend_from_slice(&q.to_le_bytes());
+            match l {
+                MoeLayerBacking::SlruSlab { policy, .. } => {
+                    for &v in policy.slow_ema().iter().take(512) {
+                        let q = (v.clamp(0.0, 64.0) * 1024.0).round() as u16;
+                        bytes.extend_from_slice(&q.to_le_bytes());
+                    }
+                }
+                MoeLayerBacking::FullResident { .. } => {
+                    bytes.resize(bytes.len() + 512 * 2, 0);
                 }
             }
         }
@@ -3156,18 +3828,23 @@ impl NemoChonkExpertCache {
         let mut off = 16usize;
         let mut any_nonzero = false;
         for l in &mut self.layers {
-            if let MoeLayerBacking::SlruSlab { policy, .. } = l {
-                let mut scores = Vec::with_capacity(n_exp);
-                for _ in 0..n_exp {
-                    let q = u16::from_le_bytes([data[off], data[off + 1]]);
-                    off += 2;
-                    let v = (q as f32) / 1024.0;
-                    if v > 0.0 {
-                        any_nonzero = true;
+            match l {
+                MoeLayerBacking::SlruSlab { policy, .. } => {
+                    let mut scores = Vec::with_capacity(n_exp);
+                    for _ in 0..n_exp {
+                        let q = u16::from_le_bytes([data[off], data[off + 1]]);
+                        off += 2;
+                        let v = (q as f32) / 1024.0;
+                        if v > 0.0 {
+                            any_nonzero = true;
+                        }
+                        scores.push(v);
                     }
-                    scores.push(v);
+                    policy.load_slow_ema(&scores);
                 }
-                policy.load_slow_ema(&scores);
+                MoeLayerBacking::FullResident { .. } => {
+                    off += n_exp * 2;
+                }
             }
         }
         Ok(any_nonzero)
@@ -3337,6 +4014,15 @@ struct NcrWriteParams {
     dim: u32,
     pad0: u32,
     pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct NcrWriteReadParams {
+    rows: u32,
+    dim: u32,
+    eps: f32,
+    pad0: u32,
 }
 
 #[repr(C)]
@@ -3531,6 +4217,28 @@ struct NcDenseMatParams {
     pad0: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct NktNormParams {
+    rows: u32,
+    dim: u32,
+    eps: f32,
+    pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct NktLm1bParams {
+    vocab_size: u32,
+    dim: u32,
+    n_words: u32,
+    n_blocks: u32,
+    k_thresh: u32,
+    max_cands: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
 // =============================================================================
 // Per-Block Zero-Copy Weight Mapping
 // =============================================================================
@@ -3631,6 +4339,215 @@ impl NcBlockWeights {
     #[inline]
     fn mtl_buf(&self, loc: NcTensorLoc) -> &MtlBuffer {
         &self.dense_slices[loc.slice_idx].buf
+    }
+}
+
+/// Zero-copy `mmap`-backed QuarkStar / Mistral 5 NemoChonk MTP `blk.40` draft head (27 tensors,
+/// 342 MB for `350M` IQ2_XXS, `0 B` dirty Phys RAM!). Dynamically reads `moe_inter` (`1280` on
+/// 350M), `shared_ffn_dim`, and expert quant dtypes so 350M / 500M / 800M MTP GGUFs all work.
+struct NcMtpWeights {
+    path: PathBuf,
+    mapped: MappedMetalSlice,
+    #[allow(dead_code)]
+    dim: usize,
+    latent_dim: usize,
+    moe_inter: usize,
+    shared_ffn_dim: usize,
+    n_expert: usize,
+    n_expert_used: usize,
+    routed_scale: f32,
+    enorm: NcTensorLoc,
+    hnorm: NcTensorLoc,
+    eh_proj: NcTensorLoc,
+    shared_head_norm: NcTensorLoc,
+    attn_norm: NcTensorLoc,
+    dsa: NcDsaWeights,
+    ffn_norm: NcTensorLoc,
+    ffn_pre_exp_norm: NcTensorLoc,
+    ffn_routed_norm: NcTensorLoc,
+    ffn_gate_inp: NcTensorLoc,
+    exp_probs_b: Option<NcTensorLoc>,
+    ffn_latent_down: NcTensorLoc,
+    ffn_latent_up: NcTensorLoc,
+    ffn_up_shexp: NcTensorLoc,
+    ffn_down_shexp: NcTensorLoc,
+    up_exps_off: usize,
+    up_exps_dtype: GgmlType,
+    up_exp_bytes: usize,
+    down_exps_off: usize,
+    down_exps_dtype: GgmlType,
+    down_exp_bytes: usize,
+}
+
+impl NcMtpWeights {
+    fn load(
+        mtp_path: &Path,
+        device: &ProtocolObject<dyn MTLDevice>,
+        target_hp: &NemoChonkHyperParams,
+    ) -> Result<Self> {
+        let gguf = GgufFile::open(mtp_path)
+            .with_context(|| format!("Failed opening NemoChonk MTP GGUF {}", mtp_path.display()))?;
+        let arch = gguf.get_str("general.architecture").unwrap_or("nemochonk");
+        if arch != "nemochonk" {
+            bail!("Expected MTP general.architecture == 'nemochonk', got '{arch}'");
+        }
+        // Discover block prefix dynamically (typically `blk.40.`).
+        let pfx = gguf
+            .tensor_order
+            .iter()
+            .find_map(|name| name.strip_suffix("nextn.eh_proj.weight"))
+            .ok_or_else(|| {
+                anyhow!(
+                    "MTP GGUF {} missing `blk.*.nextn.eh_proj.weight` tensor",
+                    mtp_path.display()
+                )
+            })?
+            .to_string();
+
+        // Map the entire contiguous MTP tensor payload in ONE zero-copy Metal `mmap` slice!
+        let mut min_off = u64::MAX;
+        let mut max_end = 0u64;
+        for name in &gguf.tensor_order {
+            if !name.starts_with(&pfx) {
+                continue;
+            }
+            let t = gguf.tensor(name)?;
+            min_off = min_off.min(t.offset);
+            max_end = max_end.max(t.offset + t.n_bytes);
+        }
+        if min_off >= max_end {
+            bail!("No MTP tensors found under prefix '{pfx}' in {}", mtp_path.display());
+        }
+        let mapped = gguf.map_range_metal(
+            gguf.data_start + min_off,
+            (max_end - min_off) as usize,
+            device,
+        )?;
+
+        let resolve_loc = |t: &GgufTensorInfo| -> NcTensorLoc {
+            NcTensorLoc {
+                slice_idx: 0,
+                off: mapped.inner_offset + (t.offset - min_off) as usize,
+                dtype: t.dtype,
+            }
+        };
+        let loc_any = |candidates: &[&str]| -> Result<NcTensorLoc> {
+            for &suf in candidates {
+                let name = format!("{pfx}{suf}");
+                if let Ok(t) = gguf.tensor(&name) {
+                    return Ok(resolve_loc(t));
+                }
+            }
+            bail!(
+                "Missing MTP tensor under '{pfx}' in {}; tried {:?}",
+                mtp_path.display(),
+                candidates
+            );
+        };
+        let opt_loc_any = |candidates: &[&str]| -> Option<NcTensorLoc> {
+            for &suf in candidates {
+                let name = format!("{pfx}{suf}");
+                if let Ok(t) = gguf.tensor(&name) {
+                    return Some(resolve_loc(t));
+                }
+            }
+            None
+        };
+
+        let enorm_t = gguf.tensor(&format!("{pfx}nextn.enorm.weight"))?;
+        let dim = enorm_t.n_elems() as usize;
+        if dim != target_hp.dim {
+            bail!("MTP dim {dim} != target dim {}", target_hp.dim);
+        }
+
+        let up_exps_t = gguf.tensor(&format!("{pfx}ffn_up_exps.weight"))?;
+        let dn_exps_t = gguf.tensor(&format!("{pfx}ffn_down_exps.weight"))?;
+        if up_exps_t.dims.len() < 3 || dn_exps_t.dims.len() < 3 {
+            bail!(
+                "Expected 3D MTP routed expert tensors, got up={:?} down={:?}",
+                up_exps_t.dims,
+                dn_exps_t.dims
+            );
+        }
+        let latent_dim = up_exps_t.dims[0] as usize;
+        let moe_inter = up_exps_t.dims[1] as usize;
+        let n_expert = up_exps_t.dims[2] as usize;
+        if dn_exps_t.dims[0] as usize != moe_inter
+            || dn_exps_t.dims[1] as usize != latent_dim
+            || dn_exps_t.dims[2] as usize != n_expert
+        {
+            bail!(
+                "MTP up/down routed expert shape mismatch: up={:?} down={:?}",
+                up_exps_t.dims,
+                dn_exps_t.dims
+            );
+        }
+        let up_exp_bytes = up_exps_t.n_bytes as usize / n_expert;
+        let down_exp_bytes = dn_exps_t.n_bytes as usize / n_expert;
+
+        let shared_ffn_dim = gguf
+            .tensor(&format!("{pfx}ffn_up_shexp.weight"))
+            .map(|t| t.n_rows())
+            .unwrap_or(target_hp.shared_ffn_dim);
+        let n_expert_used = gguf
+            .get_u32("nemochonk.expert_used_count")
+            .map(|v| v as usize)
+            .unwrap_or(target_hp.n_expert_used);
+        let routed_scale = gguf
+            .get_f32("nemochonk.expert_weights_scale")
+            .unwrap_or(target_hp.routed_scale);
+
+        let dsa = NcDsaWeights {
+            attn_q: loc_any(&["attn_q.weight"])?,
+            attn_k: loc_any(&["attn_k.weight"])?,
+            attn_v: loc_any(&["attn_v.weight"])?,
+            attn_output: loc_any(&["attn_output.weight"])?,
+            idx_k_norm_w: loc_any(&["indexer.k_norm.weight"])?,
+            idx_k_norm_b: loc_any(&["indexer.k_norm.bias"])?,
+            idx_q_norm_w: loc_any(&["indexer.q_norm.weight"])?,
+            idx_q_norm_b: loc_any(&["indexer.q_norm.bias"])?,
+            idx_attn_k: loc_any(&["indexer.attn_k.weight"])?,
+            idx_attn_q_b: loc_any(&["indexer.attn_q_b.weight", "indexer.q_b.weight"])?,
+            idx_proj: loc_any(&["indexer.proj.weight"])?,
+        };
+
+        Ok(Self {
+            path: mtp_path.to_path_buf(),
+            dim,
+            latent_dim,
+            moe_inter,
+            shared_ffn_dim,
+            n_expert,
+            n_expert_used,
+            routed_scale,
+            enorm: loc_any(&["nextn.enorm.weight"])?,
+            hnorm: loc_any(&["nextn.hnorm.weight"])?,
+            eh_proj: loc_any(&["nextn.eh_proj.weight"])?,
+            shared_head_norm: loc_any(&["nextn.shared_head_norm.weight"])?,
+            attn_norm: loc_any(&["attn_norm.weight"])?,
+            dsa,
+            ffn_norm: loc_any(&["ffn_norm.weight"])?,
+            ffn_pre_exp_norm: loc_any(&["ffn_pre_exp_norm.weight"])?,
+            ffn_routed_norm: loc_any(&["ffn_routed_norm.weight"])?,
+            ffn_gate_inp: loc_any(&["ffn_gate_inp.weight"])?,
+            exp_probs_b: opt_loc_any(&["exp_probs_b.bias", "exp_probs_b"]),
+            ffn_latent_down: loc_any(&["ffn_latent_down.weight"])?,
+            ffn_latent_up: loc_any(&["ffn_latent_up.weight"])?,
+            ffn_up_shexp: loc_any(&["ffn_up_shexp.weight"])?,
+            ffn_down_shexp: loc_any(&["ffn_down_shexp.weight"])?,
+            up_exps_off: mapped.inner_offset + (up_exps_t.offset - min_off) as usize,
+            up_exps_dtype: up_exps_t.dtype,
+            up_exp_bytes,
+            down_exps_off: mapped.inner_offset + (dn_exps_t.offset - min_off) as usize,
+            down_exps_dtype: dn_exps_t.dtype,
+            down_exp_bytes,
+            mapped,
+        })
+    }
+
+    #[inline]
+    fn raw_buf(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        self.mapped.buf.raw()
     }
 }
 
@@ -3758,9 +4675,10 @@ struct NcScratch {
     sentinel: UmaSentinel,
     sentinel_seq: u32,
     // Readout & logits
-    logits: MtlBuffer,         // FP32 [logit_rows, vocab]
-    argmax_id: MtlBuffer,      // u32  [MAX_VERIFY_T]
-    cauchy_state: MtlBuffer,   // 16 B header + 4096 x 8 B candidate pairs (Apple7-native 32-bit atomics)
+    target_norm_hidden: MtlBuffer, // BF16 [T, dim] normalized target hidden tap for MTP
+    logits: MtlBuffer,             // FP32 [logit_rows, vocab]
+    argmax_id: MtlBuffer,          // u32  [MAX_VERIFY_T]
+    cauchy_state: MtlBuffer,       // 16 B header + 4096 x 8 B candidate pairs (Apple7-native 32-bit atomics)
 }
 
 impl NcScratch {
@@ -3862,6 +4780,7 @@ impl NcScratch {
             ],
             sentinel: UmaSentinel::new(device)?,
             sentinel_seq: 0,
+            target_norm_hidden: MtlBuffer::alloc(device, t * d * 2)?,
             logits: MtlBuffer::alloc(device, logit_rows * hp.vocab_size * 4)?,
             argmax_id: MtlBuffer::alloc(device, NEMOCHONK_MAX_VERIFY_T * 4)?,
             cauchy_state: MtlBuffer::alloc(device, NC_CAUCHY_STATE_BYTES)?,
@@ -3921,9 +4840,76 @@ impl NcScratch {
             + self.active_tiles_hit.len()
             + self.active_tiles_wave[0].len()
             + self.active_tiles_wave[1].len()
+            + self.target_norm_hidden.len()
             + self.logits.len()
             + self.argmax_id.len()
             + self.cauchy_state.len()
+    }
+}
+
+struct NcMtpScratch {
+    max_t: usize,
+    joined_bf16: MtlBuffer,       // BF16 [max_t, 2 * dim]
+    x_bf16: MtlBuffer,            // BF16 [max_t, dim]
+    residual_f32: MtlBuffer,      // FP32 [dim] (T=1 draft step)
+    zeros_hidden_bf16: MtlBuffer, // BF16 [dim] (all-zero hidden for pos=0)
+    h_chain_bf16: [MtlBuffer; 2], // BF16 [dim] x 2 (ping-pong for depth 2 & 3)
+    head_in_bf16: MtlBuffer,      // BF16 [dim] (input to lm_head / 1-bit screen)
+    // 1-Bit Draft `lm_head` Screen working buffers (~25 KiB total)
+    lm1b_xlut: MtlBuffer,         // half [dim / 4 * 8]
+    lm1b_tg_max: MtlBuffer,       // f32  [vocab.div_ceil(256)]
+    lm1b_thresh: MtlBuffer,       // f32  [4]
+    lm1b_meta: MtlBuffer,         // u32  [4]
+    lm1b_cands: MtlBuffer,        // u32  [NC_LM1B_MAX_CANDS]
+    lm1b_rerank_val: MtlBuffer,   // f32  [NC_LM1B_MAX_CANDS.div_ceil(16)]
+    lm1b_rerank_id: MtlBuffer,    // u32  [NC_LM1B_MAX_CANDS.div_ceil(16)]
+}
+
+impl NcMtpScratch {
+    fn alloc(
+        device: &ProtocolObject<dyn MTLDevice>,
+        hp: &NemoChonkHyperParams,
+        max_t: usize,
+    ) -> Result<Self> {
+        let t = max_t.max(1);
+        let d = hp.dim;
+        let zeros_hidden_bf16 = MtlBuffer::alloc(device, d * 2)?;
+        zeros_hidden_bf16.as_mut_slice::<u8>(d * 2).fill(0);
+        let n_blocks = hp.vocab_size.div_ceil(256).max(1);
+        let n_rerank_tgs = NC_LM1B_MAX_CANDS.div_ceil(16);
+        Ok(Self {
+            max_t: t,
+            joined_bf16: MtlBuffer::alloc(device, t * 2 * d * 2)?,
+            x_bf16: MtlBuffer::alloc(device, t * d * 2)?,
+            residual_f32: MtlBuffer::alloc(device, d * 4)?,
+            zeros_hidden_bf16,
+            h_chain_bf16: [MtlBuffer::alloc(device, d * 2)?, MtlBuffer::alloc(device, d * 2)?],
+            head_in_bf16: MtlBuffer::alloc(device, d * 2)?,
+            lm1b_xlut: MtlBuffer::alloc(device, (d / 4).max(1) * 8 * 2)?,
+            lm1b_tg_max: MtlBuffer::alloc(device, n_blocks * 4)?,
+            lm1b_thresh: MtlBuffer::alloc(device, 16)?,
+            lm1b_meta: MtlBuffer::alloc(device, 16)?,
+            lm1b_cands: MtlBuffer::alloc(device, NC_LM1B_MAX_CANDS * 4)?,
+            lm1b_rerank_val: MtlBuffer::alloc(device, n_rerank_tgs * 4)?,
+            lm1b_rerank_id: MtlBuffer::alloc(device, n_rerank_tgs * 4)?,
+        })
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.joined_bf16.len()
+            + self.x_bf16.len()
+            + self.residual_f32.len()
+            + self.zeros_hidden_bf16.len()
+            + self.h_chain_bf16[0].len()
+            + self.h_chain_bf16[1].len()
+            + self.head_in_bf16.len()
+            + self.lm1b_xlut.len()
+            + self.lm1b_tg_max.len()
+            + self.lm1b_thresh.len()
+            + self.lm1b_meta.len()
+            + self.lm1b_cands.len()
+            + self.lm1b_rerank_val.len()
+            + self.lm1b_rerank_id.len()
     }
 }
 
@@ -3934,6 +4920,10 @@ pub struct NemoChonkState {
     dsa: Vec<NcDsaState>,
     scratch: NcScratch,
     verify_cap: Option<NcVerifyCapture>,
+    mtp_dsa: Option<NcDsaState>,
+    mtp_tail_hidden: Option<MtlBuffer>,
+    mtp_scratch: Option<NcMtpScratch>,
+    mtp_valid: usize,
 }
 
 impl NemoChonkState {
@@ -3973,6 +4963,10 @@ impl NemoChonkState {
             dsa,
             scratch,
             verify_cap: None,
+            mtp_dsa: None,
+            mtp_tail_hidden: None,
+            mtp_scratch: None,
+            mtp_valid: 0,
         };
         st.reset_buffers();
         Ok(st)
@@ -3987,6 +4981,7 @@ impl NemoChonkState {
 
     pub fn reset(&mut self) {
         self.seq_pos = 0;
+        self.mtp_valid = 0;
         self.reset_buffers();
     }
 
@@ -4002,6 +4997,34 @@ impl NemoChonkState {
         Ok(())
     }
 
+    fn ensure_mtp_state(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        hp: &NemoChonkHyperParams,
+        need_t: usize,
+    ) -> Result<()> {
+        if self.mtp_dsa.is_none() {
+            let kv_b = self.max_seq * hp.dsa_hkv * hp.dsa_head_dim * 2;
+            let ik_b = self.max_seq * hp.dsa_idx_dim;
+            let iks_b = self.max_seq * 4;
+            self.mtp_dsa = Some(NcDsaState {
+                k_cache: MtlBuffer::alloc(device, kv_b)?,
+                v_cache: MtlBuffer::alloc(device, kv_b)?,
+                ik_fp8: MtlBuffer::alloc(device, ik_b)?,
+                iks: MtlBuffer::alloc(device, iks_b)?,
+            });
+        }
+        if self.mtp_tail_hidden.is_none() {
+            let buf = MtlBuffer::alloc(device, hp.dim * 2)?;
+            buf.as_mut_slice::<u8>(hp.dim * 2).fill(0);
+            self.mtp_tail_hidden = Some(buf);
+        }
+        if self.mtp_scratch.as_ref().is_none_or(|ms| ms.max_t < need_t) {
+            self.mtp_scratch = Some(NcMtpScratch::alloc(device, hp, need_t.max(NEMOCHONK_MAX_VERIFY_T))?);
+        }
+        Ok(())
+    }
+
     fn shrink_scratch_after_prefill(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
@@ -4009,6 +5032,13 @@ impl NemoChonkState {
     ) -> Result<()> {
         if self.scratch.max_t > NEMOCHONK_MAX_VERIFY_T {
             self.scratch = NcScratch::alloc(device, hp, NEMOCHONK_MAX_VERIFY_T, self.max_seq)?;
+        }
+        if self
+            .mtp_scratch
+            .as_ref()
+            .is_some_and(|ms| ms.max_t > NEMOCHONK_MAX_VERIFY_T)
+        {
+            self.mtp_scratch = Some(NcMtpScratch::alloc(device, hp, NEMOCHONK_MAX_VERIFY_T)?);
         }
         Ok(())
     }
@@ -4035,7 +5065,12 @@ impl NemoChonkState {
             .iter()
             .map(|d| d.k_cache.len() + d.v_cache.len() + d.ik_fp8.len() + d.iks.len())
             .sum();
-        gdp_b + dsa_b
+        let mtp_kv_b = self
+            .mtp_dsa
+            .as_ref()
+            .map(|d| d.k_cache.len() + d.v_cache.len() + d.ik_fp8.len() + d.iks.len())
+            .unwrap_or(0);
+        gdp_b + dsa_b + mtp_kv_b
     }
 
     pub fn state_bytes(&self) -> usize {
@@ -4047,7 +5082,9 @@ impl NemoChonkState {
                     + vc.s_snap.iter().map(|b| b.len()).sum::<usize>()
             })
             .unwrap_or(0);
-        self.kv_and_recurrent_bytes() + self.scratch.total_bytes() + v_b
+        let mtp_sc_b = self.mtp_tail_hidden.as_ref().map_or(0, |b| b.len())
+            + self.mtp_scratch.as_ref().map_or(0, |s| s.total_bytes());
+        self.kv_and_recurrent_bytes() + self.scratch.total_bytes() + v_b + mtp_sc_b
     }
 }
 
@@ -4420,6 +5457,234 @@ impl NcCauchyLmHead {
     }
 }
 
+/// Build 1-bit sign-packed weights (`[vocab_size, dim/32]` u32) and optimal analytical per-row
+/// L1 mean magnitude scales (`[vocab_size]` FP16 bits) from raw `IQ4_XS` `output.weight` bytes
+/// in parallel via `rayon`.
+pub fn build_iq4xs_1bit_sign_tables(
+    raw_weights: &[u8],
+    vocab_size: usize,
+    dim: usize,
+) -> (Vec<u32>, Vec<u16>) {
+    assert!(
+        dim.is_multiple_of(256),
+        "IQ4_XS 1-bit screen requires dim % 256 == 0, got {dim}"
+    );
+    let n_sb = dim / 256;
+    let row_bytes = n_sb * 136;
+    let n_words = dim / 32;
+    assert!(
+        raw_weights.len() >= vocab_size * row_bytes,
+        "IQ4_XS weight slice too short: {} < {}",
+        raw_weights.len(),
+        vocab_size * row_bytes
+    );
+
+    let mut sign_bits = vec![0u32; vocab_size * n_words];
+    let mut row_scales = vec![0u16; vocab_size];
+
+    sign_bits
+        .par_chunks_mut(n_words)
+        .zip(row_scales.par_iter_mut())
+        .enumerate()
+        .for_each(|(row, (dst_words, dst_scale))| {
+            let base = row * row_bytes;
+            let mut abs_sum = 0.0f64;
+            for sb in 0..n_sb {
+                let blk = &raw_weights[base + sb * 136..base + (sb + 1) * 136];
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+                for ib in 0..8usize {
+                    let lo_nib = ((blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF) as i32;
+                    let hi_bits = (((scales_h >> (2 * ib)) & 3) as i32) << 4;
+                    let ls = lo_nib | hi_bits;
+                    let dl = d * (ls - 32) as f32;
+                    let qs = &blk[8 + ib * 16..8 + (ib + 1) * 16];
+                    let mut w_word = 0u32;
+                    for j in 0..16usize {
+                        let b = qs[j];
+                        let q0 = NC_KVALUES_IQ4NL[(b & 0xF) as usize] as f32;
+                        let q1 = NC_KVALUES_IQ4NL[(b >> 4) as usize] as f32;
+                        let v0 = dl * q0;
+                        let v1 = dl * q1;
+                        if v0 >= 0.0 {
+                            w_word |= 1u32 << j;
+                        }
+                        if v1 >= 0.0 {
+                            w_word |= 1u32 << (j + 16);
+                        }
+                        abs_sum += (v0.abs() as f64) + (v1.abs() as f64);
+                    }
+                    dst_words[sb * 8 + ib] = w_word;
+                }
+            }
+            let mean_abs = (abs_sum / dim as f64) as f32;
+            *dst_scale = f16::from_f32(mean_abs).to_bits();
+        });
+
+    (sign_bits, row_scales)
+}
+
+/// GPU-resident 1-bit sign-packed draft `lm_head` screen (`96.5 MiB` for 262K x 3072, cached on disk).
+struct NcOneBitLmScreen {
+    sign_bits: MtlBuffer,  // u32 [vocab_size, dim / 32]
+    row_scales: MtlBuffer, // f16 [vocab_size]
+    vocab_size: usize,
+    dim: usize,
+}
+
+impl NcOneBitLmScreen {
+    fn from_host_arrays(
+        device: &ProtocolObject<dyn MTLDevice>,
+        sign_bits: &[u32],
+        row_scales: &[u16],
+        vocab_size: usize,
+        dim: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            sign_bits: MtlBuffer::from_slice(device, sign_bits)?,
+            row_scales: MtlBuffer::from_slice(device, row_scales)?,
+            vocab_size,
+            dim,
+        })
+    }
+
+    fn cache_path(
+        gguf: &GgufFile,
+        tensor_abs_off: u64,
+        vocab_size: usize,
+        dim: usize,
+    ) -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        let (mtime_s, mtime_ns) = fs::metadata(&gguf.path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos() as u64))
+            .unwrap_or((0, 0));
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for v in [
+            gguf.file_size,
+            mtime_s,
+            mtime_ns,
+            tensor_abs_off,
+            vocab_size as u64,
+            dim as u64,
+        ] {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Some(
+            PathBuf::from(home)
+                .join(".cache/pewter")
+                .join(format!("nemochonk_lm_1bit_{h:016x}.bin")),
+        )
+    }
+
+    fn try_load_cache(
+        path: &Path,
+        vocab_size: usize,
+        dim: usize,
+    ) -> Option<(Vec<u32>, Vec<u16>)> {
+        let data = fs::read(path).ok()?;
+        let n_words = dim / 32;
+        let sb_bytes = vocab_size * n_words * 4;
+        let sc_bytes = vocab_size * 2;
+        let expected_len = 16 + sb_bytes + sc_bytes;
+        if data.len() != expected_len || &data[0..8] != NC_LM1B_MAGIC {
+            return None;
+        }
+        let v = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
+        let d = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
+        if v != vocab_size || d != dim {
+            return None;
+        }
+        let mut sign_bits = vec![0u32; vocab_size * n_words];
+        bytemuck::cast_slice_mut::<u32, u8>(&mut sign_bits)
+            .copy_from_slice(&data[16..16 + sb_bytes]);
+        let mut row_scales = vec![0u16; vocab_size];
+        bytemuck::cast_slice_mut::<u16, u8>(&mut row_scales)
+            .copy_from_slice(&data[16 + sb_bytes..16 + sb_bytes + sc_bytes]);
+        Some((sign_bits, row_scales))
+    }
+
+    fn save_cache(
+        path: &Path,
+        vocab_size: usize,
+        dim: usize,
+        sign_bits: &[u32],
+        row_scales: &[u16],
+    ) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+        {
+            let ok = f.write_all(NC_LM1B_MAGIC).is_ok()
+                && f.write_all(&(vocab_size as u32).to_le_bytes()).is_ok()
+                && f.write_all(&(dim as u32).to_le_bytes()).is_ok()
+                && f.write_all(bytemuck::cast_slice(sign_bits)).is_ok()
+                && f.write_all(bytemuck::cast_slice(row_scales)).is_ok();
+            if ok {
+                let _ = fs::rename(&tmp, path);
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    fn load_or_build(
+        device: &ProtocolObject<dyn MTLDevice>,
+        gguf: &GgufFile,
+        output_weight: &MappedMetalSlice,
+        tensor_abs_off: u64,
+        vocab_size: usize,
+        dim: usize,
+    ) -> Result<Self> {
+        let cache_p = Self::cache_path(gguf, tensor_abs_off, vocab_size, dim);
+        if let Some(ref p) = cache_p
+            && let Some((sign_bits, row_scales)) = Self::try_load_cache(p, vocab_size, dim)
+        {
+            return Self::from_host_arrays(device, &sign_bits, &row_scales, vocab_size, dim);
+        }
+        let full = output_weight
+            .buf
+            .as_slice::<u8>(output_weight.inner_offset + output_weight.byte_len);
+        let w_bytes =
+            &full[output_weight.inner_offset..output_weight.inner_offset + output_weight.byte_len];
+        let (sign_bits, row_scales) = build_iq4xs_1bit_sign_tables(w_bytes, vocab_size, dim);
+        if let Some(ref p) = cache_p {
+            Self::save_cache(p, vocab_size, dim, &sign_bits, &row_scales);
+        }
+        Self::from_host_arrays(device, &sign_bits, &row_scales, vocab_size, dim)
+    }
+
+    fn byte_len(&self) -> usize {
+        self.sign_bits.len() + self.row_scales.len()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NcFusedReadTarget<'a> {
+    hc_read_buf: &'a ProtocolObject<dyn MTLBuffer>,
+    hc_read_off: usize,
+    norm_w_buf: &'a ProtocolObject<dyn MTLBuffer>,
+    norm_w_off: usize,
+    norm_out_buf: &'a ProtocolObject<dyn MTLBuffer>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NcReadyNormKind {
+    None,
+    AttnNormX,
+    MoeNorm,
+    ReadoutNormX,
+}
+
 // =============================================================================
 // NemoChonkEngine: Zero-Copy Weight Mapping + Split-Pass Execution
 // =============================================================================
@@ -4434,6 +5699,8 @@ pub struct NemoChonkEngine {
     output_weight: MappedMetalSlice,
     output_weight_dtype: GgmlType,
     cauchy_lm_head: Option<NcCauchyLmHead>,
+    mtp: Option<NcMtpWeights>,
+    lm_screen_1bit: Option<NcOneBitLmScreen>,
     blocks: Vec<NcBlockWeights>,
     experts: Arc<Mutex<NemoChonkExpertCache>>,
     fg_active: Arc<AtomicUsize>,
@@ -4502,6 +5769,47 @@ impl NemoChonkEngine {
             + output_norm.byte_len
             + output_weight.byte_len
             + cauchy_lm_head.as_ref().map_or(0, |c| c.byte_len());
+
+        // Optional QuarkStar 342 MB Pruned MTP Draft Head (`NEMOCHONK_MTP=1`, default OFF)
+        // + 1-Bit Sign-Packed Draft `lm_head` Screen (`NEMOCHONK_MTP_1BIT_SCREEN`, default ON when MTP active)
+        let mtp = if nemochonk_mtp_enabled() {
+            match discover_nemochonk_mtp_gguf() {
+                Some(mtp_path) => Some(NcMtpWeights::load(&mtp_path, &ctx.device, &hp)?),
+                None => {
+                    if !opts.quiet {
+                        eprintln!(
+                            "[NemoChonk-MTP] NEMOCHONK_MTP=1 set, but no MTP GGUF found in shared HF cache or $NEMOCHONK_MTP_GGUF; continuing without MTP."
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let lm_screen_1bit = if mtp.is_some()
+            && nemochonk_mtp_1bit_screen_enabled()
+            && output_weight_dtype == GgmlType::IQ4_XS
+            && hp.dim.is_multiple_of(256)
+        {
+            let out_abs_off = gguf.abs_offset(gguf.tensor("output.weight")?);
+            Some(NcOneBitLmScreen::load_or_build(
+                &ctx.device,
+                &gguf,
+                &output_weight,
+                out_abs_off,
+                hp.vocab_size,
+                hp.dim,
+            )?)
+        } else {
+            None
+        };
+        if let Some(ref m) = mtp {
+            mapped_dense_bytes += m.mapped.byte_len;
+        }
+        if let Some(ref s) = lm_screen_1bit {
+            mapped_dense_bytes += s.byte_len();
+        }
         let mut blocks = Vec::with_capacity(hp.n_blocks);
         let mut moe_geoms: Vec<MoeLayerGeom> = Vec::with_capacity(hp.n_moe_blocks);
 
@@ -4703,6 +6011,13 @@ impl NemoChonkEngine {
             res_bufs.push(&c.sorted_norms);
             res_bufs.push(&c.block_max_norm);
         }
+        if let Some(ref m) = mtp {
+            res_bufs.push(&m.mapped.buf);
+        }
+        if let Some(ref s) = lm_screen_1bit {
+            res_bufs.push(&s.sign_bits);
+            res_bufs.push(&s.row_scales);
+        }
         for blk in &blocks {
             for sl in &blk.dense_slices {
                 res_bufs.push(&sl.buf);
@@ -4752,6 +6067,8 @@ impl NemoChonkEngine {
                 output_weight,
                 output_weight_dtype,
                 cauchy_lm_head,
+                mtp,
+                lm_screen_1bit,
                 blocks,
                 experts,
                 fg_active,
@@ -4782,6 +6099,13 @@ impl NemoChonkEngine {
             .unwrap_or(false)
     }
 
+    pub fn pinned_layer_count(&self) -> usize {
+        self.experts
+            .lock()
+            .map(|e| e.pinned_layer_count())
+            .unwrap_or(0)
+    }
+
     pub fn slru_hit_rate(&self) -> f64 {
         self.experts.lock().map(|e| e.hit_rate()).unwrap_or(1.0)
     }
@@ -4795,6 +6119,27 @@ impl NemoChonkEngine {
 
     pub fn ane_prefill_active(&self) -> bool {
         self.ane.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    pub fn mtp_moe_inter(&self) -> Option<usize> {
+        self.mtp.as_ref().map(|m| m.moe_inter)
+    }
+
+    pub fn mtp_file_name(&self) -> Option<String> {
+        self.mtp.as_ref().and_then(|m| {
+            m.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+        })
+    }
+
+    pub fn has_1bit_lm_screen(&self) -> bool {
+        self.lm_screen_1bit.is_some()
     }
 
     pub fn release_prefill_scratch(&self, state: &mut NemoChonkState) -> Result<()> {
@@ -5212,6 +6557,7 @@ impl NemoChonkEngine {
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         x_buf: &ProtocolObject<dyn MTLBuffer>,
+        x_off: usize,
         logits_buf: &ProtocolObject<dyn MTLBuffer>,
         logit_rows: usize,
     ) -> Result<()> {
@@ -5229,7 +6575,7 @@ impl NemoChonkEngine {
         };
         if self.output_weight_dtype == GgmlType::Q4_K {
             let bufs = [
-                (x_buf, 0),
+                (x_buf, x_off),
                 (self.output_weight.buf.raw(), self.output_weight.inner_offset),
                 (logits_buf, 0),
             ];
@@ -5265,7 +6611,7 @@ impl NemoChonkEngine {
                 enc,
                 pso,
                 &[
-                    (x_buf, 0),
+                    (x_buf, x_off),
                     (self.output_weight.buf.raw(), self.output_weight.inner_offset),
                     (logits_buf, 0),
                 ],
@@ -5276,26 +6622,75 @@ impl NemoChonkEngine {
             return Ok(());
         }
         if matches!(self.output_weight_dtype, GgmlType::BF16 | GgmlType::F32) {
-            return self.encode_dense_proj_f32(
-                enc,
-                x_buf,
-                self.output_weight.buf.raw(),
-                NcTensorLoc {
-                    slice_idx: 0,
-                    off: self.output_weight.inner_offset,
-                    dtype: self.output_weight_dtype,
-                },
-                logits_buf,
-                x_buf,
-                v_out,
-                k,
-                logit_rows,
-            );
+            // Note: `encode_dense_proj_f32` expects `x_buf` at offset 0; for non-zero `x_off`
+            // (MTP prefill last-row tap) on F32/BF16 output heads, dispatch directly with `x_off`.
+            if x_off == 0 {
+                return self.encode_dense_proj_f32(
+                    enc,
+                    x_buf,
+                    self.output_weight.buf.raw(),
+                    NcTensorLoc {
+                        slice_idx: 0,
+                        off: self.output_weight.inner_offset,
+                        dtype: self.output_weight_dtype,
+                    },
+                    logits_buf,
+                    x_buf,
+                    v_out,
+                    k,
+                    logit_rows,
+                );
+            }
+            let p = NcDenseMatParams {
+                m: v_out as u32,
+                k: k as u32,
+                rows: logit_rows as u32,
+                pad0: 0,
+            };
+            let kern = if self.output_weight_dtype == GgmlType::F32 {
+                "nc_f32_mat_bf16_to_f32"
+            } else {
+                "ink_bf16_gemv_f32"
+            };
+            if self.output_weight_dtype == GgmlType::F32 {
+                MetalContext::dispatch_2d(
+                    enc,
+                    self.ctx.pipeline(kern)?,
+                    &[
+                        (x_buf, x_off),
+                        (self.output_weight.buf.raw(), self.output_weight.inner_offset),
+                        (logits_buf, 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (v_out.div_ceil(4), logit_rows, 1),
+                    (128, 1, 1),
+                );
+            } else {
+                let ip = InkMatParams {
+                    m: v_out as u32,
+                    k: k as u32,
+                    t: logit_rows as u32,
+                    pad0: 0,
+                };
+                MetalContext::dispatch_2d(
+                    enc,
+                    self.ctx.pipeline(kern)?,
+                    &[
+                        (x_buf, x_off),
+                        (self.output_weight.buf.raw(), self.output_weight.inner_offset),
+                        (logits_buf, 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&ip))],
+                    (v_out.div_ceil(4), logit_rows, 1),
+                    (64, 1, 1),
+                );
+            }
+            return Ok(());
         }
 
         let prefix = nc_iq_prefix(self.output_weight_dtype)?;
         let bufs = [
-            (x_buf, 0),
+            (x_buf, x_off),
             (self.output_weight.buf.raw(), self.output_weight.inner_offset),
             (logits_buf, 0),
             (self.iq_tables.raw(), 0),
@@ -5345,6 +6740,7 @@ impl NemoChonkEngine {
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         cauchy: &NcCauchyLmHead,
         x_buf: &ProtocolObject<dyn MTLBuffer>,
+        x_off: usize,
         state_buf: &ProtocolObject<dyn MTLBuffer>,
     ) -> Result<()> {
         let cp = NcCauchyParams {
@@ -5359,7 +6755,7 @@ impl NemoChonkEngine {
         MetalContext::dispatch_1d(
             enc,
             self.ctx.pipeline("nc_iq4xs_lm_head_cauchy_prep")?,
-            &[(x_buf, 0), (state_buf, 0), (state_buf, 0), (state_buf, 16)],
+            &[(x_buf, x_off), (state_buf, 0), (state_buf, 0), (state_buf, 16)],
             &[(4, cp_bytes)],
             (1, 1, 1),
             (256, 1, 1),
@@ -5372,7 +6768,7 @@ impl NemoChonkEngine {
                 enc,
                 self.ctx.pipeline("nc_iq4xs_lm_head_cauchy_p1")?,
                 &[
-                    (x_buf, 0),
+                    (x_buf, x_off),
                     (self.output_weight.buf.raw(), self.output_weight.inner_offset),
                     (cauchy.perm_ids.raw(), 0),
                     (state_buf, 0),
@@ -5392,7 +6788,7 @@ impl NemoChonkEngine {
                 enc,
                 self.ctx.pipeline("nc_iq4xs_lm_head_cauchy_p2")?,
                 &[
-                    (x_buf, 0),
+                    (x_buf, x_off),
                     (self.output_weight.buf.raw(), self.output_weight.inner_offset),
                     (cauchy.perm_ids.raw(), 0),
                     (cauchy.sorted_norms.raw(), 0),
@@ -5410,9 +6806,188 @@ impl NemoChonkEngine {
         Ok(())
     }
 
+    /// Encode 1-Bit Sign-Packed Draft `lm_head` Screen (`T = 1` MTP draft argmax, `4.25x` lower DRAM traffic
+    /// + exact `IQ4_XS` rerank on guaranteed global top-64 block candidates).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_lm_head_1bit_screen_t1(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        screen: &NcOneBitLmScreen,
+        x_buf: &ProtocolObject<dyn MTLBuffer>,
+        scores_buf: &ProtocolObject<dyn MTLBuffer>,
+        ms: &NcMtpScratch,
+        argmax_id_buf: &ProtocolObject<dyn MTLBuffer>,
+    ) -> Result<()> {
+        let n_words = screen.dim / 32;
+        let n_blocks = screen.vocab_size.div_ceil(256);
+        let p = NktLm1bParams {
+            vocab_size: screen.vocab_size as u32,
+            dim: screen.dim as u32,
+            n_words: n_words as u32,
+            n_blocks: n_blocks as u32,
+            k_thresh: NC_LM1B_K_THRESH as u32,
+            max_cands: NC_LM1B_MAX_CANDS as u32,
+            pad0: 0,
+            pad1: 0,
+        };
+        let p_bytes = bytemuck::bytes_of(&p);
+
+        // Stage 1: Build 12 KiB symmetry-folded 4-bit nibble LUT
+        MetalContext::dispatch_1d(
+            enc,
+            self.ctx.pipeline("nkt_lm1b_prep")?,
+            &[(x_buf, 0), (ms.lm1b_xlut.raw(), 0)],
+            &[(2, p_bytes)],
+            ((screen.dim / 4).div_ceil(256), 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(enc);
+
+        // Stage 2: Score all vocab rows at 1-bit + record per-256-row block max
+        MetalContext::dispatch_1d(
+            enc,
+            self.ctx.pipeline("nkt_lm1b_screen")?,
+            &[
+                (screen.sign_bits.raw(), 0),
+                (screen.row_scales.raw(), 0),
+                (ms.lm1b_xlut.raw(), 0),
+                (scores_buf, 0),
+                (ms.lm1b_tg_max.raw(), 0),
+            ],
+            &[(5, p_bytes)],
+            (n_blocks, 1, 1),
+            (128, 1, 1),
+        );
+        MetalContext::barrier_all(enc);
+
+        // Stage 3: Exact 32-bit radix k_thresh-th block-max threshold
+        MetalContext::dispatch_1d(
+            enc,
+            self.ctx.pipeline("nkt_lm1b_threshold")?,
+            &[
+                (ms.lm1b_tg_max.raw(), 0),
+                (ms.lm1b_thresh.raw(), 0),
+                (ms.lm1b_meta.raw(), 0),
+            ],
+            &[(3, p_bytes)],
+            (1, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(enc);
+
+        // Stage 4: Block-pruned candidate gather
+        MetalContext::dispatch_1d(
+            enc,
+            self.ctx.pipeline("nkt_lm1b_gather")?,
+            &[
+                (scores_buf, 0),
+                (ms.lm1b_tg_max.raw(), 0),
+                (ms.lm1b_thresh.raw(), 0),
+                (ms.lm1b_meta.raw(), 0),
+                (ms.lm1b_cands.raw(), 0),
+            ],
+            &[(5, p_bytes)],
+            (n_blocks, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(enc);
+
+        // Stage 5a: Exact IQ4_XS rerank on gathered candidates
+        MetalContext::dispatch_1d(
+            enc,
+            self.ctx.pipeline("nkt_lm1b_rerank_iq4xs")?,
+            &[
+                (x_buf, 0),
+                (self.output_weight.buf.raw(), self.output_weight.inner_offset),
+                (ms.lm1b_meta.raw(), 0),
+                (ms.lm1b_cands.raw(), 0),
+                (ms.lm1b_rerank_val.raw(), 0),
+                (ms.lm1b_rerank_id.raw(), 0),
+            ],
+            &[(6, p_bytes)],
+            (NC_LM1B_MAX_CANDS.div_ceil(16), 1, 1),
+            (64, 1, 1),
+        );
+        MetalContext::barrier_all(enc);
+
+        // Stage 5b: Final single-TG argmax reduction -> argmax_id[0]
+        MetalContext::dispatch_1d(
+            enc,
+            self.ctx.pipeline("nkt_lm1b_rerank_reduce")?,
+            &[
+                (ms.lm1b_meta.raw(), 0),
+                (ms.lm1b_rerank_val.raw(), 0),
+                (ms.lm1b_rerank_id.raw(), 0),
+                (argmax_id_buf, 0),
+            ],
+            &[(4, p_bytes)],
+            (1, 1, 1),
+            (128, 1, 1),
+        );
+        Ok(())
+    }
+
     // -------------------------------------------------------------------------
-    // Mixer Encoders (GDP & DSA)
+    // Mixer Encoders (GDP & DSA) + Fused Wide-Residual Write+Read+RMSNorm
     // -------------------------------------------------------------------------
+
+    #[inline]
+    fn next_streams_a_consumer<'a>(
+        &'a self,
+        b_idx: usize,
+        sc: &'a NcScratch,
+        rows: usize,
+        compute_logits: usize,
+    ) -> Option<(NcFusedReadTarget<'a>, NcReadyNormKind)> {
+        if let Some(next_blk) = self.blocks.get(b_idx + 1) {
+            match &next_blk.ffn {
+                NcFfnWeights::LatentMoe(next_mw) => Some((
+                    NcFusedReadTarget {
+                        hc_read_buf: next_blk.raw_buf(next_mw.hc_moe_read),
+                        hc_read_off: next_mw.hc_moe_read.off,
+                        norm_w_buf: next_blk.raw_buf(next_mw.ffn_pre_exp_norm),
+                        norm_w_off: next_mw.ffn_pre_exp_norm.off,
+                        norm_out_buf: sc.norm_moe.raw(),
+                    },
+                    NcReadyNormKind::MoeNorm,
+                )),
+                NcFfnWeights::None | NcFfnWeights::Dense(_) => Some((
+                    NcFusedReadTarget {
+                        hc_read_buf: next_blk.raw_buf(next_blk.hc_attn_read),
+                        hc_read_off: next_blk.hc_attn_read.off,
+                        norm_w_buf: next_blk.raw_buf(next_blk.attn_norm),
+                        norm_w_off: next_blk.attn_norm.off,
+                        norm_out_buf: sc.norm_x.raw(),
+                    },
+                    NcReadyNormKind::AttnNormX,
+                )),
+            }
+        } else if self.mtp.is_some() {
+            Some((
+                NcFusedReadTarget {
+                    hc_read_buf: self.hc_head_read.buf.raw(),
+                    hc_read_off: self.hc_head_read.inner_offset,
+                    norm_w_buf: self.output_norm.buf.raw(),
+                    norm_w_off: self.output_norm.inner_offset,
+                    norm_out_buf: sc.target_norm_hidden.raw(),
+                },
+                NcReadyNormKind::ReadoutNormX,
+            ))
+        } else if compute_logits > 0 && (rows == 1 || compute_logits >= rows) {
+            Some((
+                NcFusedReadTarget {
+                    hc_read_buf: self.hc_head_read.buf.raw(),
+                    hc_read_off: self.hc_head_read.inner_offset,
+                    norm_w_buf: self.output_norm.buf.raw(),
+                    norm_w_off: self.output_norm.inner_offset,
+                    norm_out_buf: sc.norm_x.raw(),
+                },
+                NcReadyNormKind::ReadoutNormX,
+            ))
+        } else {
+            None
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn encode_mixer(
@@ -5428,30 +7003,34 @@ impl NemoChonkEngine {
         rows: usize,
         pos0: usize,
         verify_mode: bool,
+        skip_read_norm: bool,
+        fused_next_read: Option<NcFusedReadTarget<'_>>,
     ) -> Result<()> {
         let hp = &self.hp;
 
         // 1. Wide-residual read + RMSNorm (`hc_attn_read` + `attn_norm`) -> `sc.norm_x`
-        let rp = NcrReadParams {
-            rows: rows as u32,
-            dim: hp.dim as u32,
-            row_offset: 0,
-            eps: hp.rms_eps,
-        };
-        MetalContext::dispatch_1d(
-            enc,
-            self.ctx.pipeline("ncr_read_norm")?,
-            &[
-                (src_streams, 0),
-                (blk.raw_buf(blk.hc_attn_read), blk.hc_attn_read.off),
-                (blk.raw_buf(blk.attn_norm), blk.attn_norm.off),
-                (sc.norm_x.raw(), 0),
-            ],
-            &[(4, bytemuck::bytes_of(&rp))],
-            (rows, 1, 1),
-            (256, 1, 1),
-        );
-        MetalContext::barrier_all(enc);
+        if !skip_read_norm {
+            let rp = NcrReadParams {
+                rows: rows as u32,
+                dim: hp.dim as u32,
+                row_offset: 0,
+                eps: hp.rms_eps,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                self.ctx.pipeline("ncr_read_norm")?,
+                &[
+                    (src_streams, 0),
+                    (blk.raw_buf(blk.hc_attn_read), blk.hc_attn_read.off),
+                    (blk.raw_buf(blk.attn_norm), blk.attn_norm.off),
+                    (sc.norm_x.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&rp))],
+                (rows, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+        }
 
         match (&blk.spec.mixer, &blk.mixer) {
             (NemoChonkMixerKind::Gdp { gdp_idx }, NcMixerWeights::Gdp(gw)) => {
@@ -5643,257 +7222,393 @@ impl NemoChonkEngine {
                 MetalContext::barrier_all(enc);
             }
             (NemoChonkMixerKind::Dsa { dsa_idx }, NcMixerWeights::Dsa(dw)) => {
-                let dst = &dsa_states[*dsa_idx];
-                let q_dim = hp.dsa_hq * hp.dsa_head_dim;
-                let kv_dim = hp.dsa_hkv * hp.dsa_head_dim;
-                let kv_len = pos0 + rows;
-                let use_sparse = kv_len > hp.dsa_topk;
-
-                // Concurrent Q, K, V, and always-on indexer key projection (`ik_raw`)!
-                self.encode_dense_proj_bf16(enc, sc.norm_x.raw(), 0, blk.raw_buf(dw.attn_q), dw.attn_q, sc.dsa_q.raw(), 0, q_dim, hp.dim, rows)?;
-                self.encode_dense_proj_bf16(enc, sc.norm_x.raw(), 0, blk.raw_buf(dw.attn_k), dw.attn_k, sc.dsa_k.raw(), 0, kv_dim, hp.dim, rows)?;
-                self.encode_dense_proj_bf16(enc, sc.norm_x.raw(), 0, blk.raw_buf(dw.attn_v), dw.attn_v, sc.dsa_v.raw(), 0, kv_dim, hp.dim, rows)?;
-                self.encode_dense_proj_bf16(enc, sc.norm_x.raw(), 0, blk.raw_buf(dw.idx_attn_k), dw.idx_attn_k, sc.dsa_ik_raw.raw(), 0, hp.dsa_idx_dim, hp.dim, rows)?;
-                if use_sparse {
-                    let lnp = NcaLayerNormParams {
-                        rows: rows as u32,
-                        dim: hp.dim as u32,
-                        eps: hp.ln_eps,
-                        pad0: 0,
-                    };
-                    MetalContext::dispatch_1d(
-                        enc,
-                        self.ctx.pipeline("nca_layernorm_bf16")?,
-                        &[
-                            (sc.norm_x.raw(), 0),
-                            (blk.raw_buf(dw.idx_q_norm_w), dw.idx_q_norm_w.off),
-                            (blk.raw_buf(dw.idx_q_norm_b), dw.idx_q_norm_b.off),
-                            (sc.dsa_xn.raw(), 0),
-                        ],
-                        &[(4, bytemuck::bytes_of(&lnp))],
-                        (rows, 1, 1),
-                        (256, 1, 1),
-                    );
-                    self.encode_dense_proj_f32(
-                        enc,
-                        sc.norm_x.raw(),
-                        blk.raw_buf(dw.idx_proj),
-                        dw.idx_proj,
-                        sc.dsa_iw.raw(),
-                        sc.dsa_iq.raw(),
-                        hp.dsa_idx_heads,
-                        hp.dim,
-                        rows,
-                    )?;
-                }
-                MetalContext::barrier_all(enc);
-
-                // Append BF16 K/V to cache AND quantize+append FP8 E4M3 indexer keys!
-                let kvp = NcaKvAppendParams {
-                    rows: rows as u32,
-                    dim: kv_dim as u32,
-                    pos0: pos0 as u32,
-                    max_seq: sc.max_seq as u32,
-                };
-                MetalContext::dispatch_2d(
+                self.encode_dsa_body(
                     enc,
-                    self.ctx.pipeline("nca_kv_append_bf16")?,
-                    &[
-                        (sc.dsa_k.raw(), 0),
-                        (sc.dsa_v.raw(), 0),
-                        (dst.k_cache.raw(), 0),
-                        (dst.v_cache.raw(), 0),
-                    ],
-                    &[(4, bytemuck::bytes_of(&kvp))],
-                    (kv_dim.div_ceil(256), rows, 1),
-                    (256, 1, 1),
-                );
-                let ikp = NcaIndexKeyParams {
-                    rows: rows as u32,
-                    dim: hp.dsa_idx_dim as u32,
-                    pos0: pos0 as u32,
-                    eps: hp.ln_eps,
-                };
-                MetalContext::dispatch_1d(
-                    enc,
-                    self.ctx.pipeline("nca_index_key_fp8")?,
-                    &[
-                        (sc.dsa_ik_raw.raw(), 0),
-                        (blk.raw_buf(dw.idx_k_norm_w), dw.idx_k_norm_w.off),
-                        (blk.raw_buf(dw.idx_k_norm_b), dw.idx_k_norm_b.off),
-                        (dst.ik_fp8.raw(), 0),
-                        (dst.iks.raw(), 0),
-                    ],
-                    &[(5, bytemuck::bytes_of(&ikp))],
-                    (rows, 1, 1),
-                    (32, 1, 1),
-                );
-                if use_sparse {
-                    self.encode_dense_proj_bf16(
-                        enc,
-                        sc.dsa_xn.raw(),
-                        0,
-                        blk.raw_buf(dw.idx_attn_q_b),
-                        dw.idx_attn_q_b,
-                        sc.dsa_iq.raw(),
-                        0,
-                        hp.dsa_idx_heads * hp.dsa_idx_dim,
-                        hp.dim,
-                        rows,
-                    )?;
-                }
-                MetalContext::barrier_all(enc);
-
-                if use_sparse {
-                    let iscore_p = NcaIndexScoreParams {
-                        rows: rows as u32,
-                        kv_len: kv_len as u32,
-                        pos0: pos0 as u32,
-                        iscale: 1.0f32 / (16.0f32 * std::f32::consts::SQRT_2),
-                    };
-                    if rows <= 4 {
-                        MetalContext::dispatch_2d(
-                            enc,
-                            self.ctx.pipeline("nca_index_score_decode")?,
-                            &[
-                                (sc.dsa_iq.raw(), 0),
-                                (sc.dsa_iw.raw(), 0),
-                                (dst.ik_fp8.raw(), 0),
-                                (dst.iks.raw(), 0),
-                                (sc.dsa_scores.raw(), 0),
-                            ],
-                            &[(5, bytemuck::bytes_of(&iscore_p))],
-                            (kv_len.div_ceil(4), rows, 1),
-                            (128, 1, 1),
-                        );
-                    } else {
-                        MetalContext::dispatch_2d(
-                            enc,
-                            self.ctx.pipeline("nca_index_score_tiled")?,
-                            &[
-                                (sc.dsa_iq.raw(), 0),
-                                (sc.dsa_iw.raw(), 0),
-                                (dst.ik_fp8.raw(), 0),
-                                (dst.iks.raw(), 0),
-                                (sc.dsa_scores.raw(), 0),
-                            ],
-                            &[(5, bytemuck::bytes_of(&iscore_p))],
-                            (kv_len.div_ceil(32), rows.div_ceil(16), 1),
-                            (128, 1, 1),
-                        );
-                    }
-                    MetalContext::barrier_all(enc);
-
-                    let sel_p = NcaSelectTopkParams {
-                        rows: rows as u32,
-                        kv_len: kv_len as u32,
-                        pos0: pos0 as u32,
-                        topk: hp.dsa_topk as u32,
-                    };
-                    MetalContext::dispatch_1d(
-                        enc,
-                        self.ctx.pipeline("nca_select_top2048")?,
-                        &[(sc.dsa_scores.raw(), 0), (sc.dsa_topk.raw(), 0)],
-                        &[(2, bytemuck::bytes_of(&sel_p))],
-                        (rows, 1, 1),
-                        (256, 1, 1),
-                    );
-                    MetalContext::barrier_all(enc);
-                }
-
-                // MQA-16 Attention (dense when kv_len <= 2048, sparse top-2048 when > 2048)
-                let eff_keys = if use_sparse { hp.dsa_topk } else { kv_len };
-                let n_splits = if rows <= NEMOCHONK_MAX_VERIFY_T && eff_keys >= 256 {
-                    (eff_keys / 128).clamp(2, NEMOCHONK_MAX_ATTN_SPLITS)
-                } else {
-                    1
-                };
-                let ap = NcaAttnParams {
-                    rows: rows as u32,
-                    kv_len: kv_len as u32,
-                    pos0: pos0 as u32,
-                    topk: hp.dsa_topk as u32,
-                    n_splits: n_splits as u32,
-                    scale: 1.0f32 / (hp.dsa_head_dim as f32).sqrt(),
-                    is_sparse: u32::from(use_sparse),
-                    pad0: 0,
-                };
-                MetalContext::dispatch_2d(
-                    enc,
-                    self.ctx.pipeline("nca_attend_mqa16")?,
-                    &[
-                        (sc.dsa_q.raw(), 0),
-                        (dst.k_cache.raw(), 0),
-                        (dst.v_cache.raw(), 0),
-                        (sc.dsa_topk.raw(), 0),
-                        (sc.dsa_attn_out.raw(), 0),
-                        (sc.dsa_part_o.raw(), 0),
-                        (sc.dsa_part_ml.raw(), 0),
-                    ],
-                    &[(7, bytemuck::bytes_of(&ap))],
-                    (n_splits, rows, 1),
-                    (512, 1, 1),
-                );
-                if n_splits > 1 {
-                    MetalContext::barrier_all(enc);
-                    MetalContext::dispatch_2d(
-                        enc,
-                        self.ctx.pipeline("nca_attend_mqa16_reduce")?,
-                        &[
-                            (sc.dsa_part_o.raw(), 0),
-                            (sc.dsa_part_ml.raw(), 0),
-                            (sc.dsa_attn_out.raw(), 0),
-                        ],
-                        &[(3, bytemuck::bytes_of(&ap))],
-                        (hp.dsa_hq, rows, 1),
-                        (32, 1, 1),
-                    );
-                }
-                MetalContext::barrier_all(enc);
-
-                self.encode_dense_proj_bf16(
-                    enc,
-                    sc.dsa_attn_out.raw(),
-                    0,
-                    blk.raw_buf(dw.attn_output),
-                    dw.attn_output,
-                    sc.branch_out.raw(),
-                    0,
-                    hp.dim,
-                    q_dim,
+                    dw,
+                    &blk.dense_slices,
+                    sc,
+                    &dsa_states[*dsa_idx],
                     rows,
+                    pos0,
                 )?;
-                MetalContext::barrier_all(enc);
             }
             _ => unreachable!("mismatched mixer spec & weights"),
         }
 
         // Write mixer output into `dst_streams` (`streams_a` in-place for non-MoE, `streams_b` for MoE!)
-        let wp = NcrWriteParams {
+        // When `fused_next_read` is provided (`NEMOCHONK_FUSE_WIDE_RES=1`), also compute the next
+        // sublayer's `hc_read` + `RMSNorm` in the same dispatch (zero extra stream DRAM round-trips!).
+        if let Some(next) = fused_next_read {
+            let wrp = NcrWriteReadParams {
+                rows: rows as u32,
+                dim: hp.dim as u32,
+                eps: hp.rms_eps,
+                pad0: 0,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                self.ctx.pipeline("ncr_write_bf16_read_norm")?,
+                &[
+                    (src_streams, 0),
+                    (sc.branch_out.raw(), 0),
+                    (blk.raw_buf(blk.hc_attn_mix), blk.hc_attn_mix.off),
+                    (blk.raw_buf(blk.hc_attn_write), blk.hc_attn_write.off),
+                    (dst_streams, 0),
+                    (next.hc_read_buf, next.hc_read_off),
+                    (next.norm_w_buf, next.norm_w_off),
+                    (next.norm_out_buf, 0),
+                ],
+                &[(8, bytemuck::bytes_of(&wrp))],
+                (rows, 1, 1),
+                (256, 1, 1),
+            );
+        } else {
+            let wp = NcrWriteParams {
+                rows: rows as u32,
+                dim: hp.dim as u32,
+                pad0: 0,
+                pad1: 0,
+            };
+            MetalContext::dispatch_2d(
+                enc,
+                self.ctx.pipeline("ncr_write_bf16")?,
+                &[
+                    (src_streams, 0),
+                    (sc.branch_out.raw(), 0),
+                    (blk.raw_buf(blk.hc_attn_mix), blk.hc_attn_mix.off),
+                    (blk.raw_buf(blk.hc_attn_write), blk.hc_attn_write.off),
+                    (dst_streams, 0),
+                ],
+                &[(5, bytemuck::bytes_of(&wp))],
+                (hp.dim.div_ceil(256), rows, 1),
+                (256, 1, 1),
+            );
+        }
+        MetalContext::barrier_all(enc);
+        Ok(())
+    }
+
+    /// Shared DSA attention + 4-head FP8 E4M3FN Lightning Indexer + Top-2048 encoder
+    /// (used identically by target DSA blocks and QuarkStar MTP `blk.40`, reading `sc.norm_x`
+    /// and writing `sc.branch_out`).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_dsa_body(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        dw: &NcDsaWeights,
+        slices: &[MappedMetalSlice],
+        sc: &NcScratch,
+        dst: &NcDsaState,
+        rows: usize,
+        pos0: usize,
+    ) -> Result<()> {
+        let hp = &self.hp;
+        let buf_for = |loc: NcTensorLoc| slices[loc.slice_idx].buf.raw();
+        let q_dim = hp.dsa_hq * hp.dsa_head_dim;
+        let kv_dim = hp.dsa_hkv * hp.dsa_head_dim;
+        let kv_len = pos0 + rows;
+        let use_sparse = kv_len > hp.dsa_topk;
+
+        // Concurrent Q, K, V, and always-on indexer key projection (`ik_raw`)!
+        self.encode_dense_proj_bf16(enc, sc.norm_x.raw(), 0, buf_for(dw.attn_q), dw.attn_q, sc.dsa_q.raw(), 0, q_dim, hp.dim, rows)?;
+        self.encode_dense_proj_bf16(enc, sc.norm_x.raw(), 0, buf_for(dw.attn_k), dw.attn_k, sc.dsa_k.raw(), 0, kv_dim, hp.dim, rows)?;
+        self.encode_dense_proj_bf16(enc, sc.norm_x.raw(), 0, buf_for(dw.attn_v), dw.attn_v, sc.dsa_v.raw(), 0, kv_dim, hp.dim, rows)?;
+        self.encode_dense_proj_bf16(enc, sc.norm_x.raw(), 0, buf_for(dw.idx_attn_k), dw.idx_attn_k, sc.dsa_ik_raw.raw(), 0, hp.dsa_idx_dim, hp.dim, rows)?;
+        if use_sparse {
+            let lnp = NcaLayerNormParams {
+                rows: rows as u32,
+                dim: hp.dim as u32,
+                eps: hp.ln_eps,
+                pad0: 0,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                self.ctx.pipeline("nca_layernorm_bf16")?,
+                &[
+                    (sc.norm_x.raw(), 0),
+                    (buf_for(dw.idx_q_norm_w), dw.idx_q_norm_w.off),
+                    (buf_for(dw.idx_q_norm_b), dw.idx_q_norm_b.off),
+                    (sc.dsa_xn.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&lnp))],
+                (rows, 1, 1),
+                (256, 1, 1),
+            );
+            self.encode_dense_proj_f32(
+                enc,
+                sc.norm_x.raw(),
+                buf_for(dw.idx_proj),
+                dw.idx_proj,
+                sc.dsa_iw.raw(),
+                sc.dsa_iq.raw(),
+                hp.dsa_idx_heads,
+                hp.dim,
+                rows,
+            )?;
+        }
+        MetalContext::barrier_all(enc);
+
+        // Append BF16 K/V to cache AND quantize+append FP8 E4M3 indexer keys!
+        let kvp = NcaKvAppendParams {
             rows: rows as u32,
-            dim: hp.dim as u32,
-            pad0: 0,
-            pad1: 0,
+            dim: kv_dim as u32,
+            pos0: pos0 as u32,
+            max_seq: sc.max_seq as u32,
         };
         MetalContext::dispatch_2d(
             enc,
-            self.ctx.pipeline("ncr_write_bf16")?,
+            self.ctx.pipeline("nca_kv_append_bf16")?,
             &[
-                (src_streams, 0),
-                (sc.branch_out.raw(), 0),
-                (blk.raw_buf(blk.hc_attn_mix), blk.hc_attn_mix.off),
-                (blk.raw_buf(blk.hc_attn_write), blk.hc_attn_write.off),
-                (dst_streams, 0),
+                (sc.dsa_k.raw(), 0),
+                (sc.dsa_v.raw(), 0),
+                (dst.k_cache.raw(), 0),
+                (dst.v_cache.raw(), 0),
             ],
-            &[(5, bytemuck::bytes_of(&wp))],
-            (hp.dim.div_ceil(256), rows, 1),
+            &[(4, bytemuck::bytes_of(&kvp))],
+            (kv_dim.div_ceil(256), rows, 1),
             (256, 1, 1),
         );
+        let ikp = NcaIndexKeyParams {
+            rows: rows as u32,
+            dim: hp.dsa_idx_dim as u32,
+            pos0: pos0 as u32,
+            eps: hp.ln_eps,
+        };
+        MetalContext::dispatch_1d(
+            enc,
+            self.ctx.pipeline("nca_index_key_fp8")?,
+            &[
+                (sc.dsa_ik_raw.raw(), 0),
+                (buf_for(dw.idx_k_norm_w), dw.idx_k_norm_w.off),
+                (buf_for(dw.idx_k_norm_b), dw.idx_k_norm_b.off),
+                (dst.ik_fp8.raw(), 0),
+                (dst.iks.raw(), 0),
+            ],
+            &[(5, bytemuck::bytes_of(&ikp))],
+            (rows, 1, 1),
+            (32, 1, 1),
+        );
+        if use_sparse {
+            self.encode_dense_proj_bf16(
+                enc,
+                sc.dsa_xn.raw(),
+                0,
+                buf_for(dw.idx_attn_q_b),
+                dw.idx_attn_q_b,
+                sc.dsa_iq.raw(),
+                0,
+                hp.dsa_idx_heads * hp.dsa_idx_dim,
+                hp.dim,
+                rows,
+            )?;
+        }
+        MetalContext::barrier_all(enc);
+
+        let fast_dsa = nemochonk_fast_dsa_enabled();
+        if use_sparse {
+            let iscore_p = NcaIndexScoreParams {
+                rows: rows as u32,
+                kv_len: kv_len as u32,
+                pos0: pos0 as u32,
+                iscale: 1.0f32 / (16.0f32 * std::f32::consts::SQRT_2),
+            };
+            if rows <= 4 {
+                MetalContext::dispatch_2d(
+                    enc,
+                    self.ctx.pipeline("nca_index_score_decode")?,
+                    &[
+                        (sc.dsa_iq.raw(), 0),
+                        (sc.dsa_iw.raw(), 0),
+                        (dst.ik_fp8.raw(), 0),
+                        (dst.iks.raw(), 0),
+                        (sc.dsa_scores.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&iscore_p))],
+                    (kv_len.div_ceil(4), rows, 1),
+                    (128, 1, 1),
+                );
+            } else {
+                let idx_kern = if fast_dsa {
+                    "nca_index_score_tiled_h4"
+                } else {
+                    "nca_index_score_tiled"
+                };
+                MetalContext::dispatch_2d(
+                    enc,
+                    self.ctx.pipeline(idx_kern)?,
+                    &[
+                        (sc.dsa_iq.raw(), 0),
+                        (sc.dsa_iw.raw(), 0),
+                        (dst.ik_fp8.raw(), 0),
+                        (dst.iks.raw(), 0),
+                        (sc.dsa_scores.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&iscore_p))],
+                    (kv_len.div_ceil(32), rows.div_ceil(16), 1),
+                    (128, 1, 1),
+                );
+            }
+            MetalContext::barrier_all(enc);
+
+            let sel_p = NcaSelectTopkParams {
+                rows: rows as u32,
+                kv_len: kv_len as u32,
+                pos0: pos0 as u32,
+                topk: hp.dsa_topk as u32,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                self.ctx.pipeline("nca_select_top2048")?,
+                &[(sc.dsa_scores.raw(), 0), (sc.dsa_topk.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&sel_p))],
+                (rows, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+        }
+
+        // MQA-16 Attention (dense when kv_len <= 2048, sparse top-2048 when > 2048)
+        let eff_keys = if use_sparse { hp.dsa_topk } else { kv_len };
+        if fast_dsa && rows == 1 {
+            let n_splits = if eff_keys >= 128 {
+                (eff_keys / 128).clamp(2, NEMOCHONK_MAX_ATTN_SPLITS)
+            } else {
+                1
+            };
+            let ap = NcaAttnParams {
+                rows: 1,
+                kv_len: kv_len as u32,
+                pos0: pos0 as u32,
+                topk: hp.dsa_topk as u32,
+                n_splits: n_splits as u32,
+                scale: 1.0f32 / (hp.dsa_head_dim as f32).sqrt(),
+                is_sparse: u32::from(use_sparse),
+                pad0: 0,
+            };
+            MetalContext::dispatch_2d(
+                enc,
+                self.ctx.pipeline("nca_attend_mqa16_dec1h")?,
+                &[
+                    (sc.dsa_q.raw(), 0),
+                    (dst.k_cache.raw(), 0),
+                    (dst.v_cache.raw(), 0),
+                    (sc.dsa_topk.raw(), 0),
+                    (sc.dsa_attn_out.raw(), 0),
+                    (sc.dsa_part_o.raw(), 0),
+                    (sc.dsa_part_ml.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&ap))],
+                (n_splits, hp.dsa_hq, 1),
+                (32, 1, 1),
+            );
+            if n_splits > 1 {
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_2d(
+                    enc,
+                    self.ctx.pipeline("nca_attend_mqa16_reduce")?,
+                    &[
+                        (sc.dsa_part_o.raw(), 0),
+                        (sc.dsa_part_ml.raw(), 0),
+                        (sc.dsa_attn_out.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&ap))],
+                    (hp.dsa_hq, 1, 1),
+                    (32, 1, 1),
+                );
+            }
+        } else if fast_dsa && rows > 1 {
+            let ap = NcaAttnParams {
+                rows: rows as u32,
+                kv_len: kv_len as u32,
+                pos0: pos0 as u32,
+                topk: hp.dsa_topk as u32,
+                n_splits: 1,
+                scale: 1.0f32 / (hp.dsa_head_dim as f32).sqrt(),
+                is_sparse: u32::from(use_sparse),
+                pad0: 0,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                self.ctx.pipeline("nca_attend_mqa16_tiled")?,
+                &[
+                    (sc.dsa_q.raw(), 0),
+                    (dst.k_cache.raw(), 0),
+                    (dst.v_cache.raw(), 0),
+                    (sc.dsa_topk.raw(), 0),
+                    (sc.dsa_attn_out.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&ap))],
+                (rows, 1, 1),
+                (128, 1, 1),
+            );
+        } else {
+            let n_splits = if rows <= NEMOCHONK_MAX_VERIFY_T && eff_keys >= 256 {
+                (eff_keys / 128).clamp(2, NEMOCHONK_MAX_ATTN_SPLITS)
+            } else {
+                1
+            };
+            let ap = NcaAttnParams {
+                rows: rows as u32,
+                kv_len: kv_len as u32,
+                pos0: pos0 as u32,
+                topk: hp.dsa_topk as u32,
+                n_splits: n_splits as u32,
+                scale: 1.0f32 / (hp.dsa_head_dim as f32).sqrt(),
+                is_sparse: u32::from(use_sparse),
+                pad0: 0,
+            };
+            MetalContext::dispatch_2d(
+                enc,
+                self.ctx.pipeline("nca_attend_mqa16")?,
+                &[
+                    (sc.dsa_q.raw(), 0),
+                    (dst.k_cache.raw(), 0),
+                    (dst.v_cache.raw(), 0),
+                    (sc.dsa_topk.raw(), 0),
+                    (sc.dsa_attn_out.raw(), 0),
+                    (sc.dsa_part_o.raw(), 0),
+                    (sc.dsa_part_ml.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&ap))],
+                (n_splits, rows, 1),
+                (512, 1, 1),
+            );
+            if n_splits > 1 {
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_2d(
+                    enc,
+                    self.ctx.pipeline("nca_attend_mqa16_reduce")?,
+                    &[
+                        (sc.dsa_part_o.raw(), 0),
+                        (sc.dsa_part_ml.raw(), 0),
+                        (sc.dsa_attn_out.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&ap))],
+                    (hp.dsa_hq, rows, 1),
+                    (32, 1, 1),
+                );
+            }
+        }
+        MetalContext::barrier_all(enc);
+
+        self.encode_dense_proj_bf16(
+            enc,
+            sc.dsa_attn_out.raw(),
+            0,
+            buf_for(dw.attn_output),
+            dw.attn_output,
+            sc.branch_out.raw(),
+            0,
+            hp.dim,
+            q_dim,
+            rows,
+        )?;
         MetalContext::barrier_all(enc);
         Ok(())
     }
 
     /// Encode MoE router + latent_down from `streams_a` (`shortcut_moe_pos1` independent of mixer!).
+    #[allow(clippy::too_many_arguments)]
     fn encode_moe_router_and_latent(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -5902,28 +7617,31 @@ impl NemoChonkEngine {
         sc: &NcScratch,
         rows: usize,
         signal_val: Option<u32>,
+        skip_read_norm: bool,
     ) -> Result<()> {
         let hp = &self.hp;
-        let rp = NcrReadParams {
-            rows: rows as u32,
-            dim: hp.dim as u32,
-            row_offset: 0,
-            eps: hp.rms_eps,
-        };
-        MetalContext::dispatch_1d(
-            enc,
-            self.ctx.pipeline("ncr_read_norm")?,
-            &[
-                (sc.streams_a.raw(), 0),
-                (blk.raw_buf(mw.hc_moe_read), mw.hc_moe_read.off),
-                (blk.raw_buf(mw.ffn_pre_exp_norm), mw.ffn_pre_exp_norm.off),
-                (sc.norm_moe.raw(), 0),
-            ],
-            &[(4, bytemuck::bytes_of(&rp))],
-            (rows, 1, 1),
-            (256, 1, 1),
-        );
-        MetalContext::barrier_all(enc);
+        if !skip_read_norm {
+            let rp = NcrReadParams {
+                rows: rows as u32,
+                dim: hp.dim as u32,
+                row_offset: 0,
+                eps: hp.rms_eps,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                self.ctx.pipeline("ncr_read_norm")?,
+                &[
+                    (sc.streams_a.raw(), 0),
+                    (blk.raw_buf(mw.hc_moe_read), mw.hc_moe_read.off),
+                    (blk.raw_buf(mw.ffn_pre_exp_norm), mw.ffn_pre_exp_norm.off),
+                    (sc.norm_moe.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&rp))],
+                (rows, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+        }
 
         // Concurrent router logits + latent_down (`3072 -> 768`)!
         self.encode_dense_proj_f32(
@@ -6007,28 +7725,31 @@ impl NemoChonkEngine {
         mw: &NcLatentMoeWeights,
         sc: &NcScratch,
         rows: usize,
+        skip_read_norm: bool,
     ) -> Result<()> {
         let hp = &self.hp;
-        let rp = NcrReadParams {
-            rows: rows as u32,
-            dim: hp.dim as u32,
-            row_offset: 0,
-            eps: hp.rms_eps,
-        };
-        MetalContext::dispatch_1d(
-            enc,
-            self.ctx.pipeline("ncr_read_norm")?,
-            &[
-                (sc.streams_b.raw(), 0),
-                (blk.raw_buf(mw.hc_ffn_read), mw.hc_ffn_read.off),
-                (blk.raw_buf(mw.ffn_norm), mw.ffn_norm.off),
-                (sc.norm_ffn.raw(), 0),
-            ],
-            &[(4, bytemuck::bytes_of(&rp))],
-            (rows, 1, 1),
-            (256, 1, 1),
-        );
-        MetalContext::barrier_all(enc);
+        if !skip_read_norm {
+            let rp = NcrReadParams {
+                rows: rows as u32,
+                dim: hp.dim as u32,
+                row_offset: 0,
+                eps: hp.rms_eps,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                self.ctx.pipeline("ncr_read_norm")?,
+                &[
+                    (sc.streams_b.raw(), 0),
+                    (blk.raw_buf(mw.hc_ffn_read), mw.hc_ffn_read.off),
+                    (blk.raw_buf(mw.ffn_norm), mw.ffn_norm.off),
+                    (sc.norm_ffn.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&rp))],
+                (rows, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+        }
 
         self.encode_dense_proj_bf16(
             enc,
@@ -6101,8 +7822,10 @@ impl NemoChonkEngine {
         let dn_suf = nc_moe_quant_suffix(geom.down_dtype)?;
 
         let branchless_signs = nemochonk_branchless_signs_enabled();
+        let trim8_moe = nemochonk_trim8_moe_enabled();
         let fast_stage = u32::from(nemochonk_grouped_fast_stage_enabled())
-            | (u32::from(!branchless_signs) << 1);
+            | (u32::from(!branchless_signs) << 1)
+            | (u32::from(trim8_moe) << 2);
         let (use_active_tiles, active_tile_count) = match active_tiles {
             Some((_, n)) => (1u32, n as u32),
             None => (0u32, 0u32),
@@ -6203,19 +7926,42 @@ impl NemoChonkEngine {
                 (128, 1, 1),
             );
         } else {
-            let decode_var = |dtype: GgmlType, tg_s: &str| -> &'static str {
-                if nontemporal {
-                    "_nt"
-                } else if !branchless_signs && nc_moe_is_grid_iq(dtype) {
-                    "_ls"
-                } else if !tg_s.is_empty() {
-                    "_tg"
+            let sparse_w2 = nemochonk_sparse_w2_enabled();
+            let iq_regtile = nemochonk_iq_regtile_enabled();
+            let up_var = if nontemporal {
+                if iq_regtile && nc_moe_is_grid_iq(geom.up_dtype) {
+                    "_nt_rt"
                 } else {
-                    ""
+                    "_nt"
                 }
+            } else if iq_regtile && nc_moe_is_grid_iq(geom.up_dtype) {
+                "_rt"
+            } else if !branchless_signs && nc_moe_is_grid_iq(geom.up_dtype) {
+                "_ls"
+            } else if !up_tg.is_empty() {
+                "_tg"
+            } else {
+                ""
             };
-            let up_var = decode_var(geom.up_dtype, up_tg);
-            let dn_var = decode_var(geom.down_dtype, dn_tg);
+            let dn_var = if nontemporal {
+                if iq_regtile && nc_moe_is_grid_iq(geom.down_dtype) {
+                    if sparse_w2 { "_nt_rt_sp" } else { "_nt_rt" }
+                } else if sparse_w2 {
+                    "_nt_sp"
+                } else {
+                    "_nt"
+                }
+            } else if iq_regtile && nc_moe_is_grid_iq(geom.down_dtype) {
+                if sparse_w2 { "_rt_sp" } else { "_rt" }
+            } else if !branchless_signs && nc_moe_is_grid_iq(geom.down_dtype) {
+                "_ls"
+            } else if !dn_tg.is_empty() {
+                "_tg"
+            } else if sparse_w2 {
+                "_sp"
+            } else {
+                ""
+            };
             let pso_up = self
                 .ctx
                 .pipeline(&format!("ncm_moe_up_{up_suf}_decode{up_var}"))?;
@@ -6258,7 +8004,8 @@ impl NemoChonkEngine {
         Ok(())
     }
 
-    /// Encode `ncm_combine_latent_norm` + `ffn_latent_up` + fused `ncr_write_sum_bf16` (`B -> A`).
+    /// Encode `ncm_combine_latent_norm` + `ffn_latent_up` + fused `ncr_write_sum_bf16` (or
+    /// `ncr_write_sum_bf16_read_norm` when `fused_next_read` is set) (`B -> A`).
     fn encode_moe_combine_and_write(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -6266,6 +8013,7 @@ impl NemoChonkEngine {
         mw: &NcLatentMoeWeights,
         sc: &NcScratch,
         rows: usize,
+        fused_next_read: Option<NcFusedReadTarget<'_>>,
     ) -> Result<()> {
         let hp = &self.hp;
         let cp = NcmCombineParams {
@@ -6303,27 +8051,54 @@ impl NemoChonkEngine {
         )?;
         MetalContext::barrier_all(enc);
 
-        let wp = NcrWriteParams {
-            rows: rows as u32,
-            dim: hp.dim as u32,
-            pad0: 0,
-            pad1: 0,
-        };
-        MetalContext::dispatch_2d(
-            enc,
-            self.ctx.pipeline("ncr_write_sum_bf16")?,
-            &[
-                (sc.streams_b.raw(), 0),
-                (sc.routed_out.raw(), 0),
-                (sc.shared_out.raw(), 0),
-                (blk.raw_buf(mw.hc_ffn_mix), mw.hc_ffn_mix.off),
-                (blk.raw_buf(mw.hc_ffn_write), mw.hc_ffn_write.off),
-                (sc.streams_a.raw(), 0),
-            ],
-            &[(6, bytemuck::bytes_of(&wp))],
-            (hp.dim.div_ceil(256), rows, 1),
-            (256, 1, 1),
-        );
+        if let Some(next) = fused_next_read {
+            let wrp = NcrWriteReadParams {
+                rows: rows as u32,
+                dim: hp.dim as u32,
+                eps: hp.rms_eps,
+                pad0: 0,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                self.ctx.pipeline("ncr_write_sum_bf16_read_norm")?,
+                &[
+                    (sc.streams_b.raw(), 0),
+                    (sc.routed_out.raw(), 0),
+                    (sc.shared_out.raw(), 0),
+                    (blk.raw_buf(mw.hc_ffn_mix), mw.hc_ffn_mix.off),
+                    (blk.raw_buf(mw.hc_ffn_write), mw.hc_ffn_write.off),
+                    (sc.streams_a.raw(), 0),
+                    (next.hc_read_buf, next.hc_read_off),
+                    (next.norm_w_buf, next.norm_w_off),
+                    (next.norm_out_buf, 0),
+                ],
+                &[(9, bytemuck::bytes_of(&wrp))],
+                (rows, 1, 1),
+                (256, 1, 1),
+            );
+        } else {
+            let wp = NcrWriteParams {
+                rows: rows as u32,
+                dim: hp.dim as u32,
+                pad0: 0,
+                pad1: 0,
+            };
+            MetalContext::dispatch_2d(
+                enc,
+                self.ctx.pipeline("ncr_write_sum_bf16")?,
+                &[
+                    (sc.streams_b.raw(), 0),
+                    (sc.routed_out.raw(), 0),
+                    (sc.shared_out.raw(), 0),
+                    (blk.raw_buf(mw.hc_ffn_mix), mw.hc_ffn_mix.off),
+                    (blk.raw_buf(mw.hc_ffn_write), mw.hc_ffn_write.off),
+                    (sc.streams_a.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&wp))],
+                (hp.dim.div_ceil(256), rows, 1),
+                (256, 1, 1),
+            );
+        }
         MetalContext::barrier_all(enc);
         Ok(())
     }
@@ -6385,28 +8160,34 @@ impl NemoChonkEngine {
             }
         }
 
-        let is_full_res = self.is_full_resident();
+        let (is_full_res, layer_resident) = {
+            let mut exp_cache = self
+                .experts
+                .lock()
+                .map_err(|_| anyhow!("experts mutex poisoned"))?;
+            let full = exp_cache.is_full_resident;
+            let mask = exp_cache.layer_residency_mask();
+            if !full {
+                if rows <= 8 && nemochonk_absorb_bypass_enabled() {
+                    exp_cache.absorb_bypass_for_decode();
+                } else {
+                    exp_cache.release_bypass_for_prefill();
+                }
+            }
+            (full, mask)
+        };
         let use_grouped = rows > 8;
         let max_tiles = (rows * hp.n_expert_used).div_ceil(NEMOCHONK_MOE_TILE_BT) + hp.n_expert;
         let use_uma = uma_sentinel_enabled();
         let use_router_overlap = nemochonk_prefill_router_overlap_enabled();
         let use_compact_tiles = nemochonk_compact_wave_tiles_enabled();
         let use_nontemp_miss = nemochonk_nontemporal_miss_enabled();
+        let fuse_wide = nemochonk_fuse_wide_res_enabled() && prof_lvl < 2;
+        let mut ready_norm = NcReadyNormKind::None;
         let use_coact_prefetch =
             !is_full_res && rows == 1 && !verify_mode && nemochonk_coact_prefetch_enabled();
-
-        if !is_full_res {
-            let mut exp_cache = self
-                .experts
-                .lock()
-                .map_err(|_| anyhow!("experts mutex poisoned"))?;
-            if !use_grouped && nemochonk_absorb_bypass_enabled() {
-                exp_cache.absorb_bypass_for_decode();
-            } else {
-                exp_cache.release_bypass_for_prefill();
-            }
-        }
         let mut prev_moe_routed: Option<(usize, Vec<u32>)> = None;
+        let mut fused_blocks_in_cb = 0usize;
 
         let mut cb = self.ctx.new_command_buffer();
         let mut enc = MetalContext::new_concurrent_encoder(&cb);
@@ -6450,6 +8231,15 @@ impl NemoChonkEngine {
                     } else {
                         None
                     };
+                    let skip_in = ready_norm == NcReadyNormKind::AttnNormX;
+                    let (next_target, next_ready) = if fuse_wide {
+                        match self.next_streams_a_consumer(b_idx, &state.scratch, rows, compute_logits) {
+                            Some((t, k)) => (Some(t), k),
+                            None => (None, NcReadyNormKind::None),
+                        }
+                    } else {
+                        (None, NcReadyNormKind::None)
+                    };
                     self.encode_mixer(
                         &enc,
                         blk,
@@ -6462,7 +8252,10 @@ impl NemoChonkEngine {
                         rows,
                         pos0,
                         verify_mode,
+                        skip_in,
+                        next_target,
                     )?;
+                    ready_norm = next_ready;
                     if let Some(s) = t_m {
                         enc.endEncoding();
                         cb.commit();
@@ -6487,6 +8280,18 @@ impl NemoChonkEngine {
                     } else {
                         None
                     };
+                    let skip_in = ready_norm == NcReadyNormKind::AttnNormX;
+                    let ffn_target = if fuse_wide {
+                        Some(NcFusedReadTarget {
+                            hc_read_buf: blk.raw_buf(dfw.hc_ffn_read),
+                            hc_read_off: dfw.hc_ffn_read.off,
+                            norm_w_buf: blk.raw_buf(dfw.ffn_norm),
+                            norm_w_off: dfw.ffn_norm.off,
+                            norm_out_buf: state.scratch.norm_ffn.raw(),
+                        })
+                    } else {
+                        None
+                    };
                     self.encode_mixer(
                         &enc,
                         blk,
@@ -6499,6 +8304,8 @@ impl NemoChonkEngine {
                         rows,
                         pos0,
                         verify_mode,
+                        skip_in,
+                        ffn_target,
                     )?;
                     let t_f = if let Some(s) = t_m {
                         enc.endEncoding();
@@ -6516,26 +8323,28 @@ impl NemoChonkEngine {
                         None
                     };
 
-                    let rp = NcrReadParams {
-                        rows: rows as u32,
-                        dim: hp.dim as u32,
-                        row_offset: 0,
-                        eps: hp.rms_eps,
-                    };
-                    MetalContext::dispatch_1d(
-                        &enc,
-                        self.ctx.pipeline("ncr_read_norm")?,
-                        &[
-                            (state.scratch.streams_a.raw(), 0),
-                            (blk.raw_buf(dfw.hc_ffn_read), dfw.hc_ffn_read.off),
-                            (blk.raw_buf(dfw.ffn_norm), dfw.ffn_norm.off),
-                            (state.scratch.norm_ffn.raw(), 0),
-                        ],
-                        &[(4, bytemuck::bytes_of(&rp))],
-                        (rows, 1, 1),
-                        (256, 1, 1),
-                    );
-                    MetalContext::barrier_all(&enc);
+                    if !fuse_wide {
+                        let rp = NcrReadParams {
+                            rows: rows as u32,
+                            dim: hp.dim as u32,
+                            row_offset: 0,
+                            eps: hp.rms_eps,
+                        };
+                        MetalContext::dispatch_1d(
+                            &enc,
+                            self.ctx.pipeline("ncr_read_norm")?,
+                            &[
+                                (state.scratch.streams_a.raw(), 0),
+                                (blk.raw_buf(dfw.hc_ffn_read), dfw.hc_ffn_read.off),
+                                (blk.raw_buf(dfw.ffn_norm), dfw.ffn_norm.off),
+                                (state.scratch.norm_ffn.raw(), 0),
+                            ],
+                            &[(4, bytemuck::bytes_of(&rp))],
+                            (rows, 1, 1),
+                            (256, 1, 1),
+                        );
+                        MetalContext::barrier_all(&enc);
+                    }
 
                     // Optional Hybrid GPU || ANE tiled prefill on Dense FFN `ffn_up` (`12288 x 3072`)!
                     let mut ran_ane = false;
@@ -6665,26 +8474,61 @@ impl NemoChonkEngine {
                     )?;
                     MetalContext::barrier_all(&enc);
 
-                    let wp = NcrWriteParams {
-                        rows: rows as u32,
-                        dim: hp.dim as u32,
-                        pad0: 0,
-                        pad1: 0,
+                    let (next_target, next_ready) = if fuse_wide {
+                        match self.next_streams_a_consumer(b_idx, &state.scratch, rows, compute_logits) {
+                            Some((t, k)) => (Some(t), k),
+                            None => (None, NcReadyNormKind::None),
+                        }
+                    } else {
+                        (None, NcReadyNormKind::None)
                     };
-                    MetalContext::dispatch_2d(
-                        &enc,
-                        self.ctx.pipeline("ncr_write_bf16")?,
-                        &[
-                            (state.scratch.streams_a.raw(), 0),
-                            (state.scratch.branch_out.raw(), 0),
-                            (blk.raw_buf(dfw.hc_ffn_mix), dfw.hc_ffn_mix.off),
-                            (blk.raw_buf(dfw.hc_ffn_write), dfw.hc_ffn_write.off),
-                            (state.scratch.streams_a.raw(), 0),
-                        ],
-                        &[(5, bytemuck::bytes_of(&wp))],
-                        (hp.dim.div_ceil(256), rows, 1),
-                        (256, 1, 1),
-                    );
+                    if let Some(next) = next_target {
+                        let wrp = NcrWriteReadParams {
+                            rows: rows as u32,
+                            dim: hp.dim as u32,
+                            eps: hp.rms_eps,
+                            pad0: 0,
+                        };
+                        MetalContext::dispatch_1d(
+                            &enc,
+                            self.ctx.pipeline("ncr_write_bf16_read_norm")?,
+                            &[
+                                (state.scratch.streams_a.raw(), 0),
+                                (state.scratch.branch_out.raw(), 0),
+                                (blk.raw_buf(dfw.hc_ffn_mix), dfw.hc_ffn_mix.off),
+                                (blk.raw_buf(dfw.hc_ffn_write), dfw.hc_ffn_write.off),
+                                (state.scratch.streams_a.raw(), 0),
+                                (next.hc_read_buf, next.hc_read_off),
+                                (next.norm_w_buf, next.norm_w_off),
+                                (next.norm_out_buf, 0),
+                            ],
+                            &[(8, bytemuck::bytes_of(&wrp))],
+                            (rows, 1, 1),
+                            (256, 1, 1),
+                        );
+                    } else {
+                        let wp = NcrWriteParams {
+                            rows: rows as u32,
+                            dim: hp.dim as u32,
+                            pad0: 0,
+                            pad1: 0,
+                        };
+                        MetalContext::dispatch_2d(
+                            &enc,
+                            self.ctx.pipeline("ncr_write_bf16")?,
+                            &[
+                                (state.scratch.streams_a.raw(), 0),
+                                (state.scratch.branch_out.raw(), 0),
+                                (blk.raw_buf(dfw.hc_ffn_mix), dfw.hc_ffn_mix.off),
+                                (blk.raw_buf(dfw.hc_ffn_write), dfw.hc_ffn_write.off),
+                                (state.scratch.streams_a.raw(), 0),
+                            ],
+                            &[(5, bytemuck::bytes_of(&wp))],
+                            (hp.dim.div_ceil(256), rows, 1),
+                            (256, 1, 1),
+                        );
+                    }
+                    ready_norm = next_ready;
                     MetalContext::barrier_all(&enc);
                     if let Some(s) = t_f {
                         enc.endEncoding();
@@ -6696,10 +8540,29 @@ impl NemoChonkEngine {
                     }
                 }
                 NcFfnWeights::LatentMoe(mw) => {
-                    if is_full_res {
-                        // Full-Resident fast path: ZERO CB splits, single fused command buffer!
+                    let skip_moe_read = ready_norm == NcReadyNormKind::MoeNorm;
+                    let layer_is_full_res =
+                        is_full_res || layer_resident.get(mw.moe_idx).copied().unwrap_or(false);
+                    let next_ready = if fuse_wide {
+                        self.next_streams_a_consumer(b_idx, &state.scratch, rows, compute_logits)
+                            .map_or(NcReadyNormKind::None, |(_, k)| k)
+                    } else {
+                        NcReadyNormKind::None
+                    };
+                    if layer_is_full_res {
+                        // Pinned / Full-Resident zero-copy fast path: ZERO CB splits, ZERO sentinel
+                        // waits, ZERO NVMe reads, ZERO SLRU policy locking!
+                        fused_blocks_in_cb += 1;
                         // 1. Router + latent_down from streams_a (independent of mixer!)
-                        self.encode_moe_router_and_latent(&enc, blk, mw, &state.scratch, rows, None)?;
+                        self.encode_moe_router_and_latent(
+                            &enc,
+                            blk,
+                            mw,
+                            &state.scratch,
+                            rows,
+                            None,
+                            skip_moe_read,
+                        )?;
                         if use_grouped {
                             let gp = NcmGroupBuildParams {
                                 total_slots: (rows * hp.n_expert_used) as u32,
@@ -6725,7 +8588,18 @@ impl NemoChonkEngine {
                             );
                             MetalContext::barrier_all(&enc);
                         }
-                        // 2. Mixer: streams_a -> streams_b
+                        // 2. Mixer: streams_a -> streams_b (+ fused shared_expert read_norm!)
+                        let shared_target = if fuse_wide {
+                            Some(NcFusedReadTarget {
+                                hc_read_buf: blk.raw_buf(mw.hc_ffn_read),
+                                hc_read_off: mw.hc_ffn_read.off,
+                                norm_w_buf: blk.raw_buf(mw.ffn_norm),
+                                norm_w_off: mw.ffn_norm.off,
+                                norm_out_buf: state.scratch.norm_ffn.raw(),
+                            })
+                        } else {
+                            None
+                        };
                         self.encode_mixer(
                             &enc,
                             blk,
@@ -6738,9 +8612,11 @@ impl NemoChonkEngine {
                             rows,
                             pos0,
                             verify_mode,
+                            false,
+                            shared_target,
                         )?;
                         // 3. Shared expert (streams_b -> shared_out) + Routed experts
-                        self.encode_shared_expert(&enc, blk, mw, &state.scratch, rows)?;
+                        self.encode_shared_expert(&enc, blk, mw, &state.scratch, rows, fuse_wide)?;
                         {
                             let exp_cache = self
                                 .experts
@@ -6760,9 +8636,23 @@ impl NemoChonkEngine {
                                 false,
                             )?;
                         }
-                        // 4. Combine + latent_up + merge (streams_b -> streams_a)
-                        self.encode_moe_combine_and_write(&enc, blk, mw, &state.scratch, rows)?;
+                        // 4. Combine + latent_up + merge (streams_b -> streams_a + next read_norm!)
+                        let next_target = if fuse_wide {
+                            self.next_streams_a_consumer(b_idx, &state.scratch, rows, compute_logits)
+                                .map(|(t, _)| t)
+                        } else {
+                            None
+                        };
+                        self.encode_moe_combine_and_write(
+                            &enc,
+                            blk,
+                            mw,
+                            &state.scratch,
+                            rows,
+                            next_target,
+                        )?;
                     } else if !use_grouped {
+                        fused_blocks_in_cb = 0;
                         // =================================================================
                         // Split-Pass Resident/Miss MoE + Zero-Speculation `shortcut_moe_pos1`
                         // Overlap (T <= 8 decode / verify)!
@@ -6777,6 +8667,7 @@ impl NemoChonkEngine {
                             &state.scratch,
                             rows,
                             if use_uma { Some(expected_seq) } else { None },
+                            skip_moe_read,
                         )?;
                         enc.endEncoding();
                         cb.commit();
@@ -6834,6 +8725,17 @@ impl NemoChonkEngine {
                         // GPU runs ALL of this in parallel while CPU reads ONLY cold misses from NVMe!
                         let cb2 = self.ctx.new_command_buffer();
                         let enc2 = MetalContext::new_concurrent_encoder(&cb2);
+                        let shared_target = if fuse_wide {
+                            Some(NcFusedReadTarget {
+                                hc_read_buf: blk.raw_buf(mw.hc_ffn_read),
+                                hc_read_off: mw.hc_ffn_read.off,
+                                norm_w_buf: blk.raw_buf(mw.ffn_norm),
+                                norm_w_off: mw.ffn_norm.off,
+                                norm_out_buf: state.scratch.norm_ffn.raw(),
+                            })
+                        } else {
+                            None
+                        };
                         self.encode_mixer(
                             &enc2,
                             blk,
@@ -6846,8 +8748,10 @@ impl NemoChonkEngine {
                             rows,
                             pos0,
                             verify_mode,
+                            false,
+                            shared_target,
                         )?;
-                        self.encode_shared_expert(&enc2, blk, mw, &state.scratch, rows)?;
+                        self.encode_shared_expert(&enc2, blk, mw, &state.scratch, rows, fuse_wide)?;
                         if n_hits > 0 {
                             let exp_cache = self
                                 .experts
@@ -6905,7 +8809,20 @@ impl NemoChonkEngine {
                                 use_nontemp_miss,
                             )?;
                         }
-                        self.encode_moe_combine_and_write(&enc, blk, mw, &state.scratch, rows)?;
+                        let next_target = if fuse_wide {
+                            self.next_streams_a_consumer(b_idx, &state.scratch, rows, compute_logits)
+                                .map(|(t, _)| t)
+                        } else {
+                            None
+                        };
+                        self.encode_moe_combine_and_write(
+                            &enc,
+                            blk,
+                            mw,
+                            &state.scratch,
+                            rows,
+                            next_target,
+                        )?;
 
                         // Opt-in online `L -> L+1` co-activation prefetch (`NEMOCHONK_COACT_PREFETCH=1`):
                         // Commit CB-3 immediately so GPU runs Pass-2 + combine + write while CPU
@@ -6946,6 +8863,7 @@ impl NemoChonkEngine {
                             prev_moe_routed = Some((mw.moe_idx, routed_ids));
                         }
                     } else {
+                        fused_blocks_in_cb = 0;
                         // =================================================================
                         // Prefill (T > 8) SLRU Transient-Bypass Wave Streaming:
                         //   - `NEMOCHONK_PREFILL_ROUTER_OVERLAP=1` (default): CB-1 runs ONLY
@@ -6966,7 +8884,15 @@ impl NemoChonkEngine {
                             None
                         };
 
-                        self.encode_moe_router_and_latent(&enc, blk, mw, &state.scratch, rows, None)?;
+                        self.encode_moe_router_and_latent(
+                            &enc,
+                            blk,
+                            mw,
+                            &state.scratch,
+                            rows,
+                            None,
+                            skip_moe_read,
+                        )?;
                         let gp = NcmGroupBuildParams {
                             total_slots: (rows * hp.n_expert_used) as u32,
                             n_expert: hp.n_expert as u32,
@@ -7043,6 +8969,17 @@ impl NemoChonkEngine {
                                 enc = MetalContext::new_concurrent_encoder(&cb);
                             }
                             let t_m = if prof_lvl >= 2 { Some(Instant::now()) } else { None };
+                            let shared_target = if fuse_wide {
+                                Some(NcFusedReadTarget {
+                                    hc_read_buf: blk.raw_buf(mw.hc_ffn_read),
+                                    hc_read_off: mw.hc_ffn_read.off,
+                                    norm_w_buf: blk.raw_buf(mw.ffn_norm),
+                                    norm_w_off: mw.ffn_norm.off,
+                                    norm_out_buf: state.scratch.norm_ffn.raw(),
+                                })
+                            } else {
+                                None
+                            };
                             self.encode_mixer(
                                 &enc,
                                 blk,
@@ -7055,6 +8992,8 @@ impl NemoChonkEngine {
                                 rows,
                                 pos0,
                                 verify_mode,
+                                false,
+                                shared_target,
                             )?;
                             if let Some(s) = t_m {
                                 enc.endEncoding();
@@ -7069,7 +9008,7 @@ impl NemoChonkEngine {
                                 enc = MetalContext::new_concurrent_encoder(&cb);
                             }
                             let t_sh = if prof_lvl >= 2 { Some(Instant::now()) } else { None };
-                            self.encode_shared_expert(&enc, blk, mw, &state.scratch, rows)?;
+                            self.encode_shared_expert(&enc, blk, mw, &state.scratch, rows, fuse_wide)?;
                             enc.endEncoding();
                             cb.commit();
                             let t_w1 = if prof_lvl > 0 { Some(Instant::now()) } else { None };
@@ -7150,6 +9089,17 @@ impl NemoChonkEngine {
                             // combine right into a single open CB with ZERO extra wait or split!
                             cb = self.ctx.new_command_buffer();
                             enc = MetalContext::new_concurrent_encoder(&cb);
+                            let shared_target = if fuse_wide {
+                                Some(NcFusedReadTarget {
+                                    hc_read_buf: blk.raw_buf(mw.hc_ffn_read),
+                                    hc_read_off: mw.hc_ffn_read.off,
+                                    norm_w_buf: blk.raw_buf(mw.ffn_norm),
+                                    norm_w_off: mw.ffn_norm.off,
+                                    norm_out_buf: state.scratch.norm_ffn.raw(),
+                                })
+                            } else {
+                                None
+                            };
                             self.encode_mixer(
                                 &enc,
                                 blk,
@@ -7162,8 +9112,10 @@ impl NemoChonkEngine {
                                 rows,
                                 pos0,
                                 verify_mode,
+                                false,
+                                shared_target,
                             )?;
-                            self.encode_shared_expert(&enc, blk, mw, &state.scratch, rows)?;
+                            self.encode_shared_expert(&enc, blk, mw, &state.scratch, rows, fuse_wide)?;
                             if n_hit_active > 0 {
                                 let exp_cache = self
                                     .experts
@@ -7188,7 +9140,20 @@ impl NemoChonkEngine {
                                     false,
                                 )?;
                             }
-                            self.encode_moe_combine_and_write(&enc, blk, mw, &state.scratch, rows)?;
+                            let next_target = if fuse_wide {
+                                self.next_streams_a_consumer(b_idx, &state.scratch, rows, compute_logits)
+                                    .map(|(t, _)| t)
+                            } else {
+                                None
+                            };
+                            self.encode_moe_combine_and_write(
+                                &enc,
+                                blk,
+                                mw,
+                                &state.scratch,
+                                rows,
+                                next_target,
+                            )?;
                         } else {
                             let mut in_flight: Option<
                                 objc2::rc::Retained<ProtocolObject<dyn MTLCommandBuffer>>,
@@ -7212,6 +9177,8 @@ impl NemoChonkEngine {
                                         rows,
                                         pos0,
                                         verify_mode,
+                                        false,
+                                        None,
                                     )?;
                                     enc_m.endEncoding();
                                     cb_m.commit();
@@ -7225,7 +9192,7 @@ impl NemoChonkEngine {
                                     let t_sh = Instant::now();
                                     let cb_s = self.ctx.new_command_buffer();
                                     let enc_s = MetalContext::new_concurrent_encoder(&cb_s);
-                                    self.encode_shared_expert(&enc_s, blk, mw, &state.scratch, rows)?;
+                                    self.encode_shared_expert(&enc_s, blk, mw, &state.scratch, rows, false)?;
                                     enc_s.endEncoding();
                                     cb_s.commit();
                                     crate::metal::wait_command_buffer_if(&cb_s, false);
@@ -7267,6 +9234,17 @@ impl NemoChonkEngine {
                                     // WITHOUT waiting — GPU executes ALL of this while CPU loads Wave 0 from NVMe!
                                     let cb_mix = self.ctx.new_command_buffer();
                                     let enc_mix = MetalContext::new_concurrent_encoder(&cb_mix);
+                                    let shared_target = if fuse_wide {
+                                        Some(NcFusedReadTarget {
+                                            hc_read_buf: blk.raw_buf(mw.hc_ffn_read),
+                                            hc_read_off: mw.hc_ffn_read.off,
+                                            norm_w_buf: blk.raw_buf(mw.ffn_norm),
+                                            norm_w_off: mw.ffn_norm.off,
+                                            norm_out_buf: state.scratch.norm_ffn.raw(),
+                                        })
+                                    } else {
+                                        None
+                                    };
                                     self.encode_mixer(
                                         &enc_mix,
                                         blk,
@@ -7279,6 +9257,8 @@ impl NemoChonkEngine {
                                         rows,
                                         pos0,
                                         verify_mode,
+                                        false,
+                                        shared_target,
                                     )?;
                                     self.encode_shared_expert(
                                         &enc_mix,
@@ -7286,6 +9266,7 @@ impl NemoChonkEngine {
                                         mw,
                                         &state.scratch,
                                         rows,
+                                        fuse_wide,
                                     )?;
                                     if n_hit_active > 0 {
                                         let exp_cache = self
@@ -7599,7 +9580,20 @@ impl NemoChonkEngine {
                             cb = self.ctx.new_command_buffer();
                             enc = MetalContext::new_concurrent_encoder(&cb);
                             let t_c = if prof_lvl >= 2 { Some(Instant::now()) } else { None };
-                            self.encode_moe_combine_and_write(&enc, blk, mw, &state.scratch, rows)?;
+                            let next_target = if fuse_wide {
+                                self.next_streams_a_consumer(b_idx, &state.scratch, rows, compute_logits)
+                                    .map(|(t, _)| t)
+                            } else {
+                                None
+                            };
+                            self.encode_moe_combine_and_write(
+                                &enc,
+                                blk,
+                                mw,
+                                &state.scratch,
+                                rows,
+                                next_target,
+                            )?;
                             if let Some(s) = t_c {
                                 enc.endEncoding();
                                 cb.commit();
@@ -7610,14 +9604,19 @@ impl NemoChonkEngine {
                             }
                         }
                     }
+                    ready_norm = next_ready;
                 }
             }
 
-            // Periodic CB split during long resident prefills to prevent GPU watchdog timeout
-            if is_full_res && rows >= 128 && (b_idx + 1) % 8 == 0 && b_idx + 1 < self.blocks.len() {
+            if matches!(blk.ffn, NcFfnWeights::None | NcFfnWeights::Dense(_)) {
+                fused_blocks_in_cb += 1;
+            }
+
+            // Periodic CB split during long resident / early-pinned prefills to prevent GPU watchdog timeout
+            if rows >= 128 && fused_blocks_in_cb >= 8 && b_idx + 1 < self.blocks.len() {
                 enc.endEncoding();
                 cb.commit();
-                crate::metal::wait_command_buffer_if(&cb, true);
+                crate::metal::wait_command_buffer_if(&cb, is_full_res);
                 if let Some(err) = cb.error() {
                     bail!(
                         "Metal CB failed in NemoChonk prefill (blk.{b_idx}): {}",
@@ -7626,6 +9625,7 @@ impl NemoChonkEngine {
                 }
                 cb = self.ctx.new_command_buffer();
                 enc = MetalContext::new_concurrent_encoder(&cb);
+                fused_blocks_in_cb = 0;
             }
         }
 
@@ -7642,17 +9642,16 @@ impl NemoChonkEngine {
         };
         let mut argmax_computed = false;
         let mut used_cauchy_argmax = false;
-        if compute_logits > 0 {
-            let (logit_rows, row_offset) = if compute_logits == 1 {
-                (1usize, rows - 1)
-            } else {
-                (compute_logits.min(rows), 0usize)
-            };
+        let has_mtp = self.mtp.is_some();
 
+        // When MTP is attached, ensure ALL `rows` of normalized target hidden (`hc_head_read` +
+        // `output_norm`) are materialized in `state.scratch.target_norm_hidden` (fused into
+        // `blk.39` when `fuse_wide` is active, or computed here in ~0.1 ms otherwise!).
+        if has_mtp && ready_norm != NcReadyNormKind::ReadoutNormX {
             let rop = NcrReadParams {
-                rows: logit_rows as u32,
+                rows: rows as u32,
                 dim: hp.dim as u32,
-                row_offset: row_offset as u32,
+                row_offset: 0,
                 eps: hp.rms_eps,
             };
             MetalContext::dispatch_1d(
@@ -7662,13 +9661,52 @@ impl NemoChonkEngine {
                     (state.scratch.streams_a.raw(), 0),
                     (self.hc_head_read.buf.raw(), self.hc_head_read.inner_offset),
                     (self.output_norm.buf.raw(), self.output_norm.inner_offset),
-                    (state.scratch.norm_x.raw(), 0),
+                    (state.scratch.target_norm_hidden.raw(), 0),
                 ],
                 &[(4, bytemuck::bytes_of(&rop))],
-                (logit_rows, 1, 1),
+                (rows, 1, 1),
                 (256, 1, 1),
             );
             MetalContext::barrier_all(&enc);
+        }
+
+        if compute_logits > 0 {
+            let (logit_rows, row_offset) = if compute_logits == 1 {
+                (1usize, rows - 1)
+            } else {
+                (compute_logits.min(rows), 0usize)
+            };
+
+            let (lm_x_buf, lm_x_off) = if has_mtp {
+                (
+                    state.scratch.target_norm_hidden.raw(),
+                    row_offset * hp.dim * 2,
+                )
+            } else {
+                if ready_norm != NcReadyNormKind::ReadoutNormX {
+                    let rop = NcrReadParams {
+                        rows: logit_rows as u32,
+                        dim: hp.dim as u32,
+                        row_offset: row_offset as u32,
+                        eps: hp.rms_eps,
+                    };
+                    MetalContext::dispatch_1d(
+                        &enc,
+                        self.ctx.pipeline("ncr_read_norm")?,
+                        &[
+                            (state.scratch.streams_a.raw(), 0),
+                            (self.hc_head_read.buf.raw(), self.hc_head_read.inner_offset),
+                            (self.output_norm.buf.raw(), self.output_norm.inner_offset),
+                            (state.scratch.norm_x.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&rop))],
+                        (logit_rows, 1, 1),
+                        (256, 1, 1),
+                    );
+                    MetalContext::barrier_all(&enc);
+                }
+                (state.scratch.norm_x.raw(), 0usize)
+            };
 
             if logit_rows == 1
                 && greedy_argmax
@@ -7679,7 +9717,8 @@ impl NemoChonkEngine {
                 self.encode_lm_head_cauchy_t1(
                     &enc,
                     cauchy,
-                    state.scratch.norm_x.raw(),
+                    lm_x_buf,
+                    lm_x_off,
                     state.scratch.cauchy_state.raw(),
                 )?;
                 used_cauchy_argmax = true;
@@ -7687,7 +9726,8 @@ impl NemoChonkEngine {
             } else {
                 self.encode_lm_head(
                     &enc,
-                    state.scratch.norm_x.raw(),
+                    lm_x_buf,
+                    lm_x_off,
                     state.scratch.logits.raw(),
                     logit_rows,
                 )?;
@@ -7846,6 +9886,779 @@ impl NemoChonkEngine {
         let all = state.scratch.logits.as_slice::<f32>((row_idx + 1) * v);
         &all[row_idx * v..(row_idx + 1) * v]
     }
+
+    // -------------------------------------------------------------------------
+    // QuarkStar 342 MB Pruned MTP (`blk.40`) KV Sync & Chained Drafting
+    // -------------------------------------------------------------------------
+
+    /// Encode KV-only MTP feed (`nkt_join -> eh_proj -> attn_norm -> {attn_k, attn_v, idx_attn_k}
+    /// -> {nca_kv_append_bf16, nca_index_key_fp8}`). Since `blk.40` is a single transformer layer
+    /// whose only cross-token state is its DSA KV & FP8 indexer cache, skipping attention/MoE/lm_head
+    /// during `mtp_feed` is 100% bit-exact and ~10x faster!
+    #[allow(clippy::too_many_arguments)]
+    fn encode_mtp_feed_range(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        mtp: &NcMtpWeights,
+        sc: &NcScratch,
+        ms: &NcMtpScratch,
+        mtp_dsa: &NcDsaState,
+        emb_buf: &ProtocolObject<dyn MTLBuffer>,
+        emb_off: usize,
+        hidden_buf: &ProtocolObject<dyn MTLBuffer>,
+        hidden_off: usize,
+        rows: usize,
+        pos0: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let hp = &self.hp;
+        let w_buf = mtp.raw_buf();
+        let kv_dim = hp.dsa_hkv * hp.dsa_head_dim;
+        let np = NktNormParams {
+            rows: rows as u32,
+            dim: hp.dim as u32,
+            eps: hp.rms_eps,
+            pad0: 0,
+        };
+
+        // 1. `nkt_join`: [RMSNorm(embed, enorm), RMSNorm(hidden, hnorm)] -> joined_bf16 [rows, 6144]
+        MetalContext::dispatch_2d(
+            enc,
+            self.ctx.pipeline("nkt_join")?,
+            &[
+                (emb_buf, emb_off),
+                (hidden_buf, hidden_off),
+                (w_buf, mtp.enorm.off),
+                (w_buf, mtp.hnorm.off),
+                (ms.joined_bf16.raw(), 0),
+            ],
+            &[(5, bytemuck::bytes_of(&np))],
+            (rows, 2, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(enc);
+
+        // 2. `eh_proj` (`Q8_0 [6144 -> 3072]`): x_bf16 [rows, 3072]
+        self.encode_dense_proj_bf16(
+            enc,
+            ms.joined_bf16.raw(),
+            0,
+            w_buf,
+            mtp.eh_proj,
+            ms.x_bf16.raw(),
+            0,
+            hp.dim,
+            2 * hp.dim,
+            rows,
+        )?;
+        MetalContext::barrier_all(enc);
+
+        // 3. `nkt_rmsnorm_bf16(x, attn_norm)` -> sc.norm_x [rows, 3072]
+        MetalContext::dispatch_1d(
+            enc,
+            self.ctx.pipeline("nkt_rmsnorm_bf16")?,
+            &[
+                (ms.x_bf16.raw(), 0),
+                (w_buf, mtp.attn_norm.off),
+                (sc.norm_x.raw(), 0),
+            ],
+            &[(3, bytemuck::bytes_of(&np))],
+            (rows, 1, 1),
+            (256, 1, 1),
+        );
+        MetalContext::barrier_all(enc);
+
+        // 4. Concurrent K, V, and FP8 indexer key projections
+        self.encode_dense_proj_bf16(enc, sc.norm_x.raw(), 0, w_buf, mtp.dsa.attn_k, sc.dsa_k.raw(), 0, kv_dim, hp.dim, rows)?;
+        self.encode_dense_proj_bf16(enc, sc.norm_x.raw(), 0, w_buf, mtp.dsa.attn_v, sc.dsa_v.raw(), 0, kv_dim, hp.dim, rows)?;
+        self.encode_dense_proj_bf16(enc, sc.norm_x.raw(), 0, w_buf, mtp.dsa.idx_attn_k, sc.dsa_ik_raw.raw(), 0, hp.dsa_idx_dim, hp.dim, rows)?;
+        MetalContext::barrier_all(enc);
+
+        // 5. Append K/V + FP8 E4M3FN indexer keys into MTP's 1-layer `NcDsaState`
+        let kvp = NcaKvAppendParams {
+            rows: rows as u32,
+            dim: kv_dim as u32,
+            pos0: pos0 as u32,
+            max_seq: sc.max_seq as u32,
+        };
+        MetalContext::dispatch_2d(
+            enc,
+            self.ctx.pipeline("nca_kv_append_bf16")?,
+            &[
+                (sc.dsa_k.raw(), 0),
+                (sc.dsa_v.raw(), 0),
+                (mtp_dsa.k_cache.raw(), 0),
+                (mtp_dsa.v_cache.raw(), 0),
+            ],
+            &[(4, bytemuck::bytes_of(&kvp))],
+            (kv_dim.div_ceil(256), rows, 1),
+            (256, 1, 1),
+        );
+        let ikp = NcaIndexKeyParams {
+            rows: rows as u32,
+            dim: hp.dsa_idx_dim as u32,
+            pos0: pos0 as u32,
+            eps: hp.ln_eps,
+        };
+        MetalContext::dispatch_1d(
+            enc,
+            self.ctx.pipeline("nca_index_key_fp8")?,
+            &[
+                (sc.dsa_ik_raw.raw(), 0),
+                (w_buf, mtp.dsa.idx_k_norm_w.off),
+                (w_buf, mtp.dsa.idx_k_norm_b.off),
+                (mtp_dsa.ik_fp8.raw(), 0),
+                (mtp_dsa.iks.raw(), 0),
+            ],
+            &[(5, bytemuck::bytes_of(&ikp))],
+            (rows, 1, 1),
+            (32, 1, 1),
+        );
+        MetalContext::barrier_all(enc);
+        Ok(())
+    }
+
+    /// Feed `pos = 0` of prompt prefill with `(embed[tok0], zeros[3072])` into MTP KV cache.
+    pub fn mtp_feed_zeros_pos0(&self, state: &mut NemoChonkState, tok0: u32) -> Result<()> {
+        let Some(ref mtp) = self.mtp else {
+            return Ok(());
+        };
+        state.ensure_scratch(&self.ctx.device, &self.hp, 1)?;
+        state.ensure_mtp_state(&self.ctx.device, &self.hp, 1)?;
+        {
+            let dst = state.scratch.emb_bf16.as_mut_slice::<u16>(self.hp.dim);
+            let mut cache = self
+                .embed_cache
+                .lock()
+                .map_err(|_| anyhow!("embed_cache mutex poisoned"))?;
+            cache.gather_bf16(&self.ssd, &[tok0], dst)?;
+        }
+        let ms = state.mtp_scratch.as_ref().expect("mtp_scratch allocated");
+        let mtp_dsa = state.mtp_dsa.as_ref().expect("mtp_dsa allocated");
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_concurrent_encoder(&cb);
+        self.encode_mtp_feed_range(
+            &enc,
+            mtp,
+            &state.scratch,
+            ms,
+            mtp_dsa,
+            state.scratch.emb_bf16.raw(),
+            0,
+            ms.zeros_hidden_bf16.raw(),
+            0,
+            1,
+            0,
+        )?;
+        enc.endEncoding();
+        cb.commit();
+        crate::metal::wait_command_buffer_if(&cb, true);
+        if let Some(err) = cb.error() {
+            bail!("Metal CB failed in mtp_feed_zeros_pos0: {}", err.localizedDescription());
+        }
+        state.mtp_valid = 1;
+        Ok(())
+    }
+
+    /// Feed `tokens` paired with `state.scratch.target_norm_hidden[hidden_row_offset..]` at `pos0`.
+    pub fn mtp_feed_from_target_hidden(
+        &self,
+        state: &mut NemoChonkState,
+        pos0: usize,
+        hidden_row_offset: usize,
+        tokens: &[u32],
+    ) -> Result<()> {
+        let Some(ref mtp) = self.mtp else {
+            return Ok(());
+        };
+        let rows = tokens.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        if pos0 + rows > state.max_seq {
+            bail!("mtp_feed_from_target_hidden pos {} exceeds max_seq {}", pos0 + rows, state.max_seq);
+        }
+        state.ensure_mtp_state(&self.ctx.device, &self.hp, rows)?;
+        {
+            let dst = state.scratch.emb_bf16.as_mut_slice::<u16>(rows * self.hp.dim);
+            let mut cache = self
+                .embed_cache
+                .lock()
+                .map_err(|_| anyhow!("embed_cache mutex poisoned"))?;
+            cache.gather_bf16(&self.ssd, tokens, dst)?;
+        }
+        let ms = state.mtp_scratch.as_ref().expect("mtp_scratch allocated");
+        let mtp_dsa = state.mtp_dsa.as_ref().expect("mtp_dsa allocated");
+        let cb = self.ctx.new_command_buffer();
+        let enc = MetalContext::new_concurrent_encoder(&cb);
+        self.encode_mtp_feed_range(
+            &enc,
+            mtp,
+            &state.scratch,
+            ms,
+            mtp_dsa,
+            state.scratch.emb_bf16.raw(),
+            0,
+            state.scratch.target_norm_hidden.raw(),
+            hidden_row_offset * self.hp.dim * 2,
+            rows,
+            pos0,
+        )?;
+        enc.endEncoding();
+        cb.commit();
+        crate::metal::wait_command_buffer_if(&cb, true);
+        if let Some(err) = cb.error() {
+            bail!(
+                "Metal CB failed in mtp_feed_from_target_hidden: {}",
+                err.localizedDescription()
+            );
+        }
+        state.mtp_valid = pos0 + rows;
+        Ok(())
+    }
+
+    /// Save `state.scratch.target_norm_hidden[row_idx]` into `state.mtp_tail_hidden` (6 KiB UMA copy).
+    pub fn save_mtp_tail_hidden(&self, state: &mut NemoChonkState, row_idx: usize) -> Result<()> {
+        if self.mtp.is_none() {
+            return Ok(());
+        }
+        state.ensure_mtp_state(&self.ctx.device, &self.hp, 1)?;
+        let d = self.hp.dim;
+        let src_all = state.scratch.target_norm_hidden.as_slice::<u16>((row_idx + 1) * d);
+        let dst = state
+            .mtp_tail_hidden
+            .as_ref()
+            .expect("mtp_tail_hidden allocated")
+            .as_mut_slice::<u16>(d);
+        dst.copy_from_slice(&src_all[row_idx * d..(row_idx + 1) * d]);
+        Ok(())
+    }
+
+    /// Sync MTP KV cache and `mtp_tail_hidden` after any verify / ContextCopy / `T=1` target step:
+    /// - If `!anchor_already_fed`, feeds `(anchor_tok, old mtp_tail_hidden)` at `pos_before`.
+    /// - If `!accepted_drafts.is_empty()`, overwrites `pos_before + 1 .. pos_before + 1 + accepted`
+    ///   with `(accepted_drafts[j], target_norm_hidden[j])`.
+    /// - Updates `state.mtp_tail_hidden = target_norm_hidden[accepted_drafts.len()]`.
+    pub fn mtp_sync_after_step(
+        &self,
+        state: &mut NemoChonkState,
+        pos_before: usize,
+        anchor_tok: u32,
+        accepted_drafts: &[u32],
+        anchor_already_fed: bool,
+    ) -> Result<()> {
+        let Some(ref mtp) = self.mtp else {
+            return Ok(());
+        };
+        let n_acc = accepted_drafts.len();
+        let need_anchor = !anchor_already_fed;
+        let total_feed = usize::from(need_anchor) + n_acc;
+        let d = self.hp.dim;
+
+        if total_feed > 0 {
+            state.ensure_mtp_state(&self.ctx.device, &self.hp, total_feed)?;
+            {
+                let mut feed_toks = Vec::with_capacity(total_feed);
+                if need_anchor {
+                    feed_toks.push(anchor_tok);
+                }
+                feed_toks.extend_from_slice(accepted_drafts);
+                let dst = state.scratch.emb_bf16.as_mut_slice::<u16>(total_feed * d);
+                let mut cache = self
+                    .embed_cache
+                    .lock()
+                    .map_err(|_| anyhow!("embed_cache mutex poisoned"))?;
+                cache.gather_bf16(&self.ssd, &feed_toks, dst)?;
+            }
+            let ms = state.mtp_scratch.as_ref().expect("mtp_scratch allocated");
+            let mtp_dsa = state.mtp_dsa.as_ref().expect("mtp_dsa allocated");
+            let tail_buf = state
+                .mtp_tail_hidden
+                .as_ref()
+                .expect("mtp_tail_hidden allocated");
+
+            let cb = self.ctx.new_command_buffer();
+            let enc = MetalContext::new_concurrent_encoder(&cb);
+            let mut emb_row_off = 0usize;
+            if need_anchor {
+                self.encode_mtp_feed_range(
+                    &enc,
+                    mtp,
+                    &state.scratch,
+                    ms,
+                    mtp_dsa,
+                    state.scratch.emb_bf16.raw(),
+                    0,
+                    tail_buf.raw(),
+                    0,
+                    1,
+                    pos_before,
+                )?;
+                emb_row_off = 1;
+            }
+            if n_acc > 0 {
+                self.encode_mtp_feed_range(
+                    &enc,
+                    mtp,
+                    &state.scratch,
+                    ms,
+                    mtp_dsa,
+                    state.scratch.emb_bf16.raw(),
+                    emb_row_off * d * 2,
+                    state.scratch.target_norm_hidden.raw(),
+                    0,
+                    n_acc,
+                    pos_before + 1,
+                )?;
+            }
+            enc.endEncoding();
+            cb.commit();
+            crate::metal::wait_command_buffer_if(&cb, true);
+            if let Some(err) = cb.error() {
+                bail!("Metal CB failed in mtp_sync_after_step: {}", err.localizedDescription());
+            }
+        }
+
+        // Update `mtp_tail_hidden` to `target_norm_hidden[n_acc]` (anchor hidden for next round!).
+        self.save_mtp_tail_hidden(state, n_acc)?;
+        state.mtp_valid = pos_before + 1 + n_acc;
+        Ok(())
+    }
+
+    /// Run `depth` (`1..=3`) chained `T=1` QuarkStar MTP `blk.40` draft steps starting at
+    /// `pos = state.seq_pos` with `(embed[cur_tok], state.mtp_tail_hidden)`, returning
+    /// `[draft_0, ..., draft_{depth-1}]`.
+    pub fn propose_mtp_drafts(
+        &self,
+        state: &mut NemoChonkState,
+        cur_tok: u32,
+        depth: usize,
+    ) -> Result<Vec<u32>> {
+        let Some(ref mtp) = self.mtp else {
+            return Ok(Vec::new());
+        };
+        let depth = depth.min(NEMOCHONK_MAX_MTP_DEPTH);
+        if depth == 0 {
+            return Ok(Vec::new());
+        }
+        let pos0 = state.seq_pos;
+        if pos0 + depth > state.max_seq {
+            bail!(
+                "propose_mtp_drafts pos0={pos0} + depth={depth} exceeds max_seq {}",
+                state.max_seq
+            );
+        }
+
+        state.ensure_scratch(&self.ctx.device, &self.hp, 1)?;
+        state.ensure_mtp_state(&self.ctx.device, &self.hp, 1)?;
+
+        let hp = &self.hp;
+        let w_buf = mtp.raw_buf();
+        let up_suf = nc_moe_quant_suffix(mtp.up_exps_dtype)?;
+        let dn_suf = nc_moe_quant_suffix(mtp.down_exps_dtype)?;
+        let branchless_signs = nemochonk_branchless_signs_enabled();
+        let sparse_w2 = nemochonk_sparse_w2_enabled();
+        let iq_regtile = nemochonk_iq_regtile_enabled();
+        let use_tg_lut = nemochonk_tg_lut_enabled();
+
+        let up_var = if iq_regtile && nc_moe_is_grid_iq(mtp.up_exps_dtype) {
+            "_rt"
+        } else if !branchless_signs && nc_moe_is_grid_iq(mtp.up_exps_dtype) {
+            "_ls"
+        } else if use_tg_lut && nc_moe_has_tg_lut(mtp.up_exps_dtype) {
+            "_tg"
+        } else {
+            ""
+        };
+        let dn_var = if iq_regtile && nc_moe_is_grid_iq(mtp.down_exps_dtype) {
+            if sparse_w2 { "_rt_sp" } else { "_rt" }
+        } else if !branchless_signs && nc_moe_is_grid_iq(mtp.down_exps_dtype) {
+            "_ls"
+        } else if use_tg_lut && nc_moe_has_tg_lut(mtp.down_exps_dtype) {
+            "_tg"
+        } else if sparse_w2 {
+            "_sp"
+        } else {
+            ""
+        };
+
+        let mut drafts = Vec::with_capacity(depth);
+        let mut step_tok = cur_tok;
+
+        for s in 0..depth {
+            let mtp_pos = pos0 + s;
+            {
+                let dst = state.scratch.emb_bf16.as_mut_slice::<u16>(hp.dim);
+                let mut cache = self
+                    .embed_cache
+                    .lock()
+                    .map_err(|_| anyhow!("embed_cache mutex poisoned"))?;
+                cache.gather_bf16(&self.ssd, &[step_tok], dst)?;
+            }
+
+            let sc = &state.scratch;
+            let ms = state.mtp_scratch.as_ref().expect("mtp_scratch allocated");
+            let mtp_dsa = state.mtp_dsa.as_ref().expect("mtp_dsa allocated");
+            let tail_buf = state
+                .mtp_tail_hidden
+                .as_ref()
+                .expect("mtp_tail_hidden allocated");
+
+            let in_hidden_buf = if s == 0 {
+                tail_buf.raw()
+            } else {
+                ms.h_chain_bf16[(s - 1) & 1].raw()
+            };
+            let out_hidden_buf = ms.h_chain_bf16[s & 1].raw();
+
+            let cb = self.ctx.new_command_buffer();
+            let enc = MetalContext::new_concurrent_encoder(&cb);
+            let np = NktNormParams {
+                rows: 1,
+                dim: hp.dim as u32,
+                eps: hp.rms_eps,
+                pad0: 0,
+            };
+
+            // 1. `nkt_join`: [RMSNorm(embed, enorm), RMSNorm(hidden, hnorm)] -> [1, 6144]
+            MetalContext::dispatch_2d(
+                &enc,
+                self.ctx.pipeline("nkt_join")?,
+                &[
+                    (sc.emb_bf16.raw(), 0),
+                    (in_hidden_buf, 0),
+                    (w_buf, mtp.enorm.off),
+                    (w_buf, mtp.hnorm.off),
+                    (ms.joined_bf16.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&np))],
+                (1, 2, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            // 2. `eh_proj` (`Q8_0 [6144 -> 3072]`): x_bf16 [1, 3072]
+            self.encode_dense_proj_bf16(
+                &enc,
+                ms.joined_bf16.raw(),
+                0,
+                w_buf,
+                mtp.eh_proj,
+                ms.x_bf16.raw(),
+                0,
+                hp.dim,
+                2 * hp.dim,
+                1,
+            )?;
+            MetalContext::barrier_all(&enc);
+
+            // 3. Single-stream `RMSNorm(x, attn_norm)` -> `sc.norm_x`
+            MetalContext::dispatch_1d(
+                &enc,
+                self.ctx.pipeline("nkt_rmsnorm_bf16")?,
+                &[
+                    (ms.x_bf16.raw(), 0),
+                    (w_buf, mtp.attn_norm.off),
+                    (sc.norm_x.raw(), 0),
+                ],
+                &[(3, bytemuck::bytes_of(&np))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            // 4. DSA Attention (`blk.40`, 16Q/1KV MQA-16 + 4-head FP8 Indexer + Top-2048) -> `sc.branch_out`
+            self.encode_dsa_body(
+                &enc,
+                &mtp.dsa,
+                std::slice::from_ref(&mtp.mapped),
+                sc,
+                mtp_dsa,
+                1,
+                mtp_pos,
+            )?;
+
+            // 5. `nkt_residual`:
+            //    shortcut = float(x) -> RMSNorm(pre_exp_norm) -> sc.norm_moe
+            //    residual_f32 = float(x) + float(attn_out) -> RMSNorm(ffn_norm) -> sc.norm_ffn
+            MetalContext::dispatch_2d(
+                &enc,
+                self.ctx.pipeline("nkt_residual")?,
+                &[
+                    (ms.x_bf16.raw(), 0),
+                    (sc.branch_out.raw(), 0),
+                    (w_buf, mtp.ffn_pre_exp_norm.off),
+                    (w_buf, mtp.ffn_norm.off),
+                    (ms.residual_f32.raw(), 0),
+                    (sc.norm_moe.raw(), 0),
+                    (sc.norm_ffn.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&np))],
+                (1, 2, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            // 6. Concurrent Latent Shortcut-MoE router/latent_down + Shared Expert `up`!
+            self.encode_dense_proj_f32(
+                &enc,
+                sc.norm_moe.raw(),
+                w_buf,
+                mtp.ffn_gate_inp,
+                sc.router_logits.raw(),
+                sc.shared_out.raw(),
+                mtp.n_expert,
+                hp.dim,
+                1,
+            )?;
+            self.encode_dense_proj_bf16(
+                &enc,
+                sc.norm_moe.raw(),
+                0,
+                w_buf,
+                mtp.ffn_latent_down,
+                sc.latent_in.raw(),
+                0,
+                mtp.latent_dim,
+                hp.dim,
+                1,
+            )?;
+            self.encode_dense_proj_bf16(
+                &enc,
+                sc.norm_ffn.raw(),
+                0,
+                w_buf,
+                mtp.ffn_up_shexp,
+                sc.shared_mid.raw(),
+                0,
+                mtp.shared_ffn_dim,
+                hp.dim,
+                1,
+            )?;
+            MetalContext::barrier_all(&enc);
+
+            // 7. Router top-10 + Shared Expert ClampedReLU2
+            let (bias_buf, bias_off, has_bias) = match mtp.exp_probs_b {
+                Some(loc) => (w_buf, loc.off, 1u32),
+                None => (sc.router_logits.raw(), 0usize, 0u32),
+            };
+            let rp = NcmRouterParams {
+                rows: 1,
+                n_expert: mtp.n_expert as u32,
+                k_used: mtp.n_expert_used as u32,
+                has_bias,
+                routed_scale: mtp.routed_scale,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                self.ctx.pipeline("ncm_router_topk10")?,
+                &[
+                    (sc.router_logits.raw(), 0),
+                    (bias_buf, bias_off),
+                    (sc.topk_ids.raw(), 0),
+                    (sc.topk_wts.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&rp))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            let ap = NcmActParams {
+                total_elems: mtp.shared_ffn_dim as u32,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                self.ctx.pipeline("ncm_clamped_relu2_bf16")?,
+                &[(sc.shared_mid.raw(), 0)],
+                &[(1, bytemuck::bytes_of(&ap))],
+                (mtp.shared_ffn_dim.div_ceil(256), 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            // 8. Routed MoE `up` (100% resident `IQ2_XXS`, `768 -> moe_inter=1280` + ClampedReLU2)
+            //    concurrently with Shared Expert `down` (`4096 -> 3072`)!
+            let up_p = NcmMoeParams {
+                rows: 1,
+                k_dim: mtp.latent_dim as u32,
+                n_out: mtp.moe_inter as u32,
+                k_used: mtp.n_expert_used as u32,
+                use_slot_map: 0,
+                use_active_tiles: 0,
+                exp_stride: mtp.up_exp_bytes as u64,
+                extra_off: 0,
+                active_tile_count: 0,
+                fast_stage: 0,
+            };
+            MetalContext::dispatch_3d(
+                &enc,
+                self.ctx
+                    .pipeline(&format!("ncm_moe_up_{up_suf}_decode{up_var}"))?,
+                &[
+                    (sc.latent_in.raw(), 0),
+                    (w_buf, mtp.up_exps_off),
+                    (self.iq_tables.raw(), 0),
+                    (sc.topk_ids.raw(), 0),
+                    (sc.slot_map_hit.raw(), 0),
+                    (sc.moe_h.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&up_p))],
+                (mtp.moe_inter.div_ceil(16), mtp.n_expert_used, 1),
+                (128, 1, 1),
+            );
+            self.encode_dense_proj_bf16(
+                &enc,
+                sc.shared_mid.raw(),
+                0,
+                w_buf,
+                mtp.ffn_down_shexp,
+                sc.shared_out.raw(),
+                0,
+                hp.dim,
+                mtp.shared_ffn_dim,
+                1,
+            )?;
+            MetalContext::barrier_all(&enc);
+
+            // 9. Routed MoE `down` (`moe_inter=1280 -> 768`)
+            let dn_p = NcmMoeParams {
+                rows: 1,
+                k_dim: mtp.moe_inter as u32,
+                n_out: mtp.latent_dim as u32,
+                k_used: mtp.n_expert_used as u32,
+                use_slot_map: 0,
+                use_active_tiles: 0,
+                exp_stride: mtp.down_exp_bytes as u64,
+                extra_off: 0,
+                active_tile_count: 0,
+                fast_stage: 0,
+            };
+            MetalContext::dispatch_3d(
+                &enc,
+                self.ctx
+                    .pipeline(&format!("ncm_moe_down_{dn_suf}_decode{dn_var}"))?,
+                &[
+                    (sc.moe_h.raw(), 0),
+                    (w_buf, mtp.down_exps_off),
+                    (self.iq_tables.raw(), 0),
+                    (sc.topk_ids.raw(), 0),
+                    (sc.slot_map_hit.raw(), 0),
+                    (sc.moe_y_slot.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&dn_p))],
+                (mtp.latent_dim.div_ceil(16), mtp.n_expert_used, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            // 10. Combine top-10 + `ffn_routed_norm` -> `ffn_latent_up` (`768 -> 3072`)
+            let cp = NcmCombineParams {
+                rows: 1,
+                dim: mtp.latent_dim as u32,
+                k_used: mtp.n_expert_used as u32,
+                eps: hp.rms_eps,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                self.ctx.pipeline("ncm_combine_latent_norm")?,
+                &[
+                    (sc.moe_y_slot.raw(), 0),
+                    (sc.topk_wts.raw(), 0),
+                    (w_buf, mtp.ffn_routed_norm.off),
+                    (sc.latent_comb.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&cp))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            self.encode_dense_proj_bf16(
+                &enc,
+                sc.latent_comb.raw(),
+                0,
+                w_buf,
+                mtp.ffn_latent_up,
+                sc.routed_out.raw(),
+                0,
+                hp.dim,
+                mtp.latent_dim,
+                1,
+            )?;
+            MetalContext::barrier_all(&enc);
+
+            // 11. `nkt_finish`:
+            //     next_hidden = bfloat(residual_f32 + shared_out + routed_out)
+            //     head_in     = RMSNorm(residual_f32 + shared_out + routed_out, shared_head_norm)
+            MetalContext::dispatch_1d(
+                &enc,
+                self.ctx.pipeline("nkt_finish")?,
+                &[
+                    (ms.residual_f32.raw(), 0),
+                    (sc.shared_out.raw(), 0),
+                    (sc.routed_out.raw(), 0),
+                    (w_buf, mtp.shared_head_norm.off),
+                    (out_hidden_buf, 0),
+                    (ms.head_in_bf16.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&np))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(&enc);
+
+            // 12. Target shared `output.weight` -> greedy draft token ID!
+            //     Uses 1-Bit Draft `lm_head` Screen (`4.25x` lower DRAM traffic + exact IQ4_XS rerank)
+            //     when enabled, or full exact `encode_lm_head` + `ink_argmax_f32`.
+            if let Some(ref screen) = self.lm_screen_1bit {
+                self.encode_lm_head_1bit_screen_t1(
+                    &enc,
+                    screen,
+                    ms.head_in_bf16.raw(),
+                    sc.logits.raw(),
+                    ms,
+                    sc.argmax_id.raw(),
+                )?;
+            } else {
+                self.encode_lm_head(&enc, ms.head_in_bf16.raw(), 0, sc.logits.raw(), 1)?;
+                MetalContext::barrier_all(&enc);
+                let ap = InkArgmaxParams {
+                    vocab_unpadded: hp.vocab_size as u32,
+                    pad0: 0,
+                    pad1: 0,
+                    pad2: 0,
+                };
+                MetalContext::dispatch_1d(
+                    &enc,
+                    self.ctx.pipeline("ink_argmax_f32")?,
+                    &[(sc.logits.raw(), 0), (sc.argmax_id.raw(), 0)],
+                    &[(2, bytemuck::bytes_of(&ap))],
+                    (1, 1, 1),
+                    (256, 1, 1),
+                );
+            }
+
+            enc.endEncoding();
+            cb.commit();
+            crate::metal::wait_command_buffer_if(&cb, true);
+            if let Some(err) = cb.error() {
+                bail!("Metal CB failed in propose_mtp_drafts (step {s}): {}", err.localizedDescription());
+            }
+
+            let draft_tok = state.scratch.argmax_id.as_slice::<u32>(1)[0];
+            drafts.push(draft_tok);
+            step_tok = draft_tok;
+        }
+
+        Ok(drafts)
+    }
 }
 
 // =============================================================================
@@ -7860,6 +10673,10 @@ pub struct NemoChonkDecodeStats {
     pub verify_steps: usize,
     pub draft_proposed: usize,
     pub draft_accepted: usize,
+    pub mtp_proposed: usize,
+    pub mtp_accepted: usize,
+    pub copy_proposed: usize,
+    pub copy_accepted: usize,
 }
 
 struct NemoChonkRuntime {
@@ -7869,6 +10686,7 @@ struct NemoChonkRuntime {
     load_ms: f64,
     global_sam: Option<Arc<GlobalSamCache>>,
     history: Vec<u32>,
+    prompt_index: PromptIndex,
     sam: SuffixAutomatonDrafter,
 }
 
@@ -7886,6 +10704,8 @@ impl NemoChonkRuntime {
         self.state.reset();
         self.history.clear();
         self.history.extend_from_slice(prompt_ids);
+        self.prompt_index.reset();
+        self.prompt_index.push_slice(prompt_ids);
         self.sam.reset();
         self.sam.feed_slice(prompt_ids);
 
@@ -7893,25 +10713,27 @@ impl NemoChonkRuntime {
         let total = prompt_ids.len();
         let greedy = sampling.temperature <= 0.0;
         let ane_on = self.engine.ane_prefill_active();
+        let is_full_res = self.engine.is_full_resident();
+        let wide_prefill = nemochonk_wide_prefill_enabled();
         let max_chunk = self.opts.prefill_chunk.max(1);
+
+        let has_mtp = self.engine.has_mtp();
+        if has_mtp {
+            self.engine
+                .mtp_feed_zeros_pos0(&mut self.state, prompt_ids[0])?;
+        }
 
         let mut offset = 0usize;
         let mut last_argmax = None;
         while offset < total {
             let rem = total - offset;
-            let chunk = if ane_on && max_chunk >= 512 {
-                if rem >= 512 {
-                    512
-                } else if rem >= 256 {
-                    256
-                } else if rem >= 128 {
-                    128
-                } else {
-                    rem
-                }
-            } else {
-                rem.min(max_chunk)
-            };
+            let chunk = plan_nemochonk_prefill_chunk(
+                rem,
+                max_chunk,
+                ane_on,
+                is_full_res,
+                wide_prefill,
+            );
             let is_last = offset + chunk == total;
             last_argmax = self.engine.forward_tokens(
                 &mut self.state,
@@ -7920,6 +10742,20 @@ impl NemoChonkRuntime {
                 false,
                 is_last && greedy && !want_logprobs,
             )?;
+            if has_mtp {
+                let pairs = chunk.saturating_sub(usize::from(is_last));
+                if pairs > 0 {
+                    self.engine.mtp_feed_from_target_hidden(
+                        &mut self.state,
+                        offset + 1,
+                        0,
+                        &prompt_ids[offset + 1..offset + 1 + pairs],
+                    )?;
+                }
+                if is_last {
+                    self.engine.save_mtp_tail_hidden(&mut self.state, chunk - 1)?;
+                }
+            }
             offset += chunk;
         }
 
@@ -7978,11 +10814,18 @@ impl NemoChonkRuntime {
             return Ok(stats);
         }
         self.history.push(cur_tok);
+        self.prompt_index.push(cur_tok);
         self.sam.feed_token(cur_tok);
 
         let mut copy_win = ContextCopyWindow::default();
         let is_full_res = self.engine.is_full_resident();
         let cost_cap_on = nemochonk_moe_cost_cap_enabled();
+        let has_mtp = use_spec && self.engine.has_mtp();
+        let mut evict_v2 = EvictV2Pruner::new(
+            nemochonk_evict_v2_enabled(),
+            is_full_res,
+            nemochonk_mtp_depth_for(is_full_res),
+        );
         let (base_hits, base_misses) = self.engine.slru_hit_miss_counts();
         let mut decode_step = 0usize;
 
@@ -7990,41 +10833,83 @@ impl NemoChonkRuntime {
             let rem_tokens = max_tokens - stats.tokens_generated;
             let rem_ctx = self.state.max_seq - self.state.seq_pos;
 
-            // Zero-RAM ContextCopyOnly speculation (`ContextCopyWindow` 7->15 + SAM + GlobalSAM),
-            // dynamically capped by live SLRU hit rate (`NEMOCHONK_MOE_COST_CAP`) when streaming!
-            if use_spec && greedy && !want_lp && rem_tokens >= 2 && rem_ctx >= 2 {
-                let (cur_hits, cur_misses) = self.engine.slru_hit_miss_counts();
-                let dh = cur_hits.saturating_sub(base_hits);
-                let dm = cur_misses.saturating_sub(base_misses);
-                let live_hit = if dh + dm > 0 {
-                    dh as f64 / (dh + dm) as f64
+            // Speculative decode:
+            //   1. ContextCopyOnly (`ContextCopyWindow` 7->15 + SAM + GlobalSAM): preferred whenever
+            //      it finds a verbatim match of length >= 4 (or >= 1 when MTP is disabled).
+            //   2. QuarkStar 342 MB Pruned MTP (`blk.40`, depth 1..=3 governed by EVICT v2):
+            //      supports BOTH 100% lossless greedy AND exact stochastic rejection sampling!
+            if use_spec && !want_lp && rem_tokens >= 2 && rem_ctx >= 2 {
+                let copy_opt = if greedy && self.opts.context_copy_only {
+                    let (cur_hits, cur_misses) = self.engine.slru_hit_miss_counts();
+                    let dh = cur_hits.saturating_sub(base_hits);
+                    let dm = cur_misses.saturating_sub(base_misses);
+                    let live_hit = if dh + dm > 0 {
+                        dh as f64 / (dh + dm) as f64
+                    } else {
+                        self.engine.slru_hit_rate()
+                    };
+                    let slru_cap = nemochonk_slru_verify_width_cap(
+                        is_full_res,
+                        cost_cap_on,
+                        decode_step,
+                        live_hit,
+                    );
+                    let max_k = (NEMOCHONK_MAX_VERIFY_T - 1)
+                        .min(slru_cap)
+                        .min(rem_tokens.saturating_sub(1))
+                        .min(rem_ctx.saturating_sub(1));
+                    let draft_limit = copy_win.current_window(max_k);
+                    self.sam
+                        .propose(draft_limit)
+                        .or_else(|| self.prompt_index.propose_tail(draft_limit))
+                        .or_else(|| {
+                            self.global_sam.as_ref().and_then(|gs| {
+                                if !gs.is_enabled() {
+                                    return None;
+                                }
+                                let tail_start = self.history.len().saturating_sub(64);
+                                gs.propose_suffix(&self.history[tail_start..], draft_limit)
+                            })
+                        })
+                        .filter(|d| !d.is_empty())
                 } else {
-                    self.engine.slru_hit_rate()
+                    None
                 };
-                let slru_cap = nemochonk_slru_verify_width_cap(
-                    is_full_res,
-                    cost_cap_on,
-                    decode_step,
-                    live_hit,
-                );
-                let max_k = (NEMOCHONK_MAX_VERIFY_T - 1)
-                    .min(slru_cap)
-                    .min(rem_tokens.saturating_sub(1))
-                    .min(rem_ctx.saturating_sub(1));
-                let draft_limit = copy_win.current_window(max_k);
-                let draft_opt = self.sam.propose(draft_limit).or_else(|| {
-                    self.global_sam.as_ref().and_then(|gs| {
-                        if !gs.is_enabled() {
-                            return None;
+
+                let prefer_copy = match copy_opt.as_ref() {
+                    Some(d) if has_mtp => d.len() >= 4,
+                    Some(_) => true,
+                    None => false,
+                };
+
+                let chosen_drafts: Option<(Vec<u32>, bool)> = if prefer_copy {
+                    copy_opt.map(|d| (d, false))
+                } else if has_mtp {
+                    let max_d = evict_v2
+                        .select_depth()
+                        .min(rem_tokens.saturating_sub(1))
+                        .min(rem_ctx.saturating_sub(1));
+                    if max_d > 0 {
+                        let mtp_d =
+                            self.engine
+                                .propose_mtp_drafts(&mut self.state, cur_tok, max_d)?;
+                        if !mtp_d.is_empty() {
+                            Some((mtp_d, true))
+                        } else {
+                            copy_opt.map(|d| (d, false))
                         }
-                        let tail_start = self.history.len().saturating_sub(64);
-                        gs.propose_suffix(&self.history[tail_start..], draft_limit)
-                    })
-                });
-                if let Some(drafts) = draft_opt
-                    && !drafts.is_empty()
-                {
+                    } else {
+                        copy_opt.map(|d| (d, false))
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((drafts, used_mtp)) = chosen_drafts {
                     let k_prop = drafts.len();
+                    let pos_before = self.state.seq_pos;
+                    let (hits_before, misses_before) = self.engine.slru_hit_miss_counts();
+
                     let mut batch = Vec::with_capacity(1 + k_prop);
                     batch.push(cur_tok);
                     batch.extend_from_slice(&drafts);
@@ -8039,46 +10924,62 @@ impl NemoChonkRuntime {
                     decode_step += 1;
                     stats.verify_steps += 1;
                     stats.draft_proposed += k_prop;
+                    if used_mtp {
+                        stats.mtp_proposed += k_prop;
+                    } else {
+                        stats.copy_proposed += k_prop;
+                    }
 
-                    let mut accepted = 0usize;
-                    let mut next_tok = 0u32;
-                    let mut stopped = false;
-
-                    for (i, &cand) in drafts.iter().enumerate() {
-                        let tgt = sample_from_logits(
-                            self.engine.logits_row(&self.state, i),
+                    // 100% lossless greedy + exact stochastic rejection sampling!
+                    let v = self.engine.hp.vocab_size;
+                    let (raw_accepted, raw_next_tok) = {
+                        let logits_all =
+                            self.state.scratch.logits.as_slice::<f32>((1 + k_prop) * v);
+                        verify_bulk_copy_stochastic(
+                            &drafts,
+                            logits_all,
+                            v,
+                            v,
                             sampling,
                             rng,
-                        ) as u32;
-                        if tgt == cand {
-                            accepted += 1;
-                            stats.draft_accepted += 1;
-                            stats.tokens_generated += 1;
-                            self.history.push(cand);
-                            self.sam.feed_token(cand);
-                            if cand == eos_id
-                                || !on_token(cand, None)
-                                || stats.tokens_generated >= max_tokens
-                            {
-                                next_tok = cand;
-                                stopped = true;
-                                break;
-                            }
+                        )
+                    };
+
+                    let mut accepted = 0usize;
+                    let mut stopped = false;
+                    for &cand in drafts.iter().take(raw_accepted) {
+                        accepted += 1;
+                        stats.draft_accepted += 1;
+                        if used_mtp {
+                            stats.mtp_accepted += 1;
                         } else {
-                            next_tok = tgt;
+                            stats.copy_accepted += 1;
+                        }
+                        stats.tokens_generated += 1;
+                        self.history.push(cand);
+                        self.prompt_index.push(cand);
+                        self.sam.feed_token(cand);
+                        if cand == eos_id
+                            || !on_token(cand, None)
+                            || stats.tokens_generated >= max_tokens
+                        {
+                            stopped = true;
                             break;
                         }
                     }
 
-                    if !stopped && accepted == k_prop {
-                        next_tok = sample_from_logits(
-                            self.engine.logits_row(&self.state, k_prop),
-                            sampling,
-                            rng,
-                        ) as u32;
+                    let (hits_after, misses_after) = self.engine.slru_hit_miss_counts();
+                    if used_mtp {
+                        evict_v2.observe_verify(
+                            k_prop,
+                            raw_accepted,
+                            hits_after.saturating_sub(hits_before),
+                            misses_after.saturating_sub(misses_before),
+                        );
+                    } else {
+                        copy_win.observe(k_prop, accepted);
                     }
 
-                    copy_win.observe(k_prop, accepted);
                     self.engine
                         .commit_verify_state(&mut self.state, 1 + accepted)?;
 
@@ -8086,8 +10987,19 @@ impl NemoChonkRuntime {
                         break;
                     }
 
+                    // Keep MTP KV cache & anchor tail hidden 100% synced with verified target rows!
+                    if has_mtp {
+                        self.engine.mtp_sync_after_step(
+                            &mut self.state,
+                            pos_before,
+                            cur_tok,
+                            &drafts[..accepted],
+                            used_mtp,
+                        )?;
+                    }
+
                     stats.tokens_generated += 1;
-                    cur_tok = next_tok;
+                    cur_tok = raw_next_tok;
                     if cur_tok == eos_id
                         || !on_token(cur_tok, None)
                         || stats.tokens_generated >= max_tokens
@@ -8095,14 +11007,17 @@ impl NemoChonkRuntime {
                         break;
                     }
                     self.history.push(cur_tok);
+                    self.prompt_index.push(cur_tok);
                     self.sam.feed_token(cur_tok);
                     continue;
-                } else {
+                } else if !has_mtp {
                     copy_win.observe(0, 0);
                 }
             }
 
             // Standard T=1 decode step
+            let pos_before = self.state.seq_pos;
+            let (hits_before, misses_before) = self.engine.slru_hit_miss_counts();
             let am = self.engine.forward_tokens(
                 &mut self.state,
                 &[cur_tok],
@@ -8128,7 +11043,16 @@ impl NemoChonkRuntime {
                 None
             };
 
+            if has_mtp {
+                let (hits_after, misses_after) = self.engine.slru_hit_miss_counts();
+                evict_v2.observe_t1(
+                    hits_after.saturating_sub(hits_before),
+                    misses_after.saturating_sub(misses_before),
+                );
+            }
+
             stats.tokens_generated += 1;
+            let prev_tok = cur_tok;
             cur_tok = next_tok;
             if cur_tok == eos_id
                 || !on_token(cur_tok, lp_entry)
@@ -8136,7 +11060,17 @@ impl NemoChonkRuntime {
             {
                 break;
             }
+            if has_mtp {
+                self.engine.mtp_sync_after_step(
+                    &mut self.state,
+                    pos_before,
+                    prev_tok,
+                    &[],
+                    false,
+                )?;
+            }
             self.history.push(cur_tok);
+            self.prompt_index.push(cur_tok);
             self.sam.feed_token(cur_tok);
         }
 
@@ -8171,14 +11105,28 @@ impl NemoChonkBundle {
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         if !opts.quiet {
-            let mode_tag = if engine.is_full_resident() {
-                "full-resident"
-            } else {
-                "slru-split-pass"
-            };
             let moe_layers = engine.experts.lock().map(|e| e.num_layers()).unwrap_or(0);
+            let pinned = engine.pinned_layer_count();
+            let mode_tag = if engine.is_full_resident() {
+                "full-resident".to_string()
+            } else if pinned > 0 {
+                format!("slru-split-pass+pin{pinned}/{moe_layers}")
+            } else {
+                "slru-split-pass".to_string()
+            };
+            let mtp_tag = if let Some(mi) = engine.mtp_moe_inter() {
+                format!(
+                    " | MTP={} (I={mi}, d={}, evict_v2={}, 1bit_lm={})",
+                    engine.mtp_file_name().unwrap_or_else(|| "blk.40".to_string()),
+                    nemochonk_mtp_depth_for(engine.is_full_resident()),
+                    if nemochonk_evict_v2_enabled() { "ON" } else { "OFF" },
+                    if engine.has_1bit_lm_screen() { "ON" } else { "OFF" },
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "[NemoChonk-Nano-95B] Loaded {} ({} blks: {} GDP / {} DSA, {} dense / {} MoE 512E/top-10, vocab={}, ctx={}) in {:.0} ms | mode={mode_tag} | RAM {:.2} GB (SSD-streamed token_embd)",
+                "[NemoChonk-Nano-95B] Loaded {} ({} blks: {} GDP / {} DSA, {} dense / {} MoE 512E/top-10, vocab={}, ctx={}) in {:.0} ms | mode={mode_tag} | RAM {:.2} GB (SSD-streamed token_embd){mtp_tag}",
                 model_path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -8208,6 +11156,7 @@ impl NemoChonkBundle {
             load_ms,
             global_sam,
             history: Vec::new(),
+            prompt_index: PromptIndex::new(),
             sam: SuffixAutomatonDrafter::new(),
         };
 
@@ -8308,7 +11257,8 @@ impl NemoChonkBundle {
             top_p: req.top_p,
         };
         let mut rng = Rng64::from_entropy();
-        let use_spec = req.use_dflash && rt.opts.context_copy_only && !req.logprobs;
+        let use_spec =
+            req.use_dflash && (rt.opts.context_copy_only || rt.engine.has_mtp()) && !req.logprobs;
 
         if let Some(ref store) = self.telemetry {
             store.begin_prefill(prompt_len, 0);
@@ -8465,6 +11415,17 @@ impl NemoChonkBundle {
                     "OFF (100% Metal)"
                 }
             );
+            if let Some(mi) = rt.engine.mtp_moe_inter() {
+                println!(
+                    "  MTP Draft  : {} (moe_inter={mi}, depth={}, EVICT_v2={}, 1bit_screen={})",
+                    rt.engine
+                        .mtp_file_name()
+                        .unwrap_or_else(|| "blk.40".to_string()),
+                    nemochonk_mtp_depth_for(rt.engine.is_full_resident()),
+                    if nemochonk_evict_v2_enabled() { "ON" } else { "OFF" },
+                    if rt.engine.has_1bit_lm_screen() { "ON" } else { "OFF" },
+                );
+            }
         }
 
         let seed_text = "def quicksort(arr):\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[len(arr) // 2]\n    left = [x for x in arr if x < pivot]\n    middle = [x for x in arr if x == pivot]\n    right = [x for x in arr if x > pivot]\n    return quicksort(left) + middle + quicksort(right)\n\n";
@@ -8540,7 +11501,74 @@ impl NemoChonkBundle {
             println!("  Standalone 3-Domain Mean : {standalone_mean:7.2} tok/s");
         }
 
-        let copy_mean = if rt.opts.context_copy_only {
+        let has_mtp = rt.engine.has_mtp();
+        let mut total_mtp_prop = 0usize;
+        let mut total_mtp_acc = 0usize;
+        let (copy_mean, mtp_mean) = if has_mtp {
+            if !quiet {
+                println!(
+                    "\n  --- QuarkStar MTP + EVICT v2 Speculation (d={}, 1bit={}, tg{tg_len}) ---",
+                    nemochonk_mtp_depth_for(rt.engine.is_full_resident()),
+                    if rt.engine.has_1bit_lm_screen() { "ON" } else { "OFF" },
+                );
+            }
+            let mut mtp_tps = Vec::with_capacity(domains.len());
+            for &(label, p) in domains {
+                let ids = self.tokenizer.encode_chat(
+                    &[("user".to_string(), p.to_string())],
+                    &[],
+                    None,
+                    Some("off"),
+                    false,
+                )?;
+                let (first_tok, _) = rt.prefill(&ids, greedy, &mut rng, false)?;
+                let st = rt.decode(
+                    first_tok,
+                    tg_len,
+                    true,
+                    self.tokenizer.eos_id,
+                    greedy,
+                    &mut rng,
+                    None,
+                    None,
+                    |_, _| true,
+                )?;
+                mtp_tps.push(st.tok_per_sec);
+                total_mtp_prop += st.mtp_proposed;
+                total_mtp_acc += st.mtp_accepted;
+                let acc_pct = if st.draft_proposed > 0 {
+                    100.0 * st.draft_accepted as f64 / st.draft_proposed as f64
+                } else {
+                    0.0
+                };
+                if !quiet {
+                    println!(
+                        "    {label:<6}: {:7.2} tok/s  ({} tok in {:.3}s | acc {}/{} ({acc_pct:.1}%) | mtp {}/{}, copy {}/{})",
+                        st.tok_per_sec,
+                        st.tokens_generated,
+                        st.decode_sec,
+                        st.draft_accepted,
+                        st.draft_proposed,
+                        st.mtp_accepted,
+                        st.mtp_proposed,
+                        st.copy_accepted,
+                        st.copy_proposed,
+                    );
+                }
+            }
+            let mean = mtp_tps.iter().sum::<f64>() / mtp_tps.len() as f64;
+            let mtp_pct = if total_mtp_prop > 0 {
+                100.0 * total_mtp_acc as f64 / total_mtp_prop as f64
+            } else {
+                0.0
+            };
+            if !quiet {
+                println!(
+                    "  MTP 3-Domain Mean        : {mean:7.2} tok/s  (mtp acc {total_mtp_acc}/{total_mtp_prop} ({mtp_pct:.1}%))"
+                );
+            }
+            (mean, Some(mean))
+        } else if rt.opts.context_copy_only {
             if !quiet {
                 println!("\n  --- ContextCopyOnly Speculation (0 MB RAM, SAM 7->15, tg{tg_len}) ---");
             }
@@ -8581,9 +11609,9 @@ impl NemoChonkBundle {
             if !quiet {
                 println!("  ContextCopy 3-Domain Mean : {mean:7.2} tok/s");
             }
-            mean
+            (mean, None)
         } else {
-            standalone_mean
+            (standalone_mean, None)
         };
 
         let metal_allocated_bytes = rt.engine.ctx.device.currentAllocatedSize();
@@ -8609,6 +11637,9 @@ impl NemoChonkBundle {
             tg_len,
             standalone_tok_per_sec: standalone_mean,
             copy_spec_tok_per_sec: copy_mean,
+            mtp_spec_tok_per_sec: mtp_mean,
+            mtp_draft_proposed: total_mtp_prop,
+            mtp_draft_accepted: total_mtp_acc,
             metal_allocated_bytes,
             slru_hit_rate,
         })
@@ -8690,7 +11721,7 @@ pub fn run_generate(
     let mut dec = NemoChonkStreamDecoder::new(thinking);
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    let use_spec = rt.opts.context_copy_only;
+    let use_spec = rt.opts.context_copy_only || rt.engine.has_mtp();
 
     let stats = rt.decode(
         first_tok,
@@ -8756,7 +11787,7 @@ pub fn run_chat(
     let mut messages: Vec<(String, String)> = Vec::new();
     let sampling = SamplingParams { temperature, top_p };
     let mut rng = Rng64::from_entropy();
-    let use_spec = rt.opts.context_copy_only;
+    let use_spec = rt.opts.context_copy_only || rt.engine.has_mtp();
 
     println!("Mistral 5 NemoChonk 95B-A7B interactive chat (type '/quit' to exit, '/clear' to reset):");
     let stdin = io::stdin();
@@ -8841,15 +11872,21 @@ pub fn run_bench(
 ) -> Result<()> {
     let bundle = NemoChonkBundle::load(model_path, opts)?;
     let report = bundle.run_benchmark(pp_len, tg_len)?;
-    if report.pp_tok_per_sec <= 0.0 || report.load_ms < 0.0 {
+    if report.pp_tok_per_sec <= 0.0
+        || report.load_ms < 0.0
+        || report.mtp_spec_tok_per_sec.is_some_and(|v| v <= 0.0)
+    {
         bail!(
-            "Invalid benchmark telemetry (pp{}={} tok/s in {:.3}s, tg{}={:.2}/{:.2} tok/s, metal={} B, slru={:.3})",
+            "Invalid benchmark telemetry (pp{}={} tok/s in {:.3}s, tg{}={:.2}/{:.2} tok/s, mtp={:?} acc {}/{}, metal={} B, slru={:.3})",
             report.pp_len,
             report.pp_tok_per_sec,
             report.pp_sec,
             report.tg_len,
             report.standalone_tok_per_sec,
             report.copy_spec_tok_per_sec,
+            report.mtp_spec_tok_per_sec,
+            report.mtp_draft_accepted,
+            report.mtp_draft_proposed,
             report.metal_allocated_bytes,
             report.slru_hit_rate,
         );
@@ -8866,7 +11903,6 @@ mod tests {
     use super::*;
     use crate::gguf::dequant_row_f32;
     use crate::pack::{bf16_to_f32, f32_to_bf16_rne};
-    use half::f16;
     use objc2_foundation::NSString;
     use objc2_metal::{MTLCompileOptions, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLMathMode};
 
@@ -10368,7 +13404,11 @@ mod tests {
         assert!(total_planned <= budget, "SLRU plan must stay strictly within budget");
         let avg_persist: usize = plan.iter().map(|&(p, _)| p).sum::<usize>() / 28;
         assert!(avg_persist >= 250, "17.1 GiB budget should cache >= ~50% of 512 experts/layer, got {avg_persist}");
-        assert!(plan.iter().all(|&(_, t)| t == 16), "each partial layer must have 16 transient bypass slots");
+        assert!(
+            plan.iter()
+                .all(|&(p, t)| if p == 512 { t == 0 } else { t == 16 }),
+            "each pinned layer must have 0 transient slots and each partial layer must have 16 transient bypass slots"
+        );
 
         // Test W-TinyLFU 2-zone HOT protection & prefill transient bypass isolation!
         let mut pol = MoeLayerSlruPolicy::new(geoms[0], 4, 4);
@@ -12376,5 +15416,2087 @@ mod tests {
         assert_eq!(nemochonk_slru_verify_width_cap(false, true, 8, 0.90), 15);
         assert_eq!(nemochonk_slru_verify_width_cap(false, true, 8, 0.78), 8);
         assert_eq!(nemochonk_slru_verify_width_cap(false, true, 8, 0.55), 4);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 15: Front-Loaded Zero-Copy Early-Layer Pinning + Low-RAM Fallback + Layer Skew
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_early_pin_zero_copy_plan_and_lowram_fallback() {
+        let types = [
+            GgmlType::IQ3_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_XXS,
+        ];
+        let geoms: Vec<MoeLayerGeom> = (0..28usize)
+            .map(|i| {
+                let dt = types[i % types.len()];
+                let up_b = 4096 * dt.row_bytes(768);
+                let dn_b = 768 * dt.row_bytes(4096);
+                MoeLayerGeom {
+                    block_idx: i + 3,
+                    up_dtype: dt,
+                    down_dtype: dt,
+                    up_file_off: 0,
+                    down_file_off: (up_b * 512) as u64,
+                    up_exp_bytes: up_b,
+                    down_exp_bytes: dn_b,
+                    n_expert: 512,
+                }
+            })
+            .collect();
+
+        // 1. At 17 GiB budget (typical 32 GB Mac): ~10-12 early layers pin sequentially to (512, 0),
+        //    while all remaining dynamic layers get >= 143 persistent slots + transient slots!
+        let budget_17g = 17u64 * 1024 * 1024 * 1024;
+        let plan_pin = plan_exact_per_layer_slru_slots_with_mode(&geoms, budget_17g, 32, true);
+        assert_eq!(plan_pin.len(), 28);
+        let used_17g: u64 = plan_pin
+            .iter()
+            .zip(geoms.iter())
+            .map(|(&(p, t), g)| ((p + t) as u64) * (g.exact_stride() as u64))
+            .sum();
+        assert!(used_17g <= budget_17g, "early-pin plan exceeded 17 GiB budget: {used_17g}");
+
+        let n_pinned = plan_pin.iter().take_while(|&&(p, t)| p == 512 && t == 0).count();
+        assert!(
+            (9..=13).contains(&n_pinned),
+            "expected ~10-12 sequentially pinned early layers at 17 GiB, got {n_pinned} (plan={plan_pin:?})"
+        );
+        for &(p, t) in &plan_pin[n_pinned..] {
+            assert!(
+                p >= 143 && p < 512,
+                "dynamic late layer must have >= 143 persistent slots and < 512, got ({p}, {t})"
+            );
+            assert_eq!(t, 32, "dynamic late layer must retain transient bypass slots");
+        }
+
+        // Uniform baseline (early_pin = false) pins 0 layers at 17 GiB.
+        let plan_uniform = plan_exact_per_layer_slru_slots_with_mode(&geoms, budget_17g, 32, false);
+        assert!(plan_uniform.iter().all(|&(p, t)| p < 512 && t == 32));
+
+        // 2. Tiny 5 GiB budget (`--nemochonk-low-ram`): 0 layers pin, degrades gracefully inside budget!
+        let budget_5g = 5u64 * 1024 * 1024 * 1024;
+        let plan_5g = plan_exact_per_layer_slru_slots_with_mode(&geoms, budget_5g, 16, true);
+        assert_eq!(plan_5g.len(), 28);
+        let used_5g: u64 = plan_5g
+            .iter()
+            .zip(geoms.iter())
+            .map(|(&(p, t), g)| ((p + t) as u64) * (g.exact_stride() as u64))
+            .sum();
+        assert!(used_5g <= budget_5g, "5 GiB low-ram plan must stay strictly inside budget");
+        assert!(plan_5g.iter().all(|&(p, t)| p > 0 && p < 512 && t == 16));
+
+        // 3. Layer-skew retention multiplier (1.35x) & HOT fair-cap eviction margin (1.15x).
+        let mut pol = MoeLayerSlruPolicy::new(geoms[0], 2, 4);
+        pol.set_layer_skew_boost(true);
+        assert!((pol.layer_skew_mult() - 1.35).abs() < 1e-6);
+        let mut hit_map = vec![UNMAPPED_SLOT; 512];
+        let mut miss_map = vec![UNMAPPED_SLOT; 512];
+        // Promote experts {1, 2} to HOT.
+        for _ in 0..3 {
+            let _ = pol.plan_decode_split_pass(&[1, 2], &mut hit_map, &mut miss_map);
+        }
+        assert!(pol.slots[0].is_hot && pol.slots[1].is_hot);
+        // Cold scan candidate {50} must bypass into transient slot rather than evicting HOT.
+        let (_, loads) = pol.plan_decode_split_pass(&[50], &mut hit_map, &mut miss_map);
+        assert_eq!(loads.len(), 1);
+        assert!(loads[0].1 >= 2, "cold candidate must route to transient slot without evicting HOT");
+        assert_eq!(pol.evictions, 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 16: 256 KiB Striped Multi-Thread NVMe Reads Bit-Exact Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_striped_ssd_reads_bit_exact_across_strides() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+
+        let scratch_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("scratch");
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        // Test realistic IQ3_XXS (~1.15 MiB extents -> 5 stripes each), odd unaligned strides,
+        // and small <256 KiB extents across 1, 2, and 3 misses!
+        let cases: &[(usize, usize, u64, u64)] = &[
+            (1_204_224, 1_204_224, 4096, 8192), // IQ3_XXS exact size, 4K-aligned start
+            (300_003, 524_311, 123, 777),       // completely unaligned odd strides & offsets
+            (8192, 4096, 16384, 4096),          // small < 256 KiB strides
+        ];
+
+        for (ci, &(up_exp_bytes, down_exp_bytes, up_file_off, gap_bytes)) in cases.iter().enumerate()
+        {
+            let n_exp = 6usize;
+            let stride = up_exp_bytes + down_exp_bytes;
+            let down_file_off = up_file_off + (n_exp * up_exp_bytes) as u64 + gap_bytes;
+            let total_file_bytes = (down_file_off as usize) + n_exp * down_exp_bytes;
+
+            let mut payload = vec![0u8; total_file_bytes];
+            for e in 0..n_exp {
+                let u0 = (up_file_off as usize) + e * up_exp_bytes;
+                for b in 0..up_exp_bytes {
+                    payload[u0 + b] = ((e * 41 + b * 17 + ci * 7 + 3) & 0xFF) as u8;
+                }
+                let d0 = (down_file_off as usize) + e * down_exp_bytes;
+                for b in 0..down_exp_bytes {
+                    payload[d0 + b] = ((e * 59 + b * 23 + ci * 11 + 5) & 0xFF) as u8;
+                }
+            }
+
+            let fixture_path = scratch_dir.join(format!(
+                "nc_striped_fixture_{}_{}_{}.bin",
+                std::process::id(),
+                ci,
+                lcg_next(&mut (0x1122_3344_5566_7788u64 ^ (ci as u64)))
+            ));
+            fs::write(&fixture_path, &payload).unwrap();
+            let ssd = GgufSsdReader::open_path(&fixture_path, 0).unwrap();
+
+            let geom = MoeLayerGeom {
+                block_idx: 3 + ci,
+                up_dtype: GgmlType::IQ3_XXS,
+                down_dtype: GgmlType::IQ3_XXS,
+                up_file_off,
+                down_file_off,
+                up_exp_bytes,
+                down_exp_bytes,
+                n_expert: n_exp,
+            };
+
+            let make_cache = || {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(6)
+                    .build()
+                    .unwrap();
+                let policy = MoeLayerSlruPolicy::new(geom, 4, 4);
+                let slab = MtlBuffer::alloc(dev, policy.total_slots * stride).unwrap();
+                let total_slab_bytes = slab.len();
+                NemoChonkExpertCache {
+                    layers: vec![MoeLayerBacking::SlruSlab { slab, policy }],
+                    is_full_resident: false,
+                    io_pool: pool,
+                    base_qd: 6,
+                    total_slab_bytes,
+                    profile_path: None,
+                    profile_loaded: false,
+                    coact: CoactTable::new(1, n_exp),
+                }
+            };
+
+            for misses in [
+                vec![(4u32, 2u32)],
+                vec![(5, 0), (1, 3)],
+                vec![(3, 5), (0, 1), (4, 6)],
+            ] {
+                let c_plain = make_cache();
+                let c_striped = make_cache();
+                c_plain
+                    .load_misses_parallel_with_opts(0, &misses, &ssd, false, false)
+                    .unwrap();
+                c_striped
+                    .load_misses_parallel_with_opts(0, &misses, &ssd, false, true)
+                    .unwrap();
+
+                let b_plain = match &c_plain.layers[0] {
+                    MoeLayerBacking::SlruSlab { slab, .. } => slab.as_slice::<u8>(8 * stride),
+                    _ => unreachable!(),
+                };
+                let b_striped = match &c_striped.layers[0] {
+                    MoeLayerBacking::SlruSlab { slab, .. } => slab.as_slice::<u8>(8 * stride),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    b_striped, b_plain,
+                    "striped 256 KiB NVMe read MUST be 100% byte-identical (case {ci}, misses={misses:?})"
+                );
+            }
+
+            let _ = fs::remove_file(&fixture_path);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 17: Wide M=1024 SSD Prefill Chunking & Windowless Short-Tail Absorption
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_wide_prefill_chunk_and_tail_absorption() {
+        let schedule = |total: usize, full_res: bool, wide: bool| -> Vec<usize> {
+            let mut out = Vec::new();
+            let mut off = 0usize;
+            while off < total {
+                let c = plan_nemochonk_prefill_chunk(total - off, 512, false, full_res, wide);
+                out.push(c);
+                off += c;
+            }
+            out
+        };
+
+        // Prompts <= 512 stay at <= 512 so pp512 scratch stays tight.
+        assert_eq!(schedule(512, false, true), vec![512]);
+        // > 512 prompts amortize SSD reads across M=1024!
+        assert_eq!(schedule(1024, false, true), vec![1024]);
+        assert_eq!(schedule(2048, false, true), vec![1024, 1024]);
+        // Short trailing tails <= 256 (total <= 1280) are absorbed into 1 pass!
+        assert_eq!(schedule(1150, false, true), vec![1150]);
+        assert_eq!(schedule(1280, false, true), vec![1280]);
+        assert_eq!(schedule(1281, false, true), vec![1024, 257]);
+        assert_eq!(schedule(2200, false, true), vec![1024, 1176]);
+        // Opt-out NEMOCHONK_WIDE_PREFILL=0 and Full-Resident stay at 512.
+        assert_eq!(schedule(1150, false, false), vec![512, 512, 126]);
+        assert_eq!(schedule(1150, true, true), vec![512, 512, 126]);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 18: Fused Wide-Residual Write+Read+RMSNorm Live GPU Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_fused_wide_res_write_read_norm_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let dim = 3072usize;
+        let mut seed = 0x1357_2468_ABCD_EF01u64;
+
+        let hc_mix: Vec<f32> = vec![
+            0.97, 0.0, 0.0,
+            0.0, 1.03, 0.0,
+            0.0, 0.0, 0.91,
+        ];
+        let hc_write: Vec<f32> = vec![0.45, -0.32, 0.61];
+        let hc_next_read: Vec<f32> = vec![0.28, 0.54, -0.19];
+        let next_norm_w: Vec<f32> = (0..dim).map(|_| 0.8 + 0.4 * lcg_f32(&mut seed)).collect();
+
+        let mix_buf = MtlBuffer::from_slice(dev, &hc_mix).unwrap();
+        let wr_buf = MtlBuffer::from_slice(dev, &hc_write).unwrap();
+        let rd_buf = MtlBuffer::from_slice(dev, &hc_next_read).unwrap();
+        let nw_buf = MtlBuffer::from_slice(dev, &next_norm_w).unwrap();
+
+        for &rows in &[1usize, 5usize] {
+            let init_streams: Vec<f32> = (0..rows * 3 * dim)
+                .map(|_| lcg_f32(&mut seed) * 0.7)
+                .collect();
+            let routed: Vec<u16> = (0..rows * dim)
+                .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.5))
+                .collect();
+            let shared: Vec<u16> = (0..rows * dim)
+                .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.5))
+                .collect();
+
+            let r_buf = MtlBuffer::from_slice(dev, &routed).unwrap();
+            let s_buf = MtlBuffer::from_slice(dev, &shared).unwrap();
+
+            // 1. In-place `ncr_write_bf16_read_norm` vs `ncr_write_bf16` + `ncr_read_norm`
+            let st_ref = MtlBuffer::from_slice(dev, &init_streams).unwrap();
+            let st_fus = MtlBuffer::from_slice(dev, &init_streams).unwrap();
+            let nm_ref = MtlBuffer::alloc(dev, rows * dim * 2).unwrap();
+            let nm_fus = MtlBuffer::alloc(dev, rows * dim * 2).unwrap();
+
+            // 2. Out-of-place `ncr_write_sum_bf16_read_norm` vs `ncr_write_sum_bf16` + `ncr_read_norm`
+            let st_src = MtlBuffer::from_slice(dev, &init_streams).unwrap();
+            let st_sum_ref = MtlBuffer::alloc(dev, rows * 3 * dim * 4).unwrap();
+            let st_sum_fus = MtlBuffer::alloc(dev, rows * 3 * dim * 4).unwrap();
+            let nm_sum_ref = MtlBuffer::alloc(dev, rows * dim * 2).unwrap();
+            let nm_sum_fus = MtlBuffer::alloc(dev, rows * dim * 2).unwrap();
+
+            let wp = NcrWriteParams { rows: rows as u32, dim: dim as u32, pad0: 0, pad1: 0 };
+            let rp = NcrReadParams { rows: rows as u32, dim: dim as u32, row_offset: 0, eps: 1e-5 };
+            let wrp = NcrWriteReadParams { rows: rows as u32, dim: dim as u32, eps: 1e-5, pad0: 0 };
+
+            run_cb(&ctx, |enc| {
+                // Separate single-update path
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ncr_write_bf16").unwrap(),
+                    &[(st_ref.raw(), 0), (r_buf.raw(), 0), (mix_buf.raw(), 0), (wr_buf.raw(), 0), (st_ref.raw(), 0)],
+                    &[(5, bytemuck::bytes_of(&wp))],
+                    (dim.div_ceil(256), rows, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ncr_read_norm").unwrap(),
+                    &[(st_ref.raw(), 0), (rd_buf.raw(), 0), (nw_buf.raw(), 0), (nm_ref.raw(), 0)],
+                    &[(4, bytemuck::bytes_of(&rp))],
+                    (rows, 1, 1),
+                    (256, 1, 1),
+                );
+
+                // Fused single-update path (in-place!)
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ncr_write_bf16_read_norm").unwrap(),
+                    &[
+                        (st_fus.raw(), 0), (r_buf.raw(), 0), (mix_buf.raw(), 0), (wr_buf.raw(), 0),
+                        (st_fus.raw(), 0), (rd_buf.raw(), 0), (nw_buf.raw(), 0), (nm_fus.raw(), 0),
+                    ],
+                    &[(8, bytemuck::bytes_of(&wrp))],
+                    (rows, 1, 1),
+                    (256, 1, 1),
+                );
+
+                // Separate MoE sum-update path
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ncr_write_sum_bf16").unwrap(),
+                    &[
+                        (st_src.raw(), 0), (r_buf.raw(), 0), (s_buf.raw(), 0),
+                        (mix_buf.raw(), 0), (wr_buf.raw(), 0), (st_sum_ref.raw(), 0),
+                    ],
+                    &[(6, bytemuck::bytes_of(&wp))],
+                    (dim.div_ceil(256), rows, 1),
+                    (256, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ncr_read_norm").unwrap(),
+                    &[(st_sum_ref.raw(), 0), (rd_buf.raw(), 0), (nw_buf.raw(), 0), (nm_sum_ref.raw(), 0)],
+                    &[(4, bytemuck::bytes_of(&rp))],
+                    (rows, 1, 1),
+                    (256, 1, 1),
+                );
+
+                // Fused MoE sum-update path
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ncr_write_sum_bf16_read_norm").unwrap(),
+                    &[
+                        (st_src.raw(), 0), (r_buf.raw(), 0), (s_buf.raw(), 0),
+                        (mix_buf.raw(), 0), (wr_buf.raw(), 0), (st_sum_fus.raw(), 0),
+                        (rd_buf.raw(), 0), (nw_buf.raw(), 0), (nm_sum_fus.raw(), 0),
+                    ],
+                    &[(9, bytemuck::bytes_of(&wrp))],
+                    (rows, 1, 1),
+                    (256, 1, 1),
+                );
+            });
+
+            let max_diff_f32 = |a: &[f32], b: &[f32]| -> f32 {
+                a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            };
+            let max_diff_bf16 = |a: &[u16], b: &[u16]| -> f32 {
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(&x, &y)| (bf16_to_f32(x) - bf16_to_f32(y)).abs())
+                    .fold(0.0f32, f32::max)
+            };
+
+            let d_st = max_diff_f32(st_ref.as_slice::<f32>(rows * 3 * dim), st_fus.as_slice::<f32>(rows * 3 * dim));
+            let d_nm = max_diff_bf16(nm_ref.as_slice::<u16>(rows * dim), nm_fus.as_slice::<u16>(rows * dim));
+            assert!(d_st < 1e-5, "ncr_write_bf16_read_norm streams max_abs={d_st} (rows={rows})");
+            assert!(d_nm < 1e-5, "ncr_write_bf16_read_norm norm_out max_abs={d_nm} (rows={rows})");
+
+            let d_sst = max_diff_f32(st_sum_ref.as_slice::<f32>(rows * 3 * dim), st_sum_fus.as_slice::<f32>(rows * 3 * dim));
+            let d_snm = max_diff_bf16(nm_sum_ref.as_slice::<u16>(rows * dim), nm_sum_fus.as_slice::<u16>(rows * dim));
+            assert!(d_sst < 1e-5, "ncr_write_sum_bf16_read_norm streams max_abs={d_sst} (rows={rows})");
+            assert!(d_snm < 1e-5, "ncr_write_sum_bf16_read_norm norm_out max_abs={d_snm} (rows={rows})");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 19: Lossless ClampedReLU2 90%-Zero Sparse w2 0-ULP GPU Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_sparse_w2_zero_skip_0ulp_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let iq_tbl = MtlBuffer::from_slice(dev, &build_iq_tables_gpu_bytes()).unwrap();
+        let mut seed = 0x9090_0000_CAFE_BABEu64;
+
+        let (rows, k_used, k_dim, n_out) = (2usize, 4usize, 1024usize, 256usize);
+        let total_slots = rows * k_used;
+
+        // Build realistic ~90%-zero ClampedReLU2 activations with full 16-elem zero chunks,
+        // partial 4-elem zero sub-chunks, and explicit -0.0 BF16 (0x8000) values!
+        let mut h_bf16 = vec![0u16; total_slots * k_dim];
+        for i in 0..h_bf16.len() {
+            let r = lcg_next(&mut seed) % 100;
+            if r < 10 {
+                let raw = (lcg_f32(&mut seed).abs() + 0.05) * 4.0;
+                let t = 16.0 * (raw * 0.0625f32).min(20.0).tanh();
+                h_bf16[i] = f32_to_bf16_rne(t * t);
+            } else if r == 99 {
+                h_bf16[i] = 0x8000u16; // -0.0 BF16 safety check
+            } else {
+                h_bf16[i] = 0x0000u16; // +0.0 BF16
+            }
+        }
+        // Force an entire 256-elem superblock to zero on slot 0 to verify whole-chunk skipping
+        for c in 0..256 {
+            h_bf16[c] = 0;
+        }
+        let topk_ids: Vec<u32> = vec![0, 1, 2, 3, 3, 2, 1, 0];
+        let slot_map: Vec<u32> = vec![0, 1, 2, 3];
+
+        let h_buf = MtlBuffer::from_slice(dev, &h_bf16).unwrap();
+        let ids_buf = MtlBuffer::from_slice(dev, &topk_ids).unwrap();
+        let sm_buf = MtlBuffer::from_slice(dev, &slot_map).unwrap();
+
+        for &dt in &[
+            GgmlType::IQ3_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ4_XS,
+            GgmlType::Q4_K,
+        ] {
+            let suf = nc_moe_quant_suffix(dt).unwrap();
+            let blk_b = dt.block_bytes();
+            let row_b = dt.row_bytes(k_dim);
+            let exp_b = n_out * row_b;
+            let mut raw = vec![0u8; 4 * exp_b];
+            for e in 0..4usize {
+                for r in 0..n_out {
+                    for sb in 0..(k_dim / 256) {
+                        let off = e * exp_b + r * row_b + sb * blk_b;
+                        raw[off..off + 2].copy_from_slice(&f16::from_f32(0.02 + 0.005 * e as f32).to_le_bytes());
+                        if dt == GgmlType::Q4_K {
+                            raw[off + 2..off + 4].copy_from_slice(&f16::from_f32(0.01).to_le_bytes());
+                            for j in 4..blk_b {
+                                raw[off + j] = (lcg_next(&mut seed) & 0xFF) as u8;
+                            }
+                        } else {
+                            for j in 2..blk_b {
+                                raw[off + j] = (lcg_next(&mut seed) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            let w_buf = MtlBuffer::from_slice(dev, &raw).unwrap();
+            let y_dense = MtlBuffer::alloc(dev, total_slots * n_out * 4).unwrap();
+            let y_sp = MtlBuffer::alloc(dev, total_slots * n_out * 4).unwrap();
+            let y_nt_sp = MtlBuffer::alloc(dev, total_slots * n_out * 4).unwrap();
+
+            let p = NcmMoeParams {
+                rows: rows as u32,
+                k_dim: k_dim as u32,
+                n_out: n_out as u32,
+                k_used: k_used as u32,
+                use_slot_map: 1,
+                use_active_tiles: 0,
+                exp_stride: exp_b as u64,
+                extra_off: 0,
+                active_tile_count: 0,
+                fast_stage: 0,
+            };
+
+            run_cb(&ctx, |enc| {
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(&format!("ncm_moe_down_{suf}_decode")).unwrap(),
+                    &[(h_buf.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (y_dense.raw(), 0)],
+                    &[(6, bytemuck::bytes_of(&p))],
+                    (n_out.div_ceil(16), k_used, rows),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(&format!("ncm_moe_down_{suf}_decode_sp")).unwrap(),
+                    &[(h_buf.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (y_sp.raw(), 0)],
+                    &[(6, bytemuck::bytes_of(&p))],
+                    (n_out.div_ceil(16), k_used, rows),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(&format!("ncm_moe_down_{suf}_decode_nt_sp")).unwrap(),
+                    &[(h_buf.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (y_nt_sp.raw(), 0)],
+                    &[(6, bytemuck::bytes_of(&p))],
+                    (n_out.div_ceil(16), k_used, rows),
+                    (128, 1, 1),
+                );
+            });
+
+            let yd = y_dense.as_slice::<f32>(total_slots * n_out);
+            let ys = y_sp.as_slice::<f32>(total_slots * n_out);
+            let yn = y_nt_sp.as_slice::<f32>(total_slots * n_out);
+            let max_sp = yd.iter().zip(ys.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_nt = yd.iter().zip(yn.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert_eq!(max_sp, 0.0, "{dt:?} sparse w2 (_sp) MUST be exact 0-ULP vs dense, got max_abs={max_sp}");
+            assert_eq!(max_nt, 0.0, "{dt:?} sparse w2 (_nt_sp) MUST be exact 0-ULP vs dense, got max_abs={max_nt}");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 20: Apple7/8 Register-Tile `half4` + Single-XOR IQ Grid GPU Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_iq_regtile_half4_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let iq_tbl = MtlBuffer::from_slice(dev, &build_iq_tables_gpu_bytes()).unwrap();
+        let mut seed = 0x4841_4C46_3452_5431u64;
+
+        let (rows, k_used, l_dim, i_dim) = (1usize, 4usize, 256usize, 512usize);
+        let x_bf16: Vec<u16> = (0..rows * l_dim)
+            .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.5))
+            .collect();
+        let topk_ids: Vec<u32> = vec![0, 1, 2, 3];
+        let slot_map: Vec<u32> = vec![0, 1, 2, 3];
+        let x_buf = MtlBuffer::from_slice(dev, &x_bf16).unwrap();
+        let ids_buf = MtlBuffer::from_slice(dev, &topk_ids).unwrap();
+        let sm_buf = MtlBuffer::from_slice(dev, &slot_map).unwrap();
+
+        for &dt in &[
+            GgmlType::IQ3_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_XXS,
+        ] {
+            let suf = nc_moe_quant_suffix(dt).unwrap();
+            let blk_b = dt.block_bytes();
+            let up_rb = dt.row_bytes(l_dim);
+            let dn_rb = dt.row_bytes(i_dim);
+            let up_exp_b = i_dim * up_rb;
+            let dn_exp_b = l_dim * dn_rb;
+            let stride = up_exp_b + dn_exp_b;
+            let mut raw = vec![0u8; k_used * stride];
+            for e in 0..k_used {
+                for r in 0..i_dim {
+                    for sb in 0..(l_dim / 256) {
+                        let off = e * stride + r * up_rb + sb * blk_b;
+                        raw[off..off + 2].copy_from_slice(&f16::from_f32(0.03).to_le_bytes());
+                        for j in 2..blk_b {
+                            raw[off + j] = (lcg_next(&mut seed) & 0xFF) as u8;
+                        }
+                    }
+                }
+                for r in 0..l_dim {
+                    for sb in 0..(i_dim / 256) {
+                        let off = e * stride + up_exp_b + r * dn_rb + sb * blk_b;
+                        raw[off..off + 2].copy_from_slice(&f16::from_f32(0.02).to_le_bytes());
+                        for j in 2..blk_b {
+                            raw[off + j] = (lcg_next(&mut seed) & 0xFF) as u8;
+                        }
+                    }
+                }
+            }
+            let w_buf = MtlBuffer::from_slice(dev, &raw).unwrap();
+            let h_ref = MtlBuffer::alloc(dev, k_used * i_dim * 2).unwrap();
+            let h_rt = MtlBuffer::alloc(dev, k_used * i_dim * 2).unwrap();
+            let y_ref = MtlBuffer::alloc(dev, k_used * l_dim * 4).unwrap();
+            let y_rt = MtlBuffer::alloc(dev, k_used * l_dim * 4).unwrap();
+            let y_rt_sp = MtlBuffer::alloc(dev, k_used * l_dim * 4).unwrap();
+
+            let up_p = NcmMoeParams {
+                rows: rows as u32,
+                k_dim: l_dim as u32,
+                n_out: i_dim as u32,
+                k_used: k_used as u32,
+                use_slot_map: 1,
+                use_active_tiles: 0,
+                exp_stride: stride as u64,
+                extra_off: 0,
+                active_tile_count: 0,
+                fast_stage: 0,
+            };
+            let dn_p = NcmMoeParams {
+                k_dim: i_dim as u32,
+                n_out: l_dim as u32,
+                extra_off: up_exp_b as u64,
+                ..up_p
+            };
+
+            run_cb(&ctx, |enc| {
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(&format!("ncm_moe_up_{suf}_decode")).unwrap(),
+                    &[(x_buf.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (h_ref.raw(), 0)],
+                    &[(6, bytemuck::bytes_of(&up_p))],
+                    (i_dim.div_ceil(16), k_used, rows),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(&format!("ncm_moe_up_{suf}_decode_rt")).unwrap(),
+                    &[(x_buf.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (h_rt.raw(), 0)],
+                    &[(6, bytemuck::bytes_of(&up_p))],
+                    (i_dim.div_ceil(16), k_used, rows),
+                    (128, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                // Feed identical `h_ref` to down ref / rt / rt_sp so we isolate `nc_dot4_grid_h4` accuracy!
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(&format!("ncm_moe_down_{suf}_decode")).unwrap(),
+                    &[(h_ref.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (y_ref.raw(), 0)],
+                    &[(6, bytemuck::bytes_of(&dn_p))],
+                    (l_dim.div_ceil(16), k_used, rows),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(&format!("ncm_moe_down_{suf}_decode_rt")).unwrap(),
+                    &[(h_ref.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (y_rt.raw(), 0)],
+                    &[(6, bytemuck::bytes_of(&dn_p))],
+                    (l_dim.div_ceil(16), k_used, rows),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_3d(
+                    enc,
+                    ctx.pipeline(&format!("ncm_moe_down_{suf}_decode_rt_sp")).unwrap(),
+                    &[(h_ref.raw(), 0), (w_buf.raw(), 0), (iq_tbl.raw(), 0), (ids_buf.raw(), 0), (sm_buf.raw(), 0), (y_rt_sp.raw(), 0)],
+                    &[(6, bytemuck::bytes_of(&dn_p))],
+                    (l_dim.div_ceil(16), k_used, rows),
+                    (128, 1, 1),
+                );
+            });
+
+            // Verify UP (< 1e-2 BF16 rel; BF16 itself has ~4e-3 ULP) and DOWN FP32 (< 1e-3 rel)!
+            let hr = h_ref.as_slice::<u16>(k_used * i_dim);
+            let hrt = h_rt.as_slice::<u16>(k_used * i_dim);
+            let mut h_l2_err = 0.0f64;
+            let mut h_l2_ref = 0.0f64;
+            for i in 0..hr.len() {
+                let a = bf16_to_f32(hr[i]) as f64;
+                let b = bf16_to_f32(hrt[i]) as f64;
+                h_l2_err += (a - b) * (a - b);
+                h_l2_ref += a * a;
+            }
+            let h_rel = (h_l2_err / h_l2_ref.max(1e-12)).sqrt();
+            assert!(h_rel < 1e-3, "{dt:?} _decode_rt UP rel L2 error {h_rel} >= 1e-3");
+
+            let yr = y_ref.as_slice::<f32>(k_used * l_dim);
+            let yrt = y_rt.as_slice::<f32>(k_used * l_dim);
+            let yrt_sp = y_rt_sp.as_slice::<f32>(k_used * l_dim);
+            let mut y_l2_err = 0.0f64;
+            let mut y_l2_sp_err = 0.0f64;
+            let mut y_l2_ref = 0.0f64;
+            for i in 0..yr.len() {
+                let a = yr[i] as f64;
+                let b = yrt[i] as f64;
+                let c = yrt_sp[i] as f64;
+                y_l2_err += (a - b) * (a - b);
+                y_l2_sp_err += (b - c) * (b - c);
+                y_l2_ref += a * a;
+            }
+            let y_rel = (y_l2_err / y_l2_ref.max(1e-12)).sqrt();
+            let y_sp_rel = (y_l2_sp_err / y_l2_ref.max(1e-12)).sqrt();
+            assert!(y_rel < 1e-3, "{dt:?} _decode_rt DOWN rel L2 error {y_rel} >= 1e-3");
+            assert!(y_sp_rel < 1e-5, "{dt:?} _decode_rt_sp vs _decode_rt rel L2 error {y_sp_rel} >= 1e-5");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 21: `trim8` Ragged MoE MMA Padding Skip 0-ULP Bit-Exact Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_trim8_ragged_moe_0ulp_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let iq_tbl = MtlBuffer::from_slice(dev, &build_iq_tables_gpu_bytes()).unwrap();
+        let mut seed = 0x7711_8822_9933_AA44u64;
+
+        // Exercise EVERY boundary m_cnt in {1, 5, 8, 12, 16, 20, 32}!
+        let m_counts: &[usize] = &[1, 5, 8, 12, 16, 20, 32];
+        let total_slots: usize = m_counts.iter().sum(); // 94 slots across 7 experts
+        let n_e = m_counts.len();
+        let (l_dim, i_dim) = (256usize, 256usize);
+        let dt = GgmlType::IQ3_XXS;
+        let up_rb = dt.row_bytes(l_dim);
+        let dn_rb = dt.row_bytes(i_dim);
+        let up_exp_b = i_dim * up_rb;
+        let dn_exp_b = l_dim * dn_rb;
+        let stride = up_exp_b + dn_exp_b;
+        let blk_b = dt.block_bytes();
+
+        let mut raw_exp = vec![0u8; n_e * stride];
+        for e in 0..n_e {
+            for r in 0..i_dim {
+                let off = e * stride + r * up_rb;
+                raw_exp[off..off + 2].copy_from_slice(&f16::from_f32(0.025 + 0.002 * e as f32).to_le_bytes());
+                for j in 2..blk_b {
+                    raw_exp[off + j] = (lcg_next(&mut seed) & 0xFF) as u8;
+                }
+            }
+            for r in 0..l_dim {
+                let off = e * stride + up_exp_b + r * dn_rb;
+                raw_exp[off..off + 2].copy_from_slice(&f16::from_f32(0.018 + 0.002 * e as f32).to_le_bytes());
+                for j in 2..blk_b {
+                    raw_exp[off + j] = (lcg_next(&mut seed) & 0xFF) as u8;
+                }
+            }
+        }
+
+        // Build `topk_ids` where expert `e` appears exactly `m_counts[e]` times!
+        let mut topk_ids = Vec::with_capacity(total_slots);
+        for (e, &cnt) in m_counts.iter().enumerate() {
+            topk_ids.extend(std::iter::repeat_n(e as u32, cnt));
+        }
+        let lat_bf16: Vec<u16> = (0..total_slots * l_dim)
+            .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.4))
+            .collect();
+
+        let lat_buf = MtlBuffer::from_slice(dev, &lat_bf16).unwrap();
+        let raw_buf = MtlBuffer::from_slice(dev, &raw_exp).unwrap();
+        let ids_buf = MtlBuffer::from_slice(dev, &topk_ids).unwrap();
+        let dummy_map = MtlBuffer::from_slice(dev, &vec![0u32; 512]).unwrap();
+
+        let grp_slots = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+        let grp_toks = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+        let grp_exp = MtlBuffer::alloc(dev, 64 * 4).unwrap();
+        let grp_st = MtlBuffer::alloc(dev, 64 * 4).unwrap();
+        let grp_cnt = MtlBuffer::alloc(dev, 64 * 4).unwrap();
+        let grp_meta = MtlBuffer::alloc(dev, 16).unwrap();
+
+        let gbp = NcmGroupBuildParams {
+            total_slots: total_slots as u32,
+            n_expert: n_e as u32,
+            tile_bt: 32,
+            k_used: 1,
+        };
+
+        let h_off = MtlBuffer::alloc(dev, total_slots * i_dim * 2).unwrap();
+        let y_off = MtlBuffer::alloc(dev, total_slots * l_dim * 4).unwrap();
+        let h_on = MtlBuffer::alloc(dev, total_slots * i_dim * 2).unwrap();
+        let y_on = MtlBuffer::alloc(dev, total_slots * l_dim * 4).unwrap();
+        let h_tg_on = MtlBuffer::alloc(dev, total_slots * i_dim * 2).unwrap();
+        let y_tg_on = MtlBuffer::alloc(dev, total_slots * l_dim * 4).unwrap();
+
+        let up_p_off = NcmMoeParams {
+            rows: total_slots as u32,
+            k_dim: l_dim as u32,
+            n_out: i_dim as u32,
+            k_used: 1,
+            use_slot_map: 0,
+            use_active_tiles: 0,
+            exp_stride: stride as u64,
+            extra_off: 0,
+            active_tile_count: 0,
+            fast_stage: 1,
+        };
+        let dn_p_off = NcmMoeParams {
+            k_dim: i_dim as u32,
+            n_out: l_dim as u32,
+            extra_off: up_exp_b as u64,
+            ..up_p_off
+        };
+        let up_p_on = NcmMoeParams { fast_stage: 1 | 4, ..up_p_off };
+        let dn_p_on = NcmMoeParams { fast_stage: 1 | 4, ..dn_p_off };
+
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ncm_moe_group_build").unwrap(),
+                &[
+                    (ids_buf.raw(), 0), (grp_slots.raw(), 0), (grp_toks.raw(), 0),
+                    (grp_exp.raw(), 0), (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&gbp))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+
+            // Baseline (trim8 OFF)
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ncm_moe_up_iq3xxs_grouped").unwrap(),
+                &[
+                    (lat_buf.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
+                    (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
+                    (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
+                    (dummy_map.raw(), 0), (h_off.raw(), 0), (grp_meta.raw(), 0),
+                ],
+                &[(12, bytemuck::bytes_of(&up_p_off))],
+                (i_dim.div_ceil(32), n_e, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ncm_moe_down_iq3xxs_grouped").unwrap(),
+                &[
+                    (h_off.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
+                    (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
+                    (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
+                    (dummy_map.raw(), 0), (y_off.raw(), 0), (grp_meta.raw(), 0),
+                ],
+                &[(12, bytemuck::bytes_of(&dn_p_off))],
+                (l_dim.div_ceil(32), n_e, 1),
+                (128, 1, 1),
+            );
+
+            // trim8 ON (standard grouped)
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ncm_moe_up_iq3xxs_grouped").unwrap(),
+                &[
+                    (lat_buf.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
+                    (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
+                    (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
+                    (dummy_map.raw(), 0), (h_on.raw(), 0), (grp_meta.raw(), 0),
+                ],
+                &[(12, bytemuck::bytes_of(&up_p_on))],
+                (i_dim.div_ceil(32), n_e, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ncm_moe_down_iq3xxs_grouped").unwrap(),
+                &[
+                    (h_on.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
+                    (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
+                    (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
+                    (dummy_map.raw(), 0), (y_on.raw(), 0), (grp_meta.raw(), 0),
+                ],
+                &[(12, bytemuck::bytes_of(&dn_p_on))],
+                (l_dim.div_ceil(32), n_e, 1),
+                (128, 1, 1),
+            );
+
+            // trim8 ON (_grouped_tg)
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ncm_moe_up_iq3xxs_grouped_tg").unwrap(),
+                &[
+                    (lat_buf.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
+                    (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
+                    (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
+                    (dummy_map.raw(), 0), (h_tg_on.raw(), 0), (grp_meta.raw(), 0),
+                ],
+                &[(12, bytemuck::bytes_of(&up_p_on))],
+                (i_dim.div_ceil(32), n_e, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ncm_moe_down_iq3xxs_grouped_tg").unwrap(),
+                &[
+                    (h_tg_on.raw(), 0), (raw_buf.raw(), 0), (iq_tbl.raw(), 0),
+                    (grp_slots.raw(), 0), (grp_toks.raw(), 0), (grp_exp.raw(), 0),
+                    (grp_st.raw(), 0), (grp_cnt.raw(), 0), (grp_meta.raw(), 0),
+                    (dummy_map.raw(), 0), (y_tg_on.raw(), 0), (grp_meta.raw(), 0),
+                ],
+                &[(12, bytemuck::bytes_of(&dn_p_on))],
+                (l_dim.div_ceil(32), n_e, 1),
+                (128, 1, 1),
+            );
+        });
+
+        let tile_cnts = grp_cnt.as_slice::<u32>(n_e);
+        let expected_cnts: Vec<u32> = m_counts.iter().map(|&c| c as u32).collect();
+        assert_eq!(tile_cnts, expected_cnts.as_slice());
+
+        assert_eq!(
+            h_on.as_slice::<u16>(total_slots * i_dim),
+            h_off.as_slice::<u16>(total_slots * i_dim),
+            "trim8 grouped UP must be 0-ULP bit-exact across m_cnt in {{1,5,8,12,16,20,32}}"
+        );
+        assert_eq!(
+            y_on.as_slice::<u32>(total_slots * l_dim),
+            y_off.as_slice::<u32>(total_slots * l_dim),
+            "trim8 grouped DOWN must be 0-ULP bit-exact across m_cnt in {{1,5,8,12,16,20,32}}"
+        );
+        assert_eq!(
+            h_tg_on.as_slice::<u16>(total_slots * i_dim),
+            h_off.as_slice::<u16>(total_slots * i_dim),
+            "trim8 grouped_tg UP must be 0-ULP bit-exact"
+        );
+        assert_eq!(
+            y_tg_on.as_slice::<u32>(total_slots * l_dim),
+            y_off.as_slice::<u32>(total_slots * l_dim),
+            "trim8 grouped_tg DOWN must be 0-ULP bit-exact"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 22: Fast DSA MQA-16 (Tiled Prefill + 1h Split-K Decode) & H4 Indexer Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_fast_dsa_mqa16_and_h4_indexer_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let (hq, d_head, hi, di, topk) = (16usize, 256usize, 4usize, 128usize, 2048usize);
+        let kv_len = 2304usize;
+        let q_rows = 37usize; // spans 3 row tiles (16 + 16 + 5) to exercise partial + causal early-out tiles!
+        let pos0 = kv_len - q_rows;
+        let mut seed = 0xD5A0_FA57_4834_1616u64;
+
+        // 1. H4 FP32 MMA Tiled Indexer (`nca_index_score_tiled_h4`) vs `nca_index_score_decode`
+        //    on BOTH causal prefill (`pos0 = 0`, heavy upper-triangular early-out!) AND suffix (`pos0 = kv_len - q_rows`).
+        let ik_raw: Vec<u16> = (0..kv_len * di).map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 2.5)).collect();
+        let kn_w: Vec<f32> = (0..di).map(|_| 0.9 + 0.2 * lcg_f32(&mut seed)).collect();
+        let kn_b: Vec<f32> = (0..di).map(|_| 0.1 * lcg_f32(&mut seed)).collect();
+        let iq: Vec<u16> = (0..q_rows * hi * di).map(|_| f32_to_bf16_rne(lcg_f32(&mut seed))).collect();
+        let iw: Vec<f32> = (0..q_rows * hi).map(|_| 0.2 + lcg_f32(&mut seed).abs()).collect();
+
+        let ik_raw_buf = MtlBuffer::from_slice(dev, &ik_raw).unwrap();
+        let kn_w_buf = MtlBuffer::from_slice(dev, &kn_w).unwrap();
+        let kn_b_buf = MtlBuffer::from_slice(dev, &kn_b).unwrap();
+        let ik_fp8_buf = MtlBuffer::alloc(dev, kv_len * di).unwrap();
+        let iks_buf = MtlBuffer::alloc(dev, kv_len * 4).unwrap();
+        let iq_buf = MtlBuffer::from_slice(dev, &iq).unwrap();
+        let iw_buf = MtlBuffer::from_slice(dev, &iw).unwrap();
+
+        let scores_ref = MtlBuffer::alloc(dev, q_rows * kv_len * 4).unwrap();
+        let scores_h4 = MtlBuffer::alloc(dev, q_rows * kv_len * 4).unwrap();
+        let topk_buf = MtlBuffer::alloc(dev, q_rows * topk * 4).unwrap();
+
+        let ikp = NcaIndexKeyParams { rows: kv_len as u32, dim: di as u32, pos0: 0, eps: 1e-6 };
+        let iscale = 1.0f32 / (16.0f32 * std::f32::consts::SQRT_2);
+
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nca_index_key_fp8").unwrap(),
+                &[
+                    (ik_raw_buf.raw(), 0), (kn_w_buf.raw(), 0), (kn_b_buf.raw(), 0),
+                    (ik_fp8_buf.raw(), 0), (iks_buf.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&ikp))],
+                (kv_len, 1, 1),
+                (32, 1, 1),
+            );
+        });
+
+        for &(case_kv, case_pos0) in &[(q_rows, 0usize), (kv_len, pos0)] {
+            let iscore_p = NcaIndexScoreParams {
+                rows: q_rows as u32,
+                kv_len: case_kv as u32,
+                pos0: case_pos0 as u32,
+                iscale,
+            };
+            run_cb(&ctx, |enc| {
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("nca_index_score_decode").unwrap(),
+                    &[(iq_buf.raw(), 0), (iw_buf.raw(), 0), (ik_fp8_buf.raw(), 0), (iks_buf.raw(), 0), (scores_ref.raw(), 0)],
+                    &[(5, bytemuck::bytes_of(&iscore_p))],
+                    (case_kv.div_ceil(4), q_rows, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("nca_index_score_tiled_h4").unwrap(),
+                    &[(iq_buf.raw(), 0), (iw_buf.raw(), 0), (ik_fp8_buf.raw(), 0), (iks_buf.raw(), 0), (scores_h4.raw(), 0)],
+                    &[(5, bytemuck::bytes_of(&iscore_p))],
+                    (case_kv.div_ceil(32), q_rows.div_ceil(16), 1),
+                    (128, 1, 1),
+                );
+            });
+
+            let s_ref = scores_ref.as_slice::<f32>(q_rows * case_kv);
+            let s_h4 = scores_h4.as_slice::<f32>(q_rows * case_kv);
+            let mut max_abs = 0.0f32;
+            for r in 0..q_rows {
+                for l in 0..case_kv {
+                    let idx = r * case_kv + l;
+                    if l > case_pos0 + r {
+                        assert!(
+                            s_h4[idx].is_infinite() && s_h4[idx].is_sign_negative(),
+                            "h4 indexer causal mask failed at r={r} l={l} (pos0={case_pos0})"
+                        );
+                    } else {
+                        max_abs = max_abs.max((s_ref[idx] - s_h4[idx]).abs());
+                    }
+                }
+            }
+            assert!(
+                max_abs < 1e-4,
+                "nca_index_score_tiled_h4 max_abs={max_abs} >= 1e-4 (kv={case_kv}, pos0={case_pos0})"
+            );
+        }
+
+        // Select top-2048 indices for sparse MQA-16 parity check
+        let sel_p = NcaSelectTopkParams {
+            rows: q_rows as u32,
+            kv_len: kv_len as u32,
+            pos0: pos0 as u32,
+            topk: topk as u32,
+        };
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nca_select_top2048").unwrap(),
+                &[(scores_h4.raw(), 0), (topk_buf.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&sel_p))],
+                (q_rows, 1, 1),
+                (256, 1, 1),
+            );
+        });
+
+        // 2. MQA-16 Tiled Prefill (`nca_attend_mqa16_tiled`, rows=12) AND T=1 1h Split-K Decode
+        //    (`nca_attend_mqa16_dec1h` + `nca_attend_mqa16_reduce`) vs `nca_attend_mqa16`!
+        let prefill_rows = 12usize;
+        let q_att: Vec<u16> = (0..prefill_rows * hq * d_head)
+            .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.4))
+            .collect();
+        let k_cache: Vec<u16> = (0..kv_len * d_head)
+            .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.4))
+            .collect();
+        let v_cache: Vec<u16> = (0..kv_len * d_head)
+            .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.4))
+            .collect();
+
+        let qa_buf = MtlBuffer::from_slice(dev, &q_att).unwrap();
+        let kc_buf = MtlBuffer::from_slice(dev, &k_cache).unwrap();
+        let vc_buf = MtlBuffer::from_slice(dev, &v_cache).unwrap();
+
+        let out_ref = MtlBuffer::alloc(dev, prefill_rows * hq * d_head * 2).unwrap();
+        let out_tiled = MtlBuffer::alloc(dev, prefill_rows * hq * d_head * 2).unwrap();
+        let out_dec1h = MtlBuffer::alloc(dev, hq * d_head * 2).unwrap();
+        let part_o = MtlBuffer::alloc(dev, prefill_rows * hq * 8 * d_head * 4).unwrap();
+        let part_ml = MtlBuffer::alloc(dev, prefill_rows * hq * 8 * 8).unwrap();
+
+        // 2a. Dense prefill (kv_len = 512) & Sparse prefill (kv_len = 2304, topk = 2048)
+        for &(is_sparse, eff_kv, eff_pos0) in &[(0u32, 512usize, 500usize), (1u32, kv_len, pos0)] {
+            let ap = NcaAttnParams {
+                rows: prefill_rows as u32,
+                kv_len: eff_kv as u32,
+                pos0: eff_pos0 as u32,
+                topk: topk as u32,
+                n_splits: 1,
+                scale: 0.0625,
+                is_sparse,
+                pad0: 0,
+            };
+            run_cb(&ctx, |enc| {
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("nca_attend_mqa16").unwrap(),
+                    &[
+                        (qa_buf.raw(), 0), (kc_buf.raw(), 0), (vc_buf.raw(), 0),
+                        (topk_buf.raw(), 0), (out_ref.raw(), 0), (part_o.raw(), 0), (part_ml.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&ap))],
+                    (1, prefill_rows, 1),
+                    (512, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("nca_attend_mqa16_tiled").unwrap(),
+                    &[
+                        (qa_buf.raw(), 0), (kc_buf.raw(), 0), (vc_buf.raw(), 0),
+                        (topk_buf.raw(), 0), (out_tiled.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&ap))],
+                    (prefill_rows, 1, 1),
+                    (128, 1, 1),
+                );
+            });
+            let r_sl = out_ref.as_slice::<u16>(prefill_rows * hq * d_head);
+            let t_sl = out_tiled.as_slice::<u16>(prefill_rows * hq * d_head);
+            let mut max_abs = 0.0f32;
+            for i in 0..r_sl.len() {
+                max_abs = max_abs.max((bf16_to_f32(r_sl[i]) - bf16_to_f32(t_sl[i])).abs());
+            }
+            assert!(
+                max_abs < 1e-4,
+                "nca_attend_mqa16_tiled (sparse={is_sparse}) max_abs={max_abs} >= 1e-4"
+            );
+        }
+
+        // 2b. T=1 Decode 1-head-per-TG Split-K (`n_splits=1` dense and `n_splits=8` sparse!)
+        for &(is_sparse, eff_kv, eff_pos0, n_splits) in &[
+            (0u32, 96usize, 95usize, 1usize),
+            (1u32, kv_len, pos0, 8usize),
+        ] {
+            let ap_ref = NcaAttnParams {
+                rows: 1,
+                kv_len: eff_kv as u32,
+                pos0: eff_pos0 as u32,
+                topk: topk as u32,
+                n_splits: 1,
+                scale: 0.0625,
+                is_sparse,
+                pad0: 0,
+            };
+            let ap_1h = NcaAttnParams { n_splits: n_splits as u32, ..ap_ref };
+            run_cb(&ctx, |enc| {
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("nca_attend_mqa16").unwrap(),
+                    &[
+                        (qa_buf.raw(), 0), (kc_buf.raw(), 0), (vc_buf.raw(), 0),
+                        (topk_buf.raw(), 0), (out_ref.raw(), 0), (part_o.raw(), 0), (part_ml.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&ap_ref))],
+                    (1, 1, 1),
+                    (512, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("nca_attend_mqa16_dec1h").unwrap(),
+                    &[
+                        (qa_buf.raw(), 0), (kc_buf.raw(), 0), (vc_buf.raw(), 0),
+                        (topk_buf.raw(), 0), (out_dec1h.raw(), 0), (part_o.raw(), 0), (part_ml.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&ap_1h))],
+                    (n_splits, hq, 1),
+                    (32, 1, 1),
+                );
+                if n_splits > 1 {
+                    MetalContext::barrier_all(enc);
+                    MetalContext::dispatch_2d(
+                        enc,
+                        ctx.pipeline("nca_attend_mqa16_reduce").unwrap(),
+                        &[(part_o.raw(), 0), (part_ml.raw(), 0), (out_dec1h.raw(), 0)],
+                        &[(3, bytemuck::bytes_of(&ap_1h))],
+                        (hq, 1, 1),
+                        (32, 1, 1),
+                    );
+                }
+            });
+            let r_sl = out_ref.as_slice::<u16>(hq * d_head);
+            let d_sl = out_dec1h.as_slice::<u16>(hq * d_head);
+            let mut max_abs = 0.0f32;
+            for i in 0..r_sl.len() {
+                max_abs = max_abs.max((bf16_to_f32(r_sl[i]) - bf16_to_f32(d_sl[i])).abs());
+            }
+            assert!(
+                max_abs < 1e-4,
+                "nca_attend_mqa16_dec1h (sparse={is_sparse}, splits={n_splits}) max_abs={max_abs} >= 1e-4"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 23: Long-Memory GDP `nc_exp_gdp_f32` Degree-5 Taylor Parity Near g = 0
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_gdp_exp_taylor_long_memory_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let (h_cnt, dk, dv, j_ord, rows) = (24usize, 128usize, 64usize, 3usize, 16usize);
+        let q_dim = h_cnt * dk;
+        let k_dim = j_ord * h_cnt * dk;
+        let v_dim = j_ord * h_cnt * dv;
+        let z_dim = h_cnt * dv;
+        let c_total = q_dim + k_dim + v_dim;
+        let s_elems = h_cnt * dv * dk;
+        let mut seed = 0x6D00_E490_7A10_0001u64;
+
+        // Force tiny decay exponents |g| < 0.03125 so the degree-5 Taylor branch fires on every head!
+        let ssm_a: Vec<f32> = (0..h_cnt).map(|h| -1e-4 * (1.0 + h as f32)).collect();
+        let dt_bias: Vec<f32> = (0..h_cnt).map(|_| -2.0 + 0.5 * lcg_f32(&mut seed)).collect();
+        let qkv_conv: Vec<f32> = (0..rows * c_total).map(|_| lcg_f32(&mut seed) * 0.3).collect();
+        let alpha_bf16: Vec<u16> = (0..rows * h_cnt).map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.5)).collect();
+        let beta_bf16: Vec<u16> = (0..rows * j_ord * h_cnt).map(|_| f32_to_bf16_rne(lcg_f32(&mut seed))).collect();
+        let init_s: Vec<f32> = (0..s_elems).map(|_| lcg_f32(&mut seed) * 0.1).collect();
+
+        let qkv_buf = MtlBuffer::from_slice(dev, &qkv_conv).unwrap();
+        let a_buf = MtlBuffer::from_slice(dev, &alpha_bf16).unwrap();
+        let b_buf = MtlBuffer::from_slice(dev, &beta_bf16).unwrap();
+        let sa_buf = MtlBuffer::from_slice(dev, &ssm_a).unwrap();
+        let dt_buf = MtlBuffer::from_slice(dev, &dt_bias).unwrap();
+        let s_seq = MtlBuffer::from_slice(dev, &init_s).unwrap();
+        let s_wy8 = MtlBuffer::from_slice(dev, &init_s).unwrap();
+        let y_seq = MtlBuffer::alloc(dev, rows * z_dim * 4).unwrap();
+        let y_wy8 = MtlBuffer::alloc(dev, rows * z_dim * 4).unwrap();
+
+        let sp = NcgStepParams {
+            rows: rows as u32,
+            n_heads: h_cnt as u32,
+            dk: dk as u32,
+            dv: dv as u32,
+            j_order: j_ord as u32,
+            c_total: c_total as u32,
+            l2_eps: 1e-6,
+            capture_snap: 0,
+        };
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ncg_recurrence").unwrap(),
+                &[
+                    (qkv_buf.raw(), 0), (a_buf.raw(), 0), (b_buf.raw(), 0),
+                    (sa_buf.raw(), 0), (dt_buf.raw(), 0), (s_seq.raw(), 0), (y_seq.raw(), 0), (s_seq.raw(), 0),
+                ],
+                &[(8, bytemuck::bytes_of(&sp))],
+                (h_cnt, 1, 1),
+                (512, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ncg_recurrence_wy8").unwrap(),
+                &[
+                    (qkv_buf.raw(), 0), (a_buf.raw(), 0), (b_buf.raw(), 0),
+                    (sa_buf.raw(), 0), (dt_buf.raw(), 0), (s_wy8.raw(), 0), (y_wy8.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&sp))],
+                (h_cnt, 1, 1),
+                (256, 1, 1),
+            );
+        });
+
+        let ys = y_seq.as_slice::<f32>(rows * z_dim);
+        let yw = y_wy8.as_slice::<f32>(rows * z_dim);
+        let max_y = ys.iter().zip(yw.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_y < 1e-4, "long-memory GDP Taylor exp(g) seq vs wy8 y max_abs={max_y}");
+
+        let ss = s_seq.as_slice::<f32>(s_elems);
+        let sw = s_wy8.as_slice::<f32>(s_elems);
+        let max_s = ss.iter().zip(sw.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_s < 1e-4, "long-memory GDP Taylor exp(g) seq vs wy8 state_s max_abs={max_s}");
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 24: QuarkStar MTP `nkt_join`, `nkt_rmsnorm_bf16`, `nkt_residual`, `nkt_finish` GPU Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_mtp_join_residual_finish_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let (rows, dim) = (3usize, 3072usize);
+        let eps = 1e-5f32;
+        let mut seed = 0x4D54_5033_504D_0001u64;
+
+        let embed: Vec<u16> = (0..rows * dim)
+            .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.8))
+            .collect();
+        // Make row 0 hidden all-zeros to exercise the `pos = 0` zero-hidden path!
+        let hidden: Vec<u16> = (0..rows * dim)
+            .map(|i| {
+                if i < dim {
+                    0u16
+                } else {
+                    f32_to_bf16_rne(lcg_f32(&mut seed) * 0.7)
+                }
+            })
+            .collect();
+        let enorm_w: Vec<f32> = (0..dim).map(|_| 0.8 + 0.4 * lcg_f32(&mut seed)).collect();
+        let hnorm_w: Vec<f32> = (0..dim).map(|_| 0.7 + 0.5 * lcg_f32(&mut seed)).collect();
+        let x_bf16: Vec<u16> = (0..rows * dim)
+            .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.6))
+            .collect();
+        let attn_out: Vec<u16> = (0..rows * dim)
+            .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.4))
+            .collect();
+        let attn_norm_w: Vec<f32> = (0..dim).map(|_| 0.9 + 0.2 * lcg_f32(&mut seed)).collect();
+        let pre_exp_w: Vec<f32> = (0..dim).map(|_| 0.85 + 0.3 * lcg_f32(&mut seed)).collect();
+        let ffn_norm_w: Vec<f32> = (0..dim).map(|_| 0.95 + 0.2 * lcg_f32(&mut seed)).collect();
+        let shared_out: Vec<u16> = (0..rows * dim)
+            .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.35))
+            .collect();
+        let routed_out: Vec<u16> = (0..rows * dim)
+            .map(|_| f32_to_bf16_rne(lcg_f32(&mut seed) * 0.25))
+            .collect();
+        let head_norm_w: Vec<f32> = (0..dim).map(|_| 0.8 + 0.4 * lcg_f32(&mut seed)).collect();
+
+        let emb_buf = MtlBuffer::from_slice(dev, &embed).unwrap();
+        let hid_buf = MtlBuffer::from_slice(dev, &hidden).unwrap();
+        let enw_buf = MtlBuffer::from_slice(dev, &enorm_w).unwrap();
+        let hnw_buf = MtlBuffer::from_slice(dev, &hnorm_w).unwrap();
+        let joined_buf = MtlBuffer::alloc(dev, rows * 2 * dim * 2).unwrap();
+
+        let x_buf = MtlBuffer::from_slice(dev, &x_bf16).unwrap();
+        let anw_buf = MtlBuffer::from_slice(dev, &attn_norm_w).unwrap();
+        let x_norm_buf = MtlBuffer::alloc(dev, rows * dim * 2).unwrap();
+
+        let ao_buf = MtlBuffer::from_slice(dev, &attn_out).unwrap();
+        let pew_buf = MtlBuffer::from_slice(dev, &pre_exp_w).unwrap();
+        let fnw_buf = MtlBuffer::from_slice(dev, &ffn_norm_w).unwrap();
+        let res_buf = MtlBuffer::alloc(dev, rows * dim * 4).unwrap();
+        let nmoe_buf = MtlBuffer::alloc(dev, rows * dim * 2).unwrap();
+        let nffn_buf = MtlBuffer::alloc(dev, rows * dim * 2).unwrap();
+
+        let sh_buf = MtlBuffer::from_slice(dev, &shared_out).unwrap();
+        let rt_buf = MtlBuffer::from_slice(dev, &routed_out).unwrap();
+        let shnw_buf = MtlBuffer::from_slice(dev, &head_norm_w).unwrap();
+        let nh_buf = MtlBuffer::alloc(dev, rows * dim * 2).unwrap();
+        let hi_buf = MtlBuffer::alloc(dev, rows * dim * 2).unwrap();
+
+        let np = NktNormParams {
+            rows: rows as u32,
+            dim: dim as u32,
+            eps,
+            pad0: 0,
+        };
+
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("nkt_join").unwrap(),
+                &[
+                    (emb_buf.raw(), 0),
+                    (hid_buf.raw(), 0),
+                    (enw_buf.raw(), 0),
+                    (hnw_buf.raw(), 0),
+                    (joined_buf.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&np))],
+                (rows, 2, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nkt_rmsnorm_bf16").unwrap(),
+                &[(x_buf.raw(), 0), (anw_buf.raw(), 0), (x_norm_buf.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&np))],
+                (rows, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("nkt_residual").unwrap(),
+                &[
+                    (x_buf.raw(), 0),
+                    (ao_buf.raw(), 0),
+                    (pew_buf.raw(), 0),
+                    (fnw_buf.raw(), 0),
+                    (res_buf.raw(), 0),
+                    (nmoe_buf.raw(), 0),
+                    (nffn_buf.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&np))],
+                (rows, 2, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nkt_finish").unwrap(),
+                &[
+                    (res_buf.raw(), 0),
+                    (sh_buf.raw(), 0),
+                    (rt_buf.raw(), 0),
+                    (shnw_buf.raw(), 0),
+                    (nh_buf.raw(), 0),
+                    (hi_buf.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&np))],
+                (rows, 1, 1),
+                (256, 1, 1),
+            );
+        });
+
+        let cpu_rms = |v: &[f32], w: &[f32]| -> Vec<f32> {
+            let ss: f32 = v.iter().map(|&x| x * x).sum();
+            let inv = 1.0 / (ss / v.len() as f32 + eps).sqrt();
+            v.iter().zip(w.iter()).map(|(&x, &wi)| x * inv * wi).collect()
+        };
+
+        let gpu_joined = joined_buf.as_slice::<u16>(rows * 2 * dim);
+        let gpu_xn = x_norm_buf.as_slice::<u16>(rows * dim);
+        let gpu_res = res_buf.as_slice::<f32>(rows * dim);
+        let gpu_nmoe = nmoe_buf.as_slice::<u16>(rows * dim);
+        let gpu_nffn = nffn_buf.as_slice::<u16>(rows * dim);
+        let gpu_nh = nh_buf.as_slice::<u16>(rows * dim);
+        let gpu_hi = hi_buf.as_slice::<u16>(rows * dim);
+
+        for r in 0..rows {
+            let e_f: Vec<f32> = (0..dim).map(|c| bf16_to_f32(embed[r * dim + c])).collect();
+            let h_f: Vec<f32> = (0..dim).map(|c| bf16_to_f32(hidden[r * dim + c])).collect();
+            let e_norm = cpu_rms(&e_f, &enorm_w);
+            let h_norm = cpu_rms(&h_f, &hnorm_w);
+            for c in 0..dim {
+                let g0 = bf16_to_f32(gpu_joined[r * 2 * dim + c]);
+                let g1 = bf16_to_f32(gpu_joined[r * 2 * dim + dim + c]);
+                assert!(
+                    (g0 - e_norm[c]).abs() <= 0.015 * e_norm[c].abs().max(1.0),
+                    "nkt_join embed mismatch r={r} c={c}: got={g0} exp={}",
+                    e_norm[c]
+                );
+                assert!(
+                    (g1 - h_norm[c]).abs() <= 0.015 * h_norm[c].abs().max(1.0),
+                    "nkt_join hidden mismatch r={r} c={c}: got={g1} exp={}",
+                    h_norm[c]
+                );
+                if r == 0 {
+                    assert_eq!(g1, 0.0, "nkt_join zero hidden must yield exact 0.0");
+                }
+            }
+
+            let x_f: Vec<f32> = (0..dim).map(|c| bf16_to_f32(x_bf16[r * dim + c])).collect();
+            let a_f: Vec<f32> = (0..dim).map(|c| bf16_to_f32(attn_out[r * dim + c])).collect();
+            let res_f: Vec<f32> = (0..dim).map(|c| x_f[c] + a_f[c]).collect();
+            let xn_ref = cpu_rms(&x_f, &attn_norm_w);
+            let moe_ref = cpu_rms(&x_f, &pre_exp_w);
+            let ffn_ref = cpu_rms(&res_f, &ffn_norm_w);
+
+            for c in 0..dim {
+                let g_xn = bf16_to_f32(gpu_xn[r * dim + c]);
+                let g_res = gpu_res[r * dim + c];
+                let g_moe = bf16_to_f32(gpu_nmoe[r * dim + c]);
+                let g_ffn = bf16_to_f32(gpu_nffn[r * dim + c]);
+                assert!((g_xn - xn_ref[c]).abs() <= 0.015 * xn_ref[c].abs().max(1.0));
+                assert!((g_res - res_f[c]).abs() < 1e-6);
+                assert!((g_moe - moe_ref[c]).abs() <= 0.015 * moe_ref[c].abs().max(1.0));
+                assert!((g_ffn - ffn_ref[c]).abs() <= 0.015 * ffn_ref[c].abs().max(1.0));
+            }
+
+            let h_fin: Vec<f32> = (0..dim)
+                .map(|c| {
+                    res_f[c]
+                        + bf16_to_f32(shared_out[r * dim + c])
+                        + bf16_to_f32(routed_out[r * dim + c])
+                })
+                .collect();
+            let hi_ref = cpu_rms(&h_fin, &head_norm_w);
+            for c in 0..dim {
+                let g_nh = bf16_to_f32(gpu_nh[r * dim + c]);
+                let g_hi = bf16_to_f32(gpu_hi[r * dim + c]);
+                assert!((g_nh - h_fin[c]).abs() <= 0.015 * h_fin[c].abs().max(1.0));
+                assert!((g_hi - hi_ref[c]).abs() <= 0.015 * hi_ref[c].abs().max(1.0));
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 25: 1-Bit Sign-Packed Draft `lm_head` Screen + Exact IQ4_XS Rerank Parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_mtp_1bit_lm_screen_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let (vocab_size, dim) = (4096usize, 512usize);
+        let n_sb = dim / 256;
+        let row_bytes = n_sb * 136;
+        let mut seed = 0x1B17_5C2E_0000_0042u64;
+
+        let mut raw_w = vec![0u8; vocab_size * row_bytes];
+        for r in 0..vocab_size {
+            for sb in 0..n_sb {
+                let off = r * row_bytes + sb * 136;
+                raw_w[off..off + 2].copy_from_slice(&f16::from_f32(0.02).to_le_bytes());
+                for j in 2..136 {
+                    raw_w[off + j] = (lcg_next(&mut seed) & 0xFF) as u8;
+                }
+            }
+        }
+
+        // Pick a planted winning row and align `x` strongly along that row's exact dequantized vector!
+        let planted_row = 3137usize;
+        let mut planted_f32 = vec![0.0f32; dim];
+        dequant_row_f32(
+            GgmlType::IQ4_XS,
+            &raw_w[planted_row * row_bytes..(planted_row + 1) * row_bytes],
+            &mut planted_f32,
+        )
+        .unwrap();
+        let x_bf16: Vec<u16> = planted_f32
+            .iter()
+            .map(|&v| f32_to_bf16_rne(v + 0.05 * lcg_f32(&mut seed)))
+            .collect();
+        let x_f32: Vec<f32> = x_bf16.iter().map(|&u| bf16_to_f32(u)).collect();
+
+        // Exact CPU reference argmax across all rows
+        let mut best_id = 0u32;
+        let mut best_val = f32::NEG_INFINITY;
+        let mut row_tmp = vec![0.0f32; dim];
+        for r in 0..vocab_size {
+            dequant_row_f32(
+                GgmlType::IQ4_XS,
+                &raw_w[r * row_bytes..(r + 1) * row_bytes],
+                &mut row_tmp,
+            )
+            .unwrap();
+            let dot: f32 = row_tmp.iter().zip(x_f32.iter()).map(|(a, b)| a * b).sum();
+            if dot > best_val {
+                best_val = dot;
+                best_id = r as u32;
+            }
+        }
+        assert_eq!(best_id as usize, planted_row);
+
+        let (sign_bits, row_scales) = build_iq4xs_1bit_sign_tables(&raw_w, vocab_size, dim);
+        let screen = NcOneBitLmScreen::from_host_arrays(dev, &sign_bits, &row_scales, vocab_size, dim).unwrap();
+
+        let x_buf = MtlBuffer::from_slice(dev, &x_bf16).unwrap();
+        let w_buf = MtlBuffer::from_slice(dev, &raw_w).unwrap();
+        let scores_buf = MtlBuffer::alloc(dev, vocab_size * 4).unwrap();
+        let xlut_buf = MtlBuffer::alloc(dev, (dim / 4) * 8 * 2).unwrap();
+        let n_blocks = vocab_size.div_ceil(256);
+        let tg_max_buf = MtlBuffer::alloc(dev, n_blocks * 4).unwrap();
+        let thresh_buf = MtlBuffer::alloc(dev, 16).unwrap();
+        let meta_buf = MtlBuffer::alloc(dev, 16).unwrap();
+        let cands_buf = MtlBuffer::alloc(dev, NC_LM1B_MAX_CANDS * 4).unwrap();
+        let rval_buf = MtlBuffer::alloc(dev, NC_LM1B_MAX_CANDS.div_ceil(16) * 4).unwrap();
+        let rid_buf = MtlBuffer::alloc(dev, NC_LM1B_MAX_CANDS.div_ceil(16) * 4).unwrap();
+        let argmax_buf = MtlBuffer::alloc(dev, 16).unwrap();
+
+        let p = NktLm1bParams {
+            vocab_size: vocab_size as u32,
+            dim: dim as u32,
+            n_words: (dim / 32) as u32,
+            n_blocks: n_blocks as u32,
+            k_thresh: 4, // smaller than n_blocks=16 so block pruning actively triggers!
+            max_cands: NC_LM1B_MAX_CANDS as u32,
+            pad0: 0,
+            pad1: 0,
+        };
+        let pb = bytemuck::bytes_of(&p);
+
+        run_cb(&ctx, |enc| {
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nkt_lm1b_prep").unwrap(),
+                &[(x_buf.raw(), 0), (xlut_buf.raw(), 0)],
+                &[(2, pb)],
+                ((dim / 4).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nkt_lm1b_screen").unwrap(),
+                &[
+                    (screen.sign_bits.raw(), 0),
+                    (screen.row_scales.raw(), 0),
+                    (xlut_buf.raw(), 0),
+                    (scores_buf.raw(), 0),
+                    (tg_max_buf.raw(), 0),
+                ],
+                &[(5, pb)],
+                (n_blocks, 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nkt_lm1b_threshold").unwrap(),
+                &[(tg_max_buf.raw(), 0), (thresh_buf.raw(), 0), (meta_buf.raw(), 0)],
+                &[(3, pb)],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nkt_lm1b_gather").unwrap(),
+                &[
+                    (scores_buf.raw(), 0),
+                    (tg_max_buf.raw(), 0),
+                    (thresh_buf.raw(), 0),
+                    (meta_buf.raw(), 0),
+                    (cands_buf.raw(), 0),
+                ],
+                &[(5, pb)],
+                (n_blocks, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nkt_lm1b_rerank_iq4xs").unwrap(),
+                &[
+                    (x_buf.raw(), 0),
+                    (w_buf.raw(), 0),
+                    (meta_buf.raw(), 0),
+                    (cands_buf.raw(), 0),
+                    (rval_buf.raw(), 0),
+                    (rid_buf.raw(), 0),
+                ],
+                &[(6, pb)],
+                (NC_LM1B_MAX_CANDS.div_ceil(16), 1, 1),
+                (64, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nkt_lm1b_rerank_reduce").unwrap(),
+                &[
+                    (meta_buf.raw(), 0),
+                    (rval_buf.raw(), 0),
+                    (rid_buf.raw(), 0),
+                    (argmax_buf.raw(), 0),
+                ],
+                &[(4, pb)],
+                (1, 1, 1),
+                (128, 1, 1),
+            );
+        });
+
+        let n_cands = meta_buf.as_slice::<u32>(1)[0] as usize;
+        let gpu_best = argmax_buf.as_slice::<u32>(1)[0];
+        assert!(
+            n_cands > 0 && n_cands < vocab_size / 2,
+            "1-bit screen should prune >50% of rows; got n_cands={n_cands}/{vocab_size}"
+        );
+        assert_eq!(
+            gpu_best, best_id,
+            "1-bit LM screen + IQ4_XS rerank must recover exact winner {best_id}, got {gpu_best}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 26: EVICT v2 Acceptance-Weighted Verify Depth Pruner
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_evict_v2_pruner_depth_scaling() {
+        // 1. Disabled bypass always returns max_depth
+        let mut off = EvictV2Pruner::new(false, false, 3);
+        for _ in 0..10 {
+            off.observe_verify(3, 0, 10, 90);
+            assert_eq!(off.select_depth(), 3);
+        }
+
+        // 2. Streaming SLRU: high acceptance + low miss rate -> depth 3
+        let mut p = EvictV2Pruner::new(true, false, 3);
+        assert_eq!(p.select_depth(), 2, "streaming warmup starts conservatively at d=2");
+        for _ in 0..8 {
+            p.observe_verify(3, 3, 95, 5); // 100% acc, 5% miss -> wasted_mr ~ 0.00
+        }
+        assert!(p.wasted_miss_rate() <= 0.06);
+        assert!(p.accept_rate_ema() > 0.90);
+        assert_eq!(p.select_depth(), 3, "high-acceptance code/math should run d=3");
+
+        // 3. Moderate miss rate & acceptance -> scales down to d=2, then d=1
+        for _ in 0..10 {
+            p.observe_verify(3, 1, 75, 25); // 33% acc, 25% miss -> wasted_mr ~ 0.167
+        }
+        assert_eq!(p.select_depth(), 1, "moderate waste should throttle to d=1");
+
+        // 4. High miss rate + low prose acceptance -> parks at d=0 and auto-re-probes periodically!
+        for _ in 0..12 {
+            p.observe_verify(1, 0, 50, 50); // 0% acc, 50% miss -> wasted_mr > 0.35
+        }
+        assert!(p.wasted_miss_rate() > 0.26);
+        let mut saw_zero = 0usize;
+        let mut saw_probe = 0usize;
+        for _ in 0..16 {
+            let d = p.select_depth();
+            if d == 0 {
+                saw_zero += 1;
+            } else if d == 1 {
+                saw_probe += 1;
+            } else {
+                panic!("parked pruner should only emit d=0 or re-probe d=1, got {d}");
+            }
+        }
+        assert!(saw_zero >= 12 && saw_probe >= 1, "expected parked d=0 with periodic d=1 probe");
+
+        // 5. Recovery when code/math resumes & SLRU warms up
+        for _ in 0..15 {
+            p.observe_verify(3, 3, 96, 4);
+        }
+        assert_eq!(p.select_depth(), 3, "EVICT v2 must recover to d=3 when acc rises & miss drops");
+
+        // 6. Full-resident mode: miss_rate_ema stays 0.0; only near-zero acceptance throttles
+        let mut full = EvictV2Pruner::new(true, true, 3);
+        assert_eq!(full.select_depth(), 3);
+        for _ in 0..6 {
+            full.observe_verify(3, 2, 100, 0);
+        }
+        assert_eq!(full.miss_rate_ema(), 0.0);
+        assert_eq!(full.select_depth(), 3);
+        for _ in 0..20 {
+            full.observe_verify(3, 0, 100, 0);
+        }
+        assert_eq!(full.select_depth(), 0, "even full-resident parks when acceptance collapses to 0");
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 27: Cached 342 MB QuarkStar MTP GGUF Zero-Copy Load & Live GPU Forward Smoke
+    // -------------------------------------------------------------------------
+    #[test]
+    fn nemochonk_mtp_350m_gguf_load_smoke() {
+        let Some(mtp_path) = discover_nemochonk_mtp_gguf() else {
+            eprintln!("[skip] QuarkStar MTP GGUF not cached on disk");
+            return;
+        };
+        assert!(is_nemochonk_mtp_gguf(&mtp_path));
+
+        let mut ctx = MetalContext::new().expect("MetalContext::new");
+        ctx.compile_library(NEMOCHONK_SHADER_SOURCES, None)
+            .expect("compile full NemoChonk shader library");
+
+        // Minimal target hyperparams matching Mistral 5 NemoChonk 95B-A7B
+        let hp = NemoChonkHyperParams {
+            n_blocks: 40,
+            dim: 3072,
+            hc_streams: 3,
+            vocab_size: 262_144,
+            ctx_max: 1_048_576,
+            rms_eps: 1e-5,
+            ln_eps: 1e-6,
+            gdp_heads: 24,
+            gdp_dk: 128,
+            gdp_dv: 64,
+            gdp_j: 3,
+            gdp_k: 4,
+            gdp_c_total: 16_896,
+            dsa_hq: 16,
+            dsa_hkv: 1,
+            dsa_head_dim: 256,
+            dsa_idx_heads: 4,
+            dsa_idx_dim: 128,
+            dsa_topk: 2048,
+            n_expert: 512,
+            n_expert_used: 10,
+            latent_dim: 768,
+            exp_ffn_dim: 4096,
+            shared_ffn_dim: 4096,
+            routed_scale: 3.16,
+            blocks: Vec::new(),
+            n_gdp_blocks: 32,
+            n_dsa_blocks: 8,
+            n_moe_blocks: 28,
+            n_dense_ffn_blocks: 4,
+        };
+
+        let mtp = NcMtpWeights::load(&mtp_path, &ctx.device, &hp)
+            .expect("zero-copy load of 342 MB QuarkStar MTP GGUF");
+        assert_eq!(mtp.dim, 3072);
+        assert_eq!(mtp.latent_dim, 768);
+        assert_eq!(mtp.n_expert, 512);
+        assert_eq!(mtp.n_expert_used, 10);
+        if mtp_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.contains("350M"))
+        {
+            assert_eq!(mtp.moe_inter, 1280, "350M MTP must dynamically read moe_inter=1280");
+            assert_eq!(mtp.up_exps_dtype, GgmlType::IQ2_XXS);
+            assert_eq!(mtp.down_exps_dtype, GgmlType::IQ2_XXS);
+        }
+
+        // Run a real single-step `T=1` GPU forward pass through ALL 27 tensors of `blk.40`!
+        let dev = &ctx.device;
+        let iq_tables = MtlBuffer::from_slice(dev, &build_iq_tables_gpu_bytes()).unwrap();
+        let sc = NcScratch::alloc(dev, &hp, 1, 64).unwrap();
+        let ms = NcMtpScratch::alloc(dev, &hp, 1).unwrap();
+        let mtp_dsa = NcDsaState {
+            k_cache: MtlBuffer::alloc(dev, 64 * hp.dsa_head_dim * 2).unwrap(),
+            v_cache: MtlBuffer::alloc(dev, 64 * hp.dsa_head_dim * 2).unwrap(),
+            ik_fp8: MtlBuffer::alloc(dev, 64 * hp.dsa_idx_dim).unwrap(),
+            iks: MtlBuffer::alloc(dev, 64 * 4).unwrap(),
+        };
+
+        let mut seed = 0x5155_4152_4B33_3530u64;
+        {
+            let e = sc.emb_bf16.as_mut_slice::<u16>(hp.dim);
+            let h = ms.h_chain_bf16[0].as_mut_slice::<u16>(hp.dim);
+            for i in 0..hp.dim {
+                e[i] = f32_to_bf16_rne(lcg_f32(&mut seed) * 0.25);
+                h[i] = f32_to_bf16_rne(lcg_f32(&mut seed) * 0.25);
+            }
+        }
+
+        let w_buf = mtp.raw_buf();
+        let np = NktNormParams {
+            rows: 1,
+            dim: hp.dim as u32,
+            eps: hp.rms_eps,
+            pad0: 0,
+        };
+        let q_dim = hp.dsa_hq * hp.dsa_head_dim;
+        let kv_dim = hp.dsa_hkv * hp.dsa_head_dim;
+        let up_suf = nc_moe_quant_suffix(mtp.up_exps_dtype).unwrap();
+        let dn_suf = nc_moe_quant_suffix(mtp.down_exps_dtype).unwrap();
+
+        let dispatch_q8_t1 = |enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+                              x_b: &ProtocolObject<dyn MTLBuffer>,
+                              loc: NcTensorLoc,
+                              y_b: &ProtocolObject<dyn MTLBuffer>,
+                              m: usize,
+                              k: usize| {
+            let ip = InkMatParams {
+                m: m as u32,
+                k: k as u32,
+                t: 1,
+                pad0: 0,
+            };
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("ink_q8_0_gemv_bf16").unwrap(),
+                &[(x_b, 0), (w_buf, loc.off), (y_b, 0)],
+                &[(3, bytemuck::bytes_of(&ip))],
+                (m.div_ceil(8), 1, 1),
+                (128, 1, 1),
+            );
+        };
+
+        run_cb(&ctx, |enc| {
+            // 1. nkt_join
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("nkt_join").unwrap(),
+                &[
+                    (sc.emb_bf16.raw(), 0),
+                    (ms.h_chain_bf16[0].raw(), 0),
+                    (w_buf, mtp.enorm.off),
+                    (w_buf, mtp.hnorm.off),
+                    (ms.joined_bf16.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&np))],
+                (1, 2, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+
+            // 2. eh_proj (Q8_0 [6144 -> 3072])
+            dispatch_q8_t1(enc, ms.joined_bf16.raw(), mtp.eh_proj, ms.x_bf16.raw(), hp.dim, 2 * hp.dim);
+            MetalContext::barrier_all(enc);
+
+            // 3. attn_norm
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nkt_rmsnorm_bf16").unwrap(),
+                &[(ms.x_bf16.raw(), 0), (w_buf, mtp.attn_norm.off), (sc.norm_x.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&np))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+
+            // 4. DSA Q/K/V/ik_raw + KV append + MQA-16 + attn_output
+            dispatch_q8_t1(enc, sc.norm_x.raw(), mtp.dsa.attn_q, sc.dsa_q.raw(), q_dim, hp.dim);
+            dispatch_q8_t1(enc, sc.norm_x.raw(), mtp.dsa.attn_k, sc.dsa_k.raw(), kv_dim, hp.dim);
+            dispatch_q8_t1(enc, sc.norm_x.raw(), mtp.dsa.attn_v, sc.dsa_v.raw(), kv_dim, hp.dim);
+            dispatch_q8_t1(enc, sc.norm_x.raw(), mtp.dsa.idx_attn_k, sc.dsa_ik_raw.raw(), hp.dsa_idx_dim, hp.dim);
+            MetalContext::barrier_all(enc);
+
+            let kvp = NcaKvAppendParams { rows: 1, dim: kv_dim as u32, pos0: 0, max_seq: 64 };
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("nca_kv_append_bf16").unwrap(),
+                &[(sc.dsa_k.raw(), 0), (sc.dsa_v.raw(), 0), (mtp_dsa.k_cache.raw(), 0), (mtp_dsa.v_cache.raw(), 0)],
+                &[(4, bytemuck::bytes_of(&kvp))],
+                (kv_dim.div_ceil(256), 1, 1),
+                (256, 1, 1),
+            );
+            let ikp = NcaIndexKeyParams { rows: 1, dim: hp.dsa_idx_dim as u32, pos0: 0, eps: hp.ln_eps };
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nca_index_key_fp8").unwrap(),
+                &[
+                    (sc.dsa_ik_raw.raw(), 0),
+                    (w_buf, mtp.dsa.idx_k_norm_w.off),
+                    (w_buf, mtp.dsa.idx_k_norm_b.off),
+                    (mtp_dsa.ik_fp8.raw(), 0),
+                    (mtp_dsa.iks.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&ikp))],
+                (1, 1, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+
+            let ap = NcaAttnParams {
+                rows: 1,
+                kv_len: 1,
+                pos0: 0,
+                topk: hp.dsa_topk as u32,
+                n_splits: 1,
+                scale: 1.0f32 / (hp.dsa_head_dim as f32).sqrt(),
+                is_sparse: 0,
+                pad0: 0,
+            };
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("nca_attend_mqa16_dec1h").unwrap(),
+                &[
+                    (sc.dsa_q.raw(), 0),
+                    (mtp_dsa.k_cache.raw(), 0),
+                    (mtp_dsa.v_cache.raw(), 0),
+                    (sc.dsa_topk.raw(), 0),
+                    (sc.dsa_attn_out.raw(), 0),
+                    (sc.dsa_part_o.raw(), 0),
+                    (sc.dsa_part_ml.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&ap))],
+                (1, hp.dsa_hq, 1),
+                (32, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            dispatch_q8_t1(enc, sc.dsa_attn_out.raw(), mtp.dsa.attn_output, sc.branch_out.raw(), hp.dim, q_dim);
+            MetalContext::barrier_all(enc);
+
+            // 5. nkt_residual
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("nkt_residual").unwrap(),
+                &[
+                    (ms.x_bf16.raw(), 0),
+                    (sc.branch_out.raw(), 0),
+                    (w_buf, mtp.ffn_pre_exp_norm.off),
+                    (w_buf, mtp.ffn_norm.off),
+                    (ms.residual_f32.raw(), 0),
+                    (sc.norm_moe.raw(), 0),
+                    (sc.norm_ffn.raw(), 0),
+                ],
+                &[(7, bytemuck::bytes_of(&np))],
+                (1, 2, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+
+            // 6. Router + latent_down + shared_up
+            let dmp = NcDenseMatParams { m: mtp.n_expert as u32, k: hp.dim as u32, rows: 1, pad0: 0 };
+            MetalContext::dispatch_2d(
+                enc,
+                ctx.pipeline("nc_f32_mat_bf16_to_f32").unwrap(),
+                &[(sc.norm_moe.raw(), 0), (w_buf, mtp.ffn_gate_inp.off), (sc.router_logits.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&dmp))],
+                (mtp.n_expert.div_ceil(4), 1, 1),
+                (128, 1, 1),
+            );
+            dispatch_q8_t1(enc, sc.norm_moe.raw(), mtp.ffn_latent_down, sc.latent_in.raw(), mtp.latent_dim, hp.dim);
+            let q4p = Q4kGemvParams {
+                m: mtp.shared_ffn_dim as u32,
+                n: hp.dim as u32,
+                b: 1,
+                out_f32: 0,
+                logit_scale: 0.0,
+                softcap: 0.0,
+                pad0: 0,
+                pad1: 0,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("q4k_gemv_t1").unwrap(),
+                &[(sc.norm_ffn.raw(), 0), (w_buf, mtp.ffn_up_shexp.off), (sc.shared_mid.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&q4p))],
+                (mtp.shared_ffn_dim.div_ceil(16), 1, 1),
+                (64, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+
+            // 7. Router top-10 + shared ClampedReLU2
+            let bias_off = mtp.exp_probs_b.map_or(0, |l| l.off);
+            let rp = NcmRouterParams {
+                rows: 1,
+                n_expert: mtp.n_expert as u32,
+                k_used: mtp.n_expert_used as u32,
+                has_bias: u32::from(mtp.exp_probs_b.is_some()),
+                routed_scale: mtp.routed_scale,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ncm_router_topk10").unwrap(),
+                &[(sc.router_logits.raw(), 0), (w_buf, bias_off), (sc.topk_ids.raw(), 0), (sc.topk_wts.raw(), 0)],
+                &[(4, bytemuck::bytes_of(&rp))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            let actp = NcmActParams { total_elems: mtp.shared_ffn_dim as u32, pad0: 0, pad1: 0, pad2: 0 };
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ncm_clamped_relu2_bf16").unwrap(),
+                &[(sc.shared_mid.raw(), 0)],
+                &[(1, bytemuck::bytes_of(&actp))],
+                (mtp.shared_ffn_dim.div_ceil(256), 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+
+            // 8. Routed IQ2_XXS up + shared down
+            let up_p = NcmMoeParams {
+                rows: 1,
+                k_dim: mtp.latent_dim as u32,
+                n_out: mtp.moe_inter as u32,
+                k_used: mtp.n_expert_used as u32,
+                use_slot_map: 0,
+                use_active_tiles: 0,
+                exp_stride: mtp.up_exp_bytes as u64,
+                extra_off: 0,
+                active_tile_count: 0,
+                fast_stage: 0,
+            };
+            MetalContext::dispatch_3d(
+                enc,
+                ctx.pipeline(&format!("ncm_moe_up_{up_suf}_decode")).unwrap(),
+                &[
+                    (sc.latent_in.raw(), 0),
+                    (w_buf, mtp.up_exps_off),
+                    (iq_tables.raw(), 0),
+                    (sc.topk_ids.raw(), 0),
+                    (sc.slot_map_hit.raw(), 0),
+                    (sc.moe_h.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&up_p))],
+                (mtp.moe_inter.div_ceil(16), mtp.n_expert_used, 1),
+                (128, 1, 1),
+            );
+            dispatch_q8_t1(enc, sc.shared_mid.raw(), mtp.ffn_down_shexp, sc.shared_out.raw(), hp.dim, mtp.shared_ffn_dim);
+            MetalContext::barrier_all(enc);
+
+            // 9. Routed IQ2_XXS down + combine + latent_up
+            let dn_p = NcmMoeParams {
+                rows: 1,
+                k_dim: mtp.moe_inter as u32,
+                n_out: mtp.latent_dim as u32,
+                k_used: mtp.n_expert_used as u32,
+                use_slot_map: 0,
+                use_active_tiles: 0,
+                exp_stride: mtp.down_exp_bytes as u64,
+                extra_off: 0,
+                active_tile_count: 0,
+                fast_stage: 0,
+            };
+            MetalContext::dispatch_3d(
+                enc,
+                ctx.pipeline(&format!("ncm_moe_down_{dn_suf}_decode_sp")).unwrap(),
+                &[
+                    (sc.moe_h.raw(), 0),
+                    (w_buf, mtp.down_exps_off),
+                    (iq_tables.raw(), 0),
+                    (sc.topk_ids.raw(), 0),
+                    (sc.slot_map_hit.raw(), 0),
+                    (sc.moe_y_slot.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&dn_p))],
+                (mtp.latent_dim.div_ceil(16), mtp.n_expert_used, 1),
+                (128, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+
+            let cp = NcmCombineParams { rows: 1, dim: mtp.latent_dim as u32, k_used: mtp.n_expert_used as u32, eps: hp.rms_eps };
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ncm_combine_latent_norm").unwrap(),
+                &[(sc.moe_y_slot.raw(), 0), (sc.topk_wts.raw(), 0), (w_buf, mtp.ffn_routed_norm.off), (sc.latent_comb.raw(), 0)],
+                &[(4, bytemuck::bytes_of(&cp))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+            dispatch_q8_t1(enc, sc.latent_comb.raw(), mtp.ffn_latent_up, sc.routed_out.raw(), hp.dim, mtp.latent_dim);
+            MetalContext::barrier_all(enc);
+
+            // 10. nkt_finish
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("nkt_finish").unwrap(),
+                &[
+                    (ms.residual_f32.raw(), 0),
+                    (sc.shared_out.raw(), 0),
+                    (sc.routed_out.raw(), 0),
+                    (w_buf, mtp.shared_head_norm.off),
+                    (ms.h_chain_bf16[1].raw(), 0),
+                    (ms.head_in_bf16.raw(), 0),
+                ],
+                &[(6, bytemuck::bytes_of(&np))],
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+        });
+
+        let nh = ms.h_chain_bf16[1].as_slice::<u16>(hp.dim);
+        let hi = ms.head_in_bf16.as_slice::<u16>(hp.dim);
+        let mut nh_norm2 = 0.0f64;
+        let mut hi_norm2 = 0.0f64;
+        for i in 0..hp.dim {
+            let v_nh = bf16_to_f32(nh[i]);
+            let v_hi = bf16_to_f32(hi[i]);
+            assert!(v_nh.is_finite(), "MTP next_hidden[{i}] is not finite: {v_nh}");
+            assert!(v_hi.is_finite(), "MTP head_in[{i}] is not finite: {v_hi}");
+            nh_norm2 += (v_nh as f64) * (v_nh as f64);
+            hi_norm2 += (v_hi as f64) * (v_hi as f64);
+        }
+        assert!(nh_norm2 > 1e-3, "MTP next_hidden L2^2 unexpectedly zero: {nh_norm2}");
+        assert!(hi_norm2 > 1e-3, "MTP head_in L2^2 unexpectedly zero: {hi_norm2}");
+        eprintln!(
+            "[MTP-350M smoke] Loaded {} zero-copy ({:.1} MB, moe_inter={}) | ||next_h||={:.3} ||head_in||={:.3}",
+            mtp_path.file_name().unwrap().to_string_lossy(),
+            mtp.mapped.byte_len as f64 / 1e6,
+            mtp.moe_inter,
+            nh_norm2.sqrt(),
+            hi_norm2.sqrt(),
+        );
     }
 }

@@ -5128,6 +5128,299 @@
         "v010-nemochonk-t12-final-fast",
         "v010-nemochonk-t12-nocap-fast"
       ]
+    },
+    {
+      "id": "nemochonk-asymmetric-early-pin-and-prior",
+      "title": "NemoChonk Asymmetric Front-Loaded Zero-Copy Early-Layer Pinning + Layer-Skew Eviction",
+      "category": "streaming",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "NEMOCHONK_EARLY_PIN=1",
+        "NEMOCHONK_LAYER_SKEW=1"
+      ],
+      "source": "jundot/omlx #6752 + zach0028/oxil v0.3.14 + haseebeqx/mist + Niko1221/Strata #13442",
+      "source_url": "https://github.com/jundot/omlx/pull/6752",
+      "mechanism": "Reserves a 28% SLRU floor on deeper MoE layers and spends all surplus RAM pinning early high-entropy NemoChonk MoE layers (8/28 on 32 GB Mac) at 100% zero-copy FullResident mmap (0 B dirty Phys RAM, 0 CB splits, 0 sentinel waits, 0 SSD misses), paired with 1.35x first-4/last-4 layer-skew eviction and 1.15x HOT margin.",
+      "measured": "M1 Pro --nemochonk-fast (v010-nemochonk-w3ab-parity, v010-nemochonk-w3-fast-combo): halved dirty Phys RAM 17.38->8.53 GB (-8.85 GB, -50.9%), cut load 2.69->1.25-1.34 s (2.1x), cut macOS swap 123x (5790->47 MiB), cold generate +229% pp / +15.1% decode / -43.7% wall (1/1 exact SHA-256 6a7bd9eb). Stacked with Wave 3B: +4.62% pp512 (87.16 tok/s), -5.08% wall (-9.4% R1).",
+      "effort": "small",
+      "files": [
+        "src/nemochonk.rs"
+      ],
+      "synergies": [
+        "nemochonk-prefill-admit-and-warmstart",
+        "nemochonk-clamped-relu2-sparse-w2-and-wide-res-fuse"
+      ],
+      "conflicts": [],
+      "revisit_when": "Optionally embed Strata 28x512 cold-boot prior for turn-0 warm seeding without profile.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-w3ab-parity",
+        "v010-nemochonk-w3-fast-combo"
+      ]
+    },
+    {
+      "id": "nemochonk-apple7-iq-regtile-half4-base3",
+      "title": "Apple7/8 IQ2_*/IQ3_* Register-Tile half4 + Single-XOR Sign (NEMOCHONK_IQ_REGTILE)",
+      "category": "quant",
+      "models": [
+        "nemochonk",
+        "glimmer",
+        "inkling"
+      ],
+      "chip_scope": [
+        "apple7",
+        "apple8"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "NEMOCHONK_IQ_REGTILE=1 (opt-in)"
+      ],
+      "source": "paperniuk/splash #236 + incoai/splash #1706",
+      "source_url": "https://github.com/paperniuk/splash/pull/236",
+      "mechanism": "Vectorized uchar4->half4 register-tile grid dot product with single-vectorized ushort4 sign XOR across all 5 GSQ-RCO IQ formats (iq3s, iq3xxs, iq2s, iq2xs, iq2xxs).",
+      "measured": "GPU parity verified (<1e-3 rel L2 across all 5 IQ formats), but on Apple7 M1 Pro --nemochonk-fast trailed default FP32 dual-issue FMA (14.35 vs 14.99 standalone, 15.36 vs 16.87 ContextCopy) -> kept opt-in.",
+      "effort": "medium",
+      "files": [
+        "shaders/nemochonk.metal",
+        "src/nemochonk.rs"
+      ],
+      "synergies": [
+        "nemochonk-tier2-decode-pack"
+      ],
+      "conflicts": [],
+      "revisit_when": "Re-test on M2/M3/M4 or full 81-entry base-3 packed LUT for IQ2_S/IQ1_M.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": []
+    },
+    {
+      "id": "nemochonk-clamped-relu2-sparse-w2-and-wide-res-fuse",
+      "title": "NemoChonk Lossless ClampedReLU2 (82-94% Zero) Sparse w2 + Fused wide_write_read_rms_norm",
+      "category": "moe",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "NEMOCHONK_SPARSE_W2=1",
+        "NEMOCHONK_FUSE_WIDE_RES=1"
+      ],
+      "source": "jundot/omlx #6827 + cglab-public/warpgrid + andginja/spark.cu",
+      "source_url": "https://github.com/jundot/omlx/pull/6827",
+      "mechanism": "Skips 16-elem DRAM weight loads and 4-elem IQ grid LUT gathers in ncm_moe_down_*_decode whenever ClampedReLU2 activations are exact 0.0 (0-ULP bit-exact, 0 B extra RAM), and fuses wide-residual write + next-sublayer read_rms_norm into ncr_write_{sum_}bf16_read_norm.",
+      "measured": "0-ULP GPU parity verified across all 7 quant formats; stacked in Wave 3B lifted wave3a -> wave3ab by +7.0% pp512 and -7.2% wall time (-9.4% wall R1 vs 3ab9d9f, +6.33% pp512 on --nemochonk-low-ram, 1/1 exact SHA-256 6a7bd9eb).",
+      "effort": "medium",
+      "files": [
+        "shaders/nemochonk.metal",
+        "src/nemochonk.rs"
+      ],
+      "synergies": [
+        "nemochonk-asymmetric-early-pin-and-prior"
+      ],
+      "conflicts": [],
+      "revisit_when": "Test column-major w2 repack on pinned early layers for even larger resident-w2 bandwidth cut.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-w3ab-parity",
+        "v010-nemochonk-w3-fast-combo",
+        "v010-nemochonk-w3-lowram"
+      ]
+    },
+    {
+      "id": "nemochonk-striped-ssd-router-peek-and-cpu-miss-experts",
+      "title": "NemoChonk 256 KiB Striped Multi-Thread NVMe Reads (NEMOCHONK_STRIPED_SSD)",
+      "category": "streaming",
+      "models": [
+        "nemochonk",
+        "pups"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "NEMOCHONK_STRIPED_SSD=1"
+      ],
+      "source": "AmaLS367/AmaFloat (0d9d2d39/41282dad/ac210d82) + incoai/splash (359368b8) + hamb1y/nimblechonk",
+      "source_url": "https://github.com/AmaLS367/AmaFloat/commit/0d9d2d3947",
+      "mechanism": "Splits 1..=3 missed experts per layer into 256 KiB 16 KiB-aligned pieces across the rayon I/O thread pool to saturate Apple NVMe queue depth during small-miss T=1 decode.",
+      "measured": "Byte-exact parity verified across arbitrary strides; shipped default-ON in Wave 3A+3B (+15.1% cold decode, -5.08% bench wall, 1/1 exact SHA-256 6a7bd9eb). Speculative L+1 router peek and CPU P-core cold-miss expert compute remain future follow-ups.",
+      "effort": "small",
+      "files": [
+        "src/nemochonk.rs"
+      ],
+      "synergies": [
+        "nemochonk-asymmetric-early-pin-and-prior"
+      ],
+      "conflicts": [],
+      "revisit_when": "Prototype CPU P-core NEON cold-miss expert compute & cancellable L+1 router peek in a future wave.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-w3ab-parity",
+        "v010-nemochonk-w3-fast-combo"
+      ]
+    },
+    {
+      "id": "nemochonk-tiled-mqa16-h4-indexer-and-trim8-moe",
+      "title": "NemoChonk Direct simdgroup_float8x8 16-Head Sparse MQA + 12 KiB H4 Indexer + 1-Head/TG Decode + trim8 MoE Skip",
+      "category": "attention",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "NEMOCHONK_FAST_DSA=1",
+        "NEMOCHONK_TRIM8_MOE=1"
+      ],
+      "source": "DeeStiz/quench (888c54bd/314974c4) + haseebeqx/mist v0.7.0 (582aca8b) + beamivalice/sushi (1df1152e)",
+      "source_url": "https://github.com/DeeStiz/quench/commit/314974c423",
+      "mechanism": "Packs all 16 Q heads/TG in nca_attend_mqa16_tiled (16x fewer KV reads, FP32 MMA), uses 7.6 KiB (<=12 KiB, 2+ TGs/core) H4 DSA indexer nca_index_score_tiled_h4, runs T=1 1-head/TG split-K nca_attend_mqa16_dec1h (0 barriers, 0 B TG SRAM), and skips trailing empty 8-row ragged MoE MMA sub-tiles (trim8).",
+      "measured": "0-ULP trim8 & <1e-4 DSA GPU parity verified; shipped default-ON in Wave 3B driving +4.62% pp512 Fast (87.16 tok/s), +6.33% pp512 Low-RAM (76.2-79.3 tok/s, 2/2 wins), -5.08% wall, exact SHA-256 6a7bd9eb.",
+      "effort": "medium",
+      "files": [
+        "shaders/nemochonk.metal",
+        "src/nemochonk.rs"
+      ],
+      "synergies": [
+        "nemochonk-tier1-prefill-pack"
+      ],
+      "conflicts": [],
+      "revisit_when": "Add 4-row/SG bfloat4 batched GEMM for wide MTP verify on 48+ GB Macs.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-w3-fast-combo",
+        "v010-nemochonk-w3-lowram"
+      ]
+    },
+    {
+      "id": "nemochonk-wide-prefill-chunking-and-tail-absorption",
+      "title": "NemoChonk Wide M=1024 SSD-Tiered Prefill Chunking + Windowless Short-Tail Absorption + O(1) PromptIndex",
+      "category": "streaming",
+      "models": [
+        "nemochonk",
+        "all"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "accepted",
+      "default_on": true,
+      "flags": [
+        "NEMOCHONK_WIDE_PREFILL=1",
+        "PEWTER_PROMPT_INDEX=1",
+        "PEWTER_COPY_LINE_NORM=1",
+        "PEWTER_WIDE_CONTEXT_COPY=1"
+      ],
+      "source": "jundot/omlx #7297/#7102/#6663 + zach0028/oxil v0.3.14 + beamivalice/sushi #1651/#1647 + AmaFloat 4915074c",
+      "source_url": "https://github.com/jundot/omlx/pull/7297",
+      "mechanism": "Widens streaming prefill chunks to 1024 tokens for >512-tok prompts and absorbs trailing <=256-tok tails up to 1280 tokens (cutting cold SSD passes in half), paired with O(1) linked-list PromptIndex, tool line-number stripping, and 7->15->31->63 ContextCopy widening.",
+      "measured": "M1 Pro --nemochonk-fast pp1024 jumped 85.30 -> 96.86 tok/s (+13.55%, 12.01s -> 10.57s) at identical 8.53 GB Phys RAM; PromptIndex & line-norm verified across 8K history unit tests.",
+      "effort": "small",
+      "files": [
+        "src/nemochonk.rs",
+        "src/prompt_lookup.rs",
+        "src/dflash.rs"
+      ],
+      "synergies": [
+        "nemochonk-tier1-prefill-pack"
+      ],
+      "conflicts": [],
+      "revisit_when": "Test decoupled 2048-8192 routed-MoE prefill chunking for >=4K prompts.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-w3-fast-combo"
+      ]
+    },
+    {
+      "id": "nemochonk-pruned-342mb-mtp-1bit-lmscan-evictv2-knowndraws",
+      "title": "NemoChonk 342 MB QuarkStar Pruned MTP Draft Head + 1-Bit Draft lm_head Screen + EVICT v2 + Known-Draws Sampling",
+      "category": "speculative",
+      "models": [
+        "nemochonk",
+        "pups",
+        "glimmer"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "opt-in",
+      "default_on": false,
+      "flags": [
+        "NEMOCHONK_MTP=1",
+        "NEMOCHONK_MTP_DEPTH=1..3",
+        "NEMOCHONK_EVICT_V2=1",
+        "NEMOCHONK_MTP_1BIT_SCREEN=1",
+        "PEWTER_KNOWN_DRAWS=1"
+      ],
+      "source": "Ninnix96 MTP-GGUF + DeeStiz/quench (abbbe4b8) + jundot/omlx (#7394) + zach0028/oxil (evict.rs) + citri/enigma-labz (known-draws)",
+      "source_url": "https://huggingface.co/Ninnix96/NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF",
+      "mechanism": "Zero-copy mmap loader for QuarkStar 342 MB pruned 27-tensor blk.40 MTP GGUF (moe_inter=1280, 0 B dirty Phys RAM) sharing target token_embd & output.weight, 1-bit sign-packed draft lm_head screen + exact IQ4_XS rerank (96.5 MiB), EVICT v2 acceptance-weighted depth pruner, and arXiv:2612.25280 KnownDrawsRace sampling.",
+      "measured": "M1 Pro --nemochonk-fast: 1/1 exact SHA-256 (6a7bd9eb), 74.2% code / 67.6% math / 47.6% prose (61.8% mean) MTP acceptance at d=1, lifting standalone 14.35->16.08 tok/s (+12.1%, 17.26 code); d=2+EVICT_V2 14.24 tok/s (45.8% acc), d=3 12.72 tok/s (34.6% acc) due to 21-layer SSD cold-expert fan-out on 32 GB Mac. Auto-defaults d=1 on SSD-streamed Macs, d=3 on 48+ GB full-resident Macs -> kept opt-in.",
+      "effort": "large",
+      "files": [
+        "src/nemochonk.rs",
+        "shaders/nemochonk.metal",
+        "src/sampling.rs"
+      ],
+      "synergies": [
+        "nemochonk-asymmetric-early-pin-and-prior",
+        "nemochonk-tiled-mqa16-h4-indexer-and-trim8-moe"
+      ],
+      "conflicts": [],
+      "revisit_when": "Auto-enable NEMOCHONK_MTP=1 on 48+ GB full-resident Macs (zero SSD fan-out -> 1.5x-2.0x decode) once verified on M3/M4 Max/Ultra.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": [
+        "v010-nemochonk-mtp-parity",
+        "v010-nemochonk-w3-fast-combo"
+      ]
+    },
+    {
+      "id": "nemochonk-metal3-wy32-gdp-and-expg-taylor",
+      "title": "NemoChonk Metal 3.0 Compact-WY32 3-Householder Parallel GDP Scan + Long-Memory exp(g) Taylor Stability",
+      "category": "kernel",
+      "models": [
+        "nemochonk"
+      ],
+      "chip_scope": [
+        "all"
+      ],
+      "status": "discovered",
+      "default_on": false,
+      "flags": [],
+      "source": "Kith-Precision-Services/annul (aac6796e) + hamb1y/nimblechonk (gdp.h) + ggml-org/llama.cpp (#36385)",
+      "source_url": "https://github.com/Kith-Precision-Services/annul/commit/aac6796e99",
+      "mechanism": "3-kernel Metal 3.0 (<=32 KiB TG, Apple7-safe) chunk-32 (96-Householder) WY GDP scan using simdgroup_float8x8 (gram_kh8 -> block-16 triangular solve -> prop_packed) plus degree-5 FP32 Taylor exp(g) for |g|<1/32 to prevent long-memory GDP ULP drift and F32 Flash-Attention accumulator audit.",
+      "measured": "Upstream: annul measured 2x-3x faster GDP scan vs WY8 (0.000000 KLD, +56-74% E2E on M3 Ultra / M5 Pro Dory2).",
+      "effort": "large",
+      "files": [
+        "shaders/nemochonk.metal",
+        "src/nemochonk.rs"
+      ],
+      "synergies": [
+        "nemochonk-tier1-prefill-pack"
+      ],
+      "conflicts": [
+        "nemochonk-gdp-wy8-prefill"
+      ],
+      "revisit_when": "Apply exp(g) Taylor + F32 attn accumulator audit immediately (Small); evaluate Compact-WY32 on >=2K prompts.",
+      "first_seen": "2027-01-02",
+      "experiment_ids": []
     }
   ],
   "combinations": [
@@ -5626,6 +5919,33 @@
         "v010-nemochonk-t12-final-lowram",
         "v010-nemochonk-t12-nocap-fast",
         "v010-nemochonk-t12-final-parity"
+      ]
+    },
+    {
+      "id": "combo-v010-nemochonk-wave3",
+      "title": "NemoChonk Wave 3A (Zero-Copy Early Pin + Striped SSD + Wide 1024) x Wave 3B (Sparse W2 + Fused Wide-Res + Fast DSA + trim8) x Wave 3C (342 MB MTP)",
+      "techniques": [
+        "nemochonk-asymmetric-early-pin-and-prior",
+        "nemochonk-clamped-relu2-sparse-w2-and-wide-res-fuse",
+        "nemochonk-striped-ssd-router-peek-and-cpu-miss-experts",
+        "nemochonk-tiled-mqa16-h4-indexer-and-trim8-moe",
+        "nemochonk-wide-prefill-chunking-and-tail-absorption",
+        "nemochonk-pruned-342mb-mtp-1bit-lmscan-evictv2-knowndraws",
+        "nemochonk-apple7-iq-regtile-half4-base3"
+      ],
+      "models": [
+        "nemochonk"
+      ],
+      "chip": "Apple M1 Pro (32GB)",
+      "status": "synergy",
+      "individual_results": "wave3a alone: halved dirty Phys RAM 17.38->8.53 GB (-8.85 GB) & cut load 2.1x, pp1024 +13.55% (85.30->96.86 tok/s), but pp512 -2.25%; wave3ab synergy: +4.62% pp512 Fast (87.16 tok/s, +7.0% over wave3a), -5.08% wall (-9.4% R1), +6.33% pp512 Low-RAM (76.2-79.3 tok/s, 2/2 wins), cold generate +229% pp / +15.1% decode / -43.7% wall / 123x less swap; MTP d=1: 61.8% acc (74.2% code) & +12.1% over standalone (14.35->16.08) but trails ContextCopy (16.87) on 32 GB SSD-streamed Mac; IQ_REGTILE trailed FP32 on Apple7.",
+      "combined_result": "Wave 3A + 3B promoted default-ON (1/1 exact SHA-256 6a7bd9eb); Wave 3C QuarkStar 342 MB MTP (auto d=1 SSD / d=3 resident), IQ_REGTILE, and PEWTER_KNOWN_DRAWS shipped opt-in.",
+      "recommendation": "Use Wave 3A+3B defaults on 16-32 GB Macs; enable NEMOCHONK_MTP=1 on 48+ GB full-resident Macs or non-repetitive 32 GB coding/math.",
+      "experiment_ids": [
+        "v010-nemochonk-w3ab-parity",
+        "v010-nemochonk-mtp-parity",
+        "v010-nemochonk-w3-fast-combo",
+        "v010-nemochonk-w3-lowram"
       ]
     }
   ]

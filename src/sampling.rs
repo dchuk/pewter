@@ -71,6 +71,165 @@ pub fn stochastic_bulk_copy_enabled() -> bool {
     parse_stochastic_bulk_copy_env_str(raw.as_deref())
 }
 
+/// Parse `PEWTER_KNOWN_DRAWS` environment string (`1` / `true` / `yes` / `on` enables zero-entropy
+/// exponential-race speculative sampling (`kazuho/citri` + `arXiv:2612.25280`); default `false`
+/// OFF for paired A/B benchmarking).
+#[inline]
+pub fn parse_known_draws_env_str(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        None => false,
+    }
+}
+
+/// Returns `true` when zero-entropy exponential-race speculative sampling (`PEWTER_KNOWN_DRAWS`,
+/// default `false` OFF) is enabled.
+#[inline]
+pub fn known_draws_enabled() -> bool {
+    let raw = std::env::var("PEWTER_KNOWN_DRAWS").ok();
+    parse_known_draws_env_str(raw.as_deref())
+}
+
+/// Deterministic zero-entropy exponential-race speculative sampler (`kazuho/citri` +
+/// `enigma-labz` `arXiv:2612.25280`, gated by `PEWTER_KNOWN_DRAWS`).
+///
+/// Maps each `(seed, pos, token_id)` via `SplitMix64` to an independent unit exponential variate
+/// `E_i = -ln(U_i)` (`U_i in (0, 1)`), yielding:
+/// - Exact categorical draw `argmin_i (E_i / p_i)` (mathematically identical to multinomial `p`!),
+/// - Deterministic drafter ranking `0.81 * draft_logit - 0.59 * temp * ln(E_i)` at `T > 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownDrawsRace {
+    seed: u64,
+}
+
+impl KnownDrawsRace {
+    /// Create a deterministic exponential-race sampler from a 64-bit sequence `seed`.
+    #[inline]
+    pub const fn new(seed: u64) -> Self {
+        Self { seed }
+    }
+
+    /// Configured 64-bit race seed.
+    #[inline]
+    pub const fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    #[inline]
+    fn splitmix64(mut z: u64) -> u64 {
+        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Deterministic 53-bit uniform variate strictly inside `(0.0, 1.0)` for `(pos, token_id)`.
+    #[inline]
+    pub fn unit_uniform(&self, pos: u64, token_id: u32) -> f64 {
+        const INV_2_POW_53: f64 = 1.0 / 9_007_199_254_740_992.0;
+        let h = Self::splitmix64(
+            self.seed
+                ^ Self::splitmix64(pos.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                ^ Self::splitmix64((token_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+        );
+        (((h >> 11) as f64) + 0.5) * INV_2_POW_53
+    }
+
+    /// Deterministic unit exponential variate `E = -ln(U) ~ Exp(1)` strictly `> 0.0` and finite.
+    #[inline]
+    pub fn unit_exp(&self, pos: u64, token_id: u32) -> f64 {
+        -self.unit_uniform(pos, token_id).ln()
+    }
+
+    /// Exact target draw `argmin_i (E_i / p_i)` over a dense probability slice `probs`.
+    pub fn draw_from_probs(&self, pos: u64, probs: &[f32]) -> u32 {
+        let mut best_id = 0u32;
+        let mut best_key = f64::INFINITY;
+        for (i, &p) in probs.iter().enumerate() {
+            if p > 0.0 && p.is_finite() {
+                let id = i as u32;
+                let key = self.unit_exp(pos, id) / (p as f64);
+                if key < best_key {
+                    best_key = key;
+                    best_id = id;
+                }
+            }
+        }
+        best_id
+    }
+
+    /// Exact target draw `argmin_{(id, p)} (E(pos, id) / p)` over a sparse `(token_id, prob)` slice.
+    pub fn draw_from_sparse(&self, pos: u64, entries: &[(u32, f32)]) -> u32 {
+        let mut best_id = entries.first().map_or(0, |&(id, _)| id);
+        let mut best_key = f64::INFINITY;
+        for &(id, p) in entries {
+            if p > 0.0 && p.is_finite() {
+                let key = self.unit_exp(pos, id) / (p as f64);
+                if key < best_key {
+                    best_key = key;
+                    best_id = id;
+                }
+            }
+        }
+        best_id
+    }
+
+    /// Exact target draw directly from FP32 `logits` at `(temperature, top_p)` (greedy argmax
+    /// when `params.is_greedy()`).
+    pub fn draw_from_logits(&self, pos: u64, logits: &[f32], params: SamplingParams) -> u32 {
+        if params.is_greedy() {
+            return argmax_token(logits);
+        }
+        SPARSE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            compute_sparse_probs_into(logits, params, &mut scratch);
+            self.draw_from_sparse(pos, &scratch)
+        })
+    }
+
+    /// Empirical drafter ranking score (`arXiv:2612.25280`) for `T > 0`:
+    /// `0.81 * draft_logit - 0.59 * temp * ln(e_i)`.
+    #[inline]
+    pub fn rank_draft_logit(draft_logit: f32, temp: f32, e_i: f64) -> f32 {
+        let t = if temp.is_finite() && temp > 0.0 {
+            temp
+        } else {
+            0.0
+        };
+        let ln_e = e_i.max(f64::MIN_POSITIVE).ln() as f32;
+        0.81 * draft_logit - 0.59 * t * ln_e
+    }
+
+    /// Pick the highest-ranked draft token from `(cand_ids, cand_logits)` at position `pos` and `temp`.
+    pub fn rank_draft_candidates(
+        &self,
+        pos: u64,
+        cand_ids: &[u32],
+        cand_logits: &[f32],
+        temp: f32,
+    ) -> u32 {
+        let n = cand_ids.len().min(cand_logits.len());
+        if n == 0 {
+            return 0;
+        }
+        let mut best_id = cand_ids[0];
+        let mut best_score = f32::NEG_INFINITY;
+        for i in 0..n {
+            let id = cand_ids[i];
+            let e_i = self.unit_exp(pos, id);
+            let score = Self::rank_draft_logit(cand_logits[i], temp, e_i);
+            if score > best_score {
+                best_score = score;
+                best_id = id;
+            }
+        }
+        best_id
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SamplingParams {
     pub temperature: f32,
@@ -2451,5 +2610,83 @@ mod tests {
             t0.elapsed().as_secs_f64() < 5.0 && !tmp.is_empty(),
             "block-pruned scan should complete rapidly with non-empty support"
         );
+    }
+
+    #[test]
+    fn known_draws_race_exact_categorical_chi_squared_and_rank_formula() {
+        // 1. Env toggle defaults OFF for paired A/B testing.
+        assert!(!parse_known_draws_env_str(None));
+        assert!(!parse_known_draws_env_str(Some("0")));
+        assert!(!parse_known_draws_env_str(Some("false")));
+        assert!(parse_known_draws_env_str(Some("1")));
+        assert!(parse_known_draws_env_str(Some("true")));
+        assert!(parse_known_draws_env_str(Some("yes")));
+
+        let race = KnownDrawsRace::new(0xC17A_1234_5678_9ABC);
+
+        // 2. Determinism and strict (0, 1) / (0, inf) bounds.
+        for pos in 0..64u64 {
+            for tok in [0u32, 1, 7, 42, 248_044] {
+                let u = race.unit_uniform(pos, tok);
+                let e = race.unit_exp(pos, tok);
+                assert!(u > 0.0 && u < 1.0 && u.is_finite());
+                assert!(e > 0.0 && e.is_finite());
+                assert_eq!(e.to_bits(), race.unit_exp(pos, tok).to_bits());
+            }
+        }
+
+        // 3. Pearson chi-squared goodness-of-fit test confirming argmin_i (E_i / p_i)
+        //    matches exact multinomial probabilities p_i!
+        let probs = [0.05f32, 0.12, 0.23, 0.35, 0.15, 0.07, 0.03];
+        let sparse: Vec<(u32, f32)> = probs
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (i as u32, p))
+            .collect();
+        let trials = 50_000usize;
+        let mut counts = [0usize; 7];
+        for pos in 0..trials as u64 {
+            let d = race.draw_from_probs(pos, &probs);
+            if pos < 1000 {
+                // Sparse & dense draws must be 100% identical!
+                assert_eq!(d, race.draw_from_sparse(pos, &sparse));
+            }
+            counts[d as usize] += 1;
+        }
+        let chi2: f64 = probs
+            .iter()
+            .zip(counts.iter())
+            .map(|(&p, &c)| {
+                let exp = (trials as f64) * (p as f64);
+                let diff = (c as f64) - exp;
+                (diff * diff) / exp
+            })
+            .sum();
+        let l1: f64 = probs
+            .iter()
+            .zip(counts.iter())
+            .map(|(&p, &c)| ((p as f64) - (c as f64) / (trials as f64)).abs())
+            .sum();
+        // df = 6 -> critical value at alpha = 0.001 is 22.46 (mean = 6.0).
+        assert!(
+            chi2 < 22.46,
+            "KnownDrawsRace chi-squared {chi2:.3} exceeded df=6 critical threshold 22.46 (counts={counts:?})"
+        );
+        assert!(
+            l1 < 0.015,
+            "KnownDrawsRace L1 error {l1:.5} too high (counts={counts:?})"
+        );
+
+        // 4. Verify `rank_draft_logit` exact formula: 0.81 * draft_logit - 0.59 * temp * ln(e_i).
+        let r_small_e = KnownDrawsRace::rank_draft_logit(2.0, 0.8, 0.1);
+        let r_large_e = KnownDrawsRace::rank_draft_logit(2.0, 0.8, 3.0);
+        let expected_small = 0.81f32 * 2.0 - 0.59 * 0.8 * (0.1f64.ln() as f32);
+        assert!((r_small_e - expected_small).abs() < 1e-6);
+        assert!(
+            r_small_e > r_large_e,
+            "smaller exponential draw e_i must boost draft rank"
+        );
+        let r_greedy = KnownDrawsRace::rank_draft_logit(4.0, 0.0, 0.01);
+        assert!((r_greedy - 0.81 * 4.0).abs() < 1e-6);
     }
 }

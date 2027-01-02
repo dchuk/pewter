@@ -417,7 +417,7 @@ def parse_pewter_output(
         m.standalone_decode_tok_s = float(rx_std_mean.group(1))
 
     rx_spec_mean = re.search(
-        r"(?:Speculative|ContextCopy)\s+3-Domain Mean\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*tok/s",
+        r"(?:Speculative|ContextCopy|MTP)\s+3-Domain Mean\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*tok/s",
         combined,
     )
     if rx_spec_mean:

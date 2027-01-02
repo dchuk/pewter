@@ -29,7 +29,12 @@ use crate::pack::{bf16_to_f32, f32_to_bf16_rne};
 pub use crate::prompt_lookup::{
     BULK_COPY_DEFAULT_MIN_POS, BULK_COPY_ESCALATION_THRESHOLD, BULK_COPY_LARGE_LEN,
     BULK_COPY_MIN_FULL_BLOCK, BULK_COPY_MIN_REMAINING, BULK_COPY_SMALL_LEN, BulkCopyTracker,
-    bulk_copy_env_enabled, parse_bulk_copy_env_str,
+    CONTEXT_COPY_BASE_WINDOW, CONTEXT_COPY_SUPER_WINDOW, CONTEXT_COPY_ULTRA_WINDOW,
+    CONTEXT_COPY_WIDE_WINDOW, ContextCopyWindow, PROMPT_INDEX_MAX_PROBES, PromptIndex,
+    bulk_copy_env_enabled, copy_line_norm_enabled, parse_bulk_copy_env_str,
+    parse_copy_line_norm_env_str, parse_prompt_index_env_str, parse_wide_context_copy_env_str,
+    prompt_index_enabled, strip_tool_line_numbers, strip_tool_line_numbers_always,
+    wide_context_copy_enabled,
 };
 
 /// Number of DFlash2 decoder layers.
@@ -6616,6 +6621,191 @@ mod tests {
         assert_eq!(
             prune_draft_len_by_block_gain(&high_probs, f32::NAN, &deltas, head_ms),
             0
+        );
+    }
+
+    #[test]
+    fn prompt_index_exact_parity_across_pushes_truncations_and_8k_history() {
+        use crate::prompt_lookup::{
+            PromptLookupConfig, propose_prompt_lookup_long, propose_prompt_lookup_with_config,
+        };
+
+        // 1. Env parser checks (all default ON; 0/false/no/off disable).
+        assert!(parse_prompt_index_env_str(None));
+        assert!(parse_prompt_index_env_str(Some("1")));
+        assert!(!parse_prompt_index_env_str(Some("0")));
+        assert!(!parse_prompt_index_env_str(Some("false")));
+        assert!(parse_copy_line_norm_env_str(None));
+        assert!(!parse_copy_line_norm_env_str(Some("0")));
+        assert!(parse_wide_context_copy_env_str(None));
+        assert!(!parse_wide_context_copy_env_str(Some("off")));
+
+        // 2. Deterministic pseudo-random 8K token history with planted verbatim repeats,
+        //    verifying exact parity against brute-force scan across pushes, truncations & resets!
+        let mut lcg = 0xD1A5_F1A5_1234_5678u64;
+        let mut next_tok = |vocab: u32| -> u32 {
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((lcg >> 33) as u32) % vocab
+        };
+
+        let mut idx = PromptIndex::new();
+        let mut hist: Vec<u32> = Vec::with_capacity(8192);
+        // Vocabulary of 2048 gives ~4 occurrences per token across 8K (well within 64 probes).
+        for _ in 0..8192 {
+            let t = next_tok(2048);
+            hist.push(t);
+            idx.push(t);
+        }
+
+        // Plant several distinct verbatim code motifs at different depths in the 8K history.
+        let motif_a: Vec<u32> = (10_000..10_040).collect();
+        let motif_b: Vec<u32> = (20_000..20_032).collect();
+        hist.splice(500..540, motif_a.iter().copied());
+        hist.splice(4200..4232, motif_b.iter().copied());
+        idx.reset();
+        idx.push_slice(&hist);
+        assert_eq!(idx.len(), hist.len());
+
+        let cfg = PromptLookupConfig::default();
+
+        // Append prefix of motif_a and check exact match vs brute-force!
+        let prefix_a = &motif_a[..4];
+        hist.extend_from_slice(prefix_a);
+        idx.push_slice(prefix_a);
+        let cur_a = motif_a[4];
+        assert_eq!(
+            idx.propose_fixed_indexed(cur_a, 7, cfg),
+            propose_prompt_lookup_with_config(&hist, cur_a, 7, cfg)
+        );
+        assert_eq!(
+            idx.propose_long_indexed(cur_a, 31, cfg),
+            propose_prompt_lookup_long(&hist, cur_a, 31, cfg)
+        );
+        assert_eq!(
+            idx.propose_long_indexed(cur_a, 31, cfg).as_deref(),
+            Some(&motif_a[5..36])
+        );
+
+        // Test `propose_tail` (when cur_tok is already pushed at end of index).
+        idx.push(cur_a);
+        assert_eq!(
+            idx.propose_tail_with_config(31, cfg).as_deref(),
+            Some(&motif_a[5..36])
+        );
+        idx.truncate(hist.len());
+
+        // Push 120 more tokens (including a newer occurrence of motif_b prefix), verify parity,
+        // then truncate back and verify the older occurrence is recovered identically!
+        let snap_len = hist.len();
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&motif_b[..12]);
+        for _ in 0..80 {
+            extra.push(next_tok(2048));
+        }
+        extra.extend_from_slice(&motif_b[..4]);
+        hist.extend_from_slice(&extra);
+        idx.push_slice(&extra);
+
+        let cur_b = motif_b[4];
+        assert_eq!(
+            idx.propose_fixed_indexed(cur_b, 7, cfg),
+            propose_prompt_lookup_with_config(&hist, cur_b, 7, cfg)
+        );
+        assert_eq!(
+            idx.propose_long_indexed(cur_b, 20, cfg),
+            propose_prompt_lookup_long(&hist, cur_b, 20, cfg)
+        );
+
+        // Truncate back to `snap_len`, then append `&motif_b[..4]` -> must match original 4200 copy!
+        hist.truncate(snap_len);
+        idx.truncate(snap_len);
+        assert_eq!(idx.tokens(), hist.as_slice());
+
+        hist.extend_from_slice(&motif_b[..4]);
+        idx.push_slice(&motif_b[..4]);
+        assert_eq!(
+            idx.propose_fixed_indexed(cur_b, 7, cfg),
+            propose_prompt_lookup_with_config(&hist, cur_b, 7, cfg)
+        );
+        assert_eq!(
+            idx.propose_long_indexed(cur_b, 20, cfg),
+            propose_prompt_lookup_long(&hist, cur_b, 20, cfg)
+        );
+        assert_eq!(
+            idx.propose_long_indexed(cur_b, 20, cfg).as_deref(),
+            Some(&motif_b[5..25])
+        );
+
+        // Sweep 64 random query positions against brute-force scan on the 8K history.
+        for _ in 0..64 {
+            let q = next_tok(2048);
+            assert_eq!(
+                idx.propose_fixed_indexed(q, 7, cfg),
+                propose_prompt_lookup_with_config(&hist, q, 7, cfg)
+            );
+            assert_eq!(
+                idx.propose_long_indexed(q, 15, cfg),
+                propose_prompt_lookup_long(&hist, q, 15, cfg)
+            );
+        }
+
+        // Truncate all the way to 0 and re-populate cleanly.
+        idx.truncate(0);
+        assert!(idx.is_empty());
+        idx.push_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3]);
+        assert_eq!(idx.propose_long_indexed(4, 5, cfg), Some(vec![5, 6, 7, 8, 9]));
+    }
+
+    #[test]
+    fn context_copy_window_wide_7_15_31_63_and_tool_line_number_stripping() {
+        // 1. Multi-tier ContextCopyWindow widening: 7 -> 15 -> 31 -> 63!
+        let mut win = ContextCopyWindow::default();
+        assert_eq!(win.current_window_with_multi_tier(63, true), 7);
+        assert_eq!(win.current_window_with_multi_tier(15, true), 7);
+
+        // 1st full hit (7/7) -> 15
+        win.observe(7, 7);
+        assert!(win.is_wide());
+        assert_eq!(win.current_window_with_multi_tier(63, true), 15);
+        assert_eq!(win.current_window_with_multi_tier(15, true), 15);
+
+        // 2nd consecutive full hit (15/15) -> 31 (clamped to 15 for NemoChonk max_k=15!)
+        win.observe(15, 15);
+        assert_eq!(win.current_window_with_multi_tier(63, true), 31);
+        assert_eq!(win.current_window_with_multi_tier(31, true), 31);
+        assert_eq!(win.current_window_with_multi_tier(15, true), 15);
+        // With multi_tier disabled (PEWTER_WIDE_CONTEXT_COPY=0), stays capped at 15.
+        assert_eq!(win.current_window_with_multi_tier(63, false), 15);
+
+        // 3rd consecutive full hit (31/31) -> 63
+        win.observe(31, 31);
+        assert_eq!(win.current_window_with_multi_tier(63, true), 63);
+        assert_eq!(win.current_window_with_multi_tier(31, true), 31);
+        assert_eq!(win.current_window_with_multi_tier(15, true), 15);
+
+        // Partial accept resets immediately to 7.
+        win.observe(63, 62);
+        assert!(!win.is_wide());
+        assert_eq!(win.current_window_with_multi_tier(63, true), 7);
+
+        // 2. Tool line-number stripping (`12|fn foo()`, `12\tfn foo()`, `42 | let x = 1;`).
+        let piped = "12|fn foo() {\n13|    let x = 1;\n14|}\n";
+        let tabbed = "12\tfn foo() {\n13\t    let x = 1;\n14\t}\n";
+        let expected = "fn foo() {\n    let x = 1;\n}\n";
+        assert_eq!(strip_tool_line_numbers_always(piped), expected);
+        assert_eq!(strip_tool_line_numbers_always(tabbed), expected);
+        assert_eq!(ContextCopyWindow::strip_tool_line_numbers(piped), expected);
+
+        // 3. Normalized lookup fallback via ContextCopyWindow::propose_normalized.
+        let mut raw_idx = PromptIndex::new();
+        raw_idx.push_slice(&[900, 901, 902, 903, 904, 905, 906, 907, 1, 2, 3]);
+        let mut norm_idx = PromptIndex::new();
+        norm_idx.push_slice(&[1, 2, 3, 4, 10, 20, 30, 40, 50, 60, 70, 1, 2, 3]);
+        assert_eq!(
+            win.propose_normalized(&raw_idx, Some(&norm_idx), 4, 15),
+            Some(vec![10, 20, 30, 40, 50, 60, 70])
         );
     }
 }

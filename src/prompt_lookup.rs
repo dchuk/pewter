@@ -10,6 +10,7 @@
 //!   self-repetition cycle exclusion.
 
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroUsize;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -287,6 +288,417 @@ pub fn propose_prompt_lookup_long(
     let (_, take, end) = best?;
     let cont_start = end + 1;
     Some(fed_tokens[cont_start..cont_start + take].to_vec())
+}
+
+// =============================================================================
+// O(1) Newest-First Linked-List PromptIndex (`AmaLS367/AmaFloat 4915074c`)
+// =============================================================================
+
+/// Maximum linked-list probe steps per [`PromptIndex`] suffix lookup (`O(1)` worst-case bound).
+pub const PROMPT_INDEX_MAX_PROBES: usize = 64;
+
+/// Parse `PEWTER_PROMPT_INDEX` env value (`0` / `false` / `no` / `off` disables; default `true` ON).
+#[inline]
+pub fn parse_prompt_index_env_str(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        None => true,
+    }
+}
+
+/// Returns `true` when `O(1)` linked-list [`PromptIndex`] lookups (`PEWTER_PROMPT_INDEX`,
+/// default `true` ON) are enabled. Set `PEWTER_PROMPT_INDEX=0` to fall back to brute-force scan.
+#[inline]
+pub fn prompt_index_enabled() -> bool {
+    let raw = std::env::var("PEWTER_PROMPT_INDEX").ok();
+    parse_prompt_index_env_str(raw.as_deref())
+}
+
+/// Parse `PEWTER_COPY_LINE_NORM` env value (`0` / `false` / `no` / `off` disables; default `true` ON).
+#[inline]
+pub fn parse_copy_line_norm_env_str(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        None => true,
+    }
+}
+
+/// Returns `true` when tool line-number stripping (`12|fn foo()`, `12\tfn foo()`) is enabled for
+/// ContextCopy normalized lookup (`PEWTER_COPY_LINE_NORM`, default `true` ON).
+#[inline]
+pub fn copy_line_norm_enabled() -> bool {
+    let raw = std::env::var("PEWTER_COPY_LINE_NORM").ok();
+    parse_copy_line_norm_env_str(raw.as_deref())
+}
+
+/// Parse `PEWTER_WIDE_CONTEXT_COPY` env value (`0` / `false` / `no` / `off` caps widening at `7 -> 15`;
+/// default `true` ON enables `7 -> 15 -> 31 -> 63` escalation when `max_k` allows).
+#[inline]
+pub fn parse_wide_context_copy_env_str(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        None => true,
+    }
+}
+
+/// Returns `true` when multi-tier ContextCopy widening (`7 -> 15 -> 31 -> 63`,
+/// `PEWTER_WIDE_CONTEXT_COPY`, default `true` ON) is enabled.
+#[inline]
+pub fn wide_context_copy_enabled() -> bool {
+    let raw = std::env::var("PEWTER_WIDE_CONTEXT_COPY").ok();
+    parse_wide_context_copy_env_str(raw.as_deref())
+}
+
+/// `O(1)` newest-first linked-list token index (`AmaLS367/AmaFloat 4915074c`) replacing `O(N)`
+/// backwards scans over prompt & generation history (`4.5 ms -> 0.02 ms` at 32K!).
+///
+/// Maintains `last: HashMap<u32, usize>` (newest occurrence per token ID) and
+/// `prev: Vec<Option<NonZeroUsize>>` (1-based index of the previous occurrence of `tokens[i]`),
+/// updated incrementally in `O(1)` per token on [`Self::push`], [`Self::truncate`], and [`Self::reset`].
+#[derive(Debug, Clone)]
+pub struct PromptIndex {
+    tokens: Vec<u32>,
+    last: HashMap<u32, usize>,
+    prev: Vec<Option<NonZeroUsize>>,
+    max_probes: usize,
+}
+
+impl Default for PromptIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PromptIndex {
+    /// Create an empty [`PromptIndex`] with the default `64`-step probe cap.
+    pub fn new() -> Self {
+        Self::with_max_probes(PROMPT_INDEX_MAX_PROBES)
+    }
+
+    /// Create an empty [`PromptIndex`] with an explicit probe cap (`>= 1`).
+    pub fn with_max_probes(max_probes: usize) -> Self {
+        Self {
+            tokens: Vec::new(),
+            last: HashMap::new(),
+            prev: Vec::new(),
+            max_probes: max_probes.max(1),
+        }
+    }
+
+    /// Number of indexed tokens.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    /// Borrow the underlying token history slice.
+    #[inline]
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    /// Append one token in `O(1)` amortized time.
+    #[inline]
+    pub fn push(&mut self, tok: u32) {
+        let idx = self.tokens.len();
+        let prev_enc = self
+            .last
+            .insert(tok, idx)
+            .and_then(|p| NonZeroUsize::new(p + 1));
+        self.tokens.push(tok);
+        self.prev.push(prev_enc);
+    }
+
+    /// Append a slice of tokens in `O(slice.len())` time.
+    pub fn push_slice(&mut self, toks: &[u32]) {
+        self.tokens.reserve(toks.len());
+        self.prev.reserve(toks.len());
+        for &t in toks {
+            self.push(t);
+        }
+    }
+
+    /// Roll back history to `new_len` in `O(removed)` time, restoring exact newest-first chains.
+    pub fn truncate(&mut self, new_len: usize) {
+        while self.tokens.len() > new_len {
+            let idx = self.tokens.len() - 1;
+            let tok = self.tokens.pop().unwrap();
+            let prev_enc = self.prev.pop().unwrap();
+            if self.last.get(&tok).copied() == Some(idx) {
+                match prev_enc {
+                    Some(nz) => {
+                        self.last.insert(tok, nz.get() - 1);
+                    }
+                    None => {
+                        self.last.remove(&tok);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clear all indexed tokens while retaining backing capacity.
+    pub fn reset(&mut self) {
+        self.tokens.clear();
+        self.last.clear();
+        self.prev.clear();
+    }
+
+    /// `O(1)` bounded linked-list lookup matching [`propose_prompt_lookup_with_config`] semantics
+    /// (prefers longest `n`-gram in `cfg.min_ngram..=cfg.max_ngram`, then most recent occurrence).
+    /// `cur_tok` is the active token immediately following `self.tokens`.
+    pub fn propose_fixed_indexed(
+        &self,
+        cur_tok: u32,
+        k_draft: usize,
+        cfg: PromptLookupConfig,
+    ) -> Option<([u32; MAX_PROMPT_LOOKUP_DRAFT], usize)> {
+        let k = k_draft.min(MAX_PROMPT_LOOKUP_DRAFT);
+        let min_n = cfg.min_ngram;
+        let max_n = cfg.max_ngram;
+        let fed_tokens = &self.tokens;
+        let len = fed_tokens.len();
+
+        if k == 0 || min_n == 0 || min_n > max_n || len < 2 * min_n {
+            return None;
+        }
+
+        let max_end = len - min_n - 1;
+        let min_end = match cfg.max_scan_window {
+            Some(win) if win < len => (len - win).max(min_n - 1),
+            _ => min_n - 1,
+        };
+        if min_end > max_end {
+            return None;
+        }
+
+        let min_prefix_len = min_n - 1;
+        let min_prefix = &fed_tokens[len - min_prefix_len..len];
+
+        let mut cur = self.last.get(&cur_tok).copied();
+        while let Some(end) = cur {
+            if end <= max_end {
+                break;
+            }
+            cur = self.prev[end].map(|nz| nz.get() - 1);
+        }
+
+        let mut best: Option<(usize, usize)> = None;
+        let mut probes = 0usize;
+        while let Some(end) = cur {
+            if end < min_end || probes >= self.max_probes {
+                break;
+            }
+            probes += 1;
+
+            if fed_tokens[end - min_prefix_len..end] == *min_prefix {
+                let max_n_here = max_n.min(end + 1).min(len - 1 - end);
+                let mut matched_n = min_n;
+                while matched_n < max_n_here
+                    && fed_tokens[end - matched_n] == fed_tokens[len - matched_n]
+                {
+                    matched_n += 1;
+                }
+
+                let best_n_so_far = best.map_or(0, |(bn, _)| bn);
+                if matched_n > best_n_so_far {
+                    let mut n = matched_n;
+                    while n >= min_n && n > best_n_so_far {
+                        let pos = end + 1 - n;
+                        let suffix_start = len - (n - 1);
+                        if !is_recent_self_cycle(fed_tokens, pos, suffix_start, k + n) {
+                            best = Some((n, end));
+                            break;
+                        }
+                        n -= 1;
+                    }
+                    if best.is_some_and(|(bn, _)| bn == max_n) {
+                        break;
+                    }
+                }
+            }
+
+            cur = self.prev[end].map(|nz| nz.get() - 1);
+        }
+
+        let (n, end) = best?;
+        let cont_start = end + 1;
+        let suffix_start = len - (n - 1);
+        let avail = suffix_start.saturating_sub(cont_start);
+        let take = avail.min(k);
+        if take == 0 {
+            return None;
+        }
+
+        let mut drafts = [0u32; MAX_PROMPT_LOOKUP_DRAFT];
+        drafts[..take].copy_from_slice(&fed_tokens[cont_start..cont_start + take]);
+        Some((drafts, take))
+    }
+
+    /// `O(1)` bounded linked-list lookup returning up to `max_draft` continuation tokens
+    /// (matching [`propose_prompt_lookup_long`] semantics). `cur_tok` is the active token
+    /// immediately following `self.tokens`.
+    pub fn propose_long_indexed(
+        &self,
+        cur_tok: u32,
+        max_draft: usize,
+        cfg: PromptLookupConfig,
+    ) -> Option<Vec<u32>> {
+        self.propose_long_slice_indexed(&self.tokens, self.last.get(&cur_tok).copied(), max_draft, cfg)
+    }
+
+    fn propose_long_slice_indexed(
+        &self,
+        fed_tokens: &[u32],
+        start_cur: Option<usize>,
+        max_draft: usize,
+        cfg: PromptLookupConfig,
+    ) -> Option<Vec<u32>> {
+        let min_n = cfg.min_ngram;
+        let max_n = cfg.max_ngram;
+        let len = fed_tokens.len();
+
+        if max_draft == 0 || min_n == 0 || min_n > max_n || len < 2 * min_n {
+            return None;
+        }
+
+        let max_end = len - min_n - 1;
+        let min_end = match cfg.max_scan_window {
+            Some(win) if win < len => (len - win).max(min_n - 1),
+            _ => min_n - 1,
+        };
+        if min_end > max_end {
+            return None;
+        }
+
+        let min_prefix_len = min_n - 1;
+        let min_prefix = &fed_tokens[len - min_prefix_len..len];
+
+        let mut cur = start_cur;
+        while let Some(end) = cur {
+            if end <= max_end {
+                break;
+            }
+            cur = self.prev[end].map(|nz| nz.get() - 1);
+        }
+
+        let mut best: Option<(usize, usize, usize)> = None;
+        let mut probes = 0usize;
+        while let Some(end) = cur {
+            if end < min_end || probes >= self.max_probes {
+                break;
+            }
+            probes += 1;
+
+            if fed_tokens[end - min_prefix_len..end] == *min_prefix {
+                let max_n_here = max_n.min(end + 1).min(len - 1 - end);
+                let mut matched_n = min_n;
+                while matched_n < max_n_here
+                    && fed_tokens[end - matched_n] == fed_tokens[len - matched_n]
+                {
+                    matched_n += 1;
+                }
+
+                let mut n = matched_n;
+                while n >= min_n {
+                    let pos = end + 1 - n;
+                    let suffix_start = len - (n - 1);
+                    let cont_start = end + 1;
+                    let avail = suffix_start.saturating_sub(cont_start);
+                    let take = avail.min(max_draft);
+                    if take > 0
+                        && !is_recent_self_cycle(fed_tokens, pos, suffix_start, take.min(16) + n)
+                    {
+                        let better = match best {
+                            None => true,
+                            Some((bn, bt, _)) => n > bn || (n == bn && take > bt),
+                        };
+                        if better {
+                            best = Some((n, take, end));
+                        }
+                        break;
+                    }
+                    n -= 1;
+                }
+                if best.is_some_and(|(bn, bt, _)| bn == max_n && bt == max_draft) {
+                    break;
+                }
+            }
+
+            cur = self.prev[end].map(|nz| nz.get() - 1);
+        }
+
+        let (_, take, end) = best?;
+        let cont_start = end + 1;
+        Some(fed_tokens[cont_start..cont_start + take].to_vec())
+    }
+
+    /// Propose up to `max_draft` continuation tokens after `cur_tok` (not yet pushed),
+    /// honoring `PEWTER_PROMPT_INDEX` (default ON; `=0` reverts to brute-force scan).
+    pub fn propose_with_config(
+        &self,
+        cur_tok: u32,
+        max_draft: usize,
+        cfg: PromptLookupConfig,
+    ) -> Option<Vec<u32>> {
+        if prompt_index_enabled() {
+            self.propose_long_indexed(cur_tok, max_draft, cfg)
+        } else {
+            propose_prompt_lookup_long(&self.tokens, cur_tok, max_draft, cfg)
+        }
+    }
+
+    /// Propose up to `max_draft` continuation tokens after `cur_tok` using default config.
+    #[inline]
+    pub fn propose(&self, cur_tok: u32, max_draft: usize) -> Option<Vec<u32>> {
+        self.propose_with_config(cur_tok, max_draft, PromptLookupConfig::default())
+    }
+
+    /// Propose up to `max_draft` continuation tokens matching the active tail ALREADY pushed
+    /// at the end of `self.tokens` (equivalent to calling `propose(last_tok, max_draft)` on
+    /// `&self.tokens[..len - 1]`, matching [`SuffixAutomatonDrafter::propose`]).
+    pub fn propose_tail_with_config(
+        &self,
+        max_draft: usize,
+        cfg: PromptLookupConfig,
+    ) -> Option<Vec<u32>> {
+        let len = self.tokens.len();
+        if len < 2 {
+            return None;
+        }
+        let fed_len = len - 1;
+        if prompt_index_enabled() {
+            let start_cur = self.prev[fed_len].map(|nz| nz.get() - 1);
+            self.propose_long_slice_indexed(&self.tokens[..fed_len], start_cur, max_draft, cfg)
+        } else {
+            propose_prompt_lookup_long(
+                &self.tokens[..fed_len],
+                self.tokens[fed_len],
+                max_draft,
+                cfg,
+            )
+        }
+    }
+
+    /// Convenience wrapper over [`Self::propose_tail_with_config`] using [`PromptLookupConfig::default`].
+    #[inline]
+    pub fn propose_tail(&self, max_draft: usize) -> Option<Vec<u32>> {
+        self.propose_tail_with_config(max_draft, PromptLookupConfig::default())
+    }
 }
 
 // =============================================================================
@@ -1008,62 +1420,110 @@ impl SuffixAutomatonDrafter {
 }
 
 // =============================================================================
-// Zero-RAM ContextCopyOnly Widening Burst Window (`7 -> 15`, wide_after_one_window)
+// Zero-RAM ContextCopyOnly Widening Burst Window (`7 -> 15 -> 31 -> 63`)
 // =============================================================================
 
 /// Initial burst window for zero-RAM `ContextCopyOnly` speculation (`7` drafts, `T=8` verify).
 pub const CONTEXT_COPY_BASE_WINDOW: usize = 7;
 
-/// Widened burst window after a full-window hit (`15` drafts, `T=16` verify).
+/// Widened burst window after 1 full-window hit (`15` drafts, `T=16` verify).
 pub const CONTEXT_COPY_WIDE_WINDOW: usize = 15;
 
-/// Stateful widening burst-window controller (`7 -> 15`, `wide_after_one_window`) for zero-RAM
-/// `ContextCopyOnly` speculative decoding (`VibeCodyH/glimmer15-16gb-mac`).
+/// Super-widened burst window after 2 consecutive full-window hits (`31` drafts, `T=32` verify).
+pub const CONTEXT_COPY_SUPER_WINDOW: usize = 31;
+
+/// Ultra-widened burst window after 3+ consecutive full-window hits (`63` drafts, `T=64` verify).
+pub const CONTEXT_COPY_ULTRA_WINDOW: usize = 63;
+
+/// Stateful widening burst-window controller (`7 -> 15 -> 31 -> 63`, `wide_after_one_window`)
+/// for zero-RAM `ContextCopyOnly` speculative decoding (`VibeCodyH/glimmer15-16gb-mac` +
+/// `jundot/omlx#7102/#6663`).
 ///
 /// - Starts proposing up to `base_window` (`7`) tokens on a suffix match.
-/// - After a full-window hit (`proposed >= base_window && accepted == proposed`), widens to
-///   `wide_window` (`15`) tokens to ride consecutive verbatim bursts (code edits, refactoring,
-///   JSON/tool schemas, and repeated blocks).
+/// - Escalates on consecutive full-window hits (`proposed >= base_window && accepted == proposed`):
+///   `7 -> 15 -> 31 -> 63` (clamped cleanly to caller's `max_k`, e.g. `15` for NemoChonk's
+///   `NEMOCHONK_MAX_VERIFY_T = 16`, or `31`/`63` when `max_k >= 31`).
 /// - Resets immediately back to `base_window` (`7`) on any partial accept (`accepted < proposed`)
 ///   or suffix miss (`proposed == 0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextCopyWindow {
     base_window: usize,
     wide_window: usize,
-    wide_active: bool,
+    super_window: usize,
+    ultra_window: usize,
+    wide_streak: u8,
 }
 
 impl Default for ContextCopyWindow {
     fn default() -> Self {
-        Self::new(CONTEXT_COPY_BASE_WINDOW, CONTEXT_COPY_WIDE_WINDOW)
+        Self::with_tiers(
+            CONTEXT_COPY_BASE_WINDOW,
+            CONTEXT_COPY_WIDE_WINDOW,
+            CONTEXT_COPY_SUPER_WINDOW,
+            CONTEXT_COPY_ULTRA_WINDOW,
+        )
     }
 }
 
 impl ContextCopyWindow {
-    /// Create a widening burst-window controller with explicit `base_window` and `wide_window`.
+    /// Create a widening burst-window controller with explicit `base_window` and `wide_window`
+    /// (with upper tiers automatically scaled to `31`/`63` or `>= wide_window`).
     pub fn new(base_window: usize, wide_window: usize) -> Self {
         let base = base_window.max(1);
         let wide = wide_window.max(base);
+        let super_w = CONTEXT_COPY_SUPER_WINDOW.max(wide);
+        let ultra_w = CONTEXT_COPY_ULTRA_WINDOW.max(super_w);
+        Self::with_tiers(base, wide, super_w, ultra_w)
+    }
+
+    /// Create a widening burst-window controller with explicit 4-tier escalation sizes.
+    pub fn with_tiers(
+        base_window: usize,
+        wide_window: usize,
+        super_window: usize,
+        ultra_window: usize,
+    ) -> Self {
+        let base = base_window.max(1);
+        let wide = wide_window.max(base);
+        let super_w = super_window.max(wide);
+        let ultra_w = ultra_window.max(super_w);
         Self {
             base_window: base,
             wide_window: wide,
-            wide_active: false,
+            super_window: super_w,
+            ultra_window: ultra_w,
+            wide_streak: 0,
         }
     }
 
-    /// Returns `true` when the widened burst window (`15`) is currently active.
+    /// Returns `true` when any widened burst window (`>= 15`) is currently active.
     #[inline]
     pub fn is_wide(&self) -> bool {
-        self.wide_active
+        self.wide_streak > 0
+    }
+
+    /// Current consecutive full-hit widening tier (`0=base, 1=wide, 2=super, 3=ultra`).
+    #[inline]
+    pub fn wide_tier(&self) -> u8 {
+        self.wide_streak
     }
 
     /// Effective draft window for the next speculative step, clamped to `max_k`.
+    /// Honors `PEWTER_WIDE_CONTEXT_COPY=0` by capping escalation at `wide_window` (`15`).
     #[inline]
     pub fn current_window(&self, max_k: usize) -> usize {
-        let target = if self.wide_active {
-            self.wide_window
-        } else {
-            self.base_window
+        self.current_window_with_multi_tier(max_k, wide_context_copy_enabled())
+    }
+
+    /// Explicit `allow_multi_tier` entry point for deterministic unit tests and A/B toggles.
+    #[inline]
+    pub fn current_window_with_multi_tier(&self, max_k: usize, allow_multi_tier: bool) -> usize {
+        let target = match self.wide_streak {
+            0 => self.base_window,
+            1 => self.wide_window,
+            2 if allow_multi_tier => self.super_window,
+            _ if allow_multi_tier => self.ultra_window,
+            _ => self.wide_window,
         };
         target.min(max_k)
     }
@@ -1072,22 +1532,53 @@ impl ContextCopyWindow {
     #[inline]
     pub fn observe(&mut self, proposed: usize, accepted: usize) {
         if proposed >= self.base_window && accepted >= proposed {
-            self.wide_active = true;
+            self.wide_streak = self.wide_streak.saturating_add(1).min(3);
         } else {
-            self.wide_active = false;
+            self.wide_streak = 0;
         }
     }
 
     /// Record a suffix miss (0 drafts proposed, running pure `T=1` solo) and reset window.
     #[inline]
     pub fn observe_miss(&mut self) {
-        self.wide_active = false;
+        self.wide_streak = 0;
     }
 
     /// Reset controller back to the initial `base_window` (`7`).
     #[inline]
     pub fn reset(&mut self) {
-        self.wide_active = false;
+        self.wide_streak = 0;
+    }
+
+    /// Strip editor/tool line-number prefixes (`12|fn foo()`, `12\tfn foo()`, `  42 | code`,
+    /// `42: code`) when `PEWTER_COPY_LINE_NORM` is enabled (default ON); returns `text` verbatim
+    /// when `PEWTER_COPY_LINE_NORM=0`.
+    #[inline]
+    pub fn strip_tool_line_numbers(text: &str) -> String {
+        strip_tool_line_numbers(text)
+    }
+
+    /// Propose up to `self.current_window(max_k)` verbatim continuation tokens via an `O(1)`
+    /// [`PromptIndex`], falling back to an optional line-number-normalized [`PromptIndex`]
+    /// when `PEWTER_COPY_LINE_NORM` is enabled.
+    pub fn propose_normalized(
+        &self,
+        raw_index: &PromptIndex,
+        norm_index: Option<&PromptIndex>,
+        cur_tok: u32,
+        max_k: usize,
+    ) -> Option<Vec<u32>> {
+        let limit = self.current_window(max_k);
+        if limit == 0 {
+            return None;
+        }
+        raw_index.propose(cur_tok, limit).or_else(|| {
+            if copy_line_norm_enabled() {
+                norm_index.and_then(|idx| idx.propose(cur_tok, limit))
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -1741,13 +2232,19 @@ fn strip_single_line_number_prefix(line: &str) -> Option<&str> {
     if let Some(after) = rest.strip_prefix(": ") {
         return Some(after);
     }
-    // Pattern 3: `<digits> | ` / `<digits>| ` / `<digits>|` / `<digits> │ ` / `<digits>│`
-    let after_opt_sp = rest.strip_prefix(' ').unwrap_or(rest);
-    if let Some(after_bar) = after_opt_sp
+    // Pattern 3: `<digits> | ` / `<digits> │ ` (spaced gutter) vs `<digits>|` / `<digits>│` (compact gutter)
+    if let Some(after_sp) = rest.strip_prefix(' ') {
+        if let Some(after_bar) = after_sp
+            .strip_prefix('|')
+            .or_else(|| after_sp.strip_prefix('│'))
+        {
+            return Some(after_bar.strip_prefix(' ').unwrap_or(after_bar));
+        }
+    } else if let Some(after_bar) = rest
         .strip_prefix('|')
-        .or_else(|| after_opt_sp.strip_prefix('│'))
+        .or_else(|| rest.strip_prefix('│'))
     {
-        return Some(after_bar.strip_prefix(' ').unwrap_or(after_bar));
+        return Some(after_bar);
     }
     None
 }
@@ -1777,6 +2274,23 @@ pub fn strip_line_number_prefixes(text: &str) -> Option<String> {
         Some(out)
     } else {
         None
+    }
+}
+
+/// Unconditionally strip tool/editor line-number prefixes (`12|fn foo()`, `12\tfn foo()`,
+/// `  42 | code`, `42: code`, `42→code`), returning the cleaned text (or original text if
+/// no line-number prefixes were found).
+pub fn strip_tool_line_numbers_always(text: &str) -> String {
+    strip_line_number_prefixes(text).unwrap_or_else(|| text.to_string())
+}
+
+/// Strip tool/editor line-number prefixes (`12|fn foo()`, `12\tfn foo()`, etc.) when
+/// `PEWTER_COPY_LINE_NORM` is enabled (default ON); returns `text` verbatim when disabled.
+pub fn strip_tool_line_numbers(text: &str) -> String {
+    if copy_line_norm_enabled() {
+        strip_tool_line_numbers_always(text)
+    } else {
+        text.to_string()
     }
 }
 
