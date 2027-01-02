@@ -429,6 +429,128 @@ kernel void q4k_swiglu_pair_t1(
 }
 
 // =============================================================================
+// 2b. Fused Decode B = 1 Q4_K Down-Projection with Inline SwiGLU Input Staging
+//     (`ashhart/TensorFold` 157f8bde/96f3d587, `GLIMMER_FUSED_EPILOGUE=1`):
+//     Computes `bf16(silu(x_gate[k]) * x_up[k])` inline while staging x for down_proj,
+//     eliminating the separate `glimmer_swiglu` dispatch, `mlp_mid` DRAM roundtrip, and
+//     barrier on non-paired MLP paths (0-ULP bit-exact with separate SwiGLU + q4k_gemv_t1!).
+// =============================================================================
+// Grid:  threadgroups = ((M + 15) / 16, 1, 1), threadsPerThreadgroup = (64, 1, 1)
+
+static inline float4 q4k_fused_swiglu_bf4(uint2 g2, uint2 u2) {
+    const float4 gf = q4k_bf4_to_f4(g2);
+    const float4 uf = q4k_bf4_to_f4(u2);
+    return float4(
+        float(bfloat(q4k_silu_f32(gf.x) * uf.x)),
+        float(bfloat(q4k_silu_f32(gf.y) * uf.y)),
+        float(bfloat(q4k_silu_f32(gf.z) * uf.z)),
+        float(bfloat(q4k_silu_f32(gf.w) * uf.w))
+    );
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void q4k_down_swiglu_t1(
+    const device bfloat*    x_gate [[buffer(0)]],
+    const device bfloat*    x_up   [[buffer(1)]],
+    const device uchar*     w      [[buffer(2)]],
+    device bfloat*          y      [[buffer(3)]],
+    constant Q4kGemvParams& p      [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint sub_id = lane >> 3; // 0..3
+    const uint sub_l  = lane & 7u; // 0..7 (8 lanes x 16B uint4 = 128B qs)
+    const uint row0   = ((tg_id * 2u + sg) * 4u + sub_id) * 2u;
+    if (row0 >= p.M) {
+        return;
+    }
+    const uint r1 = metal::min(row0 + 1u, p.M - 1u);
+
+    const uint  n_blocks = p.N >> 8;
+    const ulong row_u4   = ulong(n_blocks) * 9ul;
+    const device uint4* w4 = reinterpret_cast<const device uint4*>(w);
+    const device uint4* w0 = w4 + ulong(row0) * row_u4;
+    const device uint4* w1 = w4 + ulong(r1)   * row_u4;
+    const device uint4* g4 = reinterpret_cast<const device uint4*>(x_gate);
+    const device uint4* u4 = reinterpret_cast<const device uint4*>(x_up);
+
+    const uint j        = sub_l >> 1;      // 0..3 (chunk of 64 weights)
+    const uint h        = sub_l & 1u;      // 0..1 (16 lo + 16 hi weights)
+    const bool hi_half  = (j >= 2u);
+    const uint sc_shift = (j & 1u) * 16u;
+    const uint q_u4_off = 1u + sub_l;      // 1..8 inside 9-uint4 superblock
+    const uint x_lo_u4  = j * 8u + h * 2u; // uint4 offset inside 256-elem block
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (uint b = 0u; b < n_blocks; ++b) {
+        const uint bu4 = b * 9u;
+        const uint xb  = b * 32u + x_lo_u4;
+
+        const uint4 gla = g4[xb + 0u], glb = g4[xb + 1u];
+        const uint4 gha = g4[xb + 4u], ghb = g4[xb + 5u];
+        const uint4 ula = u4[xb + 0u], ulb = u4[xb + 1u];
+        const uint4 uha = u4[xb + 4u], uhb = u4[xb + 5u];
+
+        const float4 xl0 = q4k_fused_swiglu_bf4(gla.xy, ula.xy);
+        const float4 xl1 = q4k_fused_swiglu_bf4(gla.zw, ula.zw);
+        const float4 xl2 = q4k_fused_swiglu_bf4(glb.xy, ulb.xy);
+        const float4 xl3 = q4k_fused_swiglu_bf4(glb.zw, ulb.zw);
+        const float4 xh0 = q4k_fused_swiglu_bf4(gha.xy, uha.xy);
+        const float4 xh1 = q4k_fused_swiglu_bf4(gha.zw, uha.zw);
+        const float4 xh2 = q4k_fused_swiglu_bf4(ghb.xy, uhb.xy);
+        const float4 xh3 = q4k_fused_swiglu_bf4(ghb.zw, uhb.zw);
+
+        const float4 sl = (xl0 + xl1) + (xl2 + xl3);
+        const float4 sh = (xh0 + xh1) + (xh2 + xh3);
+        const float sum_xlo = (sl.x + sl.y) + (sl.z + sl.w);
+        const float sum_xhi = (sh.x + sh.y) + (sh.z + sh.w);
+
+        const uint4 h0 = w0[bu4],            h1 = w1[bu4];
+        const uint4 q0 = w0[bu4 + q_u4_off], q1 = w1[bu4 + q_u4_off];
+
+        {
+            float d, dmin, sc_lo, sc_hi, m_lo, m_hi;
+            q4k_unpack_hdr_f32(h0, hi_half, sc_shift, d, dmin, sc_lo, sc_hi, m_lo, m_hi);
+            float dlo = 0.0f, dhi = 0.0f;
+            q4k_dot_u32_f32(q0.x, xl0, xh0, dlo, dhi);
+            q4k_dot_u32_f32(q0.y, xl1, xh1, dlo, dhi);
+            q4k_dot_u32_f32(q0.z, xl2, xh2, dlo, dhi);
+            q4k_dot_u32_f32(q0.w, xl3, xh3, dlo, dhi);
+            acc0 = metal::fma(d, metal::fma(sc_lo, dlo, sc_hi * dhi),
+                              metal::fma(-dmin, metal::fma(m_lo, sum_xlo, m_hi * sum_xhi), acc0));
+        }
+        {
+            float d, dmin, sc_lo, sc_hi, m_lo, m_hi;
+            q4k_unpack_hdr_f32(h1, hi_half, sc_shift, d, dmin, sc_lo, sc_hi, m_lo, m_hi);
+            float dlo = 0.0f, dhi = 0.0f;
+            q4k_dot_u32_f32(q1.x, xl0, xh0, dlo, dhi);
+            q4k_dot_u32_f32(q1.y, xl1, xh1, dlo, dhi);
+            q4k_dot_u32_f32(q1.z, xl2, xh2, dlo, dhi);
+            q4k_dot_u32_f32(q1.w, xl3, xh3, dlo, dhi);
+            acc1 = metal::fma(d, metal::fma(sc_lo, dlo, sc_hi * dhi),
+                              metal::fma(-dmin, metal::fma(m_lo, sum_xlo, m_hi * sum_xhi), acc1));
+        }
+    }
+
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(1));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(2));
+    acc0 += metal::simd_shuffle_xor(acc0, ushort(4));
+    acc1 += metal::simd_shuffle_xor(acc1, ushort(1));
+    acc1 += metal::simd_shuffle_xor(acc1, ushort(2));
+    acc1 += metal::simd_shuffle_xor(acc1, ushort(4));
+
+    if (sub_l == 0u) {
+        y[row0] = bfloat(acc0);
+        if (row0 + 1u < p.M) {
+            y[row0 + 1u] = bfloat(acc1);
+        }
+    }
+}
+
+// =============================================================================
 // 3. Small-Batch (1 <= B <= 16, or chunks of 16) Q4_K MMA GEMV -> BF16
 //    Single-SG (TG = 32, ZERO threadgroup_barrier -> simdgroup_barrier ONLY!),
 //    BN = 32 rows/TG, BK = 32, 3.45 KB TG SRAM (9 TGs/core on M1 Pro!).

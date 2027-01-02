@@ -11,6 +11,129 @@ use tokenizers::Tokenizer;
 /// Standard Qwen4 / Pack-of-Pups EOS token IDs (`<|endoftext|>`, `<|im_end|>`).
 pub const EOS_TOKEN_IDS: [u32; 2] = [248_044, 248_046];
 
+/// Parse opt-in `PEWTER_REASONING_REPLAY_TURNS` (`spark.cu` `d38c5b1288`).
+///
+/// When unset or empty, returns `None` (default: preserve all `reasoning_content` fields).
+/// When set to a non-negative integer `N`, strips `reasoning_content` / `reasoning` from
+/// assistant turns older than the most recent `N` assistant turns (`0` strips all prior turns).
+pub fn parse_reasoning_replay_turns_env(raw: Option<&str>) -> Option<usize> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<usize>().ok()
+}
+
+/// Read opt-in `PEWTER_REASONING_REPLAY_TURNS` from the environment (`None` = disabled).
+pub fn reasoning_replay_turns_from_env() -> Option<usize> {
+    let raw = std::env::var("PEWTER_REASONING_REPLAY_TURNS").ok();
+    parse_reasoning_replay_turns_env(raw.as_deref())
+}
+
+/// Strip `reasoning_content` (and alias `reasoning`) from assistant messages older than the
+/// most recent `max_replay_turns` assistant turns (`spark.cu` `d38c5b1288`).
+///
+/// When `max_replay_turns` is `None`, returns `messages` cloned unchanged.
+pub fn apply_reasoning_replay_window(
+    messages: &[JsonValue],
+    max_replay_turns: Option<usize>,
+) -> Vec<JsonValue> {
+    let Some(keep_n) = max_replay_turns else {
+        return messages.to_vec();
+    };
+    let assistant_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| {
+            (m.get("role").and_then(|v| v.as_str()) == Some("assistant")).then_some(idx)
+        })
+        .collect();
+    let strip_count = assistant_indices.len().saturating_sub(keep_n);
+    let strip_cutoff = if strip_count > 0 {
+        assistant_indices[strip_count - 1]
+    } else {
+        return messages.to_vec();
+    };
+
+    messages
+        .iter()
+        .enumerate()
+        .map(|(idx, msg)| {
+            let mut cloned = msg.clone();
+            if idx <= strip_cutoff
+                && let Some(map) = cloned.as_object_mut()
+                && map.get("role").and_then(|v| v.as_str()) == Some("assistant")
+            {
+                map.remove("reasoning_content");
+                map.remove("reasoning");
+            }
+            cloned
+        })
+        .collect()
+}
+
+/// Pure helper checking whether a decoded suffix of 1–4 prompt tokens is a canonical trailing
+/// thinking-mode tail (`<think>`, `<think></think>`, `[THINK]`, `[THINK][/THINK]`, etc.,
+/// optionally followed by a newline/whitespace).
+fn is_trailing_think_tail_text(suffix: &str) -> bool {
+    let trimmed = suffix.trim_end_matches(['\n', '\r', ' ', '\t']);
+    matches!(
+        trimmed,
+        "<think>"
+            | "<think></think>"
+            | "<think>\n</think>"
+            | "<think>\n\n</think>"
+            | "[THINK]"
+            | "[THINK][/THINK]"
+            | "[THINK]\n[/THINK]"
+            | "<|thought|>"
+            | "<|thought|><|/thought|>"
+    )
+}
+
+/// Detect trailing `<think>` / `<think></think>` / `[THINK][/THINK]` tail tokens (`1..=4` tokens)
+/// at the end of `prompt_ids` using a token-piece lookup closure (`spark.cu` `a5e7c5576d`/`97fb7d39e4`).
+///
+/// Returns the longest matching tail length in `1..=4` strictly less than `prompt_ids.len()`,
+/// or `0` if the prompt does not end with a recognized thinking-mode tail.
+pub fn detect_trailing_think_tail_with<F>(prompt_ids: &[u32], mut decode_piece: F) -> usize
+where
+    F: FnMut(u32) -> Option<String>,
+{
+    let n = prompt_ids.len();
+    if n <= 1 {
+        return 0;
+    }
+    let max_k = 4usize.min(n - 1);
+    let tail_slice = &prompt_ids[n - max_k..];
+    let mut pieces: Vec<String> = Vec::with_capacity(max_k);
+    for &tok in tail_slice {
+        let Some(p) = decode_piece(tok) else {
+            return 0;
+        };
+        pieces.push(p);
+    }
+
+    let mut best = 0usize;
+    for k in 1..=max_k {
+        let mut combined = String::new();
+        for p in &pieces[max_k - k..] {
+            combined.push_str(p);
+        }
+        if is_trailing_think_tail_text(&combined) {
+            best = k;
+        }
+    }
+    best
+}
+
+/// Detect trailing `<think>` / `<think></think>` / `[THINK][/THINK]` tail tokens (`1..=4` tokens)
+/// at the end of `prompt_ids` so prefill can snapshot the exact pre-think-tail prefix checkpoint
+/// (`spark.cu` `a5e7c5576d`/`97fb7d39e4`).
+pub fn detect_trailing_think_tail(prompt_ids: &[u32], tokenizer: &PupTokenizer) -> usize {
+    detect_trailing_think_tail_with(prompt_ids, |id| tokenizer.decode_token_piece(id))
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct TokenizerConfig {
     #[serde(default)]
@@ -262,10 +385,10 @@ impl PupTokenizer {
             }
         }
 
-        messages
-            .iter()
-            .map(|msg| {
-                let mut cloned = msg.clone();
+        let windowed = apply_reasoning_replay_window(messages, reasoning_replay_turns_from_env());
+        windowed
+            .into_iter()
+            .map(|mut cloned| {
                 if let Some(map) = cloned.as_object_mut()
                     && let Some(JsonValue::Array(calls)) = map.get_mut("tool_calls")
                 {
@@ -1016,5 +1139,84 @@ mod tests {
                 assert_eq!(fallback_ord, rendered_ord);
             }
         }
+    }
+
+    #[test]
+    fn detect_trailing_think_tail_matches_1_to_4_token_tails() {
+        let piece_map = |id: u32| -> Option<String> {
+            match id {
+                1 => Some("<|im_start|>assistant\n".to_string()),
+                2 => Some("hello".to_string()),
+                10 => Some("<think>".to_string()),
+                11 => Some("</think>".to_string()),
+                12 => Some("\n".to_string()),
+                20 => Some("[THINK]".to_string()),
+                21 => Some("[/THINK]".to_string()),
+                _ => Some("x".to_string()),
+            }
+        };
+
+        // 1-token `<think>` tail
+        assert_eq!(detect_trailing_think_tail_with(&[1, 2, 10], piece_map), 1);
+        // 2-token `<think></think>` tail
+        assert_eq!(detect_trailing_think_tail_with(&[1, 2, 10, 11], piece_map), 2);
+        // 3-token `<think>\n</think>` tail
+        assert_eq!(
+            detect_trailing_think_tail_with(&[1, 2, 10, 12, 11], piece_map),
+            3
+        );
+        // 4-token `<think>\n</think>\n` tail
+        assert_eq!(
+            detect_trailing_think_tail_with(&[1, 2, 10, 12, 11, 12], piece_map),
+            4
+        );
+        // Mistral `[THINK][/THINK]` tail
+        assert_eq!(detect_trailing_think_tail_with(&[1, 2, 20, 21], piece_map), 2);
+        assert_eq!(detect_trailing_think_tail_with(&[1, 2, 20], piece_map), 1);
+        // Non-thinking prompt tail returns 0
+        assert_eq!(detect_trailing_think_tail_with(&[1, 2, 2], piece_map), 0);
+        // Single-token prompt never consumes entire prompt
+        assert_eq!(detect_trailing_think_tail_with(&[10], piece_map), 0);
+    }
+
+    #[test]
+    fn reasoning_replay_window_strips_older_assistant_turns_only() {
+        assert_eq!(parse_reasoning_replay_turns_env(None), None);
+        assert_eq!(parse_reasoning_replay_turns_env(Some("")), None);
+        assert_eq!(parse_reasoning_replay_turns_env(Some("0")), Some(0));
+        assert_eq!(parse_reasoning_replay_turns_env(Some("2")), Some(2));
+        assert_eq!(parse_reasoning_replay_turns_env(Some("bad")), None);
+
+        let msgs = vec![
+            serde_json::json!({"role": "user", "content": "q1"}),
+            serde_json::json!({"role": "assistant", "reasoning_content": "thought 1", "content": "a1"}),
+            serde_json::json!({"role": "user", "content": "q2"}),
+            serde_json::json!({"role": "assistant", "reasoning_content": "thought 2", "content": "a2"}),
+            serde_json::json!({"role": "user", "content": "q3"}),
+            serde_json::json!({"role": "assistant", "reasoning_content": "thought 3", "content": "a3"}),
+            serde_json::json!({"role": "user", "content": "q4"}),
+        ];
+
+        // Disabled (`None`): keeps all 3 reasoning turns.
+        let keep_all = apply_reasoning_replay_window(&msgs, None);
+        assert_eq!(keep_all[1]["reasoning_content"], "thought 1");
+        assert_eq!(keep_all[3]["reasoning_content"], "thought 2");
+        assert_eq!(keep_all[5]["reasoning_content"], "thought 3");
+
+        // `Some(1)`: strips turns 1 & 2, keeps only most recent assistant turn (turn 3).
+        let keep_1 = apply_reasoning_replay_window(&msgs, Some(1));
+        assert!(keep_1[1].get("reasoning_content").is_none());
+        assert!(keep_1[3].get("reasoning_content").is_none());
+        assert_eq!(keep_1[5]["reasoning_content"], "thought 3");
+        let rendered_1 = PupTokenizer::fallback_chat_template_json(&keep_1, None, true);
+        assert!(!rendered_1.contains("thought 1"));
+        assert!(!rendered_1.contains("thought 2"));
+        assert!(rendered_1.contains("<think>thought 3</think>a3"));
+
+        // `Some(0)`: strips all prior assistant reasoning_content.
+        let keep_0 = apply_reasoning_replay_window(&msgs, Some(0));
+        assert!(keep_0[1].get("reasoning_content").is_none());
+        assert!(keep_0[3].get("reasoning_content").is_none());
+        assert!(keep_0[5].get("reasoning_content").is_none());
     }
 }

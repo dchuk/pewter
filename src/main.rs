@@ -317,6 +317,9 @@ enum Command {
         /// Opt-in 64–128-row prefill bulk verification after 3 consecutive full copy blocks (also via `PEWTER_BULK_COPY=1`)
         #[arg(long)]
         bulk_copy: bool,
+        /// Opt-in block-sparse KV attention pruning for Muse Glimmer (sets `GLIMMER_BLOCK_SPARSE=1`)
+        #[arg(long)]
+        block_sparse: bool,
         /// Prefill activation precision (`bf16`, `int8`, `auto`; INT8 activates on Apple10/M5+ and falls back to BF16 on M1–M4; also via `PEWTER_PREFILL_PRECISION`)
         #[arg(long)]
         prefill: Option<String>,
@@ -397,6 +400,9 @@ enum Command {
         /// Opt-in 64–128-row prefill bulk verification after 3 consecutive full copy blocks (also via `PEWTER_BULK_COPY=1`)
         #[arg(long)]
         bulk_copy: bool,
+        /// Opt-in block-sparse KV attention pruning for Muse Glimmer (sets `GLIMMER_BLOCK_SPARSE=1`)
+        #[arg(long)]
+        block_sparse: bool,
         /// Prefill activation precision (`bf16`, `int8`, `auto`; INT8 activates on Apple10/M5+ and falls back to BF16 on M1–M4; also via `PEWTER_PREFILL_PRECISION`)
         #[arg(long)]
         prefill: Option<String>,
@@ -471,6 +477,9 @@ enum Command {
         /// Opt-in 64–128-row prefill bulk verification after 3 consecutive full copy blocks (also via `PEWTER_BULK_COPY=1`)
         #[arg(long)]
         bulk_copy: bool,
+        /// Opt-in block-sparse KV attention pruning for Muse Glimmer (sets `GLIMMER_BLOCK_SPARSE=1`)
+        #[arg(long)]
+        block_sparse: bool,
         /// Prefill activation precision (`bf16`, `int8`, `auto`; INT8 activates on Apple10/M5+ and falls back to BF16 on M1–M4; also via `PEWTER_PREFILL_PRECISION`)
         #[arg(long)]
         prefill: Option<String>,
@@ -598,6 +607,9 @@ enum Command {
         /// Opt-in 64–128-row prefill bulk verification after 3 consecutive full copy blocks (also via `PEWTER_BULK_COPY=1`)
         #[arg(long)]
         bulk_copy: bool,
+        /// Opt-in block-sparse KV attention pruning for Muse Glimmer (sets `GLIMMER_BLOCK_SPARSE=1`)
+        #[arg(long)]
+        block_sparse: bool,
         /// Prefill activation precision (`bf16`, `int8`, `auto`; INT8 activates on Apple10/M5+ and falls back to BF16 on M1–M4; also via `PEWTER_PREFILL_PRECISION`)
         #[arg(long)]
         prefill: Option<String>,
@@ -703,6 +715,7 @@ enum Command {
 fn apply_runtime_feature_flags(
     kv_quant: Option<&str>,
     bulk_copy: bool,
+    block_sparse: bool,
     prefill: Option<&str>,
     neural_selector: Option<&str>,
     draft_vocab: Option<&str>,
@@ -727,6 +740,12 @@ fn apply_runtime_feature_flags(
         unsafe {
             std::env::set_var("PEWTER_BULK_COPY", "1");
             std::env::set_var("GLIMMER_BULK_COPY", "1");
+        }
+    }
+    if block_sparse {
+        // SAFETY: invoked at CLI entry before spawning worker threads.
+        unsafe {
+            std::env::set_var("GLIMMER_BLOCK_SPARSE", "1");
         }
     }
     if let Some(pf) = prefill {
@@ -1512,19 +1531,55 @@ impl RuntimeBundle {
         } else {
             None
         };
+        // Pre-Think-Tail End-of-Prompt Prefix Snapshot (`spark.cu` `a5e7c5576d`/`97fb7d39e4`):
+        // when `prompt_len >= 64` and a trailing `<think>` / `<think></think>` / `[THINK][/THINK]`
+        // tail is detected, snapshot right BEFORE the tail so both thinking and non-thinking
+        // follow-ups hit the exact pre-think-tail prefix checkpoint!
+        let split_pre_think = if reuse_prefix
+            && self.checkpoint_bank.is_enabled()
+            && prompt_ids.len() >= 64
+        {
+            let tail_len = tokenizer::detect_trailing_think_tail(prompt_ids, &self.tokenizer);
+            if tail_len > 0 && tail_len < prompt_ids.len() {
+                let pre_tail_pos = prompt_ids.len() - tail_len;
+                if pre_tail_pos > reused
+                    && pre_tail_pos >= 64
+                    && Some(pre_tail_pos) != split_sys
+                    && Some(pre_tail_pos) != split_shallow
+                    && !self.checkpoint_bank.has_exact(&prompt_ids[..pre_tail_pos])
+                {
+                    Some(pre_tail_pos)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        let mut split_points: Vec<(usize, bool)> = Vec::with_capacity(2);
+        #[derive(Clone, Copy)]
+        enum PrefillSplitKind {
+            PinnedSys,
+            Shallow,
+            PreThinkTail,
+        }
+        let mut split_points: Vec<(usize, PrefillSplitKind)> = Vec::with_capacity(3);
         if let Some(sys_n) = split_sys {
-            split_points.push((sys_n, true));
+            split_points.push((sys_n, PrefillSplitKind::PinnedSys));
         }
         if let Some(sh_n) = split_shallow {
-            split_points.push((sh_n, false));
+            split_points.push((sh_n, PrefillSplitKind::Shallow));
+        }
+        if let Some(pt_n) = split_pre_think {
+            split_points.push((pt_n, PrefillSplitKind::PreThinkTail));
         }
         split_points.sort_by_key(|&(pos, _)| pos);
 
         let total_prompt = prompt_ids.len();
         let mut cur_start = reused;
-        for (split_pos, is_pinned_sys) in split_points {
+        for (split_pos, split_kind) in split_points {
             let _ = self.prefill_slice_cancellable(
                 &prompt_ids[cur_start..split_pos],
                 use_dflash,
@@ -1542,21 +1597,33 @@ impl RuntimeBundle {
                 },
             )?;
             self.engine.flush_pending_gdn(&mut self.state)?;
-            if is_pinned_sys {
-                self.checkpoint_bank.capture_and_store(
-                    &self.fed_tokens,
-                    true,
-                    &self.state,
-                    self.df_ring.as_ref(),
-                    self.df_shortlist.as_ref(),
-                );
-            } else {
-                self.checkpoint_bank.capture_shallow_checkpoint(
-                    &self.fed_tokens,
-                    &self.state,
-                    self.df_ring.as_ref(),
-                    self.df_shortlist.as_ref(),
-                );
+            match split_kind {
+                PrefillSplitKind::PinnedSys => {
+                    self.checkpoint_bank.capture_and_store(
+                        &self.fed_tokens,
+                        true,
+                        &self.state,
+                        self.df_ring.as_ref(),
+                        self.df_shortlist.as_ref(),
+                    );
+                }
+                PrefillSplitKind::Shallow => {
+                    self.checkpoint_bank.capture_shallow_checkpoint(
+                        &self.fed_tokens,
+                        &self.state,
+                        self.df_ring.as_ref(),
+                        self.df_shortlist.as_ref(),
+                    );
+                }
+                PrefillSplitKind::PreThinkTail => {
+                    self.checkpoint_bank.capture_and_store(
+                        &self.fed_tokens,
+                        false,
+                        &self.state,
+                        self.df_ring.as_ref(),
+                        self.df_shortlist.as_ref(),
+                    );
+                }
             }
             self.sync_checkpoint_telemetry();
             cur_start = split_pos;
@@ -2494,17 +2561,34 @@ impl RuntimeBundle {
                         [[0.0f32; 16]; 7],
                     )
                 } else if is_greedy {
-                    let k = if eff_p_min > 0.0 {
+                    let use_bg_prune = self.adaptive_draft && crate::dflash::block_gain_prune_enabled();
+                    let k = if eff_p_min > 0.0 || use_bg_prune {
                         let (c_ids, c_logits) =
                             self.df_ring.as_ref().unwrap().read_top16_candidates();
-                        truncate_draft_by_confidence(
-                            &greedy_drafts,
-                            &c_ids,
-                            &c_logits,
-                            target_k,
-                            1,
-                            eff_p_min,
-                        )
+                        let mut k = if eff_p_min > 0.0 {
+                            truncate_draft_by_confidence(
+                                &greedy_drafts,
+                                &c_ids,
+                                &c_logits,
+                                target_k,
+                                1,
+                                eff_p_min,
+                            )
+                        } else {
+                            target_k
+                        };
+                        if use_bg_prune && k > 1 {
+                            let slot_probs = crate::dflash::extract_draft_slot_probs(
+                                &greedy_drafts,
+                                &c_ids,
+                                &c_logits,
+                                k,
+                            );
+                            k = adaptive_ctrl
+                                .prune_draft_len_with_block_gain(&slot_probs, k)
+                                .max(1);
+                        }
+                        k
                     } else {
                         target_k
                     };
@@ -2513,7 +2597,7 @@ impl RuntimeBundle {
                     let (c_ids, c_logits) = self.df_ring.as_ref().unwrap().read_top16_candidates();
                     // Truncate deterministically from drafter logits BEFORE sampling so k_draft
                     // is independent of the RNG draw (keeps Leviathan-Chen rejection sampling lossless).
-                    let k = truncate_draft_by_confidence(
+                    let mut k = truncate_draft_by_confidence(
                         &greedy_drafts,
                         &c_ids,
                         &c_logits,
@@ -2521,6 +2605,17 @@ impl RuntimeBundle {
                         1,
                         eff_p_min,
                     );
+                    if self.adaptive_draft && crate::dflash::block_gain_prune_enabled() && k > 1 {
+                        let slot_probs = crate::dflash::extract_draft_slot_probs(
+                            &greedy_drafts,
+                            &c_ids,
+                            &c_logits,
+                            k,
+                        );
+                        k = adaptive_ctrl
+                            .prune_draft_len_with_block_gain(&slot_probs, k)
+                            .max(1);
+                    }
                     let (sd, qp) = sample_dflash_drafts(&c_ids, &c_logits, k, sampling, rng);
                     (k, sd, c_ids, qp)
                 };
@@ -3606,6 +3701,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             kv_gpu_tokens: None,
             kv_quant: None,
             bulk_copy: false,
+            block_sparse: false,
             prefill: None,
             neural_selector: None,
             draft_vocab: None,
@@ -3648,6 +3744,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             kv_gpu_tokens: None,
             kv_quant: None,
             bulk_copy: false,
+            block_sparse: false,
             prefill: None,
             neural_selector: None,
             draft_vocab: None,
@@ -3705,6 +3802,7 @@ fn command_from_picker(sel: picker::PickerSelection) -> Command {
             kv_gpu_tokens: None,
             kv_quant: None,
             bulk_copy: false,
+            block_sparse: false,
             prefill: None,
             neural_selector: None,
             draft_vocab: None,
@@ -3856,6 +3954,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             kv_gpu_tokens,
             kv_quant,
             bulk_copy,
+            block_sparse,
             prefill,
             neural_selector,
             draft_vocab,
@@ -3863,6 +3962,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             apply_runtime_feature_flags(
                 kv_quant.as_deref(),
                 bulk_copy,
+                block_sparse,
                 prefill.as_deref(),
                 neural_selector.as_deref(),
                 draft_vocab.as_deref(),
@@ -4030,6 +4130,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             kv_gpu_tokens,
             kv_quant,
             bulk_copy,
+            block_sparse,
             prefill,
             neural_selector,
             draft_vocab,
@@ -4037,6 +4138,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             apply_runtime_feature_flags(
                 kv_quant.as_deref(),
                 bulk_copy,
+                block_sparse,
                 prefill.as_deref(),
                 neural_selector.as_deref(),
                 draft_vocab.as_deref(),
@@ -4225,6 +4327,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             kv_gpu_tokens,
             kv_quant,
             bulk_copy,
+            block_sparse,
             prefill,
             neural_selector,
             draft_vocab,
@@ -4232,6 +4335,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             apply_runtime_feature_flags(
                 kv_quant.as_deref(),
                 bulk_copy,
+                block_sparse,
                 prefill.as_deref(),
                 neural_selector.as_deref(),
                 draft_vocab.as_deref(),
@@ -4457,6 +4561,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             kv_gpu_tokens,
             kv_quant,
             bulk_copy,
+            block_sparse,
             prefill,
             neural_selector,
             draft_vocab,
@@ -4464,6 +4569,7 @@ fn dispatch_command(cmd: Command) -> Result<()> {
             apply_runtime_feature_flags(
                 kv_quant.as_deref(),
                 bulk_copy,
+                block_sparse,
                 prefill.as_deref(),
                 neural_selector.as_deref(),
                 draft_vocab.as_deref(),

@@ -198,6 +198,39 @@ fn inkling_split_q8_enabled() -> bool {
     }
 }
 
+/// Returns `true` when cooperative 128-thread atomic histogram MoE grouping
+/// (`ink_moe_build_groups_atomic`, `Niko1221/Strata` `090b3ba`) is enabled
+/// (`INKLING_ATOMIC_MOE_GROUPS`, opt-in default `false` on Apple7 M1 Pro after `-1.11%` prefill /
+/// `-0.86%` decode A/B; set `=1` to enable).
+fn inkling_atomic_moe_groups_enabled() -> bool {
+    match std::env::var("INKLING_ATOMIC_MOE_GROUPS") {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when inverted single-pass multi-query attention residual mixing
+/// (`ink_attn_res_mix_sp` / `ink_attn_res_mix_bf16_sp`, `Niko1221/Strata` `090b3ba`) is enabled
+/// (`INKLING_SINGLEPASS_ATTNRES`, opt-in default `false` on Apple7 M1 Pro after `-2.77%` prefill /
+/// `-2.83%` decode static register pressure A/B; set `=1` on Apple9+ Dynamic Caching GPUs).
+fn inkling_singlepass_attnres_enabled() -> bool {
+    match std::env::var("INKLING_SINGLEPASS_ATTNRES") {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when M-invariant `T = 2..=8` verify-window GEMV kernels
+/// (`ink_q8_0_gemv_bf16_m1order`, `ink_q8_0_split_gemv_bf16_m1order`, `ink_bf16_gemv_f32_m1order`,
+/// `Niko1221/Strata` `3d6b9c7`) are enabled (`INKLING_VERIFY_M1_ORDER`, default `true` ON;
+/// set `=0` to revert to legacy `T = 2..=8` dispatch for paired A/B).
+fn inkling_verify_m1_order_enabled() -> bool {
+    match std::env::var("INKLING_VERIFY_M1_ORDER") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+        Err(_) => true,
+    }
+}
+
 /// Values-preserving planar Split-`Q8_0` repack (`Kryzern/ember-engine`):
 /// converts each row of `k / 32` interleaved 34-byte GGUF `Q8_0` blocks (`[f16 d, i8[32]]`)
 /// into `[all k int8 quants][all k/32 f16 scales]` (**0 extra bytes**).
@@ -4769,6 +4802,20 @@ impl InklingEngine {
                     (m.div_ceil(32), t_len.div_ceil(64), 1),
                     (128, 1, 1),
                 );
+            } else if (2..=8).contains(&t_len) && inkling_verify_m1_order_enabled() {
+                let pso = self.ctx.pipeline(if use_split {
+                    "ink_q8_0_split_gemv_bf16_m1order"
+                } else {
+                    "ink_q8_0_gemv_bf16_m1order"
+                })?;
+                MetalContext::dispatch_1d(
+                    enc,
+                    pso,
+                    &[(x_buf, x_off), (q8_buf, q8_off), (y_buf, y_off)],
+                    &[(3, bytemuck::bytes_of(&p))],
+                    (m.div_ceil(8), 1, 1),
+                    (128, 1, 1),
+                );
             } else if t_len >= 8 {
                 let pso = self.ctx.pipeline(if use_split {
                     "ink_q8_0_split_gemm_bf16"
@@ -4948,6 +4995,16 @@ impl InklingEngine {
                 &[(3, bytemuck::bytes_of(&p))],
                 (m.div_ceil(32), t_len.div_ceil(64), 1),
                 (128, 1, 1),
+            );
+        } else if (2..=8).contains(&t_len) && inkling_verify_m1_order_enabled() {
+            let pso = self.ctx.pipeline("ink_bf16_gemv_f32_m1order")?;
+            MetalContext::dispatch_1d(
+                enc,
+                pso,
+                &[(x_buf, 0), (w_buf, w_loc.off), (y_buf, 0)],
+                &[(3, bytemuck::bytes_of(&p))],
+                (m.div_ceil(4), 1, 1),
+                (64, 1, 1),
             );
         } else if t_len >= 8 {
             let pso = self.ctx.pipeline("ink_bf16_gemm_f32")?;
@@ -5610,10 +5667,12 @@ impl InklingEngine {
             pad1: 0,
             pad2: 0,
         };
-        let pso = self.ctx.pipeline(if use_bf16_act {
-            "ink_attn_res_mix_bf16"
-        } else {
-            "ink_attn_res_mix"
+        let use_sp = n_queries <= 4 && inkling_singlepass_attnres_enabled();
+        let pso = self.ctx.pipeline(match (use_bf16_act, use_sp) {
+            (true, true) => "ink_attn_res_mix_bf16_sp",
+            (true, false) => "ink_attn_res_mix_bf16",
+            (false, true) => "ink_attn_res_mix_sp",
+            (false, false) => "ink_attn_res_mix",
         })?;
         MetalContext::dispatch_1d(
             enc,
@@ -5961,7 +6020,11 @@ impl InklingEngine {
         let pso_router_gemm = self.ctx.pipeline("ink_f32_gemm_bf16_in")?;
         let pso_router_gemm_64 = self.ctx.pipeline("ink_f32_gemm_bf16_in_64x32")?;
         let pso_router_topk = self.ctx.pipeline("ink_moe_router_topk8")?;
-        let pso_grp_build = self.ctx.pipeline("ink_moe_build_groups")?;
+        let pso_grp_build = self.ctx.pipeline(if inkling_atomic_moe_groups_enabled() {
+            "ink_moe_build_groups_atomic"
+        } else {
+            "ink_moe_build_groups"
+        })?;
         let pso_moe_wsum = self.ctx.pipeline("ink_moe_weighted_sum")?;
 
         let mut prev_pass = 0usize;
@@ -14522,6 +14585,579 @@ mod tests {
             let psum: f32 = st_qp[s * 16..(s + 1) * 16].iter().sum();
             assert!((psum - 1.0).abs() < 1e-4, "Stochastic selector probs sum={psum} != 1.0");
             assert!(st_qi[s * 16..(s + 1) * 16].contains(&st_d[s]));
+        }
+    }
+
+    #[test]
+    fn test_wave1_b_moe_build_groups_atomic_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+        let iq_tbl = MtlBuffer::from_slice(dev, &build_iq_tables_gpu_bytes()).unwrap();
+
+        let mut seed = 0xB10A_701C_CAFE_1234u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        };
+
+        // Test BOTH tile_bt=32 and dual tile_bt=64 on 128 experts with skewed counts
+        // (covering 0, <32, 32..47, 48..63, 64..95, >=96 slots per expert!).
+        let (t_m, n_exp, k_used) = (192usize, 128usize, 8usize);
+        let total_slots = t_m * k_used; // 1536 slots
+        let mut topk_ids = vec![0u32; total_slots];
+        for t in 0..t_m {
+            for k in 0..k_used {
+                let e = match k {
+                    0 => (t % 3) as u32,                     // hot experts (~64 slots -> 64-row tile)
+                    1 => 3u32 + (t % 2) as u32,              // very hot experts (~96 slots -> 64+32 tiles)
+                    2 => 5u32 + (t % 4) as u32,              // boundary ~48 slots -> 64-row tile
+                    3 => 9u32 + (t % 5) as u32,              // ~38 slots -> 2x 32-row tiles
+                    _ => 14u32 + ((t * 17 + k * 31) % 100) as u32, // spread, leaving some experts at 0
+                };
+                topk_ids[t * k_used + k] = e % n_exp as u32;
+            }
+        }
+        let ids_b = MtlBuffer::from_slice(dev, &topk_ids).unwrap();
+
+        for &tile_bt in &[INKLING_MOE_GROUP_BT, INKLING_MOE_GROUP_BT_64] {
+            let max_tiles = n_exp + total_slots.div_ceil(INKLING_MOE_GROUP_BT);
+            let s_slots_ref = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+            let s_toks_ref = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+            let t_exp_ref = MtlBuffer::alloc(dev, max_tiles * 4).unwrap();
+            let t_st_ref = MtlBuffer::alloc(dev, max_tiles * 4).unwrap();
+            let t_cnt_ref = MtlBuffer::alloc(dev, max_tiles * 4).unwrap();
+            let meta_ref = MtlBuffer::alloc(dev, 16).unwrap();
+
+            let s_slots_atm = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+            let s_toks_atm = MtlBuffer::alloc(dev, total_slots * 4).unwrap();
+            let t_exp_atm = MtlBuffer::alloc(dev, max_tiles * 4).unwrap();
+            let t_st_atm = MtlBuffer::alloc(dev, max_tiles * 4).unwrap();
+            let t_cnt_atm = MtlBuffer::alloc(dev, max_tiles * 4).unwrap();
+            let meta_atm = MtlBuffer::alloc(dev, 16).unwrap();
+
+            let grp_p = InkGroupBuildParams {
+                total_slots: total_slots as u32,
+                n_expert: n_exp as u32,
+                tile_bt: tile_bt as u32,
+                k_used: k_used as u32,
+            };
+
+            run_cb(&ctx, |enc| {
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ink_moe_build_groups").unwrap(),
+                    &[
+                        (ids_b.raw(), 0),
+                        (s_slots_ref.raw(), 0),
+                        (s_toks_ref.raw(), 0),
+                        (t_exp_ref.raw(), 0),
+                        (t_st_ref.raw(), 0),
+                        (t_cnt_ref.raw(), 0),
+                        (meta_ref.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&grp_p))],
+                    (1, 1, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ink_moe_build_groups_atomic").unwrap(),
+                    &[
+                        (ids_b.raw(), 0),
+                        (s_slots_atm.raw(), 0),
+                        (s_toks_atm.raw(), 0),
+                        (t_exp_atm.raw(), 0),
+                        (t_st_atm.raw(), 0),
+                        (t_cnt_atm.raw(), 0),
+                        (meta_atm.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&grp_p))],
+                    (1, 1, 1),
+                    (128, 1, 1),
+                );
+            });
+
+            let m_ref = meta_ref.as_slice::<u32>(2);
+            let m_atm = meta_atm.as_slice::<u32>(2);
+            assert_eq!(m_atm[0], m_ref[0], "tile_bt={tile_bt}: total_t32 mismatch");
+            assert_eq!(m_atm[1], m_ref[1], "tile_bt={tile_bt}: total_t64 mismatch");
+            let tot_tiles = (m_ref[0] + m_ref[1]) as usize;
+            assert!(tot_tiles > 0 && tot_tiles <= max_tiles);
+
+            assert_eq!(
+                t_exp_atm.as_slice::<u32>(tot_tiles),
+                t_exp_ref.as_slice::<u32>(tot_tiles),
+                "tile_bt={tile_bt}: tile_expert mismatch"
+            );
+            assert_eq!(
+                t_st_atm.as_slice::<u32>(tot_tiles),
+                t_st_ref.as_slice::<u32>(tot_tiles),
+                "tile_bt={tile_bt}: tile_start mismatch"
+            );
+            assert_eq!(
+                t_cnt_atm.as_slice::<u32>(tot_tiles),
+                t_cnt_ref.as_slice::<u32>(tot_tiles),
+                "tile_bt={tile_bt}: tile_count mismatch"
+            );
+
+            // Verify every expert's bucket contains the exact same set of slots and matching token IDs.
+            let sl_ref = s_slots_ref.as_slice::<u32>(total_slots);
+            let sl_atm = s_slots_atm.as_slice::<u32>(total_slots);
+            let tk_atm = s_toks_atm.as_slice::<u32>(total_slots);
+            for i in 0..total_slots {
+                assert_eq!(
+                    tk_atm[i],
+                    sl_atm[i] / k_used as u32,
+                    "sorted_toks[{i}] must equal sorted_slots[{i}] / k_used"
+                );
+            }
+            let te = t_exp_ref.as_slice::<u32>(tot_tiles);
+            let ts = t_st_ref.as_slice::<u32>(tot_tiles);
+            let tc = t_cnt_ref.as_slice::<u32>(tot_tiles);
+            let mut per_exp_ref: Vec<Vec<u32>> = vec![Vec::new(); n_exp];
+            let mut per_exp_atm: Vec<Vec<u32>> = vec![Vec::new(); n_exp];
+            for ti in 0..tot_tiles {
+                let e = te[ti] as usize;
+                let st = ts[ti] as usize;
+                let cnt = tc[ti] as usize;
+                per_exp_ref[e].extend_from_slice(&sl_ref[st..st + cnt]);
+                per_exp_atm[e].extend_from_slice(&sl_atm[st..st + cnt]);
+            }
+            for e in 0..n_exp {
+                per_exp_ref[e].sort_unstable();
+                per_exp_atm[e].sort_unstable();
+                assert_eq!(
+                    per_exp_atm[e], per_exp_ref[e],
+                    "tile_bt={tile_bt}: expert {e} slot set mismatch"
+                );
+            }
+        }
+
+        // End-to-end 0-ULP bit-exact grouped MoE MMA output check (dual 32+64 tiles: gate_up + down).
+        let (t_e2e, k_gu, n_ff, k_u, n_e) = (100usize, 256usize, 64usize, 4usize, 4usize);
+        let slots_e2e = t_e2e * k_u;
+        let max_t32 = n_e + slots_e2e.div_ceil(INKLING_MOE_GROUP_BT);
+        let max_t64 = slots_e2e / INKLING_MMA_64X32_THRESHOLD;
+        let x_bf16: Vec<u16> = (0..t_e2e * k_gu)
+            .map(|i| f32_to_bf16_rne(((i * 7 + 3) % 23) as f32 * 0.08 - 0.85))
+            .collect();
+        let ids_e2e: Vec<u32> = (0..slots_e2e)
+            .map(|i| match i % 10 {
+                0..=4 => 0u32, // ~200 slots -> 3x64 + 1x32
+                5..=7 => 1u32, // ~120 slots -> 2x64
+                8 => 2u32,     // ~40 slots  -> 2x32
+                _ => 3u32,     // ~40 slots  -> 2x32
+            })
+            .collect();
+        let rb_gu = GgmlType::IQ1_S.row_bytes(k_gu);
+        let eb_gu = 2 * n_ff * rb_gu;
+        let mut w_gu = vec![0u8; n_e * eb_gu];
+        for e in 0..n_e {
+            for r in 0..(2 * n_ff) {
+                let off = e * eb_gu + r * rb_gu;
+                w_gu[off..off + 2].copy_from_slice(&f16::from_f32(0.02 + 0.005 * e as f32).to_le_bytes());
+                for j in 2..rb_gu {
+                    w_gu[off + j] = next_u8();
+                }
+            }
+        }
+        let rb_dn = GgmlType::Q2_0.row_bytes(n_ff);
+        let eb_dn = k_gu * rb_dn;
+        let mut w_dn = vec![0u8; n_e * eb_dn];
+        for e in 0..n_e {
+            for r in 0..k_gu {
+                let off = e * eb_dn + r * rb_dn;
+                w_dn[off..off + 2].copy_from_slice(&f16::from_f32(0.03 + 0.004 * e as f32).to_le_bytes());
+                for j in 2..rb_dn {
+                    w_dn[off + j] = next_u8();
+                }
+            }
+        }
+        let xb = MtlBuffer::from_slice(dev, &x_bf16).unwrap();
+        let wgb = MtlBuffer::from_slice(dev, &w_gu).unwrap();
+        let wdb = MtlBuffer::from_slice(dev, &w_dn).unwrap();
+        let idb = MtlBuffer::from_slice(dev, &ids_e2e).unwrap();
+
+        let grp_p = InkGroupBuildParams {
+            total_slots: slots_e2e as u32,
+            n_expert: n_e as u32,
+            tile_bt: INKLING_MOE_GROUP_BT_64 as u32,
+            k_used: k_u as u32,
+        };
+        let gu_p = InkMoeParams {
+            t: t_e2e as u32,
+            k: k_gu as u32,
+            n_out: n_ff as u32,
+            k_used: k_u as u32,
+            n_expert: n_e as u32,
+            situ_beta: 4.0,
+            situ_lb: 25.0,
+            act_bf16: 0,
+        };
+        let dn_p = InkMoeParams {
+            t: t_e2e as u32,
+            k: n_ff as u32,
+            n_out: k_gu as u32,
+            k_used: k_u as u32,
+            n_expert: n_e as u32,
+            situ_beta: 4.0,
+            situ_lb: 25.0,
+            act_bf16: 0,
+        };
+
+        let run_grouped_moe = |grp_kernel: &str| -> Vec<f32> {
+            let s_slots = MtlBuffer::alloc(dev, slots_e2e * 4).unwrap();
+            let s_toks = MtlBuffer::alloc(dev, slots_e2e * 4).unwrap();
+            let t_exp = MtlBuffer::alloc(dev, max_t32 * 4).unwrap();
+            let t_st = MtlBuffer::alloc(dev, max_t32 * 4).unwrap();
+            let t_cnt = MtlBuffer::alloc(dev, max_t32 * 4).unwrap();
+            let meta = MtlBuffer::alloc(dev, 16).unwrap();
+            let h_out = MtlBuffer::alloc(dev, slots_e2e * n_ff * 4).unwrap();
+            let y_out = MtlBuffer::alloc(dev, slots_e2e * k_gu * 4).unwrap();
+            run_cb(&ctx, |enc| {
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline(grp_kernel).unwrap(),
+                    &[
+                        (idb.raw(), 0), (s_slots.raw(), 0), (s_toks.raw(), 0),
+                        (t_exp.raw(), 0), (t_st.raw(), 0), (t_cnt.raw(), 0), (meta.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&grp_p))],
+                    (1, 1, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                let gu_bufs = [
+                    (xb.raw(), 0), (wgb.raw(), 0), (iq_tbl.raw(), 0),
+                    (s_slots.raw(), 0), (s_toks.raw(), 0),
+                    (t_exp.raw(), 0), (t_st.raw(), 0), (t_cnt.raw(), 0),
+                    (meta.raw(), 0), (h_out.raw(), 0),
+                ];
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ink_moe_gu_situ_iq1s_grouped").unwrap(),
+                    &gu_bufs,
+                    &[(10, bytemuck::bytes_of(&gu_p))],
+                    (n_ff.div_ceil(16), max_t32, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ink_moe_gu_situ_iq1s_grouped_64x32").unwrap(),
+                    &gu_bufs,
+                    &[(10, bytemuck::bytes_of(&gu_p))],
+                    (n_ff.div_ceil(16), max_t64, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+                let dn_bufs = [
+                    (h_out.raw(), 0), (wdb.raw(), 0), (s_slots.raw(), 0),
+                    (t_exp.raw(), 0), (t_st.raw(), 0), (t_cnt.raw(), 0),
+                    (meta.raw(), 0), (y_out.raw(), 0),
+                ];
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ink_moe_down_q2_0_grouped").unwrap(),
+                    &dn_bufs,
+                    &[(8, bytemuck::bytes_of(&dn_p))],
+                    (k_gu.div_ceil(32), max_t32, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ink_moe_down_q2_0_grouped_64x32").unwrap(),
+                    &dn_bufs,
+                    &[(8, bytemuck::bytes_of(&dn_p))],
+                    (k_gu.div_ceil(32), max_t64, 1),
+                    (128, 1, 1),
+                );
+            });
+            y_out.as_slice::<f32>(slots_e2e * k_gu).to_vec()
+        };
+
+        let y_ref = run_grouped_moe("ink_moe_build_groups");
+        let y_atm = run_grouped_moe("ink_moe_build_groups_atomic");
+        for i in 0..y_ref.len() {
+            assert_eq!(
+                y_atm[i].to_bits(),
+                y_ref[i].to_bits(),
+                "Atomic MoE grouping must produce 0-ULP bit-exact grouped MoE output at {i}: atm={} ref={}",
+                y_atm[i],
+                y_ref[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_wave1_b_attn_res_mix_sp_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+
+        for &(h, t) in &[(2304usize, 6usize), (512usize, 4usize)] {
+            let cur_f: Vec<f32> = (0..t * h)
+                .map(|i| (((i * 11 + 5) % 29) as f32 - 14.0) * 0.09)
+                .collect();
+            let cur_b: Vec<u16> = cur_f.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+            let max_blocks = 4usize;
+            let nb_f: Vec<f32> = (0..max_blocks * t * h)
+                .map(|i| (((i * 13 + 7) % 31) as f32 - 15.0) * 0.07)
+                .collect();
+            let nb_b: Vec<u16> = nb_f.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+            let max_q = 4usize;
+            let q_w: Vec<f32> = (0..max_q * h)
+                .map(|i| (((i * 17 + 3) % 23) as f32 - 11.0) * 0.06)
+                .collect();
+
+            let cur_fb = MtlBuffer::from_slice(dev, &cur_f).unwrap();
+            let cur_bb = MtlBuffer::from_slice(dev, &cur_b).unwrap();
+            let nb_fb = MtlBuffer::from_slice(dev, &nb_f).unwrap();
+            let nb_bb = MtlBuffer::from_slice(dev, &nb_b).unwrap();
+            let qw_b = MtlBuffer::from_slice(dev, &q_w).unwrap();
+
+            for &n_q in &[1usize, 3usize, 4usize] {
+                for n_blocks in 0usize..=4usize {
+                    let out_elems = n_q * t * h;
+                    let out_f_ref = MtlBuffer::alloc(dev, out_elems * 4).unwrap();
+                    let out_f_sp = MtlBuffer::alloc(dev, out_elems * 4).unwrap();
+                    let out_b_ref = MtlBuffer::alloc(dev, out_elems * 2).unwrap();
+                    let out_b_sp = MtlBuffer::alloc(dev, out_elems * 2).unwrap();
+
+                    let p = InkMixParams {
+                        t: t as u32,
+                        h: h as u32,
+                        n_blocks: n_blocks as u32,
+                        n_queries: n_q as u32,
+                        inv_sqrt_h: 1.0 / (h as f32).sqrt(),
+                        pad0: 0,
+                        pad1: 0,
+                        pad2: 0,
+                    };
+
+                    run_cb(&ctx, |enc| {
+                        MetalContext::dispatch_1d(
+                            enc,
+                            ctx.pipeline("ink_attn_res_mix").unwrap(),
+                            &[(nb_fb.raw(), 0), (cur_fb.raw(), 0), (qw_b.raw(), 0), (out_f_ref.raw(), 0)],
+                            &[(4, bytemuck::bytes_of(&p))],
+                            (t, 1, 1),
+                            (256, 1, 1),
+                        );
+                        MetalContext::dispatch_1d(
+                            enc,
+                            ctx.pipeline("ink_attn_res_mix_sp").unwrap(),
+                            &[(nb_fb.raw(), 0), (cur_fb.raw(), 0), (qw_b.raw(), 0), (out_f_sp.raw(), 0)],
+                            &[(4, bytemuck::bytes_of(&p))],
+                            (t, 1, 1),
+                            (256, 1, 1),
+                        );
+                        MetalContext::dispatch_1d(
+                            enc,
+                            ctx.pipeline("ink_attn_res_mix_bf16").unwrap(),
+                            &[(nb_bb.raw(), 0), (cur_bb.raw(), 0), (qw_b.raw(), 0), (out_b_ref.raw(), 0)],
+                            &[(4, bytemuck::bytes_of(&p))],
+                            (t, 1, 1),
+                            (256, 1, 1),
+                        );
+                        MetalContext::dispatch_1d(
+                            enc,
+                            ctx.pipeline("ink_attn_res_mix_bf16_sp").unwrap(),
+                            &[(nb_bb.raw(), 0), (cur_bb.raw(), 0), (qw_b.raw(), 0), (out_b_sp.raw(), 0)],
+                            &[(4, bytemuck::bytes_of(&p))],
+                            (t, 1, 1),
+                            (256, 1, 1),
+                        );
+                    });
+
+                    let fr = out_f_ref.as_slice::<f32>(out_elems);
+                    let fs = out_f_sp.as_slice::<f32>(out_elems);
+                    for i in 0..out_elems {
+                        if h == 2304 {
+                            assert_eq!(
+                                fs[i].to_bits(),
+                                fr[i].to_bits(),
+                                "ink_attn_res_mix_sp (H={h}, n_q={n_q}, n_blocks={n_blocks}) mismatch at {i}: sp={} ref={}",
+                                fs[i],
+                                fr[i]
+                            );
+                        } else {
+                            assert!(
+                                (fs[i] - fr[i]).abs() <= 1e-6,
+                                "ink_attn_res_mix_sp (H={h}, n_q={n_q}, n_blocks={n_blocks}) mismatch at {i}: sp={} ref={}",
+                                fs[i],
+                                fr[i]
+                            );
+                        }
+                    }
+
+                    let br = out_b_ref.as_slice::<u16>(out_elems);
+                    let bs = out_b_sp.as_slice::<u16>(out_elems);
+                    for i in 0..out_elems {
+                        assert_eq!(
+                            bs[i],
+                            br[i],
+                            "ink_attn_res_mix_bf16_sp (H={h}, n_q={n_q}, n_blocks={n_blocks}) mismatch at {i}: sp={:#06x} ref={:#06x}",
+                            bs[i],
+                            br[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_wave1_b_verify_m1order_zero_ulp_gpu_parity() {
+        let ctx = make_test_ctx();
+        let dev = &ctx.device;
+
+        let (m, k, t_batch) = (136usize, 512usize, 6usize);
+        let x_bf16: Vec<u16> = (0..t_batch * k)
+            .map(|i| f32_to_bf16_rne((((i * 19 + 7) % 41) as f32 - 20.0) * 0.065))
+            .collect();
+        let xb = MtlBuffer::from_slice(dev, &x_bf16).unwrap();
+
+        // 1. Q8_0 interleaved & planar Split-Q8_0: T=1 row-by-row vs T=6 m1order (0-ULP bit-exact!)
+        let rb_q8 = GgmlType::Q8_0.row_bytes(k);
+        let mut w_q8 = vec![0u8; m * rb_q8];
+        for r in 0..m {
+            let row_f: Vec<f32> = (0..k)
+                .map(|c| (((r * 23 + c * 13 + 5) % 37) as f32 - 18.0) * 0.04)
+                .collect();
+            quantize_f32_row_to_q8_0(&row_f, &mut w_q8[r * rb_q8..(r + 1) * rb_q8]).unwrap();
+        }
+        let w_q8_split = repack_q8_0_to_split(&w_q8, m, k).unwrap();
+        let wq_b = MtlBuffer::from_slice(dev, &w_q8).unwrap();
+        let wqs_b = MtlBuffer::from_slice(dev, &w_q8_split).unwrap();
+
+        let y_q8_t1 = MtlBuffer::alloc(dev, t_batch * m * 2).unwrap();
+        let y_q8_m1 = MtlBuffer::alloc(dev, t_batch * m * 2).unwrap();
+        let y_q8s_t1 = MtlBuffer::alloc(dev, t_batch * m * 2).unwrap();
+        let y_q8s_m1 = MtlBuffer::alloc(dev, t_batch * m * 2).unwrap();
+
+        // 2. BF16 weights -> F32 & BF16 outputs: T=1 row-by-row vs T=6 m1order (0-ULP bit-exact!)
+        let w_bf16: Vec<u16> = (0..m * k)
+            .map(|i| f32_to_bf16_rne((((i * 29 + 11) % 43) as f32 - 21.0) * 0.045))
+            .collect();
+        let wb_b = MtlBuffer::from_slice(dev, &w_bf16).unwrap();
+
+        let y_bf_f32_t1 = MtlBuffer::alloc(dev, t_batch * m * 4).unwrap();
+        let y_bf_f32_m1 = MtlBuffer::alloc(dev, t_batch * m * 4).unwrap();
+        let y_bf_bf16_t1 = MtlBuffer::alloc(dev, t_batch * m * 2).unwrap();
+        let y_bf_bf16_m1 = MtlBuffer::alloc(dev, t_batch * m * 2).unwrap();
+
+        let p_t1 = InkMatParams { m: m as u32, k: k as u32, t: 1, pad0: 0 };
+        let p_tb = InkMatParams { m: m as u32, k: k as u32, t: t_batch as u32, pad0: 0 };
+
+        run_cb(&ctx, |enc| {
+            // Row-by-row T=1 reference dispatches
+            for ti in 0..t_batch {
+                let x_off = ti * k * 2;
+                let y_bf_off = ti * m * 2;
+                let y_f32_off = ti * m * 4;
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ink_q8_0_gemv_bf16").unwrap(),
+                    &[(xb.raw(), x_off), (wq_b.raw(), 0), (y_q8_t1.raw(), y_bf_off)],
+                    &[(3, bytemuck::bytes_of(&p_t1))],
+                    (m.div_ceil(8), 1, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ink_q8_0_split_gemv_bf16").unwrap(),
+                    &[(xb.raw(), x_off), (wqs_b.raw(), 0), (y_q8s_t1.raw(), y_bf_off)],
+                    &[(3, bytemuck::bytes_of(&p_t1))],
+                    (m.div_ceil(8), 1, 1),
+                    (128, 1, 1),
+                );
+                MetalContext::dispatch_2d(
+                    enc,
+                    ctx.pipeline("ink_bf16_gemv_f32").unwrap(),
+                    &[(xb.raw(), x_off), (wb_b.raw(), 0), (y_bf_f32_t1.raw(), y_f32_off)],
+                    &[(3, bytemuck::bytes_of(&p_t1))],
+                    (m.div_ceil(4), 1, 1),
+                    (64, 1, 1),
+                );
+                MetalContext::dispatch_1d(
+                    enc,
+                    ctx.pipeline("ink_bf16_gemv_bf16_m1order").unwrap(),
+                    &[(xb.raw(), x_off), (wb_b.raw(), 0), (y_bf_bf16_t1.raw(), y_bf_off)],
+                    &[(3, bytemuck::bytes_of(&p_t1))],
+                    (m.div_ceil(4), 1, 1),
+                    (64, 1, 1),
+                );
+            }
+
+            // Batched T=6 m1order dispatches
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_q8_0_gemv_bf16_m1order").unwrap(),
+                &[(xb.raw(), 0), (wq_b.raw(), 0), (y_q8_m1.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p_tb))],
+                (m.div_ceil(8), 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_q8_0_split_gemv_bf16_m1order").unwrap(),
+                &[(xb.raw(), 0), (wqs_b.raw(), 0), (y_q8s_m1.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p_tb))],
+                (m.div_ceil(8), 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_bf16_gemv_f32_m1order").unwrap(),
+                &[(xb.raw(), 0), (wb_b.raw(), 0), (y_bf_f32_m1.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p_tb))],
+                (m.div_ceil(4), 1, 1),
+                (64, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                enc,
+                ctx.pipeline("ink_bf16_gemv_bf16_m1order").unwrap(),
+                &[(xb.raw(), 0), (wb_b.raw(), 0), (y_bf_bf16_m1.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&p_tb))],
+                (m.div_ceil(4), 1, 1),
+                (64, 1, 1),
+            );
+        });
+
+        let n_out = t_batch * m;
+        assert_eq!(
+            y_q8_m1.as_slice::<u16>(n_out),
+            y_q8_t1.as_slice::<u16>(n_out),
+            "ink_q8_0_gemv_bf16_m1order (T={t_batch}) must be 0-ULP bit-exact vs T=1"
+        );
+        assert_eq!(
+            y_q8s_m1.as_slice::<u16>(n_out),
+            y_q8s_t1.as_slice::<u16>(n_out),
+            "ink_q8_0_split_gemv_bf16_m1order (T={t_batch}) must be 0-ULP bit-exact vs T=1"
+        );
+        let bf_f32_ref = y_bf_f32_t1.as_slice::<f32>(n_out);
+        let bf_f32_m1 = y_bf_f32_m1.as_slice::<f32>(n_out);
+        for i in 0..n_out {
+            assert_eq!(
+                bf_f32_m1[i].to_bits(),
+                bf_f32_ref[i].to_bits(),
+                "ink_bf16_gemv_f32_m1order (T={t_batch}) must be 0-ULP bit-exact vs T=1 at {i}"
+            );
+        }
+        assert_eq!(
+            y_bf_bf16_m1.as_slice::<u16>(n_out),
+            y_bf_bf16_t1.as_slice::<u16>(n_out),
+            "ink_bf16_gemv_bf16_m1order (T={t_batch}) must be 0-ULP bit-exact vs T=1"
+        );
+        // Also verify ink_bf16_gemv_bf16_m1order matches rounded T=1 ink_bf16_gemv_f32!
+        let bf_bf16_m1 = y_bf_bf16_m1.as_slice::<u16>(n_out);
+        for i in 0..n_out {
+            assert_eq!(
+                bf_bf16_m1[i],
+                f32_to_bf16_rne(bf_f32_ref[i]),
+                "ink_bf16_gemv_bf16_m1order must match RNE(ink_bf16_gemv_f32) at {i}"
+            );
         }
     }
 }

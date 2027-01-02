@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2027-01-01T17:35:00Z",
+  "updated_utc": "2027-01-02T01:45:00Z",
   "techniques": [
     {
       "id": "ane-hybrid-prefill",
@@ -4226,24 +4226,27 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
+      "status": "opt-in",
       "mechanism": "Fixes macOS XNU F_NOCACHE silently leaking >1 MiB unaligned reads into unified page cache (98% leak on 1 GiB checkpoints in quench) and removes IOGPU/VM stalls from direct pread into StorageModeShared Metal buffers by staging through a 16 KiB-aligned host window + memcpy, plus MAP_SHARED msync(MS_SYNC|MS_INVALIDATE) after weight copy/repack.",
-      "measured": "Upstream quench@241ad13d: 1,008 MiB -> 0 B OS page cache on 1 GiB restore at identical 0.44 s; omlx@2029f5ed eliminates concurrent GPU pread stalls.",
+      "measured": "M1 Pro --pups-low-ram (sprint-v09-pups-lowram-combo): per-expert PEWTER_ALIGNED_NOCACHE=1 regressed -7.40% pp / -3.54% decode (0/2 wins) due to 909 KB host->Metal memcpy -> flipped opt-in for 8-16 GB Macs. AlignedNoCacheReader (.pupcp restore) + evict_mapped_slice_pages (msync MS_INVALIDATE) kept default-ON (0 per-token tax).",
       "synergies": [
         "pups-slru-expert-streaming",
         "glimmer-nvme-layer-stream",
         "serving-two-point-prefix-cache"
       ],
       "conflicts": [],
-      "revisit_when": "Benchmark Phys RAM and streaming tok/s on --pups-low-ram, --glimmer-low-ram, and .pupcp disk restore.",
+      "revisit_when": "Enable PEWTER_ALIGNED_NOCACHE=1 on 8-16 GB Macs hitting OS buffer-cache swap bloat.",
       "title": "16 KiB Page-Aligned F_NOCACHE Staging Reads + MAP_SHARED msync(MS_INVALIDATE)",
       "source": "jundot/omlx + DeeStiz/quench + Niko1221/Strata (omlx@2029f5ed, quench@241ad13d, Strata@1e934fc)",
       "default_on": false,
       "flags": [
-        "Default ON (internal I/O helper)"
+        "AlignedNoCacheReader default ON (.pupcp disk restore)",
+        "PEWTER_ALIGNED_NOCACHE=1 (opt-in per-expert staging)"
       ],
       "first_seen": "2027-01-01",
-      "experiment_ids": []
+      "experiment_ids": [
+        "sprint-v09-pups-lowram-combo"
+      ]
     },
     {
       "id": "strata-inkling-atomic-moe-groups-and-singlepass-attnres",
@@ -4254,23 +4257,26 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
+      "status": "opt-in",
       "mechanism": "Replaces serial O(128*8T) scan in ink_moe_build_groups with cooperative 128-thread atomic_uint histogram + parallel SIMD prefix sum + atomic scatter, and inverts ink_attn_res_mix/bf16 to fuse RMS + up to 4 query dots into 1 read pass per block state with 1 softmax barrier.",
-      "measured": "Estimated +4-10% Inkling prefill & +2-5% Inkling decode, 0-ULP bit-exact, ~60 LOC MSL.",
+      "measured": "0-ULP GPU parity verified at H=2304, but M1 Pro --inkling-fast pp512-tg64 (sprint-v09-inkling-combo): atomic-groups -1.11% pp / -0.86% decode (0/2 wins); sp-attnres -2.77% pp / -2.83% decode (0/2 wins, Apple7 static register pressure) -> both flipped opt-in.",
       "synergies": [
         "inkling-stacked-4in1-loop-ctrl",
         "ora-iq-fp16magic-and-reg-iq4xs"
       ],
       "conflicts": [],
-      "revisit_when": "Paired M1 Pro A/B on --inkling-fast pp512-tg64.",
+      "revisit_when": "Re-test INKLING_SINGLEPASS_ATTNRES=1 on Apple9+ Dynamic Caching (M3/M4/M5).",
       "title": "Inkling Parallel Atomic Histogram ink_moe_build_groups + Single-Pass Multi-Query ink_attn_res_mix",
       "source": "Niko1221/Strata (090b3ba)",
       "default_on": false,
       "flags": [
-        "Default ON (0-ULP bit-exact)"
+        "INKLING_ATOMIC_MOE_GROUPS=1 (opt-in)",
+        "INKLING_SINGLEPASS_ATTNRES=1 (opt-in)"
       ],
       "first_seen": "2027-01-01",
-      "experiment_ids": []
+      "experiment_ids": [
+        "sprint-v09-inkling-combo"
+      ]
     },
     {
       "id": "spark-pre-think-tail-prefix-snapshot-and-lru-guard",
@@ -4281,19 +4287,20 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
+      "status": "accepted",
       "mechanism": "Snapshots end-of-prompt prefix immediately before trailing <think>/<think></think> marker so Turn-2+ thinking-ON chats hit 100% prefix reuse instead of falling back to shallow=2048; protects shared shallow prefixes ahead of single-session leaves in LRU fallback and preflights disk checkpoint headers before evicting a warm RAM slot.",
-      "measured": "Upstream spark.cu PR #89: 100% multi-turn reuse up to 299K, Turn-2 TTFT 8.0s -> 0.07-0.10s.",
+      "measured": "Shipped in v0.9 Wave 1: pre-<think> end-of-prompt prefix snapshot, shared-prefix LRU fallback guard, disk header preflight before RAM eviction, surrendered-tail rebound recommit, and opt-in PEWTER_REASONING_REPLAY_TURNS; all unit tests pass (420/420).",
       "synergies": [
         "serving-two-point-prefix-cache"
       ],
       "conflicts": [],
-      "revisit_when": "Unit test + multi-turn thinking-ON server TTFT check.",
+      "revisit_when": "",
       "title": "Pre-Think-Tail End-of-Prompt Prefix Snapshot + Shared-Prefix LRU Guard & Disk Header Preflight",
       "source": "andginja/spark.cu + ashhart/TensorFold (spark.cu@a5e7c5576d, spark.cu@97fb7d39e4, TensorFold@39c23e5a, TensorFold@a4d11a6c)",
-      "default_on": false,
+      "default_on": true,
       "flags": [
-        "Default ON (Session Bank)"
+        "Default ON (Session Bank + pre-think snapshot)",
+        "PEWTER_REASONING_REPLAY_TURNS=<N> (opt-in)"
       ],
       "first_seen": "2027-01-01",
       "experiment_ids": []
@@ -4307,20 +4314,20 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
+      "status": "accepted",
       "mechanism": "Wires text.format (json_schema/json_object) into ResponsesRequest + raw_response_format (~25% fewer Glimmer JSON tokens), preserves name on call-less function_call_output for Codex Desktop, rejects negative/non-finite temperature with HTTP 400, checks think_leash reasoning-budget exhaustion inside --bulk-copy chunks, and isolates side-request parking slots.",
-      "measured": "Upstream omlx@cf5d8be8: Glimmer JSON output tokens 561 -> 420 (-25%).",
+      "measured": "Shipped in v0.9 Wave 1: /v1/responses text.format (json_schema/json_object), call-less tool name preservation, HTTP 400 negative-temperature guard, undeclared tool-call plain-text fallback, side-request parking isolation, and --bulk-copy think-budget guard; all unit tests pass (420/420).",
       "synergies": [
         "spec-bulk-copy-prefill-verify",
         "ds4-cross-tool-loop-and-gufo-pressure-trim"
       ],
       "conflicts": [],
-      "revisit_when": "Implement in src/server.rs, src/glimmer.rs, src/checkpoint.rs with unit tests.",
+      "revisit_when": "",
       "title": "/v1/responses text.format + Call-Less Tool Name + Negative Temp Guard + --bulk-copy Reasoning-Budget Guard",
       "source": "jundot/omlx + gufo-org/gufo + Niko1221/Strata (omlx@d10b7c66, omlx@cf5d8be8, omlx@17c645a9, gufo@32bb4fd, Strata@64b74b5)",
-      "default_on": false,
+      "default_on": true,
       "flags": [
-        "Default ON"
+        "Default ON (/v1/responses + --bulk-copy think guard)"
       ],
       "first_seen": "2027-01-01",
       "experiment_ids": []
@@ -4334,23 +4341,27 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
+      "status": "accepted",
       "mechanism": "Sorts deduplicated Engram prefill misses by (shard, row_id) and coalesces nearby rows into 16 KiB-aligned extents (max 64 rows, 2-8x fewer pread syscalls); schedules guessed L+1 SSD expert prefetches strictly after layer L mandatory miss reads complete to avoid NVMe queue contention.",
-      "measured": "Upstream AmaFloat@24e9e5f1: +2.7% prose / +3.9% code bit-exact SLRU decode; TensorFold@406a3d02 cuts Engram prefill syscalls 2-8x.",
+      "measured": "M1 Pro --pups-low-ram: PEWTER_ENGRAM_COALESCE=1 won +2.58% prefill (2/2 wins, -2.49% TTFT, sprint-v09-pups-lowram-combo) and +9.98% generate prefill / -14.09% wall with 1/1 exact SHA-256 1d537c11 (sprint-v09-engram-coalesce-exact-parity) -> promoted default-ON. PEWTER_POST_LAYER_PREFETCH=1 was -5.45% pp / +0.74% decode (1/2 wins) -> flipped opt-in.",
       "synergies": [
         "macos-page-aligned-fnocache-staging-and-msync",
         "pups-slru-expert-streaming"
       ],
       "conflicts": [],
-      "revisit_when": "Paired M1 Pro A/B on --pups-low-ram.",
+      "revisit_when": "Re-test PEWTER_POST_LAYER_PREFETCH=1 on slower external NVMe or QD=8.",
       "title": "Extent-Coalesced Engram SSD Read Planner + Strict Post-Layer-L L+1 Expert Prefetch Scheduling",
       "source": "ashhart/TensorFold + AmaLS367/AmaFloat (TensorFold@406a3d02, AmaFloat@24e9e5f1)",
-      "default_on": false,
+      "default_on": true,
       "flags": [
-        "Default ON (--engram ssd / --pups-low-ram)"
+        "PEWTER_ENGRAM_COALESCE=1 (default ON)",
+        "PEWTER_POST_LAYER_PREFETCH=1 (opt-in)"
       ],
       "first_seen": "2027-01-01",
-      "experiment_ids": []
+      "experiment_ids": [
+        "sprint-v09-pups-lowram-combo",
+        "sprint-v09-engram-coalesce-exact-parity"
+      ]
     },
     {
       "id": "warpgrid-glimmer-block-sparse-deep-ctx-attn",
@@ -4361,20 +4372,21 @@
       "chip_scope": [
         "all"
       ],
-      "status": "queued",
+      "status": "opt-in",
       "mechanism": "Maintains 1/64-size per-64-token mean-K block centroids (compatible with q8/k8v4/tq4 KV), scores blocks via GQA max-over-Q-heads when pos > 3200, and selects top_k=32 + sink=2 + local=16 blocks via a 2 KB TG-SRAM 24-step binary-search compaction kernel feeding R=2 split-K attention (skips 85-99% global KV reads at 32K-262K).",
-      "measured": "Upstream warpgrid PR #492: fixed ~3,264 attended tokens vs full sequence at 32K-262K, 0 extra weights/disk bytes.",
+      "measured": "Shipped in v0.9 Wave 1 (2 KB TG SRAM, block=64, top_k=32, sink=2, local=16): live GPU parity verified across Q8/K8V4/TQ4 at seq_len=4096 (cos > 0.999, 4/4 needles selected, 0 extra disk bytes).",
       "synergies": [
         "attn-glimmer-r2-kvshare",
         "kv-glimmer-k8v4"
       ],
       "conflicts": [],
-      "revisit_when": "Implement and benchmark on Muse Glimmer at 16K-64K context.",
+      "revisit_when": "Benchmark on 16K-64K deep-context Muse Glimmer sessions.",
       "title": "Training-Free GPU-Resident Block-Sparse Deep-Context Attention for Muse Glimmer (--block-sparse)",
       "source": "cglab-public/warpgrid (48c1a5fe05 (PR #492))",
       "default_on": false,
       "flags": [
-        "--block-sparse / GLIMMER_BLOCK_SPARSE=1 (opt-in)"
+        "--block-sparse",
+        "GLIMMER_BLOCK_SPARSE=1 (opt-in, activates pos > 3200)"
       ],
       "first_seen": "2027-01-01",
       "experiment_ids": []
@@ -4392,22 +4404,24 @@
         "apple9",
         "apple10"
       ],
-      "status": "discovered",
+      "status": "opt-in",
       "mechanism": "Uses ushort->half denormal trick (code * 2^(pos-24) absorbed into block scale) for 1-AND + 1-FMA T=1 Q2_K/Q3_K/Q5_K/Q6_K/IQ4_XS GEMV guarded by startup 1,040-elem k_fd_probe, replaces 16-entry IQ4_NL LUT with 4-FMA FP32 Horner quartic + 12582912.0f round under math_mode(safe), and adds compact 40B/48B TILE_Q4K_16/Q5K_16 tg.z Split-K MMA for DFlash-2 verify.",
-      "measured": "Upstream Strata v0.2.49: +58-67% M1/M2 & +26-44% M5 Max on T=1 FD GEMV; compact tiles save 9-19 GiB vs TILE_Q8_16.",
+      "measured": "1,040-elem iq_fd_probe + zero-LUT quartic IQ4_XS + Q5_K/Q6_K FD T=1 GEMV verified on M1 Pro GPU (rel_l2 < 1e-4). Rotating --glimmer-fast (Ora-2.5bpw, sprint-v09-glimmer-combo): -0.60% pp / -0.53% decode (1/2 wins, neutral since Ora-2.5bpw is mostly IQ2_XS/IQ3_XXS) -> kept opt-in.",
       "synergies": [
         "ora-iq-fp16magic-and-reg-iq4xs"
       ],
       "conflicts": [],
-      "revisit_when": "Prototype k_gemv_fd & fd_iq4 on Apple7 M1 Pro Muse Glimmer Ora-2.5bpw / Q4_K paired A/B.",
+      "revisit_when": "Re-benchmark GLIMMER_FD_GEMV=1 on Q4_K/Q5_K/Q6_K/IQ4_XS packs (UD-Q4_K_XL / GSQ-RCO-IQ3_S) in standalone T=1 decode.",
       "title": "Field-Denormal T=1 GEMV + Zero-LUT Quartic IQ4_XS/IQ4_NL + Compact TILE_Q4K_16/Q5K_16 Split-K MMA",
       "source": "Niko1221/Strata (9fbc6ab, 32fc2bf (v0.2.49))",
       "default_on": false,
       "flags": [
-        "GLIMMER_FD_GEMV=1 (prototype)"
+        "GLIMMER_FD_GEMV=1 (opt-in)"
       ],
       "first_seen": "2027-01-01",
-      "experiment_ids": []
+      "experiment_ids": [
+        "sprint-v09-glimmer-combo"
+      ]
     },
     {
       "id": "tensorfold-fused-decode-gemv-epilogues-and-v-unroll16",
@@ -4420,23 +4434,27 @@
       "chip_scope": [
         "all"
       ],
-      "status": "discovered",
+      "status": "opt-in",
       "mechanism": "Computes bf16(silu(g)*u) inside down_proj staging and deterministic residual+RMSNorm inside QKV/gate_up staging at M=1..2 (cutting 60-120 dispatches/barriers/tok), plus #pragma unroll 16 on strided V-accumulation in decode attention and Apple9+ 2-row shared-x Q8_0 for d=2048.",
-      "measured": "Upstream oxinfer@9f31034c: -35% decode attention on M3 Ultra (260 -> 169 ms); TensorFold removes 1-2 dispatches + barriers/layer.",
+      "measured": "0-ULP GPU parity verified (q4k_down_swiglu_t1 & q8_gemv_2row_m3). M1 Pro --glimmer-fast (sprint-v09-glimmer-combo): v-unroll8 -6.95% decode (0/2), v-unroll16 -3.69% (1/2), fused-epi +2.27% decode (1/2) / +1.15% wall noise -> kept opt-in on Apple7; q8_gemv_2row_m3 auto-gated to Apple9+ (M3/M4/M5).",
       "synergies": [
         "cand-glimmer-q4k-t1-occ",
         "cand-inkling-moe-decode-fuse"
       ],
       "conflicts": [],
-      "revisit_when": "A/B unroll=4/8/16 and fused epilogues on Apple7 M1 Pro checking register pressure.",
+      "revisit_when": "Re-test GLIMMER_V_UNROLL & q8_gemv_2row_m3 on Apple9+ (M3/M4/M5) and GLIMMER_FUSED_EPILOGUE on UD-Q4_K_XL.",
       "title": "Fused Decode Scalar GEMV Epilogues (silu*up in down; Residual+RMSNorm in QKV/gate_up) + V-Loop Unrollx16",
       "source": "ashhart/TensorFold + KarpelesLab/oxinfer (TensorFold@157f8bde, TensorFold@96f3d587, oxinfer@9f31034c, oxinfer@9f93f5f1)",
       "default_on": false,
       "flags": [
-        "PEWTER_FUSED_GEMV_EPILOGUE=1 (prototype)"
+        "GLIMMER_V_UNROLL=8|16 (opt-in)",
+        "GLIMMER_FUSED_EPILOGUE=1 (opt-in)",
+        "q8_gemv_2row_m3 (Apple9+ arch_gen>=15 auto)"
       ],
       "first_seen": "2027-01-01",
-      "experiment_ids": []
+      "experiment_ids": [
+        "sprint-v09-glimmer-combo"
+      ]
     },
     {
       "id": "warpgrid-dspine2-zero-draft-kv-pups-drafter",
@@ -4475,23 +4493,27 @@
       "chip_scope": [
         "all"
       ],
-      "status": "discovered",
+      "status": "accepted",
       "mechanism": "Adds bounded exponential verify/draft re-probing (64->128->256->512 rounds) so resident models recover from cold/thermal stalls, trims draft chains via deterministic per-round block_gain/lone_chances, and shifts SLRU expert bias per verify row using cumulative reach*open confidence.",
-      "measured": "Eliminates resident serial-decode lockouts and improves SLRU hit rate at equal KLD.",
+      "measured": "M1 Pro --pups-fast pp2048-tg64 (sprint-v09-pups-fast-combo): +2.48% decode (2/2 wins: 63.67->65.66, 65.19->66.38 tok/s), +0.78% pp, -1.43% wall; coding generate (sprint-v09-pups-parity): +16.44% decode (64.11->74.65 tok/s) with 1/1 exact SHA-256 861f901e -> promoted default-ON.",
       "synergies": [
         "moe-router-gap-bias-auto",
         "spec-live-round-cost-table"
       ],
       "conflicts": [],
-      "revisit_when": "Implement in src/dflash.rs & src/expert_cache.rs and test on mixed-difficulty sessions.",
+      "revisit_when": "",
       "title": "Bounded Resident Verify Re-Probing + Per-Round block_gain Pruning + Per-Row Confidence SLRU Bias",
       "source": "magnitudedev/magnitude + ashhart/TensorFold + beamivalice/sushi (magnitude@cb94646f, TensorFold@0b6f343a, sushi@2050c555)",
-      "default_on": false,
+      "default_on": true,
       "flags": [
-        "Default ON (re-probe/block_gain); --expert-cache-bias (rowShift)"
+        "PEWTER_BLOCK_GAIN_PRUNE=1 (default ON)",
+        "Bounded 64->512 verify re-probe (default ON)"
       ],
       "first_seen": "2027-01-01",
-      "experiment_ids": []
+      "experiment_ids": [
+        "sprint-v09-pups-fast-combo",
+        "sprint-v09-pups-parity"
+      ]
     },
     {
       "id": "strata-dynamic-freed-kv-slru-loan-and-auto-ws-budget",
@@ -4503,20 +4525,20 @@
       "chip_scope": [
         "all"
       ],
-      "status": "discovered",
+      "status": "accepted",
       "mechanism": "Derives auto Metal expert/layer cache budget from live recommendedMaxWorkingSetSize minus fixed allocations & 10% headroom (4 GiB zero-swap floor), and lends up to 75% of freed KV/prefill workspace to SLRU during long replies (>=512 tok) before restoring ceiling.",
-      "measured": "Upstream warpgrid unlocked 40 -> 75 GiB on 128 GB Mac; RustingStrata +8-20% est. long-reply SLRU tok/s on 8-16 GB Macs.",
+      "measured": "Shipped in v0.9 Wave 1: live recommendedMaxWorkingSetSize auto budget (4 GiB zero-swap floor), 75% freed-KV->SLRU slab loan, and thermal/RAM PrefillStressGuard step-down; unit-tested cleanly.",
       "synergies": [
         "pups-slru-expert-streaming",
         "macos-page-aligned-fnocache-staging-and-msync"
       ],
       "conflicts": [],
-      "revisit_when": "Implement auto-sizing in src/memory_plan.rs & src/expert_cache.rs.",
+      "revisit_when": "",
       "title": "Live recommendedMaxWorkingSetSize Auto Cache Budget + Dynamic Freed-KV to SLRU Slab Loan",
       "source": "RustingStudio/RustingStrata + cglab-public/warpgrid (RustingStrata@0152807, RustingStrata@ddc4290, warpgrid@013f2181d8)",
-      "default_on": false,
+      "default_on": true,
       "flags": [
-        "--expert-cache-mib auto / --layer-cache-mib auto"
+        "auto_metal_cache_budget_bytes / loan_freed_bytes / PrefillStressGuard (default ON)"
       ],
       "first_seen": "2027-01-01",
       "experiment_ids": []
@@ -4530,23 +4552,25 @@
       "chip_scope": [
         "all"
       ],
-      "status": "discovered",
+      "status": "opt-in",
       "mechanism": "Splits long prompts (>=2*chunk) into causal chunk pairs interleaved layer-by-layer on dual ANE slots: runs fused attention-input ANE programs (in_proj_qkv+z on GDN; q+k+v+index_qk on QSA) for chunk side while GPU runs attention/GDN/MoE for chunk 1-side.",
-      "measured": "Upstream omlx PR #6808: ~24% faster 33K prefill on Qwen4 (M3 Ultra / M2 Max); unlocks ane-seqlock-pingpong revisit trigger.",
+      "measured": "M1 Pro --pups-fast pp2048-tg64 (sprint-v09-pups-fast-combo): -20.89% prefill (365.5->289.0 tok/s, 0/2 wins) vs default 37% row-split Hybrid GPU||ANE prefill on H13 ANE -> kept opt-in.",
       "synergies": [
         "ane-seqlock-pingpong",
         "ane-hybrid-prefill"
       ],
       "conflicts": [],
-      "revisit_when": "Test on Pack-of-Pups pp2048-pp8192 paired with PEWTER_ANE_SEQLOCK=1.",
+      "revisit_when": "Re-test on M3/M4 Max/Ultra ANE at 16K-32K prompts.",
       "title": "Causal Chunk-Pair ANE/GPU Pipeline for Pack-of-Pups (Fused qkvz + QSA index_qk_proj)",
       "source": "jundot/omlx (2b73d25a (PR #6808))",
       "default_on": false,
       "flags": [
-        "PEWTER_ANE_CHUNK_PIPE=1 (future)"
+        "PEWTER_ANE_CHUNK_PIPE=1 (opt-in)"
       ],
       "first_seen": "2027-01-01",
-      "experiment_ids": []
+      "experiment_ids": [
+        "sprint-v09-pups-fast-combo"
+      ]
     },
     {
       "id": "lastkv-wave13-single-indexer-pinned-spans-rollback-guard",
@@ -4584,23 +4608,27 @@
       "chip_scope": [
         "all"
       ],
-      "status": "discovered",
+      "status": "accepted",
       "mechanism": "32-wide NEON block presence + exp_race pruning skips 99%+ of 202K-248K vocab blocks during non-greedy CPU sampling (3-6x faster, ~0.3-1 ms/round); M-invariant M=2..8 Inkling verify kernels guarantee 0-ULP M=1 parity; 4-worker parallel F_NOCACHE pread speeds scattered HKV L4 cold-KV misses 1.5-2.5x.",
-      "measured": "Upstream Strata: 3-6x faster CPU sampling, 0-ULP M=1 vs M=2..8 verify parity, 1.5-2.5x faster scattered cold-KV gather.",
+      "measured": "Shipped in v0.9 Wave 1: 32-wide NEON block-pruned CPU sampling (0-ULP parity), 0-ULP M-invariant M=2..8 Inkling verify kernels (live GPU parity passed, 0 overhead at T=1), and 4-worker parallel F_NOCACHE HKV L4 pread gather (bit-exact).",
       "synergies": [
         "uzu-greedy-tree-rng-and-stochastic-copy",
         "kv-dynamic-tq4-quest-hkv"
       ],
       "conflicts": [],
-      "revisit_when": "Quick micro-sprint in src/sampling.rs, shaders/inkling.metal, and src/hkv.rs.",
+      "revisit_when": "",
       "title": "32-Wide NEON Block-Pruned CPU Sampling (exp_race) + M-Invariant M=2..8 Verify Kernels + 4-Worker Cold-KV pread",
       "source": "Niko1221/Strata (7b9a422, fc12cc5, 3d6b9c7, 2985f5b)",
-      "default_on": false,
+      "default_on": true,
       "flags": [
-        "Default ON (sampling & HKV L4 gather)"
+        "32-wide NEON block-pruned sampling (default ON)",
+        "INKLING_VERIFY_M1_ORDER=1 (default ON)",
+        "PEWTER_HKV_PARALLEL_PREAD=1 (default ON)"
       ],
       "first_seen": "2027-01-01",
-      "experiment_ids": []
+      "experiment_ids": [
+        "sprint-v09-inkling-combo"
+      ]
     },
     {
       "id": "mist-zerocopy-cow-shared-prefix-kv-pages",
@@ -5036,12 +5064,73 @@
         "pups",
         "glimmer"
       ],
-      "chip": "apple7",
-      "status": "hypothesis",
-      "individual_results": {},
-      "combined_result": "Queued for --combo-arm on --pups-low-ram and --glimmer-low-ram (tok/s + dirty Phys RAM).",
-      "recommendation": "Test together: eliminates silent XNU page-cache bloat, removes direct-Metal pread GPU stalls, cuts Engram prefill syscalls 2-8x, and avoids L+1 NVMe contention.",
-      "experiment_ids": []
+      "chip": "Apple M1 Pro (32GB)",
+      "status": "mixed",
+      "individual_results": "engram-coalesce: +2.58% pp (2/2 wins, 1/1 exact SHA-256 1d537c11); aligned-nocache: -7.40% pp / -3.54% decode (0/2); post-layer: -5.45% pp / +0.74% decode (1/2).",
+      "combined_result": "all-lowram: -0.31% pp / -3.81% decode (0/2 wins) due to 909 KB/expert host->Metal memcpy in aligned-nocache.",
+      "recommendation": "Promote PEWTER_ENGRAM_COALESCE=1 default-ON (+2.58% pp512 / +9.98% generate); keep AlignedNoCacheReader ON for .pupcp restores; flip per-expert PEWTER_ALIGNED_NOCACHE & PEWTER_POST_LAYER_PREFETCH to opt-in.",
+      "experiment_ids": [
+        "sprint-v09-pups-lowram-combo",
+        "sprint-v09-engram-coalesce-exact-parity"
+      ]
+    },
+    {
+      "id": "combo-v09-pups-ane-pipe-plus-block-gain",
+      "title": "Pack-of-Pups Causal Chunk-Pair ANE Pipeline x Per-Round block_gain Pruning",
+      "techniques": [
+        "omlx-causal-chunk-pair-ane-gpu-pipeline",
+        "magnitude-bounded-verify-reprobe-blockgain-and-rowshift-bias"
+      ],
+      "models": [
+        "pups"
+      ],
+      "chip": "Apple M1 Pro (32GB)",
+      "status": "mixed",
+      "individual_results": "block-gain alone: +2.48% decode (2/2 wins, +16.44% coding generate, SHA-256 861f901e); ane-chunk-pipe alone: -20.89% prefill / -1.12% decode (0/2).",
+      "combined_result": "both-pups: -21.24% prefill / +4.17% decode (2/2 wins); ANE chunk-pair pipeline loses heavily to 37% row-split Hybrid ANE on M1 Pro H13.",
+      "recommendation": "Promote PEWTER_BLOCK_GAIN_PRUNE=1 default-ON; keep PEWTER_ANE_CHUNK_PIPE=0 opt-in.",
+      "experiment_ids": [
+        "sprint-v09-pups-fast-combo",
+        "sprint-v09-pups-parity"
+      ]
+    },
+    {
+      "id": "combo-v09-inkling-atomic-plus-sp-attnres",
+      "title": "Inkling Atomic MoE Groups x Single-Pass Multi-Query AttnRes (Apple7)",
+      "techniques": [
+        "strata-inkling-atomic-moe-groups-and-singlepass-attnres",
+        "strata-neon-block-pruned-sampling-and-m1order-verify"
+      ],
+      "models": [
+        "inkling"
+      ],
+      "chip": "Apple M1 Pro (32GB)",
+      "status": "conflict",
+      "individual_results": "atomic-groups: -1.11% pp / -0.86% decode (0/2); sp-attnres: -2.77% pp / -2.83% decode (0/2).",
+      "combined_result": "all-inkling: -1.54% pp / -2.91% decode (0/2 wins) due to Apple7 static register pressure in single-pass H=2304 attn_res_mix.",
+      "recommendation": "Flip INKLING_ATOMIC_MOE_GROUPS & INKLING_SINGLEPASS_ATTNRES to opt-in; keep INKLING_VERIFY_M1_ORDER=1 default-ON (0 overhead at T=1, 0-ULP M=2..8 parity).",
+      "experiment_ids": [
+        "sprint-v09-inkling-combo"
+      ]
+    },
+    {
+      "id": "combo-v09-glimmer-fd-unroll-fused-epi",
+      "title": "Muse Glimmer Field-Denormal GEMV x V-Unroll8/16 x Fused Q4K SwiGLU Epilogue",
+      "techniques": [
+        "strata-field-denormal-gemv-quartic-iq4-and-tile16-splitk",
+        "tensorfold-fused-decode-gemv-epilogues-and-v-unroll16"
+      ],
+      "models": [
+        "glimmer"
+      ],
+      "chip": "Apple M1 Pro (32GB)",
+      "status": "mixed",
+      "individual_results": "fd-gemv: -0.53% decode (1/2, neutral on IQ2_XS/IQ3_XXS Ora-2.5bpw); v-unroll8: -6.95% (0/2); v-unroll16: -3.69% (1/2); fused-epi: +2.27% decode (1/2) / +1.15% wall noise.",
+      "combined_result": "None passed >=2% majority-win bar on Apple7 Ora-2.5bpw; all verified GPU-exact.",
+      "recommendation": "Keep GLIMMER_FD_GEMV, GLIMMER_V_UNROLL, GLIMMER_FUSED_EPILOGUE opt-in; revisit FD/fused-epi on UD-Q4_K_XL and V-unroll on Apple9+.",
+      "experiment_ids": [
+        "sprint-v09-glimmer-combo"
+      ]
     }
   ]
 }

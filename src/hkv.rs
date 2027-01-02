@@ -50,8 +50,35 @@ const COLD_PAYLOAD_MAGIC: [u8; 4] = *b"HKV1";
 /// Magic header for disk-backed `.mbox` serialized `MomentBox` records.
 const MBOX_RECORD_MAGIC: [u8; 4] = *b"MBX1";
 
-/// Minimum non-contiguous page batch size to fan out parallel rayon `pread`s.
+/// Minimum non-contiguous page batch size to fan out parallel rayon decode/AEAD.
 const PARALLEL_READ_BATCH_MIN: usize = 8;
+
+/// Minimum non-contiguous L4 disk block batch size to fan out 4-worker parallel `F_NOCACHE`
+/// `pread` gather (`PEWTER_HKV_PARALLEL_PREAD`, default `true` ON; `Strata` `2985f5b`).
+pub const HKV_PARALLEL_PREAD_MIN_BLOCKS: usize = 4;
+
+/// Maximum concurrent scoped worker threads for scattered L4 cold-KV `pread` gather.
+pub const HKV_PARALLEL_PREAD_MAX_WORKERS: usize = 4;
+
+/// 16 KiB Apple Silicon VM page alignment for host `F_NOCACHE` staging buffers (strictly
+/// satisfies both 4 KiB NVMe sector alignment and 16 KiB XNU VM page alignment).
+const HKV_STAGE_ALIGN_BYTES: usize = 16_384;
+
+pub(crate) fn parse_hkv_parallel_pread_env(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Whether 4-worker parallel `F_NOCACHE` `pread` gather for `>= 4` scattered L4 cold-KV blocks
+/// (`PEWTER_HKV_PARALLEL_PREAD`) is enabled (default `true` ON; `=0` reverts to sequential gather).
+pub fn hkv_parallel_pread_enabled() -> bool {
+    std::env::var("PEWTER_HKV_PARALLEL_PREAD")
+        .ok()
+        .map(|v| parse_hkv_parallel_pread_env(&v))
+        .unwrap_or(true)
+}
 
 /// Maximum per-thread retained capacity in the reusable 4 KiB-aligned direct-I/O buffer pool.
 const MAX_POOLED_ALIGNED_4K_BYTES: usize = 16 * 1024 * 1024;
@@ -1230,7 +1257,7 @@ fn align_up_4k(n: usize) -> usize {
     (n.max(1) + (NVME_SECTOR_BYTES - 1)) & !(NVME_SECTOR_BYTES - 1)
 }
 
-/// 4 KiB-aligned heap buffer for direct / `F_NOCACHE` NVMe `pread`/`pwrite`.
+/// 16 KiB-aligned (and 4 KiB sector-aligned) heap buffer for direct / `F_NOCACHE` NVMe `pread`/`pwrite`.
 struct Aligned4kBuf {
     ptr: *mut u8,
     len: usize,
@@ -1239,13 +1266,13 @@ struct Aligned4kBuf {
 
 impl Aligned4kBuf {
     fn new(len: usize) -> Result<Self> {
-        let aligned_len = align_up_4k(len);
-        let layout = Layout::from_size_align(aligned_len, NVME_SECTOR_BYTES)
-            .context("invalid 4 KiB aligned buffer layout")?;
-        // SAFETY: `aligned_len >= 4096 > 0` and alignment is a power of two.
+        let aligned_len = (len.max(1) + (HKV_STAGE_ALIGN_BYTES - 1)) & !(HKV_STAGE_ALIGN_BYTES - 1);
+        let layout = Layout::from_size_align(aligned_len, HKV_STAGE_ALIGN_BYTES)
+            .context("invalid 16 KiB aligned buffer layout")?;
+        // SAFETY: `aligned_len >= 16384 > 0` and alignment is a power of two.
         let ptr = unsafe { alloc_zeroed(layout) };
         if ptr.is_null() {
-            bail!("failed to allocate {aligned_len}-byte 4 KiB-aligned buffer");
+            bail!("failed to allocate {aligned_len}-byte 16 KiB-aligned buffer");
         }
         Ok(Self {
             ptr,
@@ -1526,8 +1553,18 @@ impl NvmeBackingFile {
 
     /// Batch read `(file_offset, payload_len, aligned_len)` entries:
     /// - Coalesces contiguous runs (`<= 16 MiB`) into a single `O_RDONLY + F_NOCACHE` `pread`.
-    /// - Parallelizes non-contiguous multi-page batches (`>= 8` blocks) across rayon workers.
+    /// - For `>= 4` non-contiguous L4 blocks when `PEWTER_HKV_PARALLEL_PREAD` is enabled (default),
+    ///   fans out reads across up to 4 scoped threads using 16 KiB-aligned `F_NOCACHE` staging
+    ///   (`Strata` `2985f5b`), preserving exact output order and bit-exact data.
     fn read_aligned_batch(&self, requests: &[(u64, usize, usize)]) -> Result<Vec<Vec<u8>>> {
+        self.read_aligned_batch_with_parallel(requests, hkv_parallel_pread_enabled())
+    }
+
+    fn read_aligned_batch_with_parallel(
+        &self,
+        requests: &[(u64, usize, usize)],
+        parallel_enabled: bool,
+    ) -> Result<Vec<Vec<u8>>> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -1562,11 +1599,41 @@ impl NvmeBackingFile {
             });
         }
 
-        if requests.len() >= PARALLEL_READ_BATCH_MIN {
-            requests
-                .par_iter()
-                .map(|&(off, plen, alen)| self.read_aligned_no_guard(off, plen, alen))
-                .collect()
+        if parallel_enabled && requests.len() >= HKV_PARALLEL_PREAD_MIN_BLOCKS {
+            let fd = self.read_file.as_raw_fd();
+            let use_aligned_16k = crate::gguf::aligned_nocache_enabled();
+            let n_workers = requests.len().min(HKV_PARALLEL_PREAD_MAX_WORKERS);
+            let chunk_size = requests.len().div_ceil(n_workers);
+            let mut results: Vec<Result<Vec<u8>>> =
+                (0..requests.len()).map(|_| Ok(Vec::new())).collect();
+
+            thread::scope(|s| {
+                for (req_chunk, out_chunk) in requests
+                    .chunks(chunk_size)
+                    .zip(results.chunks_mut(chunk_size))
+                {
+                    s.spawn(move || {
+                        for (&(off, plen, alen), slot) in
+                            req_chunk.iter().zip(out_chunk.iter_mut())
+                        {
+                            *slot = if use_aligned_16k {
+                                let mut payload = vec![0u8; plen];
+                                crate::gguf::pread_aligned_nocache(fd, off, &mut payload)
+                                    .with_context(|| {
+                                        format!(
+                                            "HorizonKV 4-worker aligned pread failed at offset {off} (len={plen})"
+                                        )
+                                    })
+                                    .map(|()| payload)
+                            } else {
+                                self.read_aligned_no_guard(off, plen, alen)
+                            };
+                        }
+                    });
+                }
+            });
+
+            results.into_iter().collect()
         } else {
             requests
                 .iter()
@@ -5585,5 +5652,64 @@ mod tests {
         assert!(idx.insert(&(70_000u32..75_000).collect::<Vec<_>>(), false, 600));
         assert!(idx.total_bytes() <= 1024);
         assert!(!idx.has_exact(&sess_a[..2048]));
+    }
+
+    #[test]
+    fn hkv_4worker_parallel_scattered_pread_bit_exact_vs_sequential() {
+        assert!(parse_hkv_parallel_pread_env("1"));
+        assert!(parse_hkv_parallel_pread_env("true"));
+        assert!(!parse_hkv_parallel_pread_env("0"));
+        assert!(!parse_hkv_parallel_pread_env("false"));
+        assert!(!parse_hkv_parallel_pread_env("off"));
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("scratch")
+            .join(format!("hkv_par4_gather_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let nvme = NvmeBackingFile::create(&dir).unwrap();
+        let n_blocks = 20usize;
+        let mut payloads = Vec::with_capacity(n_blocks);
+        let mut metas = Vec::with_capacity(n_blocks);
+        for b in 0..n_blocks {
+            // Mix payload sizes across 4 KiB and 16 KiB boundaries.
+            let len = 3_111 + (b * 1_777) % 19_000;
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((b * 53 + i * 29 + 7) & 0xFF) as u8)
+                .collect();
+            let (off, alen) = nvme.write_aligned(&data).unwrap();
+            metas.push((off, len, alen));
+            payloads.push(data);
+        }
+
+        // Exercise >= 4 scattered non-contiguous batches: 4 blocks, 7 blocks, and 17 blocks
+        // (including reversed, strided, and duplicate block indices).
+        let patterns: &[&[usize]] = &[
+            &[19, 2, 11, 0],
+            &[17, 1, 14, 6, 3, 18, 9],
+            &[15, 0, 19, 4, 12, 7, 15, 2, 18, 5, 9, 1, 16, 8, 3, 13, 10],
+        ];
+        for &pat in patterns {
+            let reqs: Vec<(u64, usize, usize)> = pat.iter().map(|&i| metas[i]).collect();
+            let seq = nvme.read_aligned_batch_with_parallel(&reqs, false).unwrap();
+            let par = nvme.read_aligned_batch_with_parallel(&reqs, true).unwrap();
+            assert_eq!(par.len(), pat.len());
+            assert_eq!(
+                par, seq,
+                "4-worker parallel gather diverged from sequential for len={}",
+                pat.len()
+            );
+            for (pos, &blk_idx) in pat.iter().enumerate() {
+                assert_eq!(
+                    par[pos], payloads[blk_idx],
+                    "order/data mismatch at pos={pos} blk={blk_idx}"
+                );
+            }
+        }
+
+        drop(nvme);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

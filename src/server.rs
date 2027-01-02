@@ -1236,15 +1236,66 @@ fn parse_json_tool_call_block(block: &str, tools: Option<&[Value]>) -> Vec<(Stri
     out
 }
 
+/// Validate sampling `temperature`: must be finite and `>= 0.0` (`jundot/omlx` `17c645a9`).
+#[inline]
+pub fn validate_temperature(temp: Option<f32>) -> std::result::Result<f32, &'static str> {
+    let t = temp.unwrap_or(DEFAULT_TEMPERATURE);
+    if !t.is_finite() || t < 0.0 {
+        return Err("temperature must be a finite non-negative number (>= 0.0)");
+    }
+    Ok(t)
+}
+
+/// Collect declared tool names from OpenAI `tools` definitions (both nested
+/// `{"type":"function","function":{"name":...}}` and flat `{"type":"function","name":...}`).
+fn declared_tool_names(tools: &[Value]) -> std::collections::HashSet<&str> {
+    let mut names = std::collections::HashSet::with_capacity(tools.len());
+    for tool in tools {
+        let fn_obj = tool
+            .get("function")
+            .and_then(|v| v.as_object())
+            .or_else(|| tool.as_object());
+        if let Some(name) = fn_obj
+            .and_then(|o| o.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            names.insert(name);
+        }
+    }
+    names
+}
+
+/// Filter out truly undeclared tool calls when `tools` were explicitly declared so hallucinated
+/// or undeclared `<tool_call>` blocks fall back cleanly to plain text content (`spark.cu` `0fe850c24e`).
+fn filter_declared_tool_calls(
+    mut calls: Vec<(String, String)>,
+    tools: Option<&[Value]>,
+) -> Vec<(String, String)> {
+    let Some(ts) = tools else {
+        return calls;
+    };
+    if ts.is_empty() || calls.is_empty() {
+        return calls;
+    }
+    let declared = declared_tool_names(ts);
+    if declared.is_empty() {
+        return calls;
+    }
+    calls.retain(|(name, _)| declared.contains(name.as_str()));
+    calls
+}
+
 fn parse_tool_call_inner_checked(
     inner: &str,
     tools: Option<&[Value]>,
 ) -> (Vec<(String, String)>, bool) {
     let (xml_calls, xml_truncated) = parse_qwen4_xml_block_checked(inner, tools);
     if !xml_calls.is_empty() || xml_truncated {
-        return (xml_calls, xml_truncated);
+        return (filter_declared_tool_calls(xml_calls, tools), xml_truncated);
     }
-    let json_calls = parse_json_tool_call_block(inner, tools);
+    let json_calls = filter_declared_tool_calls(parse_json_tool_call_block(inner, tools), tools);
     let json_invalid_args = json_calls
         .iter()
         .any(|(_, args)| !is_valid_tool_call_arguments(args));
@@ -4319,7 +4370,12 @@ async fn handle_chat_completions(
         0
     };
 
-    let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let temperature = match validate_temperature(req.temperature) {
+        Ok(t) => t,
+        Err(msg) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        }
+    };
     let penalties = parse_sampling_penalties(
         req.frequency_penalty,
         req.presence_penalty,
@@ -4735,7 +4791,12 @@ async fn handle_completions(
         .model
         .unwrap_or_else(|| state.backend.model_id().to_string());
     let max_tokens = req.max_tokens.unwrap_or(512).clamp(1, 32768);
-    let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let temperature = match validate_temperature(req.temperature) {
+        Ok(t) => t,
+        Err(msg) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        }
+    };
     let top_p = req.top_p.unwrap_or(DEFAULT_TOP_P);
     let is_stream = req.stream.unwrap_or(false);
     let echo = req.echo.unwrap_or(false);
@@ -5018,12 +5079,56 @@ struct ResponsesRequest {
     use_dflash: Option<bool>,
     #[serde(default)]
     stop: Option<Value>,
+    #[serde(default)]
+    text: Option<ResponsesTextConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesTextConfig {
+    #[serde(default)]
+    format: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ResponsesReasoningCfg {
     #[serde(default)]
     effort: Option<String>,
+}
+
+/// Normalize OpenAI `/v1/responses` `text.format` (`json_object` / `json_schema`) into the
+/// canonical OpenAI `response_format` JSON value for both grammar enforcement and Jinja templates
+/// (`jundot/omlx` `d10b7c66`).
+fn responses_raw_response_format(text: Option<&ResponsesTextConfig>) -> Option<Value> {
+    let fmt = text?.format.as_ref()?;
+    let obj = fmt.as_object()?;
+    let kind = obj.get("type")?.as_str()?;
+    match kind {
+        "json_object" => Some(json!({ "type": "json_object" })),
+        "json_schema" => {
+            if obj.get("json_schema").is_some_and(|v| v.is_object()) {
+                Some(fmt.clone())
+            } else {
+                let mut inner = serde_json::Map::new();
+                if let Some(name) = obj.get("name") {
+                    inner.insert("name".to_string(), name.clone());
+                }
+                if let Some(schema) = obj.get("schema") {
+                    inner.insert("schema".to_string(), schema.clone());
+                }
+                if let Some(strict) = obj.get("strict") {
+                    inner.insert("strict".to_string(), strict.clone());
+                }
+                if let Some(desc) = obj.get("description") {
+                    inner.insert("description".to_string(), desc.clone());
+                }
+                Some(json!({
+                    "type": "json_schema",
+                    "json_schema": Value::Object(inner),
+                }))
+            }
+        }
+        _ => None,
+    }
 }
 
 fn extract_responses_content_text(content: &Value) -> String {
@@ -5156,11 +5261,23 @@ fn normalize_single_response_item(
                 .get("output")
                 .map(extract_responses_content_text)
                 .unwrap_or_default();
-            raw.push(json!({
+            let mut tool_msg = json!({
                 "role": "tool",
                 "tool_call_id": call_id,
                 "content": out_text,
-            }));
+            });
+            // Preserve explicit `"name"` on `function_call_output` (critical when `call_id.is_empty()`
+            // for Codex Desktop / Muse Glimmer template compatibility, `jundot/omlx` `cf5d8be8`).
+            if let Some(name) = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(map) = tool_msg.as_object_mut()
+            {
+                map.insert("name".to_string(), Value::String(name.to_string()));
+            }
+            raw.push(tool_msg);
             simple.push(("tool".to_string(), out_text));
         }
         _ => {
@@ -5582,10 +5699,17 @@ async fn handle_responses(
         .unwrap_or_else(|| reasoning_effort.as_deref().is_some_and(|e| e != "none"));
 
     let max_tokens = req.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS).max(1);
-    let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let temperature = match validate_temperature(req.temperature) {
+        Ok(t) => t,
+        Err(msg) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        }
+    };
     let top_p = req.top_p.unwrap_or(DEFAULT_TOP_P);
     let is_stream = req.stream.unwrap_or(false);
     let stop = parse_stop_sequences(req.stop.as_ref());
+    let raw_response_format = responses_raw_response_format(req.text.as_ref());
+    let response_format = ResponseFormatSpec::from_openai_value(raw_response_format.as_ref());
 
     let mut effective_tools = normalize_responses_tools(req.tools.as_deref());
     let mut tools_active = effective_tools.is_some() && !is_tool_choice_none(req.tool_choice.as_ref());
@@ -5627,8 +5751,8 @@ async fn handle_responses(
         top_logprobs: 0,
         is_aux_request,
         use_dflash: req.use_dflash.unwrap_or(true),
-        response_format: None,
-        raw_response_format: None,
+        response_format,
+        raw_response_format,
     };
 
     let resp_id = next_response_id();
@@ -6328,7 +6452,16 @@ async fn handle_anthropic_messages(
         }
     }
 
-    let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let temperature = match validate_temperature(req.temperature) {
+        Ok(t) => t,
+        Err(msg) => {
+            return anthropic_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                msg,
+            );
+        }
+    };
     let is_stream = req.stream.unwrap_or(false);
     let cache_salt = req.cache_salt;
     let is_aux_request = is_auxiliary_side_request(is_stream, tools_active, messages.len());
@@ -7165,7 +7298,19 @@ async fn handle_ollama_chat(
         Some(n) if n > 0 => n as usize,
         _ => DEFAULT_MAX_TOKENS,
     };
-    let temperature = opts.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let temperature = match validate_temperature(opts.temperature) {
+        Ok(t) => t,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": msg,
+                    "type": "invalid_request_error",
+                })),
+            )
+                .into_response();
+        }
+    };
     let top_p = opts.top_p.unwrap_or(DEFAULT_TOP_P);
     let stop = parse_stop_sequences(opts.stop.as_ref());
 
@@ -7663,7 +7808,19 @@ async fn handle_ollama_generate(
         Some(n) if n > 0 => n as usize,
         _ => DEFAULT_MAX_TOKENS,
     };
-    let temperature = opts.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let temperature = match validate_temperature(opts.temperature) {
+        Ok(t) => t,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": msg,
+                    "type": "invalid_request_error",
+                })),
+            )
+                .into_response();
+        }
+    };
     let top_p = opts.top_p.unwrap_or(DEFAULT_TOP_P);
     let stop = parse_stop_sequences(opts.stop.as_ref());
 
@@ -11460,5 +11617,239 @@ mod tests {
         assert_eq!(cross_trip.kind, StuckTripKind::Repeat);
         assert_eq!(cross_trip.tool, "bash");
         assert_eq!(cross_trip.count, 3);
+    }
+
+    #[tokio::test]
+    async fn responses_text_format_wires_response_format_and_raw_response_format() {
+        struct CaptureBackend {
+            captured_rf: std::sync::Mutex<Option<ResponseFormatSpec>>,
+            captured_raw_rf: std::sync::Mutex<Option<Value>>,
+        }
+        impl InferenceBackend for CaptureBackend {
+            fn model_id(&self) -> &str {
+                "capture-model"
+            }
+            fn generate_stream(
+                &self,
+                req: GenRequest,
+                tx: mpsc::UnboundedSender<Result<GenChunk>>,
+            ) -> Result<()> {
+                *self.captured_rf.lock().unwrap() = req.response_format.clone();
+                *self.captured_raw_rf.lock().unwrap() = req.raw_response_format.clone();
+                let _ = tx.send(Ok(GenChunk {
+                    text: "{\"answer\":42}".to_string(),
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: 8,
+                    completion_tokens: 4,
+                    tok_per_sec: 100.0,
+                    token_logprobs: None,
+                }));
+                Ok(())
+            }
+        }
+
+        let backend = Arc::new(CaptureBackend {
+            captured_rf: std::sync::Mutex::new(None),
+            captured_raw_rf: std::sync::Mutex::new(None),
+        });
+        let state = ServerState {
+            backend: backend.clone(),
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
+            think_leash_default: false,
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        // 1. `text.format` with `json_schema` (flat Responses API format)
+        let req_schema: ResponsesRequest = serde_json::from_value(json!({
+            "model": "capture-model",
+            "input": "Give answer",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "answer_schema",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": { "answer": { "type": "integer" } },
+                        "required": ["answer"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let resp = handle_responses(State(state.clone()), Json(req_schema)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rf = backend.captured_rf.lock().unwrap().clone();
+        assert!(matches!(rf, Some(ResponseFormatSpec::JsonSchema { .. })));
+        let raw_rf = backend.captured_raw_rf.lock().unwrap().clone().unwrap();
+        assert_eq!(raw_rf["type"], "json_schema");
+        assert_eq!(raw_rf["json_schema"]["name"], "answer_schema");
+
+        // 2. `text.format` with `json_object`
+        let req_obj: ResponsesRequest = serde_json::from_value(json!({
+            "model": "capture-model",
+            "input": "Give JSON",
+            "text": { "format": { "type": "json_object" } }
+        }))
+        .unwrap();
+        let resp2 = handle_responses(State(state), Json(req_obj)).await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(
+            *backend.captured_rf.lock().unwrap(),
+            Some(ResponseFormatSpec::JsonObject)
+        );
+        assert_eq!(
+            backend.captured_raw_rf.lock().unwrap().clone().unwrap()["type"],
+            "json_object"
+        );
+    }
+
+    #[test]
+    fn normalize_responses_input_preserves_name_when_call_id_empty() {
+        let input = json!([
+            { "role": "user", "content": "run search" },
+            {
+                "type": "function_call_output",
+                "call_id": "",
+                "name": "search_files",
+                "output": "found 3 files"
+            }
+        ]);
+        let (raw, simple) = normalize_responses_input(None, Some(&input)).unwrap();
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw[1]["role"], "tool");
+        assert_eq!(raw[1]["tool_call_id"], "");
+        assert_eq!(raw[1]["name"], "search_files");
+        assert_eq!(raw[1]["content"], "found 3 files");
+        assert_eq!(simple[1], ("tool".to_string(), "found 3 files".to_string()));
+    }
+
+    #[tokio::test]
+    async fn negative_and_non_finite_temperature_rejected_across_all_endpoints() {
+        assert!(validate_temperature(Some(0.0)).is_ok());
+        assert!(validate_temperature(Some(0.7)).is_ok());
+        assert!(validate_temperature(Some(-0.1)).is_err());
+        assert!(validate_temperature(Some(f32::NAN)).is_err());
+        assert!(validate_temperature(Some(f32::INFINITY)).is_err());
+        assert!(validate_temperature(Some(f32::NEG_INFINITY)).is_err());
+
+        let state = ServerState {
+            backend: Arc::new(MockBackend {
+                chunks: vec!["ok".to_string()],
+            }),
+            started_unix: 1_700_000_000,
+            stuck_cfg: StuckDetectorConfig::default(),
+            stuck_stats: Arc::new(StuckStats::default()),
+            result_cache: Arc::new(ResultCache::new(ResultCacheConfig::default())),
+            global_sam: Arc::new(GlobalSamCache::new(GlobalSamConfig::default())),
+            think_leash_default: false,
+            telemetry: None,
+            sysmon: Arc::new(std::sync::Mutex::new(SysMonitor::new())),
+            quiet_stderr: true,
+        };
+
+        // /v1/chat/completions
+        let chat_req: ChatCompletionsRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": -0.5
+        }))
+        .unwrap();
+        let r_chat = handle_chat_completions(State(state.clone()), Json(chat_req)).await;
+        assert_eq!(r_chat.status(), StatusCode::BAD_REQUEST);
+        let b_chat: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_chat.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b_chat["error"]["type"], "invalid_request_error");
+
+        // /v1/completions
+        let comp_req: CompletionsRequest = serde_json::from_value(json!({
+            "prompt": "fn main() {",
+            "temperature": -1.0
+        }))
+        .unwrap();
+        let r_comp = handle_completions(State(state.clone()), Json(comp_req)).await;
+        assert_eq!(r_comp.status(), StatusCode::BAD_REQUEST);
+
+        // /v1/responses
+        let resp_req: ResponsesRequest = serde_json::from_value(json!({
+            "input": "hi",
+            "temperature": -0.01
+        }))
+        .unwrap();
+        let r_resp = handle_responses(State(state.clone()), Json(resp_req)).await;
+        assert_eq!(r_resp.status(), StatusCode::BAD_REQUEST);
+
+        // /v1/messages (Anthropic)
+        let anth_req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": -0.2
+        }))
+        .unwrap();
+        let r_anth = handle_anthropic_messages(State(state.clone()), Json(anth_req)).await;
+        assert_eq!(r_anth.status(), StatusCode::BAD_REQUEST);
+
+        // /api/chat (Ollama)
+        let oll_chat: OllamaChatRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "options": { "temperature": -0.3 }
+        }))
+        .unwrap();
+        let r_oll_chat = handle_ollama_chat(State(state.clone()), Json(oll_chat)).await;
+        assert_eq!(r_oll_chat.status(), StatusCode::BAD_REQUEST);
+
+        // /api/generate (Ollama)
+        let oll_gen: OllamaGenerateRequest = serde_json::from_value(json!({
+            "prompt": "hi",
+            "options": { "temperature": -2.0 }
+        }))
+        .unwrap();
+        let r_oll_gen = handle_ollama_generate(State(state), Json(oll_gen)).await;
+        assert_eq!(r_oll_gen.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn undeclared_tool_calls_fall_back_cleanly_to_plain_text_when_tools_declared() {
+        let declared_tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } }
+                }
+            }
+        })];
+
+        // 1. Hallucinated / undeclared tool name falls back cleanly to plain text content!
+        let hallucinated = "Let me check.\n<tool_call>\n<function=delete_everything>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>";
+        let (content, calls) =
+            parse_qwen4_tool_calls_with_tools(hallucinated, Some(&declared_tools));
+        assert!(calls.is_empty(), "undeclared tool call must not be emitted");
+        assert!(
+            content.contains("<function=delete_everything>"),
+            "undeclared tool call block must fall back cleanly to plain text content"
+        );
+
+        // 2. JSON-formatted undeclared tool call also falls back to plain text.
+        let json_undeclared = "<tool_call>{\"name\":\"shell_exec\",\"arguments\":{\"cmd\":\"ls\"}}</tool_call>";
+        let (jcontent, jcalls) =
+            parse_qwen4_tool_calls_with_tools(json_undeclared, Some(&declared_tools));
+        assert!(jcalls.is_empty());
+        assert!(jcontent.contains("shell_exec"));
+
+        // 3. Declared tool (and dotted alias `functions.read_file` -> `read_file`) still parses!
+        let valid = "<tool_call>\n<function=functions.read_file>\n<parameter=path>\nCargo.toml\n</parameter>\n</function>\n</tool_call>";
+        let (vcontent, vcalls) = parse_qwen4_tool_calls_with_tools(valid, Some(&declared_tools));
+        assert!(vcontent.is_empty());
+        assert_eq!(vcalls.len(), 1);
+        assert_eq!(vcalls[0].name, "read_file");
     }
 }

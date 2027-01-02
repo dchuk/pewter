@@ -3262,6 +3262,137 @@ pub const PUPS_SERIAL_CUTOFF_MIN_KV_LEN: usize = 32_768;
 pub const PUPS_SERIAL_CUTOFF_MARGIN: f64 = 0.05;
 /// Consecutive rounds trailing serial by `>= 5%` before falling back to serial `T=1`.
 pub const PUPS_SERIAL_CUTOFF_STREAK: usize = 3;
+/// Bounded exponential re-probing schedule (`64 -> 128 -> 256 -> 512` serial rounds) so resident
+/// models locked into serial `T=1` after cold compile or thermal spikes automatically recover
+/// (`magnitude` `cb94646f`).
+pub const PUPS_REPROBE_INTERVALS: [usize; 4] = [64, 128, 256, 512];
+/// Minimum relative throughput win (`+5%`) over serial baseline to confirm a re-probe recovery immediately.
+pub const PUPS_REPROBE_WIN_MARGIN: f64 = 0.05;
+
+/// Parse `PEWTER_BLOCK_GAIN_PRUNE` env value (`"0"|"false"|"off"|"no"` disables; default `true` ON).
+#[inline]
+pub fn parse_block_gain_prune_env(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        None => true,
+    }
+}
+
+/// Returns `true` when deterministic per-round `block_gain` / `lone_chances` draft pruning
+/// (`PEWTER_BLOCK_GAIN_PRUNE`, default `true` ON; `=0` disables for A/B) is enabled.
+pub fn block_gain_prune_enabled() -> bool {
+    let raw = std::env::var("PEWTER_BLOCK_GAIN_PRUNE").ok();
+    parse_block_gain_prune_env(raw.as_deref())
+}
+
+/// Deterministic per-round `block_gain` / `lone_chances` draft-length pruning (`TensorFold` `0b6f343a`).
+///
+/// Computes the expected net time saved per verify round for each prefix length `k in 0..=draft_probs.len()`:
+/// - Cumulative reach of slot `i` (`0..k`) is `reach[i] = prod_{j <= i} p[j]`.
+/// - Expected accepted draft tokens is `E[acc(k)] = sum_{i < k} reach[i]`.
+/// - `block_gain(k) = E[acc(k)] * plain_ms - verify_delta(k) - draft_head_ms` for `k >= 1`,
+///   and `block_gain(0) = 0.0`.
+///
+/// Returns the optimal prefix length `k` maximizing `block_gain(k)` (returning `0` when no
+/// `k >= 1` beats plain serial `T=1`).
+pub fn prune_draft_len_by_block_gain(
+    draft_probs: &[f32],
+    plain_ms: f32,
+    verify_deltas_ms: &[f32],
+    draft_head_ms: f32,
+) -> usize {
+    if draft_probs.is_empty() || !plain_ms.is_finite() || plain_ms <= 0.0 {
+        return 0;
+    }
+    let plain = plain_ms as f64;
+    let head = if draft_head_ms.is_finite() && draft_head_ms > 0.0 {
+        draft_head_ms as f64
+    } else {
+        0.0
+    };
+
+    let mut best_k = 0usize;
+    let mut best_gain = 0.0f64;
+    let mut reach = 1.0f64;
+    let mut expected_acc = 0.0f64;
+
+    for (idx, &raw_p) in draft_probs.iter().enumerate() {
+        let p = if raw_p.is_finite() {
+            (raw_p as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        reach *= p;
+        expected_acc += reach;
+
+        let verify_delta = if let Some(&d) = verify_deltas_ms.get(idx) {
+            if d.is_finite() && d > 0.0 { d as f64 } else { 0.0 }
+        } else if let Some(&last) = verify_deltas_ms.last() {
+            if last.is_finite() && last > 0.0 {
+                let per_step = last as f64 / (verify_deltas_ms.len() as f64);
+                per_step * ((idx + 1) as f64)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let gain = expected_acc * plain - verify_delta - head;
+        if gain > best_gain + 1e-9 {
+            best_gain = gain;
+            best_k = idx + 1;
+        }
+    }
+    best_k
+}
+
+/// Extract per-slot softmax acceptance probabilities `p[s]` for `drafts[0..max_k]` from DFlash-2's
+/// `[7, 16]` top-16 shortlist candidates `(cand_ids, cand_logits)`.
+pub fn extract_draft_slot_probs(
+    drafts: &[u32],
+    cand_ids: &[[u32; DFLASH_SELECTOR_TOPK]],
+    cand_logits: &[[f32; DFLASH_SELECTOR_TOPK]],
+    max_k: usize,
+) -> Vec<f32> {
+    let cap = max_k.min(drafts.len()).min(cand_ids.len()).min(cand_logits.len());
+    let mut probs = Vec::with_capacity(cap);
+    for s in 0..cap {
+        let ids = &cand_ids[s];
+        let logits = &cand_logits[s];
+        let mut max_l = f32::NEG_INFINITY;
+        for &v in logits {
+            if v.is_finite() && v > max_l {
+                max_l = v;
+            }
+        }
+        if !max_l.is_finite() {
+            probs.push(0.0);
+            continue;
+        }
+        let mut sum = 0.0f64;
+        let mut target_exp = 0.0f64;
+        let d_tok = drafts[s];
+        for j in 0..DFLASH_SELECTOR_TOPK {
+            if logits[j].is_finite() {
+                let e = ((logits[j] - max_l) as f64).exp();
+                sum += e;
+                if ids[j] == d_tok && e > target_exp {
+                    target_exp = e;
+                }
+            }
+        }
+        if sum > 0.0 && sum.is_finite() {
+            probs.push(((target_exp / sum).clamp(0.0, 1.0)) as f32);
+        } else {
+            probs.push(0.0);
+        }
+    }
+    probs
+}
 
 /// Map KV cache length `kv_len` to a coarse log2 bucket for adaptive serial-cutoff re-probing:
 /// `0..4096 -> 0`, `4096..8192 -> 1`, `8192..16384 -> 2`, `16384..32768 -> 3`,
@@ -3364,6 +3495,16 @@ pub struct PupsRoundCostTable {
     serial_cutoff_min_kv_len: usize,
     serial_cutoff_margin: f64,
     serial_cutoff_streak_limit: usize,
+    /// Serial `T=1` rounds elapsed while `serial_cutoff_active` is true (drives bounded `64->128->256->512` re-probe).
+    serial_rounds_since_cutoff: usize,
+    /// Current exponential backoff index into [`PUPS_REPROBE_INTERVALS`] (`0..=3`).
+    reprobe_backoff_step: usize,
+    /// Explicit narrower verify width (`V(2)` or `V(4)`) pending for the next bounded re-probe round.
+    reprobe_pending_width: Option<usize>,
+    /// Last verify width that triggered serial cutoff (prevents wide `V(8)` slowdown from suppressing `V(2)`/`V(4)`).
+    last_cutoff_verify_width: usize,
+    /// Cumulative bounded re-probe recoveries confirmed via `>5%` speedup over serial.
+    bounded_reprobe_recoveries: u64,
 }
 
 impl Default for PupsRoundCostTable {
@@ -3387,6 +3528,11 @@ impl PupsRoundCostTable {
             serial_cutoff_min_kv_len: PUPS_SERIAL_CUTOFF_MIN_KV_LEN,
             serial_cutoff_margin: PUPS_SERIAL_CUTOFF_MARGIN,
             serial_cutoff_streak_limit: PUPS_SERIAL_CUTOFF_STREAK,
+            serial_rounds_since_cutoff: 0,
+            reprobe_backoff_step: 0,
+            reprobe_pending_width: None,
+            last_cutoff_verify_width: 0,
+            bounded_reprobe_recoveries: 0,
         }
     }
 
@@ -3397,6 +3543,10 @@ impl PupsRoundCostTable {
         self.serial_cutoff_active = false;
         self.serial_cutoff_bucket = None;
         self.trailing_serial_streak = 0;
+        self.serial_rounds_since_cutoff = 0;
+        self.reprobe_backoff_step = 0;
+        self.reprobe_pending_width = None;
+        self.last_cutoff_verify_width = 0;
     }
 
     /// Clear all timing windows, counters, and cutoff state.
@@ -3407,6 +3557,58 @@ impl PupsRoundCostTable {
         self.reset_sequence();
         self.dropped_epoch_samples = 0;
         self.reprobe_count = 0;
+        self.bounded_reprobe_recoveries = 0;
+    }
+
+    /// Configure the minimum KV length at which serial cutoff may engage (`0` enables resident-mode
+    /// cutoff + bounded `64->128->256->512` re-probing at any KV length).
+    #[inline]
+    pub fn set_serial_cutoff_min_kv_len(&mut self, min_kv_len: usize) {
+        self.serial_cutoff_min_kv_len = min_kv_len;
+    }
+
+    /// Current bounded exponential re-probe interval (`64`, `128`, `256`, or `512` serial rounds).
+    #[inline]
+    pub fn next_reprobe_interval(&self) -> usize {
+        PUPS_REPROBE_INTERVALS[self.reprobe_backoff_step.min(PUPS_REPROBE_INTERVALS.len() - 1)]
+    }
+
+    /// Current exponential re-probe backoff step (`0..=3`).
+    #[inline]
+    pub fn reprobe_backoff_step(&self) -> usize {
+        self.reprobe_backoff_step
+    }
+
+    /// Pending narrower verify width (`Some(2)` or `Some(4)`) scheduled by a bounded re-probe.
+    #[inline]
+    pub fn reprobe_pending_width(&self) -> Option<usize> {
+        self.reprobe_pending_width
+    }
+
+    /// Number of serial rounds elapsed since the current serial cutoff engaged.
+    #[inline]
+    pub fn serial_rounds_since_cutoff(&self) -> usize {
+        self.serial_rounds_since_cutoff
+    }
+
+    /// Number of bounded re-probe recoveries immediately confirmed via `>5%` speedup over serial.
+    #[inline]
+    pub fn bounded_reprobe_recoveries(&self) -> u64 {
+        self.bounded_reprobe_recoveries
+    }
+
+    /// Select the next narrower probe verify width (`V(4)` / `V(2)`) so a wide-verify (`V(8)`)
+    /// slowdown never suppresses narrower `V(2)` / `V(4)` re-probes (`magnitude` `cb94646f`).
+    fn choose_reprobe_width(&self) -> usize {
+        if self.last_cutoff_verify_width > 4 {
+            if (self.reprobe_backoff_step & 1) == 0 {
+                4
+            } else {
+                2
+            }
+        } else {
+            2
+        }
     }
 
     /// Mark that a prefill, KV cache eviction, or rollback epoch boundary just occurred.
@@ -3505,6 +3707,8 @@ impl PupsRoundCostTable {
             self.serial_cutoff_active = false;
             self.serial_cutoff_bucket = None;
             self.trailing_serial_streak = 0;
+            self.serial_rounds_since_cutoff = 0;
+            self.reprobe_pending_width = Some(self.choose_reprobe_width());
             self.reprobe_count = self.reprobe_count.saturating_add(1);
             return true;
         }
@@ -3517,8 +3721,10 @@ impl PupsRoundCostTable {
     /// - Updates KV bucket tracking (re-probing if a KV-bucket boundary was crossed).
     /// - Drops the observation and returns `false` if [`Self::mark_epoch_moved`] was armed.
     /// - Updates the 5-sample winsorized median window for `verify_width`.
-    /// - At `kv_len >= 32768`, compares speculative throughput against the serial (`M=1`) baseline
-    ///   and activates serial fallback after 3 consecutive rounds trailing by `>= 5%`.
+    /// - While locked in serial cutoff (`verify_width == 1`), tracks bounded exponential re-probe
+    ///   intervals (`64 -> 128 -> 256 -> 512` rounds) and schedules narrower `V(4)` / `V(2)`
+    ///   re-probes so wide-verify slowdowns cannot suppress narrower probes.
+    /// - Confirms `>5%` re-probe wins immediately and resets exponential backoff to `64`.
     pub fn record_round(
         &mut self,
         verify_width: usize,
@@ -3544,20 +3750,66 @@ impl PupsRoundCostTable {
 
         self.windows[verify_width - 1].push(actual_ms);
 
-        if verify_width >= 2 && kv_len >= self.serial_cutoff_min_kv_len {
-            if let Some(serial_tps) = self.serial_tps() {
-                let emitted = emitted_tokens.max(1) as f64;
-                let spec_tps = emitted * 1000.0 / actual_ms;
-                let cutoff_threshold = serial_tps * (1.0 - self.serial_cutoff_margin);
-                if spec_tps <= cutoff_threshold {
-                    self.trailing_serial_streak = self.trailing_serial_streak.saturating_add(1);
-                    if self.trailing_serial_streak >= self.serial_cutoff_streak_limit {
-                        self.serial_cutoff_active = true;
-                        self.serial_cutoff_bucket = Some(pups_kv_bucket(kv_len));
+        // Bounded exponential re-probing (`64 -> 128 -> 256 -> 512`) while in serial `T=1` cutoff.
+        if verify_width == 1 && self.serial_cutoff_active {
+            self.serial_rounds_since_cutoff = self.serial_rounds_since_cutoff.saturating_add(1);
+            if self.serial_rounds_since_cutoff >= self.next_reprobe_interval() {
+                self.serial_cutoff_active = false;
+                self.serial_cutoff_bucket = None;
+                self.trailing_serial_streak = 0;
+                self.serial_rounds_since_cutoff = 0;
+                self.reprobe_pending_width = Some(self.choose_reprobe_width());
+                self.reprobe_count = self.reprobe_count.saturating_add(1);
+            }
+            return true;
+        }
+
+        if verify_width >= 2 {
+            let was_reprobing = self.reprobe_pending_width.take().is_some();
+            if kv_len >= self.serial_cutoff_min_kv_len {
+                if let Some(serial_tps) = self.serial_tps() {
+                    let emitted = emitted_tokens.max(1) as f64;
+                    let spec_tps = emitted * 1000.0 / actual_ms;
+                    let win_threshold = serial_tps * (1.0 + PUPS_REPROBE_WIN_MARGIN);
+                    let cutoff_threshold = serial_tps * (1.0 - self.serial_cutoff_margin);
+
+                    if spec_tps > win_threshold {
+                        // Immediate confirmation on `>5%` speedup over serial: reset backoff!
+                        self.trailing_serial_streak = 0;
+                        self.serial_cutoff_active = false;
+                        self.serial_cutoff_bucket = None;
+                        self.serial_rounds_since_cutoff = 0;
+                        self.reprobe_backoff_step = 0;
+                        self.last_cutoff_verify_width = 0;
+                        if was_reprobing {
+                            self.bounded_reprobe_recoveries =
+                                self.bounded_reprobe_recoveries.saturating_add(1);
+                        }
+                    } else if spec_tps <= cutoff_threshold {
+                        if was_reprobing {
+                            // Failed re-probe: advance exponential backoff `64 -> 128 -> 256 -> 512`.
+                            self.reprobe_backoff_step = (self.reprobe_backoff_step + 1)
+                                .min(PUPS_REPROBE_INTERVALS.len() - 1);
+                            self.serial_cutoff_active = true;
+                            self.serial_cutoff_bucket = Some(pups_kv_bucket(kv_len));
+                            self.serial_rounds_since_cutoff = 0;
+                            self.last_cutoff_verify_width = verify_width;
+                        } else {
+                            self.trailing_serial_streak =
+                                self.trailing_serial_streak.saturating_add(1);
+                            if self.trailing_serial_streak >= self.serial_cutoff_streak_limit {
+                                self.serial_cutoff_active = true;
+                                self.serial_cutoff_bucket = Some(pups_kv_bucket(kv_len));
+                                self.serial_rounds_since_cutoff = 0;
+                                self.last_cutoff_verify_width = verify_width;
+                            }
+                        }
+                    } else {
+                        self.trailing_serial_streak = 0;
                     }
-                } else {
-                    self.trailing_serial_streak = 0;
                 }
+            } else {
+                self.trailing_serial_streak = 0;
             }
         } else if kv_len < self.serial_cutoff_min_kv_len {
             self.trailing_serial_streak = 0;
@@ -4552,6 +4804,11 @@ impl DFlashAdaptiveController {
             return 0;
         }
         let mut cap = max_k.min(DFLASH_NUM_PROPOSALS);
+        // Honor narrower `V(2)` / `V(4)` bounded re-probe width so wide-verify slowdown cannot
+        // suppress narrower recovery probes (`magnitude` `cb94646f`).
+        if let Some(probe_width) = self.round_cost.reprobe_pending_width() {
+            return probe_width.saturating_sub(1).min(cap).max(1);
+        }
         if self.think_gear.is_enabled() {
             if self.think_gear.is_bursting() {
                 return cap;
@@ -4613,6 +4870,26 @@ impl DFlashAdaptiveController {
             }
         }
         best_k
+    }
+
+    /// Deterministic per-round `block_gain` / `lone_chances` draft pruning (`PEWTER_BLOCK_GAIN_PRUNE`).
+    ///
+    /// Uses `self.effective_step_ms(0..=max_k)` and `self.cfg.draft_overhead_ms` to prune `draft_probs`
+    /// down to the prefix length maximizing net time saved over serial `T=1`. Returns `max_k`
+    /// unchanged when `PEWTER_BLOCK_GAIN_PRUNE=0`.
+    pub fn prune_draft_len_with_block_gain(&self, draft_probs: &[f32], max_k: usize) -> usize {
+        let cap = max_k.min(draft_probs.len()).min(DFLASH_NUM_PROPOSALS);
+        if cap == 0 || !block_gain_prune_enabled() {
+            return cap;
+        }
+        let plain_ms = self.effective_step_ms(0) as f32;
+        let head_ms = self.cfg.draft_overhead_ms as f32;
+        let mut verify_deltas = [0.0f32; DFLASH_NUM_PROPOSALS];
+        for k in 1..=cap {
+            let step_k = self.effective_step_ms(k) as f32;
+            verify_deltas[k - 1] = (step_k - plain_ms - head_ms).max(0.0);
+        }
+        prune_draft_len_by_block_gain(&draft_probs[..cap], plain_ms, &verify_deltas[..cap], head_ms)
     }
 }
 
@@ -6232,5 +6509,112 @@ mod tests {
         assert!(tree.len >= 8);
         assert_eq!(tree.tokens[0], 1);
         assert_eq!(&tree.tokens[1..8], &spine);
+    }
+
+    #[test]
+    fn pups_round_cost_table_bounded_exponential_reprobe_and_immediate_win_recovery() {
+        let mut ctrl = DFlashAdaptiveController::new();
+        ctrl.round_cost_mut().set_serial_cutoff_min_kv_len(0);
+
+        // Establish resident serial baseline: 20.0 ms/tok -> 50.0 tok/s
+        for _ in 0..5 {
+            assert!(ctrl.record_round_cost(0, 1, 20.0, 2048));
+        }
+        assert!(!ctrl.round_cost().is_serial_cutoff_active());
+        assert_eq!(ctrl.round_cost().next_reprobe_interval(), 64);
+
+        // 3 consecutive slow wide-verify `V(8)` (draft_k = 7) rounds lock into serial `T=1`.
+        for _ in 0..3 {
+            assert!(ctrl.record_round_cost(7, 1, 35.0, 2048));
+        }
+        assert!(ctrl.round_cost().is_serial_cutoff_active());
+        assert_eq!(ctrl.choose_k_draft(7), 0);
+
+        // Run 63 serial rounds: still locked in serial `T=1`.
+        for _ in 0..63 {
+            assert!(ctrl.record_round_cost(0, 1, 20.0, 2048));
+        }
+        assert!(ctrl.round_cost().is_serial_cutoff_active());
+
+        // 64th serial round triggers bounded re-probe at narrower `V(4)` (draft_k = 3),
+        // preventing wide `V(8)` slowdown from suppressing narrower `V(4)`/`V(2)` probes!
+        assert!(ctrl.record_round_cost(0, 1, 20.0, 2048));
+        assert!(!ctrl.round_cost().is_serial_cutoff_active());
+        assert_eq!(ctrl.round_cost().reprobe_pending_width(), Some(4));
+        assert_eq!(ctrl.choose_k_draft(7), 3);
+
+        // Suppose `V(4)` re-probe still loses -> backoff escalates `64 -> 128`!
+        assert!(ctrl.record_round_cost(3, 1, 30.0, 2048));
+        assert!(ctrl.round_cost().is_serial_cutoff_active());
+        assert_eq!(ctrl.round_cost().next_reprobe_interval(), 128);
+
+        // 128 serial rounds -> triggers narrower `V(2)` probe!
+        for _ in 0..128 {
+            assert!(ctrl.record_round_cost(0, 1, 20.0, 2048));
+        }
+        assert!(!ctrl.round_cost().is_serial_cutoff_active());
+        assert_eq!(ctrl.round_cost().reprobe_pending_width(), Some(2));
+        assert_eq!(ctrl.choose_k_draft(7), 1);
+
+        // Failed `V(2)` -> escalates `128 -> 256`, then `256 -> 512` (bounded at 512!).
+        assert!(ctrl.record_round_cost(1, 1, 30.0, 2048));
+        assert_eq!(ctrl.round_cost().next_reprobe_interval(), 256);
+        for _ in 0..256 {
+            assert!(ctrl.record_round_cost(0, 1, 20.0, 2048));
+        }
+        assert!(ctrl.record_round_cost(1, 1, 30.0, 2048));
+        assert_eq!(ctrl.round_cost().next_reprobe_interval(), 512);
+
+        // 512 serial rounds -> triggers re-probe; now thermal spike is gone and re-probe wins
+        // by >5% (`2` tokens in `25 ms` = `80 tok/s` vs `50 tok/s` serial = `+60%`) -> IMMEDIATE recovery!
+        for _ in 0..512 {
+            assert!(ctrl.record_round_cost(0, 1, 20.0, 2048));
+        }
+        assert!(!ctrl.round_cost().is_serial_cutoff_active());
+        assert!(ctrl.record_round_cost(1, 2, 25.0, 2048));
+        assert!(!ctrl.round_cost().is_serial_cutoff_active());
+        assert_eq!(ctrl.round_cost().next_reprobe_interval(), 64);
+        assert_eq!(ctrl.round_cost().bounded_reprobe_recoveries(), 1);
+    }
+
+    #[test]
+    fn prune_draft_len_by_block_gain_deterministic_reach_math() {
+        assert!(parse_block_gain_prune_env(None));
+        assert!(parse_block_gain_prune_env(Some("1")));
+        assert!(!parse_block_gain_prune_env(Some("0")));
+        assert!(!parse_block_gain_prune_env(Some("false")));
+
+        let plain_ms = 20.0f32;
+        let head_ms = 3.0f32;
+        let deltas = [1.5f32, 3.0, 4.5, 6.5, 8.5, 10.5, 12.5];
+
+        // 1. High confidence across all 7 slots -> keeps full k = 7!
+        let high_probs = [0.96f32; 7];
+        assert_eq!(
+            prune_draft_len_by_block_gain(&high_probs, plain_ms, &deltas, head_ms),
+            7
+        );
+
+        // 2. Sharp drop after slot 3 (`p = [0.95, 0.95, 0.95, 0.05, ...]`) -> prunes cleanly to k = 3!
+        let drop_probs = [0.95f32, 0.95, 0.95, 0.05, 0.05, 0.05, 0.05];
+        assert_eq!(
+            prune_draft_len_by_block_gain(&drop_probs, plain_ms, &deltas, head_ms),
+            3
+        );
+
+        // 3. Very low confidence (`p = [0.10; 7]`): `0.10 * 20 - 1.5 - 3.0 = -2.5 < 0` -> prunes to 0 (serial)!
+        let low_probs = [0.10f32; 7];
+        assert_eq!(
+            prune_draft_len_by_block_gain(&low_probs, plain_ms, &deltas, head_ms),
+            0
+        );
+
+        // 4. Degenerate / invalid inputs return 0 safely.
+        assert_eq!(prune_draft_len_by_block_gain(&[], plain_ms, &deltas, head_ms), 0);
+        assert_eq!(prune_draft_len_by_block_gain(&high_probs, 0.0, &deltas, head_ms), 0);
+        assert_eq!(
+            prune_draft_len_by_block_gain(&high_probs, f32::NAN, &deltas, head_ms),
+            0
+        );
     }
 }

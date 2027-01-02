@@ -1,6 +1,8 @@
 //! Zero-copy GGUF v2/v3 reader, `F_NOCACHE` row/layer SSD streamer, exact `Q4_K`
 //! CPU row dequantizer, and Muse Glimmer 1.5 tokenizer + Jinja2 chat-template helper.
 
+use std::alloc::{Layout, alloc, dealloc};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_void};
 use std::fs::{self, File};
@@ -52,6 +54,235 @@ pub const DEFAULT_GLIMMER_MASK_ID: u32 = 201_818;
 
 const PREAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const PREAD_LARGE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Apple Silicon VM page size (`16 KiB`) used for page-aligned `F_NOCACHE` staging reads
+/// (`jundot/omlx` `2029f5ed`, `DeeStiz/quench` `241ad13d`).
+pub const ALIGNED_NOCACHE_PAGE_BYTES: usize = 16_384;
+
+/// Maximum per-call chunk size (`4 MiB`, exact multiple of 16 KiB) read through the thread-local
+/// 16 KiB-aligned staging buffer so large spans never pin unbounded per-thread host memory.
+const ALIGNED_NOCACHE_STAGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum thread-local 16 KiB staging buffer capacity retained across calls (`8 MiB`).
+const MAX_POOLED_ALIGNED_16K_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn parse_aligned_nocache_env(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Whether 16 KiB page-aligned `F_NOCACHE` host-staging reads are enabled for per-expert /
+/// tensor `pread` streaming (`PEWTER_ALIGNED_NOCACHE`, opt-in default `false` on Apple7 M1 Pro
+/// after `-3.54%` decode / `-7.40%` prefill A/B from extra host->Metal `memcpy`; set `=1` on
+/// 8–16 GB Macs fighting OS buffer-cache bloat). Note: `.pupcp` disk checkpoint restore keeps
+/// `AlignedNoCacheReader` default-ON in `src/checkpoint.rs`.
+pub fn aligned_nocache_enabled() -> bool {
+    std::env::var("PEWTER_ALIGNED_NOCACHE")
+        .ok()
+        .map(|v| parse_aligned_nocache_env(&v))
+        .unwrap_or(false)
+}
+
+/// Reusable 16 KiB page-aligned host staging buffer for `F_NOCACHE` `pread`.
+struct Aligned16kBuf {
+    ptr: *mut u8,
+    cap: usize,
+    layout: Layout,
+}
+
+impl Aligned16kBuf {
+    fn new(min_len: usize) -> std::io::Result<Self> {
+        let aligned_cap = min_len
+            .max(ALIGNED_NOCACHE_PAGE_BYTES)
+            .checked_add(ALIGNED_NOCACHE_PAGE_BYTES - 1)
+            .map(|v| v & !(ALIGNED_NOCACHE_PAGE_BYTES - 1))
+            .ok_or_else(|| std::io::Error::other("16 KiB staging buffer size overflow"))?;
+        let layout = Layout::from_size_align(aligned_cap, ALIGNED_NOCACHE_PAGE_BYTES)
+            .map_err(|e| std::io::Error::other(format!("invalid 16 KiB layout: {e}")))?;
+        // SAFETY: `aligned_cap >= 16384 > 0` and alignment is a power of two.
+        let ptr = unsafe { alloc(layout) };
+        if ptr.is_null() {
+            return Err(std::io::Error::other(format!(
+                "failed to allocate {aligned_cap}-byte 16 KiB-aligned staging buffer"
+            )));
+        }
+        Ok(Self {
+            ptr,
+            cap: aligned_cap,
+            layout,
+        })
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+        debug_assert!(len <= self.cap);
+        // SAFETY: `self.ptr` is uniquely owned and valid for `self.cap` bytes; caller reads into
+        // `..read_total` before inspecting those bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, len) }
+    }
+}
+
+impl Drop for Aligned16kBuf {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `self.layout` in `Aligned16kBuf::new`.
+        unsafe {
+            dealloc(self.ptr, self.layout);
+        }
+    }
+}
+
+thread_local! {
+    static ALIGNED_16K_STAGE: RefCell<Option<Aligned16kBuf>> = const { RefCell::new(None) };
+}
+
+fn with_aligned_16k_stage<R>(
+    min_len: usize,
+    f: impl FnOnce(&mut Aligned16kBuf) -> std::io::Result<R>,
+) -> std::io::Result<R> {
+    let mut buf = ALIGNED_16K_STAGE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(existing) = slot.take() {
+            if existing.cap >= min_len {
+                return Ok(existing);
+            }
+        }
+        Aligned16kBuf::new(min_len)
+    })?;
+    let res = f(&mut buf);
+    if buf.cap <= MAX_POOLED_ALIGNED_16K_BYTES {
+        ALIGNED_16K_STAGE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let keep_new = slot.as_ref().is_none_or(|cur| buf.cap >= cur.cap);
+            if keep_new {
+                *slot = Some(buf);
+            }
+        });
+    }
+    res
+}
+
+/// Read exact bytes `[offset .. offset + dst.len())` from `fd` using a reusable thread-local
+/// 16 KiB-aligned host staging buffer (`jundot/omlx` `2029f5ed`, `DeeStiz/quench` `241ad13d`).
+///
+/// Rounds `start` down and `end` up to `16,384`-byte Apple Silicon VM page boundaries so XNU
+/// `F_NOCACHE` never falls back to page-cache allocation on unaligned `> 1 MiB` reads and never
+/// issues direct `pread` syscalls into `StorageModeShared` Metal memory.
+pub fn pread_aligned_nocache(
+    fd: libc::c_int,
+    offset: u64,
+    dst: &mut [u8],
+) -> std::io::Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    const PAGE: usize = ALIGNED_NOCACHE_PAGE_BYTES;
+    const PAGE_MASK_U64: u64 = (PAGE as u64) - 1;
+    const STAGE_CHUNK: usize = ALIGNED_NOCACHE_STAGE_CHUNK_BYTES;
+
+    let mut cur_off = offset;
+    let mut rem = dst;
+
+    while !rem.is_empty() {
+        let skip = (cur_off & PAGE_MASK_U64) as usize;
+        let max_take = STAGE_CHUNK - skip;
+        let take = rem.len().min(max_take);
+        let aligned_start = cur_off & !PAGE_MASK_U64;
+        let needed_end = skip + take;
+        let aligned_len = (needed_end + PAGE - 1) & !(PAGE - 1);
+
+        with_aligned_16k_stage(aligned_len, |stage| {
+            let stage_buf = stage.as_mut_slice(aligned_len);
+            let mut read_total = 0usize;
+            while read_total < aligned_len {
+                let n = unsafe {
+                    libc::pread(
+                        fd,
+                        stage_buf.as_mut_ptr().add(read_total) as *mut libc::c_void,
+                        aligned_len - read_total,
+                        (aligned_start + read_total as u64) as libc::off_t,
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if n == 0 {
+                    if read_total >= needed_end {
+                        break;
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "unexpected EOF on aligned pread fd={fd} at offset {}",
+                            aligned_start + read_total as u64
+                        ),
+                    ));
+                }
+                read_total += n as usize;
+            }
+            rem[..take].copy_from_slice(&stage_buf[skip..needed_end]);
+            Ok(())
+        })?;
+
+        cur_off = cur_off
+            .checked_add(take as u64)
+            .ok_or_else(|| std::io::Error::other("pread_aligned_nocache offset overflow"))?;
+        rem = &mut rem[take..];
+    }
+
+    Ok(())
+}
+
+/// Compute the page-aligned `(aligned_addr, aligned_len)` covering `[addr .. addr + len)` for a
+/// power-of-two `page_size` (16 KiB on Apple Silicon).
+#[inline]
+pub fn page_align_range(addr: usize, len: usize, page_size: usize) -> Option<(usize, usize)> {
+    if addr == 0 || len == 0 || !page_size.is_power_of_two() {
+        return None;
+    }
+    let mask = page_size - 1;
+    let aligned_start = addr & !mask;
+    let end = addr.checked_add(len)?;
+    let aligned_end = end.checked_add(mask)? & !mask;
+    Some((aligned_start, aligned_end - aligned_start))
+}
+
+/// Evict clean `MAP_SHARED` file-backed pages covering `[ptr .. ptr + len)` from the OS page
+/// cache via `msync(aligned, aligned_len, MS_SYNC | MS_INVALIDATE)` (`Niko1221/Strata` `1e934fc`).
+///
+/// Safe to call with any pointer/length: returns `false` on null/zero-length/overflow or if the
+/// kernel rejects the range; returns `true` when `msync` succeeds.
+pub fn evict_mapped_slice_pages(ptr: *mut c_void, len: usize) -> bool {
+    #[cfg(unix)]
+    {
+        if ptr.is_null() || len == 0 {
+            return false;
+        }
+        let page_size = os_page_size();
+        let Some((aligned_start, aligned_len)) = page_align_range(ptr as usize, len, page_size)
+        else {
+            return false;
+        };
+        let rc = unsafe {
+            libc::msync(
+                aligned_start as *mut c_void,
+                aligned_len,
+                libc::MS_SYNC | libc::MS_INVALIDATE,
+            )
+        };
+        rc == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ptr, len);
+        false
+    }
+}
 
 #[inline]
 fn os_page_size() -> usize {
@@ -396,6 +627,13 @@ impl MappedMetalSlice {
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         &self._mmap[self.inner_offset..self.inner_offset + self.byte_len]
+    }
+
+    /// Evict the clean `MAP_SHARED` file-backed pages underlying this slice via
+    /// `msync(aligned, aligned_len, MS_SYNC | MS_INVALIDATE)` after copying/repacking tensors out.
+    #[inline]
+    pub fn evict_pages(&self) -> bool {
+        evict_mapped_slice_pages(self._mmap.as_ptr() as *mut c_void, self._mmap.len())
     }
 }
 
@@ -1093,6 +1331,13 @@ impl GgufFile {
         let len = usize::try_from(t.n_bytes)
             .map_err(|_| anyhow!("Tensor '{name}' byte length {} overflows usize", t.n_bytes))?;
         self.map_range_metal(self.abs_offset(t), len, device)
+    }
+
+    /// Evict clean `MAP_SHARED` file-backed pages covering `[ptr .. ptr + len)` via
+    /// `msync(aligned, aligned_len, MS_SYNC | MS_INVALIDATE)` after copying/repacking GGUF tensors.
+    #[inline]
+    pub fn evict_mapped_slice_pages(ptr: *mut c_void, len: usize) -> bool {
+        evict_mapped_slice_pages(ptr, len)
     }
 
     /// Read raw serialized bytes of a named tensor from disk.
@@ -3110,8 +3355,22 @@ impl GgufSsdReader {
         }
 
         let raw_fd = self.fd;
+        let use_aligned = aligned_nocache_enabled();
+        let read_chunk = |off: u64, chunk: &mut [u8]| -> Result<()> {
+            if use_aligned {
+                pread_aligned_nocache(raw_fd, off, chunk).with_context(|| {
+                    format!(
+                        "pread_aligned_nocache failed on GGUF fd {raw_fd} at offset {off} (len={})",
+                        chunk.len()
+                    )
+                })
+            } else {
+                pread_exact(raw_fd, chunk, off as libc::off_t)
+            }
+        };
+
         if dst.len() <= PREAD_CHUNK_BYTES {
-            return pread_exact(raw_fd, dst, file_offset as libc::off_t);
+            return read_chunk(file_offset, dst);
         }
 
         let chunk_bytes = if dst.len() >= 32 * 1024 * 1024 {
@@ -3125,7 +3384,7 @@ impl GgufSsdReader {
                 .enumerate()
                 .try_for_each(|(idx, chunk)| {
                     let chunk_off = file_offset + (idx as u64) * (chunk_bytes as u64);
-                    pread_exact(raw_fd, chunk, chunk_off as libc::off_t)
+                    read_chunk(chunk_off, chunk)
                 })
         })
     }
@@ -4588,5 +4847,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn aligned_nocache_pread_handles_unaligned_cross_page_eof_and_multichunk() {
+        assert!(parse_aligned_nocache_env("1"));
+        assert!(parse_aligned_nocache_env("true"));
+        assert!(!parse_aligned_nocache_env("0"));
+        assert!(!parse_aligned_nocache_env("false"));
+        assert!(!parse_aligned_nocache_env("off"));
+
+        // Non-16K-aligned file spanning > 4 MiB (exercises both EOF tail and multi-chunk staging).
+        let path = make_scratch_path("aligned_nocache_stage");
+        let _guard = ScratchFileGuard(path.clone());
+        let file_len = 5 * 1024 * 1024 + 3_333usize;
+        let payload: Vec<u8> = (0usize..file_len)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        fs::write(&path, &payload).unwrap();
+
+        let reader = GgufSsdReader::open_path(&path, 0).unwrap();
+
+        // 1. Small unaligned read straddling a 16 KiB boundary.
+        let mut buf_small = vec![0u8; 4_099];
+        pread_aligned_nocache(reader.fd, 16_384 - 137, &mut buf_small).unwrap();
+        assert_eq!(&buf_small[..], &payload[16_384 - 137..16_384 - 137 + 4_099]);
+
+        // 2. Unaligned read ending at exact non-page-aligned EOF.
+        let tail_len = 9_111usize;
+        let tail_off = file_len - tail_len;
+        let mut buf_tail = vec![0u8; tail_len];
+        pread_aligned_nocache(reader.fd, tail_off as u64, &mut buf_tail).unwrap();
+        assert_eq!(&buf_tail[..], &payload[tail_off..]);
+
+        // 3. Large unaligned multi-chunk (> 4 MiB) read up to EOF.
+        let big_off = 12_345usize;
+        let mut buf_big = vec![0u8; file_len - big_off];
+        pread_aligned_nocache(reader.fd, big_off as u64, &mut buf_big).unwrap();
+        assert_eq!(&buf_big[..], &payload[big_off..]);
+
+        // 4. Read past EOF must return UnexpectedEof.
+        let mut past_eof = vec![0u8; 64];
+        let err = pread_aligned_nocache(reader.fd, (file_len - 16) as u64, &mut past_eof)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn evict_mapped_slice_pages_aligns_and_safely_invalidates_map_shared() {
+        // 1. Pure page-alignment boundary checks.
+        assert_eq!(page_align_range(0, 100, 16_384), None);
+        assert_eq!(page_align_range(16_384, 0, 16_384), None);
+        assert_eq!(page_align_range(16_384, 100, 12_000), None);
+        assert_eq!(
+            page_align_range(16_384 + 37, 100, 16_384),
+            Some((16_384, 16_384))
+        );
+        assert_eq!(
+            page_align_range(16_384 + 16_000, 1_000, 16_384),
+            Some((16_384, 32_768))
+        );
+
+        // 2. Null / zero-length guard returns false safely.
+        assert!(!evict_mapped_slice_pages(std::ptr::null_mut(), 4096));
+        assert!(!GgufFile::evict_mapped_slice_pages(
+            16_384 as *mut c_void,
+            0
+        ));
+
+        // 3. Real MAP_SHARED mmap eviction on aligned and unaligned interior slices.
+        let path = make_scratch_path("evict_msync");
+        let _guard = ScratchFileGuard(path.clone());
+        let data: Vec<u8> = (0..65_536usize).map(|i| ((i * 19 + 3) & 0xFF) as u8).collect();
+        fs::write(&path, &data).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let mmap = unsafe { Mmap::map(&file).unwrap() };
+        assert!(evict_mapped_slice_pages(
+            mmap.as_ptr() as *mut c_void,
+            mmap.len()
+        ));
+        let unaligned_ptr = unsafe { mmap.as_ptr().add(333) as *mut c_void };
+        assert!(GgufFile::evict_mapped_slice_pages(unaligned_ptr, 20_000));
+        // Backing file contents remain 100% intact after page-cache invalidation.
+        assert_eq!(&mmap[..], &data[..]);
     }
 }

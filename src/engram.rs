@@ -47,8 +47,90 @@ pub const DEFAULT_ENGRAM_RAM_CACHE_MIB: usize = 0;
 /// Packed byte width of one cached Engram row: `[n_bytes, d0, sc_lo, sc_hi, raw_trits[0..28]]`.
 const ENGRAM_PACKED_ROW_BYTES: usize = 32;
 
+/// Maximum row span (`end_row - start_row + 1`) coalesced into one contiguous Engram extent
+/// (`ashhart/TensorFold` `406a3d02`).
+pub const ENGRAM_COALESCE_MAX_RUN_ROWS: usize = 64;
+
+/// Maximum row gap (`next_row - prev_row`) allowed between adjacent sorted miss rows within a
+/// single coalesced Engram extent (`<= ENGRAM_COALESCE_MAX_RUN_ROWS - 1`).
+pub const ENGRAM_COALESCE_MAX_GAP_ROWS: usize = ENGRAM_COALESCE_MAX_RUN_ROWS - 1;
+
 /// Physical RAM threshold (`64 GiB`) below which the default macOS IOGPU reserve is applied.
 pub const MACOS_VRAM_RESERVE_CUTOFF_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+pub(crate) fn parse_engram_coalesce_env(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Whether extent-coalesced Engram `SsdStream` `pread` planning (`PEWTER_ENGRAM_COALESCE`)
+/// is enabled (default `true` ON; `=0` reverts to legacy per-row `pread` for A/B testing).
+pub fn engram_coalesce_enabled() -> bool {
+    std::env::var("PEWTER_ENGRAM_COALESCE")
+        .ok()
+        .map(|v| parse_engram_coalesce_env(&v))
+        .unwrap_or(true)
+}
+
+/// One planned contiguous row extent (`start_row..=end_row`) inside a `.tern` shard
+/// for extent-coalesced `SsdStream` `pread` reads (`ashhart/TensorFold` `406a3d02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngramReadExtent {
+    pub shard: usize,
+    pub start_row: usize,
+    pub end_row: usize,
+    pub item_start: usize,
+    pub item_end: usize,
+}
+
+/// Coalesce per-shard `sorted_rows` (`(row_in_shard, u_pos)` sorted ascending by `row_in_shard`)
+/// into contiguous extents whose row gap is `<= max_gap_rows` and total row span
+/// `(end_row - start_row + 1) <= max_run_rows`.
+pub fn plan_engram_shard_extents(
+    shard: usize,
+    sorted_rows: &[(u32, u32)],
+    max_gap_rows: usize,
+    max_run_rows: usize,
+) -> Vec<EngramReadExtent> {
+    if sorted_rows.is_empty() {
+        return Vec::new();
+    }
+    let cap_run = max_run_rows.max(1);
+    let mut extents = Vec::with_capacity(sorted_rows.len().min(64));
+    let mut item_start = 0usize;
+    let mut start_row = sorted_rows[0].0 as usize;
+    let mut prev_row = start_row;
+
+    for (idx, &(rw_u32, _)) in sorted_rows.iter().enumerate().skip(1) {
+        let rw = rw_u32 as usize;
+        let gap = rw.saturating_sub(prev_row);
+        let span = rw.saturating_sub(start_row).saturating_add(1);
+        if gap <= max_gap_rows && span <= cap_run {
+            prev_row = rw;
+        } else {
+            extents.push(EngramReadExtent {
+                shard,
+                start_row,
+                end_row: prev_row,
+                item_start,
+                item_end: idx,
+            });
+            item_start = idx;
+            start_row = rw;
+            prev_row = rw;
+        }
+    }
+    extents.push(EngramReadExtent {
+        shard,
+        start_row,
+        end_row: prev_row,
+        item_start,
+        item_end: sorted_rows.len(),
+    });
+    extents
+}
 
 pub(crate) fn parse_engram_ram_cache_mib(raw: &str) -> Option<usize> {
     raw.trim().parse::<usize>().ok()
@@ -1385,6 +1467,17 @@ impl EngramTable {
     ///
     /// For 1 token (`16` indices), writes `2048` BF16 values directly into `out_bf16[..2048]`.
     pub fn gather_cpu_bf16(&self, indices: &[u32], out_bf16: &mut [u16]) -> Result<()> {
+        self.gather_cpu_bf16_with_coalesce(indices, out_bf16, engram_coalesce_enabled())
+    }
+
+    /// Same as [`Self::gather_cpu_bf16`] with an explicit `coalesce` toggle (allowing deterministic
+    /// A/B comparison between extent-coalesced `SsdStream` reads and legacy per-row `pread`).
+    pub fn gather_cpu_bf16_with_coalesce(
+        &self,
+        indices: &[u32],
+        out_bf16: &mut [u16],
+        coalesce: bool,
+    ) -> Result<()> {
         if indices.is_empty() {
             return Ok(());
         }
@@ -1541,7 +1634,201 @@ impl EngramTable {
                         u_len
                     };
 
-                    if miss_count >= 64 {
+                    if coalesce && miss_count >= 8 {
+                        // Extent-coalesced Engram SSD read planner (`ashhart/TensorFold` `406a3d02`,
+                        // `PEWTER_ENGRAM_COALESCE=1`): sort deduplicated misses by `(shard_idx, row_id)`,
+                        // coalesce nearby rows up to `ENGRAM_COALESCE_MAX_RUN_ROWS = 64`, read each
+                        // extent via 16 KiB-aligned `F_NOCACHE` staging (`pread_aligned_nocache`),
+                        // and scatter the requested rows out (100% bit-exact, 2-8x fewer syscalls).
+                        if by_shard.len() != fds.len() {
+                            by_shard.resize_with(fds.len(), Vec::new);
+                        }
+                        for shard_vec in by_shard.iter_mut() {
+                            shard_vec.clear();
+                        }
+                        if cache_enabled {
+                            if by_shard_fetched.len() != fds.len() {
+                                by_shard_fetched.resize_with(fds.len(), Vec::new);
+                            }
+                            for fv in by_shard_fetched.iter_mut() {
+                                fv.clear();
+                            }
+                            for &(u_pos, idx) in ssd_misses.iter() {
+                                let sh = (idx as usize) / rows_per_shard;
+                                let rw = (idx as usize) - sh * rows_per_shard;
+                                if sh >= fds.len() {
+                                    bail!("Engram index {idx} out of bounds (shard {sh})");
+                                }
+                                by_shard[sh].push((rw as u32, u_pos));
+                            }
+                        } else {
+                            for (u_pos, &idx) in unique_keys.iter().enumerate() {
+                                let sh = (idx as usize) / rows_per_shard;
+                                let rw = (idx as usize) - sh * rows_per_shard;
+                                if sh >= fds.len() {
+                                    bail!("Engram index {idx} out of bounds (shard {sh})");
+                                }
+                                by_shard[sh].push((rw as u32, u_pos as u32));
+                            }
+                        }
+
+                        let target_ptr = target_buf.as_mut_ptr() as usize;
+                        // Max trits span for 64 rows: (63 * 128) / 5 + 27 = 1639 B <= 2048 B.
+                        const MAX_EXTENT_TRITS_BYTES: usize = 2048;
+                        const MAX_EXTENT_SCALE_BYTES: usize = ENGRAM_COALESCE_MAX_RUN_ROWS * 2;
+
+                        if cache_enabled {
+                            by_shard
+                                .par_iter_mut()
+                                .zip(by_shard_fetched.par_iter_mut())
+                                .enumerate()
+                                .try_for_each(|(sh, (items, fetched))| -> Result<()> {
+                                    if items.is_empty() {
+                                        return Ok(());
+                                    }
+                                    if items.len() > 1 {
+                                        items.sort_unstable_by_key(|&(rw, _)| rw);
+                                    }
+                                    fetched.reserve(items.len());
+                                    let fd = fds[sh];
+                                    let extents = plan_engram_shard_extents(
+                                        sh,
+                                        items,
+                                        ENGRAM_COALESCE_MAX_GAP_ROWS,
+                                        ENGRAM_COALESCE_MAX_RUN_ROWS,
+                                    );
+                                    let mut trits_buf = [0u8; MAX_EXTENT_TRITS_BYTES];
+                                    let mut scale_buf = [0u8; MAX_EXTENT_SCALE_BYTES];
+                                    for ext in extents {
+                                        let b0_start = (ext.start_row * 128) / 5;
+                                        let e0_end = ext.end_row * 128;
+                                        let b0_end = e0_end / 5;
+                                        let d0_end = e0_end - b0_end * 5;
+                                        let n_bytes_end = (d0_end + 128 + 4) / 5;
+                                        let trits_len = (b0_end + n_bytes_end) - b0_start;
+                                        pread_aligned_timed(
+                                            fd,
+                                            &mut trits_buf[..trits_len],
+                                            b0_start as libc::off_t,
+                                            &self.io_telemetry,
+                                        )?;
+
+                                        let sc_start = trits_bps + ext.start_row * 2;
+                                        let sc_len = (ext.end_row - ext.start_row + 1) * 2;
+                                        pread_aligned_timed(
+                                            fd,
+                                            &mut scale_buf[..sc_len],
+                                            sc_start as libc::off_t,
+                                            &self.io_telemetry,
+                                        )?;
+
+                                        for &(rw_u32, u_pos_u32) in
+                                            &items[ext.item_start..ext.item_end]
+                                        {
+                                            let rw = rw_u32 as usize;
+                                            let u_pos = u_pos_u32 as usize;
+                                            let e0 = rw * 128;
+                                            let b0 = e0 / 5;
+                                            let d0 = e0 - b0 * 5;
+                                            let n_bytes = (d0 + 128 + 4) / 5;
+                                            let rel_b = b0 - b0_start;
+                                            let raw_slice = &trits_buf[rel_b..rel_b + n_bytes];
+                                            let rel_s = (rw - ext.start_row) * 2;
+                                            let sc_le = [scale_buf[rel_s], scale_buf[rel_s + 1]];
+                                            let sc = f16::from_le_bytes(sc_le).to_f32();
+                                            let dst = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    (target_ptr as *mut u16).add(u_pos * 128),
+                                                    128,
+                                                )
+                                            };
+                                            decode_row(raw_slice, d0, sc, dst);
+                                            let global_idx = (sh * rows_per_shard + rw) as u32;
+                                            fetched.push((
+                                                global_idx,
+                                                pack_engram_row(raw_slice, d0, sc_le),
+                                            ));
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
+
+                            let mut hot_cache = self.hot_row_cache.lock().unwrap();
+                            for shard_fetched in by_shard_fetched.iter() {
+                                for &(idx, ref packed) in shard_fetched {
+                                    hot_cache.insert(idx, packed);
+                                }
+                            }
+                        } else {
+                            by_shard
+                                .par_iter_mut()
+                                .enumerate()
+                                .try_for_each(|(sh, items)| -> Result<()> {
+                                    if items.is_empty() {
+                                        return Ok(());
+                                    }
+                                    if items.len() > 1 {
+                                        items.sort_unstable_by_key(|&(rw, _)| rw);
+                                    }
+                                    let fd = fds[sh];
+                                    let extents = plan_engram_shard_extents(
+                                        sh,
+                                        items,
+                                        ENGRAM_COALESCE_MAX_GAP_ROWS,
+                                        ENGRAM_COALESCE_MAX_RUN_ROWS,
+                                    );
+                                    let mut trits_buf = [0u8; MAX_EXTENT_TRITS_BYTES];
+                                    let mut scale_buf = [0u8; MAX_EXTENT_SCALE_BYTES];
+                                    for ext in extents {
+                                        let b0_start = (ext.start_row * 128) / 5;
+                                        let e0_end = ext.end_row * 128;
+                                        let b0_end = e0_end / 5;
+                                        let d0_end = e0_end - b0_end * 5;
+                                        let n_bytes_end = (d0_end + 128 + 4) / 5;
+                                        let trits_len = (b0_end + n_bytes_end) - b0_start;
+                                        pread_aligned_timed(
+                                            fd,
+                                            &mut trits_buf[..trits_len],
+                                            b0_start as libc::off_t,
+                                            &self.io_telemetry,
+                                        )?;
+
+                                        let sc_start = trits_bps + ext.start_row * 2;
+                                        let sc_len = (ext.end_row - ext.start_row + 1) * 2;
+                                        pread_aligned_timed(
+                                            fd,
+                                            &mut scale_buf[..sc_len],
+                                            sc_start as libc::off_t,
+                                            &self.io_telemetry,
+                                        )?;
+
+                                        for &(rw_u32, u_pos_u32) in
+                                            &items[ext.item_start..ext.item_end]
+                                        {
+                                            let rw = rw_u32 as usize;
+                                            let u_pos = u_pos_u32 as usize;
+                                            let e0 = rw * 128;
+                                            let b0 = e0 / 5;
+                                            let d0 = e0 - b0 * 5;
+                                            let n_bytes = (d0 + 128 + 4) / 5;
+                                            let rel_b = b0 - b0_start;
+                                            let raw_slice = &trits_buf[rel_b..rel_b + n_bytes];
+                                            let rel_s = (rw - ext.start_row) * 2;
+                                            let sc_le = [scale_buf[rel_s], scale_buf[rel_s + 1]];
+                                            let sc = f16::from_le_bytes(sc_le).to_f32();
+                                            let dst = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    (target_ptr as *mut u16).add(u_pos * 128),
+                                                    128,
+                                                )
+                                            };
+                                            decode_row(raw_slice, d0, sc, dst);
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
+                        }
+                    } else if miss_count >= 64 {
                         // Batched path: group missed indices by shard, sort per-shard in
                         // parallel for ascending NVMe offset locality, and coalesce 4KB scale reads.
                         if by_shard.len() != fds.len() {
@@ -1949,6 +2236,23 @@ fn pread_exact_timed(
 ) -> Result<()> {
     let t0 = Instant::now();
     let res = pread_exact(fd, buf, offset);
+    telemetry.record_pread_us(t0.elapsed().as_micros() as u64);
+    res
+}
+
+fn pread_aligned_timed(
+    fd: libc::c_int,
+    buf: &mut [u8],
+    offset: libc::off_t,
+    telemetry: &EngramIoTelemetry,
+) -> Result<()> {
+    let t0 = Instant::now();
+    let res = if crate::gguf::aligned_nocache_enabled() {
+        crate::gguf::pread_aligned_nocache(fd, offset as u64, buf)
+            .with_context(|| format!("aligned pread failed on Engram fd {fd} at offset {offset}"))
+    } else {
+        pread_exact(fd, buf, offset)
+    };
     telemetry.record_pread_us(t0.elapsed().as_micros() as u64);
     res
 }
@@ -3095,5 +3399,149 @@ mod tests {
         assert!(!prefetcher.is_foreground_waiting());
         assert!(prefetcher.prefetch_anchor_indices(batch));
         prefetcher.wait().unwrap();
+    }
+
+    #[test]
+    fn engram_extent_coalesced_planner_bit_exact_and_fewer_syscalls() {
+        assert!(parse_engram_coalesce_env("1"));
+        assert!(parse_engram_coalesce_env("true"));
+        assert!(!parse_engram_coalesce_env("0"));
+        assert!(!parse_engram_coalesce_env("false"));
+
+        // 1. Unit-test pure extent planner splitting at max_run_rows = 64 and gap threshold.
+        let rows: Vec<(u32, u32)> = vec![
+            (0, 0),
+            (3, 1),
+            (63, 2),  // span = 64 -> fits in extent 0
+            (64, 3),  // span = 65 > 64 -> starts extent 1
+            (70, 4),  // fits in extent 1
+            (200, 5), // gap = 130 > 63 -> starts extent 2
+        ];
+        let exts = plan_engram_shard_extents(
+            5,
+            &rows,
+            ENGRAM_COALESCE_MAX_GAP_ROWS,
+            ENGRAM_COALESCE_MAX_RUN_ROWS,
+        );
+        assert_eq!(exts.len(), 3);
+        assert_eq!(
+            exts[0],
+            EngramReadExtent {
+                shard: 5,
+                start_row: 0,
+                end_row: 63,
+                item_start: 0,
+                item_end: 3,
+            }
+        );
+        assert_eq!(
+            exts[1],
+            EngramReadExtent {
+                shard: 5,
+                start_row: 64,
+                end_row: 70,
+                item_start: 3,
+                item_end: 5,
+            }
+        );
+        assert_eq!(
+            exts[2],
+            EngramReadExtent {
+                shard: 5,
+                start_row: 200,
+                end_row: 200,
+                item_start: 5,
+                item_end: 6,
+            }
+        );
+
+        // 2. End-to-end synthetic SsdStream parity: coalesced vs per-row pread on clustered &
+        //    unsorted duplicate batches (both cache=0 and cache=1 MiB).
+        let rows_per_shard = 256usize;
+        let width = ENGRAM_DEFAULT_WIDTH;
+        let trits_bps = (rows_per_shard * width).div_ceil(5);
+        let scale_bps = rows_per_shard * 2;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("scratch")
+            .join(format!("engram_coalesce_test_{}", std::process::id()));
+        let lookup_dir = dir.join("lookup");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&lookup_dir).unwrap();
+        let _guard = ScratchDirGuard(dir.clone());
+
+        let mut shard_bytes = Vec::with_capacity(ENGRAM_NUM_SHARDS);
+        for s in 0..ENGRAM_NUM_SHARDS {
+            let mut buf = vec![0u8; trits_bps + scale_bps];
+            for (j, b) in buf[..trits_bps].iter_mut().enumerate() {
+                *b = ((s * 31 + j * 17 + 9) % 243) as u8;
+            }
+            for r in 0..rows_per_shard {
+                let sc = 0.02 + ((s * 7 + r) % 41) as f32 * 0.013;
+                let le = f16::from_f32(sc).to_le_bytes();
+                buf[trits_bps + r * 2] = le[0];
+                buf[trits_bps + r * 2 + 1] = le[1];
+            }
+            std::fs::write(lookup_dir.join(format!("{s:03}.tern")), &buf).unwrap();
+            shard_bytes.push(buf);
+        }
+
+        let ssd_tbl = EngramTable::open(&dir, rows_per_shard, width, EngramMode::SsdStream, None)
+            .expect("open SsdStream");
+
+        // Build an unsorted, duplicate-heavy batch hitting clustered rows across 4 shards
+        // (hits row 0, mod-5 offsets, dense runs > 64 rows, and isolated tail rows).
+        let mut batch = Vec::new();
+        for sh in [0usize, 3, 19, 127] {
+            let base = (sh * rows_per_shard) as u32;
+            for r in (0..90u32).step_by(2) {
+                batch.push(base + r);
+            }
+            batch.push(base + 255); // isolated last row in shard
+        }
+        // Reverse and duplicate a slice to stress sorting + dedup scatter.
+        batch.reverse();
+        let dup_tail: Vec<u32> = batch.iter().copied().take(32).collect();
+        batch.extend(dup_tail);
+
+        let expected = naive_decode_synthetic(&shard_bytes, rows_per_shard, trits_bps, &batch);
+
+        for &cache_mib in &[0usize, 1usize] {
+            ssd_tbl.set_hot_row_cache_mib(cache_mib);
+
+            ssd_tbl.reset_io_telemetry();
+            let mut out_legacy = vec![0xBEEFu16; batch.len() * width];
+            ssd_tbl
+                .gather_cpu_bf16_with_coalesce(&batch, &mut out_legacy, false)
+                .unwrap();
+            let legacy_reads = ssd_tbl.io_telemetry().total_reads;
+            assert_eq!(out_legacy, expected, "legacy mismatch cache_mib={cache_mib}");
+
+            // Clear hot-row cache so coalesced path also misses 100% from disk.
+            ssd_tbl.set_hot_row_cache_mib(cache_mib);
+            ssd_tbl.reset_io_telemetry();
+            let mut out_coal = vec![0xCAFEu16; batch.len() * width];
+            ssd_tbl
+                .gather_cpu_bf16_with_coalesce(&batch, &mut out_coal, true)
+                .unwrap();
+            let coal_reads = ssd_tbl.io_telemetry().total_reads;
+            assert_eq!(out_coal, out_legacy, "coalesced != legacy cache_mib={cache_mib}");
+            assert!(
+                coal_reads * 2 <= legacy_reads,
+                "expected >=2x syscall reduction (coal={coal_reads}, legacy={legacy_reads})"
+            );
+
+            if cache_mib > 0 {
+                // Repeat gather must hit hot-row RAM cache with 0 disk reads.
+                ssd_tbl.reset_io_telemetry();
+                let mut out_cached = vec![0u16; batch.len() * width];
+                ssd_tbl
+                    .gather_cpu_bf16_with_coalesce(&batch, &mut out_cached, true)
+                    .unwrap();
+                assert_eq!(out_cached, expected);
+                assert_eq!(ssd_tbl.io_telemetry().total_reads, 0);
+            }
+        }
     }
 }

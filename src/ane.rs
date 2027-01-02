@@ -174,6 +174,105 @@ pub fn ane_gdn_enabled_from_env() -> bool {
         .unwrap_or(false)
 }
 
+/// Parse `PEWTER_ANE_CHUNK_PIPE` (`1` / `true` / `on` / `yes` enables; default `false` opt-in).
+#[inline]
+pub fn parse_ane_chunk_pipe_env(raw: Option<&str>) -> bool {
+    raw.map(parse_ane_prefill_flag).unwrap_or(false)
+}
+
+/// Returns whether the opt-in Causal Chunk-Pair ANE/GPU Pipeline (`PEWTER_ANE_CHUNK_PIPE=1`,
+/// `jundot/omlx` `2b73d25a` / PR #6808) is enabled (default `false` opt-in for clean A/B on
+/// `pp1024`/`pp2048`).
+pub fn ane_chunk_pipe_enabled_from_env() -> bool {
+    let raw = std::env::var("PEWTER_ANE_CHUNK_PIPE").ok();
+    parse_ane_chunk_pipe_env(raw.as_deref())
+}
+
+/// One causal chunk pair `(chunk_0, chunk_1)` of equal ANE-bucketed length `chunk_len`.
+///
+/// While Metal GPU runs attention/GDN/MoE for `chunk_0`, ANE asynchronously overlaps the fused
+/// attention-input projections (`in_proj_qkv + z` on GDN; `q + k + v` on QSA) for `chunk_1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CausalChunkPair {
+    pub chunk0_start: usize,
+    pub chunk0_len: usize,
+    pub chunk1_start: usize,
+    pub chunk1_len: usize,
+}
+
+/// Complete causal chunk-pair execution plan for a prefill prompt of `prompt_len` tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CausalChunkPipePlan {
+    pub chunk_len: usize,
+    pub pairs: Vec<CausalChunkPair>,
+    pub tail_start: usize,
+    pub tail_len: usize,
+}
+
+impl CausalChunkPipePlan {
+    /// Returns `true` when at least one causal `(chunk_0, chunk_1)` pair is scheduled.
+    #[inline]
+    pub fn has_pairs(&self) -> bool {
+        !self.pairs.is_empty()
+    }
+}
+
+/// Plan causal `(chunk_0, chunk_1)` pairs for `prompt_len` given `max_chunk` and `enabled`.
+///
+/// Picks the largest fixed ANE bucket (`1024`, `512`, or `256`) `<= max_chunk` satisfying
+/// `prompt_len >= 2 * chunk_len`. Any leftover tokens (`tail_start..prompt_len`) execute via
+/// standard chunked prefill.
+pub fn plan_causal_chunk_pairs(
+    prompt_len: usize,
+    max_chunk: usize,
+    enabled: bool,
+) -> CausalChunkPipePlan {
+    if !enabled || prompt_len < 512 {
+        return CausalChunkPipePlan {
+            chunk_len: 0,
+            pairs: Vec::new(),
+            tail_start: 0,
+            tail_len: prompt_len,
+        };
+    }
+
+    let mut chosen = 0usize;
+    for &bucket in &[1024usize, 512, 256] {
+        if bucket <= max_chunk && prompt_len >= bucket * 2 {
+            chosen = bucket;
+            break;
+        }
+    }
+    if chosen == 0 {
+        return CausalChunkPipePlan {
+            chunk_len: 0,
+            pairs: Vec::new(),
+            tail_start: 0,
+            tail_len: prompt_len,
+        };
+    }
+
+    let pair_span = chosen * 2;
+    let n_pairs = prompt_len / pair_span;
+    let mut pairs = Vec::with_capacity(n_pairs);
+    for p in 0..n_pairs {
+        let c0 = p * pair_span;
+        pairs.push(CausalChunkPair {
+            chunk0_start: c0,
+            chunk0_len: chosen,
+            chunk1_start: c0 + chosen,
+            chunk1_len: chosen,
+        });
+    }
+    let tail_start = n_pairs * pair_span;
+    CausalChunkPipePlan {
+        chunk_len: chosen,
+        pairs,
+        tail_start,
+        tail_len: prompt_len - tail_start,
+    }
+}
+
 /// Returns the ANE row-split percentage from `PEWTER_ANE_SPLIT_PCT` (clamped to `10..=75`),
 /// falling back to `default_pct.clamp(10, 75)`.
 pub fn ane_split_pct_from_env(default_pct: usize) -> usize {
@@ -4810,5 +4909,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn causal_chunk_pair_scheduler_plans_pp1024_pp2048_and_tails_exactly() {
+        assert!(!parse_ane_chunk_pipe_env(None));
+        assert!(!parse_ane_chunk_pipe_env(Some("0")));
+        assert!(parse_ane_chunk_pipe_env(Some("1")));
+        assert!(parse_ane_chunk_pipe_env(Some("true")));
+
+        // Disabled -> 0 pairs, full tail
+        let off = plan_causal_chunk_pairs(2048, 512, false);
+        assert!(!off.has_pairs());
+        assert_eq!(off.tail_start, 0);
+        assert_eq!(off.tail_len, 2048);
+
+        // Prompt shorter than 2 * min_bucket (512) -> 0 pairs
+        let short = plan_causal_chunk_pairs(511, 512, true);
+        assert!(!short.has_pairs());
+        assert_eq!(short.tail_len, 511);
+
+        // pp1024 with max_chunk=512 -> 1 causal pair (0..512, 512..1024), 0 tail
+        let p1024 = plan_causal_chunk_pairs(1024, 512, true);
+        assert_eq!(p1024.chunk_len, 512);
+        assert_eq!(p1024.pairs.len(), 1);
+        assert_eq!(
+            p1024.pairs[0],
+            CausalChunkPair {
+                chunk0_start: 0,
+                chunk0_len: 512,
+                chunk1_start: 512,
+                chunk1_len: 512,
+            }
+        );
+        assert_eq!(p1024.tail_start, 1024);
+        assert_eq!(p1024.tail_len, 0);
+
+        // pp1024 with max_chunk=1024 still splits into (0..512, 512..1024) because 1024 < 2*1024!
+        let p1024_big = plan_causal_chunk_pairs(1024, 1024, true);
+        assert_eq!(p1024_big.chunk_len, 512);
+        assert_eq!(p1024_big.pairs.len(), 1);
+
+        // pp2048 with max_chunk=512 -> 2 causal pairs + 0 tail
+        let p2048 = plan_causal_chunk_pairs(2048, 512, true);
+        assert_eq!(p2048.chunk_len, 512);
+        assert_eq!(p2048.pairs.len(), 2);
+        assert_eq!(p2048.pairs[1].chunk0_start, 1024);
+        assert_eq!(p2048.pairs[1].chunk1_start, 1536);
+        assert_eq!(p2048.tail_len, 0);
+
+        // pp1300 with max_chunk=512 -> 1 pair (0..512, 512..1024) + 276 tail
+        let p1300 = plan_causal_chunk_pairs(1300, 512, true);
+        assert_eq!(p1300.chunk_len, 512);
+        assert_eq!(p1300.pairs.len(), 1);
+        assert_eq!(p1300.tail_start, 1024);
+        assert_eq!(p1300.tail_len, 276);
     }
 }

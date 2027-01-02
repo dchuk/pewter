@@ -3663,6 +3663,282 @@ DEFINE_IQ_MMA_KERNELS(iq2xs,  _ora, IQ_FMT_IQ2XS,   IQ_LUT_SETUP_IQ2XS,    DEFIN
 DEFINE_IQ_MMA_KERNELS(iq2xxs, _ora, IQ_FMT_IQ2XXS,  IQ_LUT_SETUP_IQ2XXS,   DEFINE_IQ_SMALLB_1SG, true)
 DEFINE_IQ_MMA_KERNELS(q6k,    _ora, IQ_FMT_Q6K,     IQ_LUT_SETUP_NONE,     DEFINE_IQ_SMALLB_4SG, true)
 
+// =============================================================================
+// Field-Denormal T=1 GEMV + Zero-LUT Quartic IQ4_XS (`Niko1221/Strata` 9fbc6ab, 32fc2bf)
+//   - Startup hardware probe `iq_fd_probe` (1,040 elems: 1,024 FP16 subnormals + 16 IQ4_NL codes)
+//   - Zero-LUT 4-FMA FP32 Horner quartic `fd_iq4` + `12582912.0f` RNE under safe fp math
+//   - 1 AND + 1 FMA per weight, zero int->float conversion for IQ4_XS / Q5_K / Q6_K
+// =============================================================================
+
+static inline float fd_iq4_from_subnorm_lo(half h) {
+    #pragma METAL fp math_mode(safe)
+    const float x = float(h);
+    float y = metal::fma(1.25659258e+26f, x, 1.46801559e+20f);
+    y = metal::fma(y, x, -3.86163127e+14f);
+    y = metal::fma(y, x, 405569568.0f);
+    y = metal::fma(y, x, -126.567009f);
+    return (y + 12582912.0f) - 12582912.0f;
+}
+
+static inline float fd_iq4_from_subnorm_hi(half h) {
+    #pragma METAL fp math_mode(safe)
+    const float x = float(h);
+    float y = metal::fma(1.9174081e+21f, x, 3.58402243e+16f);
+    y = metal::fma(y, x, -1.50844971e+12f);
+    y = metal::fma(y, x, 25348098.0f);
+    y = metal::fma(y, x, -126.567009f);
+    return (y + 12582912.0f) - 12582912.0f;
+}
+
+static inline float fd_iq4(uint q) {
+    return fd_iq4_from_subnorm_lo(as_type<half>(ushort(q & 0xFu)));
+}
+
+// Startup hardware probe (1,040 elements):
+//   [0..1023]:    `float(as_type<half>(ushort(tid))) * 2^24` must equal `float(tid)` bit-exactly
+//   [1024..1039]: `fd_iq4(tid - 1024)` must equal `float(iq_kvalues_iq4nl_h[q])` bit-exactly
+// Grid: threadgroups = (5, 1, 1), threadsPerThreadgroup = (256, 1, 1)
+[[max_total_threads_per_threadgroup(256)]]
+kernel void iq_fd_probe(
+    device float* out [[buffer(0)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < 1024u) {
+        out[tid] = float(as_type<half>(ushort(tid))) * 16777216.0f;
+    } else if (tid < 1040u) {
+        out[tid] = fd_iq4(tid - 1024u);
+    }
+}
+
+template <uint FMT>
+static inline float iq_fast_dot16_fd(
+    const device uchar* blk,
+    uint                l16,
+    IqX16               xv)
+{
+    const uint ib32 = l16 >> 1u;
+    const uint hi16 = l16 & 1u;
+
+    if (FMT == IQ_FMT_IQ4XS) {
+        const uint scales_h = uint(iq_ld_u16(blk + 2u));
+        const uint ls = ((uint(blk[4u + (ib32 >> 1u)]) >> (4u * (ib32 & 1u))) & 0xFu)
+                      | (((scales_h >> (2u * ib32)) & 3u) << 4u);
+        const float dl = float(iq_ld_half(blk)) * float(int(ls) - 32);
+        const device uint* qs = reinterpret_cast<const device uint*>(blk + 8u + ib32 * 16u);
+        float acc = 0.0f;
+        if (hi16 == 0u) {
+            #define IQ4XS_FD_LO4(QW, XV) { \
+                const half2 h02 = as_type<half2>((QW) & 0x000F000Fu); \
+                const half2 h13 = as_type<half2>(((QW) >> 8u) & 0x000F000Fu); \
+                acc = metal::fma(fd_iq4_from_subnorm_lo(h02.x), (XV).x, acc); \
+                acc = metal::fma(fd_iq4_from_subnorm_lo(h13.x), (XV).y, acc); \
+                acc = metal::fma(fd_iq4_from_subnorm_lo(h02.y), (XV).z, acc); \
+                acc = metal::fma(fd_iq4_from_subnorm_lo(h13.y), (XV).w, acc); \
+            }
+            IQ4XS_FD_LO4(qs[0], xv.x0);
+            IQ4XS_FD_LO4(qs[1], xv.x1);
+            IQ4XS_FD_LO4(qs[2], xv.x2);
+            IQ4XS_FD_LO4(qs[3], xv.x3);
+            #undef IQ4XS_FD_LO4
+        } else {
+            #define IQ4XS_FD_HI4(QW, XV) { \
+                const half2 h02 = as_type<half2>((QW) & 0x00F000F0u); \
+                const half2 h13 = as_type<half2>(((QW) >> 8u) & 0x00F000F0u); \
+                acc = metal::fma(fd_iq4_from_subnorm_hi(h02.x), (XV).x, acc); \
+                acc = metal::fma(fd_iq4_from_subnorm_hi(h13.x), (XV).y, acc); \
+                acc = metal::fma(fd_iq4_from_subnorm_hi(h02.y), (XV).z, acc); \
+                acc = metal::fma(fd_iq4_from_subnorm_hi(h13.y), (XV).w, acc); \
+            }
+            IQ4XS_FD_HI4(qs[0], xv.x0);
+            IQ4XS_FD_HI4(qs[1], xv.x1);
+            IQ4XS_FD_HI4(qs[2], xv.x2);
+            IQ4XS_FD_HI4(qs[3], xv.x3);
+            #undef IQ4XS_FD_HI4
+        }
+        return dl * acc;
+    }
+
+    if (FMT == IQ_FMT_Q5K) {
+        const half2 dm = *(reinterpret_cast<const device half2*>(blk));
+        const float d = float(dm.x), dmin = float(dm.y);
+        uint sc, mn;
+        if (ib32 < 4u) {
+            sc = uint(blk[4u + ib32]) & 63u;
+            mn = uint(blk[8u + ib32]) & 63u;
+        } else {
+            sc = (uint(blk[8u + ib32]) & 0x0Fu) | ((uint(blk[ib32]) >> 6u) << 4u);
+            mn = (uint(blk[8u + ib32]) >> 4u)   | ((uint(blk[4u + ib32]) >> 6u) << 4u);
+        }
+        const float dl = d * float(sc);
+        const float ml = -dmin * float(mn);
+        const bool  odd32    = (ib32 & 1u) != 0u;
+        const uint  ql_mask  = odd32 ? 0x00F000F0u : 0x000F000Fu;
+        const uint  qh_mask  = 0x00010001u << ib32;
+        const float ql_scale = odd32 ? 1048576.0f : 16777216.0f;
+        const float qh_scale = as_type<float>((127u + 28u - ib32) << 23u);
+        const uint  off      = hi16 * 16u;
+        const uint4 qh4      = *(reinterpret_cast<const device uint4*>(blk + 16u + off));
+        const uint4 ql4      = *(reinterpret_cast<const device uint4*>(blk + 48u + (ib32 >> 1u) * 32u + off));
+        float dq_lo = 0.0f;
+        float dq_hi = 0.0f;
+        #define Q5K_FD4(QL, QH, XV) { \
+            const half2 lo02 = as_type<half2>((QL) & ql_mask); \
+            const half2 lo13 = as_type<half2>(((QL) >> 8u) & ql_mask); \
+            const half2 hi02 = as_type<half2>((QH) & qh_mask); \
+            const half2 hi13 = as_type<half2>(((QH) >> 8u) & qh_mask); \
+            dq_lo = metal::fma(float(lo02.x), (XV).x, dq_lo); \
+            dq_lo = metal::fma(float(lo13.x), (XV).y, dq_lo); \
+            dq_lo = metal::fma(float(lo02.y), (XV).z, dq_lo); \
+            dq_lo = metal::fma(float(lo13.y), (XV).w, dq_lo); \
+            dq_hi = metal::fma(float(hi02.x), (XV).x, dq_hi); \
+            dq_hi = metal::fma(float(hi13.x), (XV).y, dq_hi); \
+            dq_hi = metal::fma(float(hi02.y), (XV).z, dq_hi); \
+            dq_hi = metal::fma(float(hi13.y), (XV).w, dq_hi); \
+        }
+        Q5K_FD4(ql4.x, qh4.x, xv.x0);
+        Q5K_FD4(ql4.y, qh4.y, xv.x1);
+        Q5K_FD4(ql4.z, qh4.z, xv.x2);
+        Q5K_FD4(ql4.w, qh4.w, xv.x3);
+        #undef Q5K_FD4
+        const float dq = metal::fma(ql_scale, dq_lo, qh_scale * dq_hi);
+        return metal::fma(dl, dq, ml * (xv.sx01 + xv.sx23));
+    }
+
+    // IQ_FMT_Q6K (210 B)
+    {
+        const float d = float(iq_ld_half(blk + 208u));
+        const uint half_i = ib32 >> 2u;
+        const uint quad   = ib32 & 3u;
+        const device uchar* ql = blk + half_i * 64u + ((quad & 1u) ? 32u : 0u) + hi16 * 16u;
+        const device uchar* qh = blk + 128u + half_i * 32u + hi16 * 16u;
+        const device char*  sc = reinterpret_cast<const device char*>(blk + 192u + half_i * 8u);
+        const float ds = d * float(sc[hi16 + quad * 2u]);
+        const bool  hi_ql    = (quad >= 2u);
+        const uint  ql_mask  = hi_ql ? 0x00F000F0u : 0x000F000Fu;
+        const uint  qh_sh    = quad * 2u;
+        const uint  qh_mask  = 0x00030003u << qh_sh;
+        const float ql_scale = hi_ql ? 1048576.0f : 16777216.0f;
+        const float qh_scale = as_type<float>((127u + 28u - qh_sh) << 23u);
+        float dq_lo = 0.0f;
+        float dq_hi = 0.0f;
+        #define Q6K_FD4(OFF, XV) { \
+            const uint ql_w = iq_ld_u32_unaligned(ql + (OFF)); \
+            const uint qh_w = iq_ld_u32_unaligned(qh + (OFF)); \
+            const half2 lo02 = as_type<half2>(ql_w & ql_mask); \
+            const half2 lo13 = as_type<half2>((ql_w >> 8u) & ql_mask); \
+            const half2 hi02 = as_type<half2>(qh_w & qh_mask); \
+            const half2 hi13 = as_type<half2>((qh_w >> 8u) & qh_mask); \
+            dq_lo = metal::fma(float(lo02.x), (XV).x, dq_lo); \
+            dq_lo = metal::fma(float(lo13.x), (XV).y, dq_lo); \
+            dq_lo = metal::fma(float(lo02.y), (XV).z, dq_lo); \
+            dq_lo = metal::fma(float(lo13.y), (XV).w, dq_lo); \
+            dq_hi = metal::fma(float(hi02.x), (XV).x, dq_hi); \
+            dq_hi = metal::fma(float(hi13.x), (XV).y, dq_hi); \
+            dq_hi = metal::fma(float(hi02.y), (XV).z, dq_hi); \
+            dq_hi = metal::fma(float(hi13.y), (XV).w, dq_hi); \
+        }
+        Q6K_FD4( 0u, xv.x0);
+        Q6K_FD4( 4u, xv.x1);
+        Q6K_FD4( 8u, xv.x2);
+        Q6K_FD4(12u, xv.x3);
+        #undef Q6K_FD4
+        const float dq = metal::fma(ql_scale, dq_lo, qh_scale * dq_hi);
+        return ds * metal::fma(-32.0f, xv.sx01 + xv.sx23, dq);
+    }
+}
+
+template <uint FMT, bool IS_LM_HEAD>
+static inline void iq_gemv_t1_fd_impl(
+    const device bfloat*   x,
+    const device uchar*    w,
+    device void*           out_ptr,
+    constant IqGemvParams& p,
+    uint tg_id, uint sg, uint lane)
+{
+    const uint sub_id = lane >> 4u;
+    const uint l16    = lane & 15u;
+    const uint r0     = tg_id * 16u + (sg * 2u + sub_id) * 4u;
+    if (r0 >= p.M) {
+        return;
+    }
+    const uint r1 = metal::min(r0 + 1u, p.M - 1u);
+    const uint r2 = metal::min(r0 + 2u, p.M - 1u);
+    const uint r3 = metal::min(r0 + 3u, p.M - 1u);
+    const uint  n_sb  = p.N >> 8u;
+    const uint  blk_u = iq_block_bytes(FMT);
+    const ulong row_b = ulong(n_sb) * ulong(blk_u);
+    const device uchar* w0 = w + ulong(r0) * row_b;
+    const device uchar* w1 = w + ulong(r1) * row_b;
+    const device uchar* w2 = w + ulong(r2) * row_b;
+    const device uchar* w3 = w + ulong(r3) * row_b;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint sb = 0u; sb < n_sb; ++sb) {
+        const IqX16 xv = iq_load_x16<FMT>(x, sb, l16);
+        const uint boff = sb * blk_u;
+        a0 += iq_fast_dot16_fd<FMT>(w0 + boff, l16, xv);
+        a1 += iq_fast_dot16_fd<FMT>(w1 + boff, l16, xv);
+        a2 += iq_fast_dot16_fd<FMT>(w2 + boff, l16, xv);
+        a3 += iq_fast_dot16_fd<FMT>(w3 + boff, l16, xv);
+    }
+    a0 = iq_hw_sum(a0);
+    a1 = iq_hw_sum(a1);
+    a2 = iq_hw_sum(a2);
+    a3 = iq_hw_sum(a3);
+
+    if (l16 == 0u) {
+        if (IS_LM_HEAD) {
+            device float* logits = reinterpret_cast<device float*>(out_ptr);
+            logits[r0] = iq_apply_logit_post(a0, p.logit_scale, p.softcap);
+            if (r0 + 1u < p.M) logits[r0 + 1u] = iq_apply_logit_post(a1, p.logit_scale, p.softcap);
+            if (r0 + 2u < p.M) logits[r0 + 2u] = iq_apply_logit_post(a2, p.logit_scale, p.softcap);
+            if (r0 + 3u < p.M) logits[r0 + 3u] = iq_apply_logit_post(a3, p.logit_scale, p.softcap);
+        } else {
+            device bfloat* y = reinterpret_cast<device bfloat*>(out_ptr);
+            y[r0] = bfloat(a0);
+            if (r0 + 1u < p.M) y[r0 + 1u] = bfloat(a1);
+            if (r0 + 2u < p.M) y[r0 + 2u] = bfloat(a2);
+            if (r0 + 3u < p.M) y[r0 + 3u] = bfloat(a3);
+        }
+    }
+}
+
+#define DEFINE_IQ_FD_T1_KERNELS(NAME, FMT)                                            \
+[[max_total_threads_per_threadgroup(64)]]                                             \
+kernel void iq_##NAME##_gemv_t1_fd(                                                   \
+    const device bfloat*    x   [[buffer(0)]],                                        \
+    const device uchar*     w   [[buffer(1)]],                                        \
+    device bfloat*          y   [[buffer(2)]],                                        \
+    const device IqTables*  tbl [[buffer(3)]],                                        \
+    constant IqGemvParams&  p   [[buffer(4)]],                                        \
+    uint tg_id [[threadgroup_position_in_grid]],                                      \
+    uint sg    [[simdgroup_index_in_threadgroup]],                                    \
+    uint lane  [[thread_index_in_simdgroup]])                                         \
+{                                                                                     \
+    (void)tbl;                                                                        \
+    iq_gemv_t1_fd_impl<FMT, false>(x, w, y, p, tg_id, sg, lane);                      \
+}                                                                                     \
+                                                                                      \
+[[max_total_threads_per_threadgroup(64)]]                                             \
+kernel void iq_##NAME##_lm_head_t1_fd(                                                \
+    const device bfloat*    x      [[buffer(0)]],                                     \
+    const device uchar*     w      [[buffer(1)]],                                     \
+    device float*           logits [[buffer(2)]],                                     \
+    const device IqTables*  tbl    [[buffer(3)]],                                     \
+    constant IqGemvParams&  p      [[buffer(4)]],                                     \
+    uint tg_id [[threadgroup_position_in_grid]],                                      \
+    uint sg    [[simdgroup_index_in_threadgroup]],                                    \
+    uint lane  [[thread_index_in_simdgroup]])                                         \
+{                                                                                     \
+    (void)tbl;                                                                        \
+    iq_gemv_t1_fd_impl<FMT, true>(x, w, logits, p, tg_id, sg, lane);                  \
+}
+
+DEFINE_IQ_FD_T1_KERNELS(iq4xs, IQ_FMT_IQ4XS)
+DEFINE_IQ_FD_T1_KERNELS(q5k,   IQ_FMT_Q5K)
+DEFINE_IQ_FD_T1_KERNELS(q6k,   IQ_FMT_Q6K)
+#undef DEFINE_IQ_FD_T1_KERNELS
+
 #undef DEFINE_IQ_KERNELS
 #undef DEFINE_IQ_T14_KERNELS
 #undef DEFINE_IQ_MMA_KERNELS

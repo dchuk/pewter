@@ -27,8 +27,8 @@ use objc2_metal::{
 
 use crate::ane::{
     AneBridgePipelines, AneDoubleBufPool, AneGdnChunk16Program, AneRuntime, AneTilePool,
-    ane_gdn_enabled_from_env, ane_prefill_enabled_from_env, ane_seqlock_enabled_from_env,
-    ane_split_pct_from_env,
+    ane_chunk_pipe_enabled_from_env, ane_gdn_enabled_from_env, ane_prefill_enabled_from_env,
+    ane_seqlock_enabled_from_env, ane_split_pct_from_env, plan_causal_chunk_pairs,
 };
 use crate::embed_stream::{EmbedMode, EmbedTable};
 use crate::engram::{AsyncEngramPrefetch, ENGRAM_EOS_ID, EngramMode, EngramTable};
@@ -754,6 +754,7 @@ struct PupAnePrefill {
     bridge: AneBridgePipelines,
     split_pct: usize,
     enable_out_proj: bool,
+    chunk_pipe: bool,
     pool_qkv: PupAnePool,
     pool_out: PupAnePool,
 }
@@ -860,6 +861,7 @@ impl PupAnePrefill {
             }
         };
         let split_pct = ane_split_pct_from_env(PUPS_DEFAULT_ANE_SPLIT_PCT);
+        let chunk_pipe = ane_chunk_pipe_enabled_from_env();
         let use_seqlock = ane_seqlock_enabled_from_env();
         let enable_out_proj = std::env::var("PEWTER_ANE_OUT_PROJ")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
@@ -869,7 +871,10 @@ impl PupAnePrefill {
             bridge,
             split_pct,
             enable_out_proj,
-            pool_qkv: PupAnePool::new(rt, use_seqlock),
+            chunk_pipe,
+            // Causal chunk-pair pipelining (`PEWTER_ANE_CHUNK_PIPE=1`) overlaps async ANE `qkvz`/`qkv`
+            // for `chunk_1` while Metal GPU finishes `chunk_0`, so force `AneDoubleBufPool` on `pool_qkv`.
+            pool_qkv: PupAnePool::new(rt, use_seqlock || chunk_pipe),
             pool_out: PupAnePool::new(rt, use_seqlock),
         };
 
@@ -898,6 +903,13 @@ impl PupAnePrefill {
     fn scratch_bytes(&self) -> usize {
         self.pool_qkv.scratch_bytes() + self.pool_out.scratch_bytes()
     }
+}
+
+/// Gate for Apple9+ (`arch_gen >= 15`, M3/M4/M5) 2-row shared-X `Q8_0` GEMV (`q8_gemv_2row_m3`,
+/// `oxinfer` `9f93f5f1`) on `d_model = 2048` shapes `(>= 8192, 2048)` and `(2048, 4096)`.
+#[inline]
+pub fn should_use_q8_gemv_2row_m3(arch_gen: u32, m: usize, n: usize) -> bool {
+    arch_gen >= 15 && ((m >= 8192 && n == 2048) || (m == 2048 && n == 4096))
 }
 
 /// Pack-of-Pups decode / speculative generation configuration options.
@@ -2195,7 +2207,38 @@ impl PupEngine {
             None
         };
 
+        let chunk_pipe_enabled = !capture_snapshots
+            && self.manifest.dense_bits == 8
+            && self.ane_prefill.as_ref().is_some_and(|a| a.chunk_pipe);
+        let pipe_plan = plan_causal_chunk_pairs(total_len, max_chunk, chunk_pipe_enabled);
+
         let mut offset = 0usize;
+        if pipe_plan.has_pairs() {
+            let n_pairs = pipe_plan.pairs.len();
+            for (pair_idx, pair) in pipe_plan.pairs.iter().copied().enumerate() {
+                let is_last_pair = pair_idx + 1 == n_pairs && pipe_plan.tail_len == 0;
+                let pair_logits = if is_last_pair {
+                    compute_logits
+                } else {
+                    LogitsMode::None
+                };
+                let pair_tap = tap_out.map(|(buf, base_byte_off)| {
+                    (buf, base_byte_off + pair.chunk0_start * 10240 * 2)
+                });
+                if let Some(ref mut hist) = prefill_hist {
+                    hist.add_prefill_tokens(pair.chunk0_len + pair.chunk1_len);
+                }
+                last_out = self.forward_chunk_pair_ane_pipelined(
+                    state,
+                    &tokens[pair.chunk0_start..pair.chunk0_start + pair.chunk0_len],
+                    &tokens[pair.chunk1_start..pair.chunk1_start + pair.chunk1_len],
+                    pair_logits,
+                    pair_tap,
+                    prefill_hist.as_mut(),
+                )?;
+                offset = pair.chunk1_start + pair.chunk1_len;
+            }
+        }
         while offset < total_len {
             let chunk_len = (total_len - offset).min(max_chunk);
             let is_last = offset + chunk_len == total_len;
@@ -3646,6 +3689,8 @@ impl PupEngine {
                         cur_gdn_bank,
                         pending_gdn,
                         skip_post_kv,
+                        true,
+                        false,
                     )?;
                 }
                 AttnWeights::Qsa(qsa_w) => {
@@ -3658,6 +3703,8 @@ impl PupEngine {
                         is_prefill,
                         capture_snapshots,
                         skip_post_kv,
+                        true,
+                        false,
                     )?;
                 }
             }
@@ -3848,6 +3895,663 @@ impl PupEngine {
         })
     }
 
+    /// Causal Chunk-Pair ANE/GPU Pipeline (`PEWTER_ANE_CHUNK_PIPE=1`, `jundot/omlx` `2b73d25a` / PR #6808).
+    ///
+    /// Executes two equal-length ANE-bucketed chunks `(tokens_0, tokens_1)` layer-by-layer in
+    /// strict causal order while overlapping the fused ANE attention-input projections
+    /// (`in_proj_qkvz` on GDN; `in_proj_qkv` on QSA) for `chunk_1` asynchronously on the Neural
+    /// Engine while Metal GPU executes attention/GDN/MoE for `chunk_0`.
+    ///
+    /// Reuses existing `PupAnePrefill` dynamic-weight MIL programs (zero static-weight RAM bloat)
+    /// and releases the ephemeral `chunk_1` activation scratch immediately upon return.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk_pair_ane_pipelined(
+        &mut self,
+        state: &mut ModelState,
+        tokens_0: &[u32],
+        tokens_1: &[u32],
+        compute_logits: LogitsMode,
+        tap_out: Option<(&MtlBuffer, usize)>,
+        mut prefill_hist: Option<&mut PrefillRoutingHistogram>,
+    ) -> Result<ForwardOut> {
+        let chunk_len = tokens_0.len();
+        if chunk_len != tokens_1.len() || !PupAnePrefill::is_bucket(chunk_len) {
+            bail!(
+                "forward_chunk_pair_ane_pipelined requires equal ANE-bucket chunk lengths, got {} and {}",
+                tokens_0.len(),
+                tokens_1.len()
+            );
+        }
+
+        if self.expert_store.is_resident() {
+            self.ctx.register_resident(&[&self.shared_buf]);
+        }
+        if state.pending_gdn_accept.is_some() {
+            self.flush_pending_gdn(state)?;
+        }
+
+        let hidden = self.manifest.hidden_size;
+        let has_ple = self.shared.ple.is_some();
+        let engram_gpu_gather = self.engram.supports_gpu_gather();
+
+        // Ephemeral `chunk_1` buffers (dropped on exit: 0 B steady-state decode RAM).
+        let mut h_4stream_c1 = MtlBuffer::alloc(&self.ctx.device, chunk_len * hidden * 4 * 2)?;
+        let mut engram_emb_c1 = if has_ple {
+            Some(MtlBuffer::alloc(&self.ctx.device, chunk_len * 2048 * 2)?)
+        } else {
+            None
+        };
+        let tokens_c1_buf = MtlBuffer::from_slice(&self.ctx.device, tokens_1)?;
+        let engram_idx_c1 = if has_ple && engram_gpu_gather {
+            Some(MtlBuffer::alloc(&self.ctx.device, chunk_len * 16 * 4)?)
+        } else {
+            None
+        };
+
+        // Upload `chunk_0` tokens and compute Layer-1 PLE n-gram indices causally (`chunk_0` then `chunk_1`).
+        state
+            .scratch
+            .tokens_u32
+            .as_mut_slice::<u32>(chunk_len)
+            .copy_from_slice(tokens_0);
+        if let Some(ple_w) = self.shared.ple {
+            if engram_gpu_gather {
+                let dst0 = state.scratch.engram_idx.as_mut_slice::<u32>(chunk_len * 16);
+                EngramTable::compute_ngram_indices_into(
+                    tokens_0,
+                    &mut state.ple.ngram_ctx,
+                    &ple_w.multipliers,
+                    &ple_w.vocab_sizes,
+                    &ple_w.offsets,
+                    dst0,
+                );
+                if let Some(ref idx1_buf) = engram_idx_c1 {
+                    let dst1 = idx1_buf.as_mut_slice::<u32>(chunk_len * 16);
+                    EngramTable::compute_ngram_indices_into(
+                        tokens_1,
+                        &mut state.ple.ngram_ctx,
+                        &ple_w.multipliers,
+                        &ple_w.vocab_sizes,
+                        &ple_w.offsets,
+                        dst1,
+                    );
+                }
+            } else {
+                let idx0 = EngramTable::compute_ngram_indices(
+                    tokens_0,
+                    &mut state.ple.ngram_ctx,
+                    &ple_w.multipliers,
+                    &ple_w.vocab_sizes,
+                    &ple_w.offsets,
+                );
+                let dst0 = state.scratch.engram_emb.as_mut_slice::<u16>(chunk_len * 2048);
+                self.engram.gather_cpu_bf16(&idx0, dst0)?;
+
+                let idx1 = EngramTable::compute_ngram_indices(
+                    tokens_1,
+                    &mut state.ple.ngram_ctx,
+                    &ple_w.multipliers,
+                    &ple_w.vocab_sizes,
+                    &ple_w.offsets,
+                );
+                if let Some(ref mut emb1) = engram_emb_c1 {
+                    let dst1 = emb1.as_mut_slice::<u16>(chunk_len * 2048);
+                    self.engram.gather_cpu_bf16(&idx1, dst1)?;
+                }
+            }
+        }
+
+        // Gather embeddings for BOTH `chunk_0` (`state.scratch.h_4stream`) and `chunk_1` (`h_4stream_c1`).
+        if self.embed.metal_buf().is_none() {
+            let _hp_nvme = crate::expert_cache::enter_high_prio_nvme_io();
+            let h0_dst = state
+                .scratch
+                .h_4stream
+                .as_mut_slice::<u16>(chunk_len * hidden * 4);
+            self.embed.gather_tile4_bf16(tokens_0, h0_dst)?;
+            let h1_dst = h_4stream_c1.as_mut_slice::<u16>(chunk_len * hidden * 4);
+            self.embed.gather_tile4_bf16(tokens_1, h1_dst)?;
+        }
+
+        let mut cb = self.ctx.new_command_buffer();
+        let mut enc = MetalContext::new_concurrent_encoder(&cb);
+        if let Some(emb_buf) = self.embed.metal_buf() {
+            let emb_p = EmbedQ8Params {
+                t: chunk_len as u32,
+                d: hidden as u32,
+                tile4: 1,
+                vocab_size: self.manifest.vocab_size as u32,
+            };
+            if self.embed.embed_bits == 6 {
+                let pso_emb = self.ctx.pipeline("embed_q6_tile4")?;
+                for (tok_b, h_b) in [
+                    (&state.scratch.tokens_u32, &state.scratch.h_4stream),
+                    (&tokens_c1_buf, &h_4stream_c1),
+                ] {
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_emb,
+                        &[
+                            (tok_b.raw(), 0),
+                            (emb_buf.raw(), self.embed.q_or_ql_offset()),
+                            (emb_buf.raw(), self.embed.qh_offset()),
+                            (emb_buf.raw(), self.embed.s_offset()),
+                            (h_b.raw(), 0),
+                        ],
+                        &[(5, bytemuck::bytes_of(&emb_p))],
+                        (hidden.div_ceil(256), chunk_len, 1),
+                        (256, 1, 1),
+                    );
+                }
+            } else {
+                let pso_emb = self.ctx.pipeline("embed_q8_tile4")?;
+                for (tok_b, h_b) in [
+                    (&state.scratch.tokens_u32, &state.scratch.h_4stream),
+                    (&tokens_c1_buf, &h_4stream_c1),
+                ] {
+                    MetalContext::dispatch_2d(
+                        &enc,
+                        pso_emb,
+                        &[
+                            (tok_b.raw(), 0),
+                            (emb_buf.raw(), self.embed.q_or_ql_offset()),
+                            (emb_buf.raw(), self.embed.s_offset()),
+                            (h_b.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&emb_p))],
+                        (hidden.div_ceil(256), chunk_len, 1),
+                        (256, 1, 1),
+                    );
+                }
+            }
+        }
+        if has_ple
+            && engram_gpu_gather
+            && let Some((trits_lo, trits_hi, scales_f16)) = self.engram.metal_buffers()
+        {
+            let pso_eng = self.ctx.pipeline("engram_ternary_gather")?;
+            let eng_p = EngramGatherParams {
+                num_rows: (chunk_len * 16) as u32,
+                rows_per_shard: self.engram.rows_per_shard as u32,
+                trits_per_shard: self.engram.trits_bytes_per_shard as u32,
+                pad: 0,
+            };
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_eng,
+                &[
+                    (trits_lo.raw(), 0),
+                    (trits_hi.raw(), 0),
+                    (scales_f16.raw(), 0),
+                    (state.scratch.engram_idx.raw(), 0),
+                    (state.scratch.engram_emb.raw(), 0),
+                ],
+                &[(5, bytemuck::bytes_of(&eng_p))],
+                (chunk_len * 16, 1, 1),
+                (128, 1, 1),
+            );
+            if let (Some(idx1), Some(emb1)) = (engram_idx_c1.as_ref(), engram_emb_c1.as_ref()) {
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso_eng,
+                    &[
+                        (trits_lo.raw(), 0),
+                        (trits_hi.raw(), 0),
+                        (scales_f16.raw(), 0),
+                        (idx1.raw(), 0),
+                        (emb1.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&eng_p))],
+                    (chunk_len * 16, 1, 1),
+                    (128, 1, 1),
+                );
+            }
+        }
+        MetalContext::barrier_buffers(&enc, &[state.scratch.h_4stream.raw(), h_4stream_c1.raw()]);
+
+        let prefill_stream_mode = !self.expert_store.is_resident();
+        if let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store
+            && prefill_stream_mode
+        {
+            cache.begin_prefill_stream();
+            cache.start_prefill_layer_async(0);
+        }
+
+        let num_layers = self.layers.len();
+        for layer_idx in 0..num_layers {
+            let lw = self.layers[layer_idx];
+
+            // Layer-1 PLE runs causally for `chunk_0` then `chunk_1` BEFORE Layer 1's `attn_hc`.
+            if layer_idx == 1
+                && let Some(ple_w) = self.shared.ple
+            {
+                if engram_gpu_gather {
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.engram_emb.raw()]);
+                }
+                self.encode_layer1_ple(&enc, state, ple_w, chunk_len, false)?;
+                std::mem::swap(&mut state.scratch.h_4stream, &mut h_4stream_c1);
+                if let Some(ref mut emb1) = engram_emb_c1 {
+                    std::mem::swap(&mut state.scratch.engram_emb, emb1);
+                }
+                if engram_gpu_gather {
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.engram_emb.raw()]);
+                }
+                self.encode_layer1_ple(&enc, state, ple_w, chunk_len, false)?;
+                if let Some(ref mut emb1) = engram_emb_c1 {
+                    std::mem::swap(&mut state.scratch.engram_emb, emb1);
+                }
+                std::mem::swap(&mut state.scratch.h_4stream, &mut h_4stream_c1);
+            }
+
+            // 1. Compute `chunk_1`'s `attn_hc` (`x_mixed`) and prepare `chunk_1`'s fused attention-input
+            //    projection (`in_proj_qkvz` on GDN; `in_proj_qkv` on QSA) for async ANE execution!
+            let (qkv_m, qkv_w) = match lw.attn {
+                AttnWeights::Gdn(g) => (12288usize, g.qkvz),
+                AttnWeights::Qsa(q) => (9216usize, q.qkv),
+            };
+            let (ane_slot, ane_frame, ane_rows, gpu_rows) = {
+                std::mem::swap(&mut state.scratch.h_4stream, &mut h_4stream_c1);
+                self.encode_hc_mix(&enc, state, lw.attn_hc, chunk_len, true, 0)?;
+                std::mem::swap(&mut state.scratch.h_4stream, &mut h_4stream_c1);
+
+                let ane = self
+                    .ane_prefill
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("PupAnePrefill missing in chunk-pair pipeline"))?;
+                let ane_rows = ane.qkv_ane_rows();
+                let gpu_rows = qkv_m - ane_rows;
+                let (slot, x_surf_buf, w_surf_buf) = match &mut ane.pool_qkv {
+                    PupAnePool::DoubleBuf(db) => {
+                        let (s, pref) = db.prepare_next_slot(
+                            &self.ctx.device,
+                            chunk_len,
+                            2048,
+                            ane_rows,
+                            1,
+                            1,
+                        )?;
+                        (
+                            Some(s),
+                            pref.x_surfs()[0].mtl_buf().clone(),
+                            pref.w_surfs()[0].mtl_buf().clone(),
+                        )
+                    }
+                    PupAnePool::Single(p) => {
+                        p.prepare(&self.ctx.device, chunk_len, 2048, ane_rows, 1, 1)?;
+                        (
+                            None,
+                            p.x_surfs()[0].mtl_buf().clone(),
+                            p.w_surfs()[0].mtl_buf().clone(),
+                        )
+                    }
+                };
+                ane.bridge.encode_bf16_to_fp16_tile(
+                    &enc,
+                    &state.scratch.x_mixed,
+                    0,
+                    &x_surf_buf,
+                    chunk_len,
+                    2048,
+                    0,
+                    2048,
+                );
+                ane.bridge.encode_dequant_q8_tile(
+                    &enc,
+                    &self.shared_buf,
+                    qkv_w.q,
+                    &self.shared_buf,
+                    qkv_w.s,
+                    &w_surf_buf,
+                    qkv_m,
+                    2048,
+                    gpu_rows,
+                    0,
+                    ane_rows,
+                    2048,
+                )?;
+                enc.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+
+                let frame = if let Some(s) = slot {
+                    let ane = self.ane_prefill.as_mut().unwrap();
+                    match &mut ane.pool_qkv {
+                        PupAnePool::DoubleBuf(db) => Some((s, db.submit_eval_async(s, 1))),
+                        PupAnePool::Single(_) => unreachable!(),
+                    }
+                } else {
+                    None
+                };
+                (slot, frame, ane_rows, gpu_rows)
+            };
+
+            // 2. CONCURRENTLY while ANE evaluates `chunk_1`'s fused attention-input projection,
+            //    Metal GPU runs the ENTIRE Layer `layer_idx` (`attn_hc`, GDN/QSA, `mlp_hc`, MoE) for `chunk_0`!
+            cb = self.ctx.new_command_buffer();
+            enc = MetalContext::new_concurrent_encoder(&cb);
+            self.encode_hc_mix(&enc, state, lw.attn_hc, chunk_len, true, 0)?;
+
+            if let Some((taps_buf, base_byte_off)) = tap_out
+                && let Some(slot_i) = DFLASH_TAP_LAYERS.iter().position(|&l| l == layer_idx)
+            {
+                enc.endEncoding();
+                let blit = cb
+                    .blitCommandEncoder()
+                    .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+                for t in 0..chunk_len {
+                    let src_off = t * 2048 * 2;
+                    let dst_off = base_byte_off + (t * 10240 + slot_i * 2048) * 2;
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            state.scratch.x_mixed.raw(),
+                            src_off,
+                            taps_buf.raw(),
+                            dst_off,
+                            2048 * 2,
+                        );
+                    }
+                }
+                blit.endEncoding();
+                enc = MetalContext::new_concurrent_encoder(&cb);
+            }
+
+            let skip_c0_post_kv = should_skip_final_layer_post_kv(
+                layer_idx,
+                num_layers,
+                LogitsMode::None,
+                tap_out.is_some(),
+                false,
+            );
+            match lw.attn {
+                AttnWeights::Gdn(gdn_w) => {
+                    (cb, enc) = self.encode_gdn_layer(
+                        cb,
+                        enc,
+                        state,
+                        gdn_w,
+                        chunk_len,
+                        false,
+                        true,
+                        false,
+                        0,
+                        None,
+                        skip_c0_post_kv,
+                        false,
+                        false,
+                    )?;
+                }
+                AttnWeights::Qsa(qsa_w) => {
+                    (cb, enc) = self.encode_qsa_layer(
+                        cb,
+                        enc,
+                        state,
+                        qsa_w,
+                        chunk_len,
+                        true,
+                        false,
+                        skip_c0_post_kv,
+                        false,
+                        false,
+                    )?;
+                }
+            }
+            if !skip_c0_post_kv {
+                self.encode_hc_inject_and_mix(&enc, state, lw.mlp_hc, chunk_len, true)?;
+                (cb, enc) = self.encode_moe_layer(
+                    cb,
+                    enc,
+                    state,
+                    layer_idx,
+                    lw.moe,
+                    chunk_len,
+                    false,
+                    true,
+                    false,
+                    None,
+                    prefill_hist.as_deref_mut(),
+                )?;
+            }
+            // Commit `chunk_0` asynchronously so GPU continues finishing `chunk_0` while we sync ANE!
+            enc.endEncoding();
+            cb.commit();
+
+            // 3. Synchronize `chunk_1`'s already-overlapped ANE projection (`gpu_rows..qkv_m`).
+            let y_ane_buf = {
+                let ane = self.ane_prefill.as_ref().unwrap();
+                match (&ane.pool_qkv, ane_slot, ane_frame) {
+                    (PupAnePool::DoubleBuf(db), Some(s), Some((_, target_frame))) => {
+                        let _snap = db.wait_eval(target_frame)?;
+                        db.slot(s).y_surfs()[0].mtl_buf().clone()
+                    }
+                    (PupAnePool::Single(p), None, None) => {
+                        p.eval_tiles(1)?;
+                        p.y_surfs()[0].mtl_buf().clone()
+                    }
+                    _ => unreachable!(),
+                }
+            };
+
+            // 4. Execute `chunk_1` for Layer `layer_idx` (strictly after `chunk_0` on the same FIFO queue!):
+            //    recompute `chunk_1`'s `x_mixed` + GPU `0..gpu_rows` + companion (`ab`/`idx_qk`) + scatter ANE rows,
+            //    then run `chunk_1`'s causal GDN/QSA + `mlp_hc` + MoE!
+            cb = self.ctx.new_command_buffer();
+            enc = MetalContext::new_concurrent_encoder(&cb);
+            std::mem::swap(&mut state.scratch.h_4stream, &mut h_4stream_c1);
+            self.encode_hc_mix(&enc, state, lw.attn_hc, chunk_len, true, 0)?;
+
+            if let Some((taps_buf, base_byte_off)) = tap_out
+                && let Some(slot_i) = DFLASH_TAP_LAYERS.iter().position(|&l| l == layer_idx)
+            {
+                let c1_tap_base = base_byte_off + chunk_len * 10240 * 2;
+                enc.endEncoding();
+                let blit = cb
+                    .blitCommandEncoder()
+                    .expect("MTLCommandBuffer.blitCommandEncoder() returned nil");
+                for t in 0..chunk_len {
+                    let src_off = t * 2048 * 2;
+                    let dst_off = c1_tap_base + (t * 10240 + slot_i * 2048) * 2;
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            state.scratch.x_mixed.raw(),
+                            src_off,
+                            taps_buf.raw(),
+                            dst_off,
+                            2048 * 2,
+                        );
+                    }
+                }
+                blit.endEncoding();
+                enc = MetalContext::new_concurrent_encoder(&cb);
+            }
+
+            self.encode_q8_prefill_strided(
+                &enc,
+                &state.scratch.x_mixed,
+                0,
+                qkv_w,
+                &state.scratch.qkvz,
+                0,
+                gpu_rows,
+                qkv_m,
+                2048,
+                chunk_len,
+            )?;
+            let ane_bridge_ref = &self.ane_prefill.as_ref().unwrap().bridge;
+            ane_bridge_ref.encode_accum_fp16_to_bf16(
+                &enc,
+                &y_ane_buf,
+                &state.scratch.qkvz,
+                0,
+                chunk_len,
+                qkv_m,
+                gpu_rows,
+                ane_rows,
+                ane_rows,
+                false,
+            );
+            match lw.attn {
+                AttnWeights::Gdn(gdn_w) => {
+                    self.encode_bf16_linear(
+                        &enc,
+                        &state.scratch.x_mixed,
+                        gdn_w.ab,
+                        &state.scratch.gdn_ab,
+                        64,
+                        2048,
+                        chunk_len,
+                        false,
+                    )?;
+                    MetalContext::barrier_buffers(
+                        &enc,
+                        &[state.scratch.qkvz.raw(), state.scratch.gdn_ab.raw()],
+                    );
+                }
+                AttnWeights::Qsa(qsa_w) => {
+                    self.encode_bf16_linear(
+                        &enc,
+                        &state.scratch.x_mixed,
+                        qsa_w.idx_qk,
+                        &state.scratch.idx_qk,
+                        640,
+                        2048,
+                        chunk_len,
+                        false,
+                    )?;
+                    MetalContext::barrier_buffers(
+                        &enc,
+                        &[state.scratch.qkvz.raw(), state.scratch.idx_qk.raw()],
+                    );
+                }
+            }
+
+            let skip_c1_post_kv = should_skip_final_layer_post_kv(
+                layer_idx,
+                num_layers,
+                compute_logits,
+                tap_out.is_some(),
+                false,
+            );
+            match lw.attn {
+                AttnWeights::Gdn(gdn_w) => {
+                    (cb, enc) = self.encode_gdn_layer(
+                        cb,
+                        enc,
+                        state,
+                        gdn_w,
+                        chunk_len,
+                        false,
+                        true,
+                        false,
+                        0,
+                        None,
+                        skip_c1_post_kv,
+                        false,
+                        true,
+                    )?;
+                }
+                AttnWeights::Qsa(qsa_w) => {
+                    (cb, enc) = self.encode_qsa_layer(
+                        cb,
+                        enc,
+                        state,
+                        qsa_w,
+                        chunk_len,
+                        true,
+                        false,
+                        skip_c1_post_kv,
+                        false,
+                        true,
+                    )?;
+                }
+            }
+            if !skip_c1_post_kv {
+                self.encode_hc_inject_and_mix(&enc, state, lw.mlp_hc, chunk_len, true)?;
+                let prefetch_next = layer_idx + 1 < num_layers;
+                (cb, enc) = self.encode_moe_layer(
+                    cb,
+                    enc,
+                    state,
+                    layer_idx,
+                    lw.moe,
+                    chunk_len,
+                    false,
+                    true,
+                    prefetch_next,
+                    None,
+                    prefill_hist.as_deref_mut(),
+                )?;
+            }
+            std::mem::swap(&mut state.scratch.h_4stream, &mut h_4stream_c1);
+        }
+
+        // Final HC mixer + LM head on `chunk_1` (the causal tail of the pair) when logits requested.
+        let logits_rows = match compute_logits {
+            LogitsMode::None => 0usize,
+            LogitsMode::LastTokenOnly => {
+                std::mem::swap(&mut state.scratch.h_4stream, &mut h_4stream_c1);
+                let last_h_byte_off = (chunk_len - 1) * 8192 * 2;
+                self.encode_hc_mix(&enc, state, self.shared.hc_mixer, 1, false, last_h_byte_off)?;
+                self.encode_lm_head_full(
+                    &enc,
+                    &state.scratch.x_mixed,
+                    0,
+                    &state.scratch.logits_f32,
+                    0,
+                    1,
+                )?;
+                MetalContext::barrier_buffers(&enc, &[state.scratch.logits_f32.raw()]);
+                self.encode_argmax_2stage(&enc, state, 1)?;
+                std::mem::swap(&mut state.scratch.h_4stream, &mut h_4stream_c1);
+                1usize
+            }
+            LogitsMode::AllTokens => {
+                std::mem::swap(&mut state.scratch.h_4stream, &mut h_4stream_c1);
+                self.encode_hc_mix(&enc, state, self.shared.hc_mixer, chunk_len, false, 0)?;
+                self.encode_lm_head_full(
+                    &enc,
+                    &state.scratch.x_mixed,
+                    0,
+                    &state.scratch.logits_f32,
+                    0,
+                    chunk_len,
+                )?;
+                MetalContext::barrier_buffers(&enc, &[state.scratch.logits_f32.raw()]);
+                self.encode_argmax_2stage(&enc, state, chunk_len)?;
+                std::mem::swap(&mut state.scratch.h_4stream, &mut h_4stream_c1);
+                chunk_len
+            }
+        };
+
+        enc.endEncoding();
+        cb.commit();
+        self.ctx
+            .wait_completed_if_checked(&cb, self.expert_store.is_resident())
+            .map_err(|e| anyhow!(e))?;
+
+        if prefill_stream_mode
+            && let ExpertStore::BoundedSlru(ref mut cache) = self.expert_store
+        {
+            cache.end_prefill_stream();
+        }
+
+        state.seq_pos += chunk_len * 2;
+        let argmax_ids = if logits_rows > 0 {
+            let ids = state.scratch.out_ids_u32.as_slice::<u32>(logits_rows).to_vec();
+            if let Some(&last_id) = ids.last() {
+                state.scratch.cauchy_prev_top1.store(last_id, Ordering::Relaxed);
+            }
+            ids
+        } else {
+            Vec::new()
+        };
+
+        Ok(ForwardOut {
+            argmax_ids,
+            logits_rows,
+            lazy_logits: None,
+        })
+    }
+
     /// Cold-DRAM per-component GPU breakdown across all 40 layers for `t_len` in {1, 8, 512}.
     pub fn profile_breakdown(&mut self, state: &mut ModelState, t_len: usize) -> Result<()> {
         if t_len > MAX_VERIFY_LEN {
@@ -3904,6 +4608,7 @@ impl PupEngine {
                     if let AttnWeights::Gdn(gdn_w) = eng.layers[l].attn {
                         (cb, enc) = eng.encode_gdn_layer(
                             cb, enc, st, gdn_w, t_len, use_t1, is_prefill, false, 0, None, false,
+                            true, false,
                         )?;
                     }
                 }
@@ -3930,7 +4635,7 @@ impl PupEngine {
                 for l in 0..eng.layers.len() {
                     if let AttnWeights::Qsa(qsa_w) = eng.layers[l].attn {
                         (cb, enc) = eng.encode_qsa_layer(
-                            cb, enc, st, qsa_w, t_len, is_prefill, false, false,
+                            cb, enc, st, qsa_w, t_len, is_prefill, false, false, true, false,
                         )?;
                     }
                 }
@@ -4258,7 +4963,22 @@ impl PupEngine {
             }
             _ => {
                 if t_len == 1 {
-                    if m <= 512 && n >= 2048 {
+                    if should_use_q8_gemv_2row_m3(self.ctx.metal_arch_gen(), m, n) {
+                        let pso = self.ctx.pipeline("q8_gemv_2row_m3")?;
+                        MetalContext::dispatch_1d(
+                            enc,
+                            pso,
+                            &[
+                                (x_buf.raw(), x_off),
+                                (self.shared_buf.raw(), w.q),
+                                (self.shared_buf.raw(), w.s),
+                                (y_buf.raw(), y_off),
+                            ],
+                            &[(4, bytemuck::bytes_of(&params))],
+                            (m.div_ceil(2), 1, 1),
+                            (128, 1, 1),
+                        );
+                    } else if m <= 512 && n >= 2048 {
                         let pso = self.ctx.pipeline(if self.use_nontemporal_loads {
                             "q8_gemv_t1_32l1r_nt"
                         } else {
@@ -5467,70 +6187,75 @@ impl PupEngine {
         cur_gdn_bank: usize,
         pending_gdn: Option<(usize, usize)>,
         kv_only: bool,
+        allow_ane_qkv: bool,
+        skip_qkv_proj: bool,
     ) -> Result<(
         Retained<ProtocolObject<dyn objc2_metal::MTLCommandBuffer>>,
         Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
     )> {
         // 1. Concurrent `in_proj_qkvz [12288, 2048]` || `in_proj_ab [64, 2048]` BF16
         let use_hadamard = self.manifest.dense_bits == 4 && self.manifest.hadamard_q4;
-        let use_ane_qkv = self.ane_prefill.is_some()
-            && self.manifest.dense_bits == 8
-            && PupAnePrefill::is_bucket(t_len);
-        if use_ane_qkv {
-            (cb, enc) = self.execute_hybrid_q8_linear(
-                cb,
-                enc,
-                &state.scratch.x_mixed,
-                w.qkvz,
-                &state.scratch.qkvz,
-                12288,
-                2048,
-                t_len,
-                PupAnePoolKind::Qkv,
-                Some((&state.scratch.x_mixed, w.ab, &state.scratch.gdn_ab, 64)),
-            )?;
-        } else {
-            let qkvz_in = if use_hadamard {
-                // Rotate `x_mixed -> moe_x_rot` (pool_c, free during qkvz||ab) while `ab` reads unrotated `x_mixed`!
-                self.encode_wht128_bf16(
+        if !skip_qkv_proj {
+            let use_ane_qkv = allow_ane_qkv
+                && self.ane_prefill.is_some()
+                && self.manifest.dense_bits == 8
+                && PupAnePrefill::is_bucket(t_len);
+            if use_ane_qkv {
+                (cb, enc) = self.execute_hybrid_q8_linear(
+                    cb,
+                    enc,
+                    &state.scratch.x_mixed,
+                    w.qkvz,
+                    &state.scratch.qkvz,
+                    12288,
+                    2048,
+                    t_len,
+                    PupAnePoolKind::Qkv,
+                    Some((&state.scratch.x_mixed, w.ab, &state.scratch.gdn_ab, 64)),
+                )?;
+            } else {
+                let qkvz_in = if use_hadamard {
+                    // Rotate `x_mixed -> moe_x_rot` (pool_c, free during qkvz||ab) while `ab` reads unrotated `x_mixed`!
+                    self.encode_wht128_bf16(
+                        &enc,
+                        &state.scratch.x_mixed,
+                        0,
+                        &state.scratch.moe_x_rot,
+                        0,
+                        t_len,
+                        2048,
+                    )?;
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.moe_x_rot.raw()]);
+                    &state.scratch.moe_x_rot
+                } else {
+                    &state.scratch.x_mixed
+                };
+                self.encode_q8_linear(
+                    &enc,
+                    qkvz_in,
+                    0,
+                    w.qkvz,
+                    &state.scratch.qkvz,
+                    0,
+                    12288,
+                    2048,
+                    t_len,
+                )?;
+                self.encode_bf16_linear(
                     &enc,
                     &state.scratch.x_mixed,
-                    0,
-                    &state.scratch.moe_x_rot,
-                    0,
-                    t_len,
+                    w.ab,
+                    &state.scratch.gdn_ab,
+                    64,
                     2048,
+                    t_len,
+                    false,
                 )?;
-                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_x_rot.raw()]);
-                &state.scratch.moe_x_rot
-            } else {
-                &state.scratch.x_mixed
-            };
-            self.encode_q8_linear(
-                &enc,
-                qkvz_in,
-                0,
-                w.qkvz,
-                &state.scratch.qkvz,
-                0,
-                12288,
-                2048,
-                t_len,
-            )?;
-            self.encode_bf16_linear(
-                &enc,
-                &state.scratch.x_mixed,
-                w.ab,
-                &state.scratch.gdn_ab,
-                64,
-                2048,
-                t_len,
-                false,
-            )?;
-            MetalContext::barrier_buffers(
-                &enc,
-                &[state.scratch.qkvz.raw(), state.scratch.gdn_ab.raw()],
-            );
+                MetalContext::barrier_buffers(
+                    &enc,
+                    &[state.scratch.qkvz.raw(), state.scratch.gdn_ab.raw()],
+                );
+            }
         }
 
         let gdn = &mut state.gdn[w.gdn_idx];
@@ -6500,6 +7225,8 @@ impl PupEngine {
         is_prefill: bool,
         capture_snapshots: bool,
         kv_only: bool,
+        allow_ane_qkv: bool,
+        skip_qkv_proj: bool,
     ) -> Result<(
         Retained<ProtocolObject<dyn objc2_metal::MTLCommandBuffer>>,
         Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
@@ -6508,63 +7235,66 @@ impl PupEngine {
         let k_sel = self.qsa_topk;
         let use_ext_sel = self.ensure_qsa_sel_blocks_ext(state, t_len, k_sel)?;
         let use_hadamard = self.manifest.dense_bits == 4 && self.manifest.hadamard_q4;
-        let use_ane_qkv = self.ane_prefill.is_some()
-            && self.manifest.dense_bits == 8
-            && PupAnePrefill::is_bucket(t_len);
-        if use_ane_qkv {
-            (cb, enc) = self.execute_hybrid_q8_linear(
-                cb,
-                enc,
-                &state.scratch.x_mixed,
-                w.qkv,
-                &state.scratch.qkvz,
-                9216,
-                2048,
-                t_len,
-                PupAnePoolKind::Qkv,
-                Some((&state.scratch.x_mixed, w.idx_qk, &state.scratch.idx_qk, 640)),
-            )?;
-        } else {
-            let qkv_in = if use_hadamard {
-                self.encode_wht128_bf16(
+        if !skip_qkv_proj {
+            let use_ane_qkv = allow_ane_qkv
+                && self.ane_prefill.is_some()
+                && self.manifest.dense_bits == 8
+                && PupAnePrefill::is_bucket(t_len);
+            if use_ane_qkv {
+                (cb, enc) = self.execute_hybrid_q8_linear(
+                    cb,
+                    enc,
+                    &state.scratch.x_mixed,
+                    w.qkv,
+                    &state.scratch.qkvz,
+                    9216,
+                    2048,
+                    t_len,
+                    PupAnePoolKind::Qkv,
+                    Some((&state.scratch.x_mixed, w.idx_qk, &state.scratch.idx_qk, 640)),
+                )?;
+            } else {
+                let qkv_in = if use_hadamard {
+                    self.encode_wht128_bf16(
+                        &enc,
+                        &state.scratch.x_mixed,
+                        0,
+                        &state.scratch.moe_x_rot,
+                        0,
+                        t_len,
+                        2048,
+                    )?;
+                    MetalContext::barrier_buffers(&enc, &[state.scratch.moe_x_rot.raw()]);
+                    &state.scratch.moe_x_rot
+                } else {
+                    &state.scratch.x_mixed
+                };
+                self.encode_q8_linear(
+                    &enc,
+                    qkv_in,
+                    0,
+                    w.qkv,
+                    &state.scratch.qkvz,
+                    0,
+                    9216,
+                    2048,
+                    t_len,
+                )?;
+                self.encode_bf16_linear(
                     &enc,
                     &state.scratch.x_mixed,
-                    0,
-                    &state.scratch.moe_x_rot,
-                    0,
-                    t_len,
+                    w.idx_qk,
+                    &state.scratch.idx_qk,
+                    640,
                     2048,
+                    t_len,
+                    false,
                 )?;
-                MetalContext::barrier_buffers(&enc, &[state.scratch.moe_x_rot.raw()]);
-                &state.scratch.moe_x_rot
-            } else {
-                &state.scratch.x_mixed
-            };
-            self.encode_q8_linear(
-                &enc,
-                qkv_in,
-                0,
-                w.qkv,
-                &state.scratch.qkvz,
-                0,
-                9216,
-                2048,
-                t_len,
-            )?;
-            self.encode_bf16_linear(
-                &enc,
-                &state.scratch.x_mixed,
-                w.idx_qk,
-                &state.scratch.idx_qk,
-                640,
-                2048,
-                t_len,
-                false,
-            )?;
-            MetalContext::barrier_buffers(
-                &enc,
-                &[state.scratch.qkvz.raw(), state.scratch.idx_qk.raw()],
-            );
+                MetalContext::barrier_buffers(
+                    &enc,
+                    &[state.scratch.qkvz.raw(), state.scratch.idx_qk.raw()],
+                );
+            }
         }
 
         let qsa = &mut state.qsa[w.qsa_idx];
@@ -16870,5 +17600,267 @@ mod tests {
             got_split, expected,
             "qsa_indexer_score_topk_split_p1+merge at k_sel=1024 must match exact CPU top-1024"
         );
+    }
+
+    #[test]
+    fn q8_gemv_2row_m3_apple9_gate_and_live_metal_0ulp_parity() {
+        // 1. Verify Apple9+ (`arch_gen >= 15`) shape gate for `(>=8192, 2048)` and `(2048, 4096)`.
+        assert!(!should_use_q8_gemv_2row_m3(13, 12288, 2048));
+        assert!(!should_use_q8_gemv_2row_m3(14, 12288, 2048));
+        assert!(should_use_q8_gemv_2row_m3(15, 8192, 2048));
+        assert!(should_use_q8_gemv_2row_m3(15, 9216, 2048));
+        assert!(should_use_q8_gemv_2row_m3(15, 12288, 2048));
+        assert!(should_use_q8_gemv_2row_m3(15, 2048, 4096));
+        assert!(should_use_q8_gemv_2row_m3(16, 12288, 2048));
+        assert!(!should_use_q8_gemv_2row_m3(15, 4096, 2048));
+        assert!(!should_use_q8_gemv_2row_m3(15, 512, 2048));
+        assert!(!should_use_q8_gemv_2row_m3(15, 2048, 2048));
+
+        // 2. Live Metal GPU 0-ULP bit-exact parity against `q8_gemv_t1` across all target + edge shapes!
+        let Some(ctx) = test_metal_ctx() else {
+            return;
+        };
+        let pso_ref = ctx.pipeline("q8_gemv_t1").unwrap();
+        let pso_m3 = ctx.pipeline("q8_gemv_2row_m3").unwrap();
+
+        let mut seed = 0xA991_E903_BEEF_CAFEu64;
+        for &(m, n) in &[
+            (135usize, 640usize),
+            (2048, 4096),
+            (8192, 2048),
+            (9216, 2048),
+            (12288, 2048),
+        ] {
+            let n_groups = n / 128;
+            let mut x_host = vec![0u16; n];
+            for v in &mut x_host {
+                *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.5);
+            }
+            let mut q_host = vec![0u8; m * n];
+            for v in &mut q_host {
+                *v = ((lcg_next(&mut seed) * 0.5 + 0.5) * 254.0) as u8;
+            }
+            let mut s_host = vec![0u16; m * n_groups];
+            for v in &mut s_host {
+                *v = f16::from_f32(0.002 + 0.01 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+            }
+
+            let x_buf = MtlBuffer::from_slice(&ctx.device, &x_host).unwrap();
+            let q_buf = MtlBuffer::from_slice(&ctx.device, &q_host).unwrap();
+            let s_buf = MtlBuffer::from_slice(&ctx.device, &s_host).unwrap();
+            let y_ref = MtlBuffer::alloc(&ctx.device, m * 2).unwrap();
+            let y_m3 = MtlBuffer::alloc(&ctx.device, m * 2).unwrap();
+
+            let p = Q8GemvParams {
+                m: m as u32,
+                n: n as u32,
+                b: 1,
+                out_f32: 0,
+            };
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_ref,
+                &[
+                    (x_buf.raw(), 0),
+                    (q_buf.raw(), 0),
+                    (s_buf.raw(), 0),
+                    (y_ref.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&p))],
+                (m.div_ceil(8), 1, 1),
+                (128, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                &enc,
+                pso_m3,
+                &[
+                    (x_buf.raw(), 0),
+                    (q_buf.raw(), 0),
+                    (s_buf.raw(), 0),
+                    (y_m3.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&p))],
+                (m.div_ceil(2), 1, 1),
+                (128, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+
+            let ref_s = y_ref.as_slice::<u16>(m);
+            let m3_s = y_m3.as_slice::<u16>(m);
+            for i in 0..m {
+                assert_eq!(
+                    m3_s[i], ref_s[i],
+                    "q8_gemv_2row_m3 must be 0-ULP bit-identical to q8_gemv_t1 at (M={m}, N={n}) row={i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn causal_chunk_pair_ane_pipeline_scheduling_and_parity() {
+        use crate::ane::CausalChunkPair;
+        // 1. Scheduling verification across pp512, pp1024, pp2048, and non-multiple prompts.
+        let p1024 = plan_causal_chunk_pairs(1024, 512, true);
+        assert!(p1024.has_pairs());
+        assert_eq!(p1024.chunk_len, 512);
+        assert!(PupAnePrefill::is_bucket(p1024.chunk_len));
+        assert_eq!(
+            p1024.pairs,
+            vec![CausalChunkPair {
+                chunk0_start: 0,
+                chunk0_len: 512,
+                chunk1_start: 512,
+                chunk1_len: 512,
+            }]
+        );
+        assert_eq!(p1024.tail_len, 0);
+
+        let p2048 = plan_causal_chunk_pairs(2048, 512, true);
+        assert_eq!(p2048.pairs.len(), 2);
+        assert_eq!(p2048.tail_len, 0);
+
+        // 2. Live ANE/GPU chunk-pair projection overlap parity (skips gracefully if ANE unavailable).
+        let Some(mut ctx) = test_metal_ctx() else {
+            return;
+        };
+        let Ok(rt) = AneRuntime::new() else {
+            return;
+        };
+        let Ok(bridge) = AneBridgePipelines::compile(&mut ctx) else {
+            return;
+        };
+        let mut db = AneDoubleBufPool::new(rt);
+        let t_len = 256usize;
+        let k_dim = 2048usize;
+        let m_full = 1024usize;
+        let ane_rows = 512usize;
+        let gpu_rows = m_full - ane_rows;
+        if db
+            .prepare_next_slot(&ctx.device, t_len, k_dim, ane_rows, 1, 1)
+            .is_err()
+        {
+            return;
+        }
+
+        let mut seed = 0x2B73_D25A_6808_1024u64;
+        let mut x0_host = vec![0u16; t_len * k_dim];
+        let mut x1_host = vec![0u16; t_len * k_dim];
+        for v in &mut x0_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.2);
+        }
+        for v in &mut x1_host {
+            *v = f32_to_bf16_rne(lcg_next(&mut seed) * 0.2);
+        }
+        let mut q_host = vec![0u8; m_full * k_dim];
+        for v in &mut q_host {
+            *v = ((lcg_next(&mut seed) * 0.5 + 0.5) * 254.0) as u8;
+        }
+        let mut s_host = vec![0u16; m_full * (k_dim / 128)];
+        for v in &mut s_host {
+            *v = f16::from_f32(0.002 + 0.006 * (lcg_next(&mut seed) * 0.5 + 0.5)).to_bits();
+        }
+
+        let x0_buf = MtlBuffer::from_slice(&ctx.device, &x0_host).unwrap();
+        let x1_buf = MtlBuffer::from_slice(&ctx.device, &x1_host).unwrap();
+        let q_buf = MtlBuffer::from_slice(&ctx.device, &q_host).unwrap();
+        let s_buf = MtlBuffer::from_slice(&ctx.device, &s_host).unwrap();
+        let y0_gpu = MtlBuffer::alloc(&ctx.device, t_len * m_full * 2).unwrap();
+        let y1_ref = MtlBuffer::alloc(&ctx.device, t_len * m_full * 2).unwrap();
+        let y1_pipe = MtlBuffer::alloc(&ctx.device, t_len * m_full * 2).unwrap();
+
+        // Prepare `chunk_1` ANE slice & launch asynchronously while GPU runs full `chunk_0`!
+        let (slot, pref) = db
+            .prepare_next_slot(&ctx.device, t_len, k_dim, ane_rows, 1, 1)
+            .unwrap();
+        let x_surf = pref.x_surfs()[0].mtl_buf().clone();
+        let w_surf = pref.w_surfs()[0].mtl_buf().clone();
+        let cb_prep = ctx.new_command_buffer();
+        let enc_prep = MetalContext::new_serial_encoder(&cb_prep);
+        bridge.encode_bf16_to_fp16_tile(&enc_prep, &x1_buf, 0, &x_surf, t_len, k_dim, 0, k_dim);
+        bridge
+            .encode_dequant_q8_tile(
+                &enc_prep, &q_buf, 0, &s_buf, 0, &w_surf, m_full, k_dim, gpu_rows, 0, ane_rows,
+                k_dim,
+            )
+            .unwrap();
+        enc_prep.endEncoding();
+        cb_prep.commit();
+        cb_prep.waitUntilCompleted();
+
+        let frame = db.submit_eval_async(slot, 1);
+
+        // Concurrently run GPU `chunk_0` + reference `chunk_1`!
+        let pso_gemm = ctx.pipeline("q8_gemm_prefill").unwrap();
+        let p_full = Q8GemvParams {
+            m: m_full as u32,
+            n: k_dim as u32,
+            b: t_len as u32,
+            out_f32: 0,
+        };
+        let cb_gpu = ctx.new_command_buffer();
+        let enc_gpu = MetalContext::new_serial_encoder(&cb_gpu);
+        MetalContext::dispatch_2d(
+            &enc_gpu,
+            pso_gemm,
+            &[(x0_buf.raw(), 0), (q_buf.raw(), 0), (s_buf.raw(), 0), (y0_gpu.raw(), 0)],
+            &[(4, bytemuck::bytes_of(&p_full))],
+            (m_full.div_ceil(64), t_len.div_ceil(32), 1),
+            (128, 1, 1),
+        );
+        MetalContext::dispatch_2d(
+            &enc_gpu,
+            pso_gemm,
+            &[(x1_buf.raw(), 0), (q_buf.raw(), 0), (s_buf.raw(), 0), (y1_ref.raw(), 0)],
+            &[(4, bytemuck::bytes_of(&p_full))],
+            (m_full.div_ceil(64), t_len.div_ceil(32), 1),
+            (128, 1, 1),
+        );
+        enc_gpu.endEncoding();
+        cb_gpu.commit();
+
+        let _ = db.wait_eval(frame).unwrap();
+        let y_ane = db.slot(slot).y_surfs()[0].mtl_buf().clone();
+
+        // Combine `chunk_1`'s GPU `[0..gpu_rows)` + overlapped ANE `[gpu_rows..m_full)`.
+        let p_top = Q8GemvParams {
+            m: gpu_rows as u32,
+            n: k_dim as u32,
+            b: t_len as u32,
+            out_f32: m_full as u32,
+        };
+        let cb_c1 = ctx.new_command_buffer();
+        let enc_c1 = MetalContext::new_serial_encoder(&cb_c1);
+        MetalContext::dispatch_2d(
+            &enc_c1,
+            pso_gemm,
+            &[(x1_buf.raw(), 0), (q_buf.raw(), 0), (s_buf.raw(), 0), (y1_pipe.raw(), 0)],
+            &[(4, bytemuck::bytes_of(&p_top))],
+            (gpu_rows.div_ceil(64), t_len.div_ceil(32), 1),
+            (128, 1, 1),
+        );
+        bridge.encode_accum_fp16_to_bf16(
+            &enc_c1, &y_ane, &y1_pipe, 0, t_len, m_full, gpu_rows, ane_rows, ane_rows, false,
+        );
+        enc_c1.endEncoding();
+        cb_c1.commit();
+        cb_c1.waitUntilCompleted();
+
+        let r = y1_ref.as_slice::<u16>(t_len * m_full);
+        let o = y1_pipe.as_slice::<u16>(t_len * m_full);
+        let mut max_rel = 0.0f32;
+        for (&a, &b) in r.iter().zip(o.iter()) {
+            let fa = bf16_to_f32(a);
+            let fb = bf16_to_f32(b);
+            max_rel = max_rel.max((fa - fb).abs() / fa.abs().max(1.0));
+        }
+        assert!(
+            max_rel < 2e-2,
+            "causal chunk-pair overlapped ANE/GPU projection parity max_rel={max_rel:.4}"
+        );
+        db.reclaim();
     }
 }

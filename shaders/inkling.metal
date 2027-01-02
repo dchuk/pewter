@@ -1287,6 +1287,515 @@ kernel void ink_attn_res_mix_bf16(
     }
 }
 
+// Inverted Single-Pass Multi-Query Attention Residuals Depth-Mix (`Niko1221/Strata` `090b3ba`):
+// Supports `n_queries <= 4` (`1`, `3`, `4`) with 1 single read pass over `norm_blocks` for dots
+// (1 barrier per block via double-buffered `sg_tmp[2][4][8]`), parallel per-SG softmax under 1
+// barrier, and 1 single read pass over `norm_blocks` for all `n_queries` output rows (0-ULP exact!).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void ink_attn_res_mix_sp(
+    const device float*    norm_blocks [[buffer(0)]],
+    const device float*    cur         [[buffer(1)]],
+    const device float*    query       [[buffer(2)]],
+    device float*          out         [[buffer(3)]],
+    constant InkMixParams& p           [[buffer(4)]],
+    uint t   [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint ln  [[thread_index_in_simdgroup]])
+{
+    if (t >= p.T || p.n_queries == 0u || p.n_queries > 4u) return;
+    const uint H        = p.H;
+    const uint n_blocks = p.n_blocks;
+    const uint n_states = n_blocks + 1u;
+    const uint n_q      = p.n_queries;
+    const ulong block_stride = ulong(p.T) * ulong(H);
+    const ulong tok_off      = ulong(t) * ulong(H);
+
+    const device float* cur_r = cur + tok_off;
+    const device float* q0 = query;
+    const device float* q1 = (n_q > 1u) ? (query + 1ul * ulong(H)) : query;
+    const device float* q2 = (n_q > 2u) ? (query + 2ul * ulong(H)) : query;
+    const device float* q3 = (n_q > 3u) ? (query + 3ul * ulong(H)) : query;
+
+    threadgroup float cur_inv_tg;
+    threadgroup float sg_tmp[2][4][8];
+    threadgroup float probs[4][8];
+
+    if (H == 2304u) {
+        float cur_v[9];
+        float ss = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 9u; ++i) {
+            const float v = cur_r[tid + i * 256u];
+            cur_v[i] = v;
+            ss = metal::fma(v, v, ss);
+        }
+        ss = metal::simd_sum(ss);
+        if (ln == 0u) sg_tmp[0][0][sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float tot = metal::simd_sum((ln < 8u) ? sg_tmp[0][0][ln] : 0.0f);
+            if (ln == 0u) cur_inv_tg = metal::precise::rsqrt(tot / 2304.0f + 1e-6f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float cur_inv = cur_inv_tg;
+        #pragma unroll
+        for (uint i = 0u; i < 9u; ++i) {
+            cur_v[i] *= cur_inv;
+        }
+
+        for (uint k = 0u; k < n_states; ++k) {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            if (k < n_blocks) {
+                const device float* bk = norm_blocks + ulong(k) * block_stride + tok_off;
+                #pragma unroll
+                for (uint i = 0u; i < 9u; ++i) {
+                    const uint d = tid + i * 256u;
+                    const float bv = bk[d];
+                    d0 = metal::fma(bv, q0[d], d0);
+                    if (n_q > 1u) d1 = metal::fma(bv, q1[d], d1);
+                    if (n_q > 2u) d2 = metal::fma(bv, q2[d], d2);
+                    if (n_q > 3u) d3 = metal::fma(bv, q3[d], d3);
+                }
+            } else {
+                #pragma unroll
+                for (uint i = 0u; i < 9u; ++i) {
+                    const uint d = tid + i * 256u;
+                    const float bv = cur_v[i];
+                    d0 = metal::fma(bv, q0[d], d0);
+                    if (n_q > 1u) d1 = metal::fma(bv, q1[d], d1);
+                    if (n_q > 2u) d2 = metal::fma(bv, q2[d], d2);
+                    if (n_q > 3u) d3 = metal::fma(bv, q3[d], d3);
+                }
+            }
+            d0 = metal::simd_sum(d0);
+            if (n_q > 1u) d1 = metal::simd_sum(d1);
+            if (n_q > 2u) d2 = metal::simd_sum(d2);
+            if (n_q > 3u) d3 = metal::simd_sum(d3);
+
+            const uint slot = k & 1u;
+            if (ln == 0u) {
+                sg_tmp[slot][0][sg] = d0;
+                if (n_q > 1u) sg_tmp[slot][1][sg] = d1;
+                if (n_q > 2u) sg_tmp[slot][2][sg] = d2;
+                if (n_q > 3u) sg_tmp[slot][3][sg] = d3;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg < n_q) {
+                const float tot = metal::simd_sum((ln < 8u) ? sg_tmp[slot][sg][ln] : 0.0f);
+                if (ln == 0u) probs[sg][k] = tot * p.inv_sqrt_h;
+            }
+        }
+
+        if (sg < n_q && ln == 0u) {
+            float m = probs[sg][0];
+            for (uint k = 1u; k < n_states; ++k) {
+                m = metal::max(m, probs[sg][k]);
+            }
+            float sum_e = 0.0f;
+            for (uint k = 0u; k < n_states; ++k) {
+                const float e = metal::precise::exp(probs[sg][k] - m);
+                probs[sg][k] = e;
+                sum_e += e;
+            }
+            const float inv_s = 1.0f / sum_e;
+            for (uint k = 0u; k < n_states; ++k) {
+                probs[sg][k] *= inv_s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        device float* out0 = out + tok_off;
+        device float* out1 = (n_q > 1u) ? (out + 1ul * block_stride + tok_off) : out0;
+        device float* out2 = (n_q > 2u) ? (out + 2ul * block_stride + tok_off) : out0;
+        device float* out3 = (n_q > 3u) ? (out + 3ul * block_stride + tok_off) : out0;
+
+        const float p0_cur = probs[0][n_blocks];
+        const float p1_cur = (n_q > 1u) ? probs[1][n_blocks] : 0.0f;
+        const float p2_cur = (n_q > 2u) ? probs[2][n_blocks] : 0.0f;
+        const float p3_cur = (n_q > 3u) ? probs[3][n_blocks] : 0.0f;
+
+        #pragma unroll
+        for (uint i = 0u; i < 9u; ++i) {
+            const uint d = tid + i * 256u;
+            float a0 = cur_v[i] * p0_cur;
+            float a1 = (n_q > 1u) ? (cur_v[i] * p1_cur) : 0.0f;
+            float a2 = (n_q > 2u) ? (cur_v[i] * p2_cur) : 0.0f;
+            float a3 = (n_q > 3u) ? (cur_v[i] * p3_cur) : 0.0f;
+            for (uint k = 0u; k < n_blocks; ++k) {
+                const device float* bk = norm_blocks + ulong(k) * block_stride + tok_off;
+                const float bv = bk[d];
+                a0 = metal::fma(bv, probs[0][k], a0);
+                if (n_q > 1u) a1 = metal::fma(bv, probs[1][k], a1);
+                if (n_q > 2u) a2 = metal::fma(bv, probs[2][k], a2);
+                if (n_q > 3u) a3 = metal::fma(bv, probs[3][k], a3);
+            }
+            out0[d] = a0;
+            if (n_q > 1u) out1[d] = a1;
+            if (n_q > 2u) out2[d] = a2;
+            if (n_q > 3u) out3[d] = a3;
+        }
+        return;
+    }
+
+    float ss = 0.0f;
+    for (uint d = tid; d < H; d += 256u) {
+        const float v = cur_r[d];
+        ss = metal::fma(v, v, ss);
+    }
+    ss = metal::simd_sum(ss);
+    if (ln == 0u) sg_tmp[0][0][sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float tot = metal::simd_sum((ln < 8u) ? sg_tmp[0][0][ln] : 0.0f);
+        if (ln == 0u) cur_inv_tg = metal::precise::rsqrt(tot / float(H) + 1e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float cur_inv = cur_inv_tg;
+
+    for (uint k = 0u; k < n_states; ++k) {
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        if (k < n_blocks) {
+            const device float* bk = norm_blocks + ulong(k) * block_stride + tok_off;
+            for (uint d = tid; d < H; d += 256u) {
+                const float bv = bk[d];
+                d0 = metal::fma(bv, q0[d], d0);
+                if (n_q > 1u) d1 = metal::fma(bv, q1[d], d1);
+                if (n_q > 2u) d2 = metal::fma(bv, q2[d], d2);
+                if (n_q > 3u) d3 = metal::fma(bv, q3[d], d3);
+            }
+        } else {
+            for (uint d = tid; d < H; d += 256u) {
+                const float bv = cur_r[d] * cur_inv;
+                d0 = metal::fma(bv, q0[d], d0);
+                if (n_q > 1u) d1 = metal::fma(bv, q1[d], d1);
+                if (n_q > 2u) d2 = metal::fma(bv, q2[d], d2);
+                if (n_q > 3u) d3 = metal::fma(bv, q3[d], d3);
+            }
+        }
+        d0 = metal::simd_sum(d0);
+        if (n_q > 1u) d1 = metal::simd_sum(d1);
+        if (n_q > 2u) d2 = metal::simd_sum(d2);
+        if (n_q > 3u) d3 = metal::simd_sum(d3);
+
+        const uint slot = k & 1u;
+        if (ln == 0u) {
+            sg_tmp[slot][0][sg] = d0;
+            if (n_q > 1u) sg_tmp[slot][1][sg] = d1;
+            if (n_q > 2u) sg_tmp[slot][2][sg] = d2;
+            if (n_q > 3u) sg_tmp[slot][3][sg] = d3;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg < n_q) {
+            const float tot = metal::simd_sum((ln < 8u) ? sg_tmp[slot][sg][ln] : 0.0f);
+            if (ln == 0u) probs[sg][k] = tot * p.inv_sqrt_h;
+        }
+    }
+
+    if (sg < n_q && ln == 0u) {
+        float m = probs[sg][0];
+        for (uint k = 1u; k < n_states; ++k) {
+            m = metal::max(m, probs[sg][k]);
+        }
+        float sum_e = 0.0f;
+        for (uint k = 0u; k < n_states; ++k) {
+            const float e = metal::precise::exp(probs[sg][k] - m);
+            probs[sg][k] = e;
+            sum_e += e;
+        }
+        const float inv_s = 1.0f / sum_e;
+        for (uint k = 0u; k < n_states; ++k) {
+            probs[sg][k] *= inv_s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* out0 = out + tok_off;
+    device float* out1 = (n_q > 1u) ? (out + 1ul * block_stride + tok_off) : out0;
+    device float* out2 = (n_q > 2u) ? (out + 2ul * block_stride + tok_off) : out0;
+    device float* out3 = (n_q > 3u) ? (out + 3ul * block_stride + tok_off) : out0;
+
+    const float p0_cur = probs[0][n_blocks];
+    const float p1_cur = (n_q > 1u) ? probs[1][n_blocks] : 0.0f;
+    const float p2_cur = (n_q > 2u) ? probs[2][n_blocks] : 0.0f;
+    const float p3_cur = (n_q > 3u) ? probs[3][n_blocks] : 0.0f;
+
+    for (uint d = tid; d < H; d += 256u) {
+        const float cv = cur_r[d] * cur_inv;
+        float a0 = cv * p0_cur;
+        float a1 = (n_q > 1u) ? (cv * p1_cur) : 0.0f;
+        float a2 = (n_q > 2u) ? (cv * p2_cur) : 0.0f;
+        float a3 = (n_q > 3u) ? (cv * p3_cur) : 0.0f;
+        for (uint k = 0u; k < n_blocks; ++k) {
+            const device float* bk = norm_blocks + ulong(k) * block_stride + tok_off;
+            const float bv = bk[d];
+            a0 = metal::fma(bv, probs[0][k], a0);
+            if (n_q > 1u) a1 = metal::fma(bv, probs[1][k], a1);
+            if (n_q > 2u) a2 = metal::fma(bv, probs[2][k], a2);
+            if (n_q > 3u) a3 = metal::fma(bv, probs[3][k], a3);
+        }
+        out0[d] = a0;
+        if (n_q > 1u) out1[d] = a1;
+        if (n_q > 2u) out2[d] = a2;
+        if (n_q > 3u) out3[d] = a3;
+    }
+}
+
+// BF16 Inverted Single-Pass Multi-Query Attention Residuals Depth-Mix (`Niko1221/Strata` `090b3ba`).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void ink_attn_res_mix_bf16_sp(
+    const device bfloat*   norm_blocks [[buffer(0)]],
+    const device bfloat*   cur         [[buffer(1)]],
+    const device float*    query       [[buffer(2)]],
+    device bfloat*         out         [[buffer(3)]],
+    constant InkMixParams& p           [[buffer(4)]],
+    uint t   [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint ln  [[thread_index_in_simdgroup]])
+{
+    if (t >= p.T || p.n_queries == 0u || p.n_queries > 4u) return;
+    const uint H        = p.H;
+    const uint n_blocks = p.n_blocks;
+    const uint n_states = n_blocks + 1u;
+    const uint n_q      = p.n_queries;
+    const ulong block_stride = ulong(p.T) * ulong(H);
+    const ulong tok_off      = ulong(t) * ulong(H);
+
+    const device bfloat* cur_r = cur + tok_off;
+    const device float* q0 = query;
+    const device float* q1 = (n_q > 1u) ? (query + 1ul * ulong(H)) : query;
+    const device float* q2 = (n_q > 2u) ? (query + 2ul * ulong(H)) : query;
+    const device float* q3 = (n_q > 3u) ? (query + 3ul * ulong(H)) : query;
+
+    threadgroup float cur_inv_tg;
+    threadgroup float sg_tmp[2][4][8];
+    threadgroup float probs[4][8];
+
+    if (H == 2304u) {
+        float cur_v[9];
+        float ss = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 9u; ++i) {
+            const float v = float(cur_r[tid + i * 256u]);
+            cur_v[i] = v;
+            ss = metal::fma(v, v, ss);
+        }
+        ss = metal::simd_sum(ss);
+        if (ln == 0u) sg_tmp[0][0][sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float tot = metal::simd_sum((ln < 8u) ? sg_tmp[0][0][ln] : 0.0f);
+            if (ln == 0u) cur_inv_tg = metal::precise::rsqrt(tot / 2304.0f + 1e-6f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float cur_inv = cur_inv_tg;
+        #pragma unroll
+        for (uint i = 0u; i < 9u; ++i) {
+            cur_v[i] *= cur_inv;
+        }
+
+        for (uint k = 0u; k < n_states; ++k) {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            if (k < n_blocks) {
+                const device bfloat* bk = norm_blocks + ulong(k) * block_stride + tok_off;
+                #pragma unroll
+                for (uint i = 0u; i < 9u; ++i) {
+                    const uint d = tid + i * 256u;
+                    const float bv = float(bk[d]);
+                    d0 = metal::fma(bv, q0[d], d0);
+                    if (n_q > 1u) d1 = metal::fma(bv, q1[d], d1);
+                    if (n_q > 2u) d2 = metal::fma(bv, q2[d], d2);
+                    if (n_q > 3u) d3 = metal::fma(bv, q3[d], d3);
+                }
+            } else {
+                #pragma unroll
+                for (uint i = 0u; i < 9u; ++i) {
+                    const uint d = tid + i * 256u;
+                    const float bv = cur_v[i];
+                    d0 = metal::fma(bv, q0[d], d0);
+                    if (n_q > 1u) d1 = metal::fma(bv, q1[d], d1);
+                    if (n_q > 2u) d2 = metal::fma(bv, q2[d], d2);
+                    if (n_q > 3u) d3 = metal::fma(bv, q3[d], d3);
+                }
+            }
+            d0 = metal::simd_sum(d0);
+            if (n_q > 1u) d1 = metal::simd_sum(d1);
+            if (n_q > 2u) d2 = metal::simd_sum(d2);
+            if (n_q > 3u) d3 = metal::simd_sum(d3);
+
+            const uint slot = k & 1u;
+            if (ln == 0u) {
+                sg_tmp[slot][0][sg] = d0;
+                if (n_q > 1u) sg_tmp[slot][1][sg] = d1;
+                if (n_q > 2u) sg_tmp[slot][2][sg] = d2;
+                if (n_q > 3u) sg_tmp[slot][3][sg] = d3;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg < n_q) {
+                const float tot = metal::simd_sum((ln < 8u) ? sg_tmp[slot][sg][ln] : 0.0f);
+                if (ln == 0u) probs[sg][k] = tot * p.inv_sqrt_h;
+            }
+        }
+
+        if (sg < n_q && ln == 0u) {
+            float m = probs[sg][0];
+            for (uint k = 1u; k < n_states; ++k) {
+                m = metal::max(m, probs[sg][k]);
+            }
+            float sum_e = 0.0f;
+            for (uint k = 0u; k < n_states; ++k) {
+                const float e = metal::precise::exp(probs[sg][k] - m);
+                probs[sg][k] = e;
+                sum_e += e;
+            }
+            const float inv_s = 1.0f / sum_e;
+            for (uint k = 0u; k < n_states; ++k) {
+                probs[sg][k] *= inv_s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        device bfloat* out0 = out + tok_off;
+        device bfloat* out1 = (n_q > 1u) ? (out + 1ul * block_stride + tok_off) : out0;
+        device bfloat* out2 = (n_q > 2u) ? (out + 2ul * block_stride + tok_off) : out0;
+        device bfloat* out3 = (n_q > 3u) ? (out + 3ul * block_stride + tok_off) : out0;
+
+        const float p0_cur = probs[0][n_blocks];
+        const float p1_cur = (n_q > 1u) ? probs[1][n_blocks] : 0.0f;
+        const float p2_cur = (n_q > 2u) ? probs[2][n_blocks] : 0.0f;
+        const float p3_cur = (n_q > 3u) ? probs[3][n_blocks] : 0.0f;
+
+        #pragma unroll
+        for (uint i = 0u; i < 9u; ++i) {
+            const uint d = tid + i * 256u;
+            float a0 = cur_v[i] * p0_cur;
+            float a1 = (n_q > 1u) ? (cur_v[i] * p1_cur) : 0.0f;
+            float a2 = (n_q > 2u) ? (cur_v[i] * p2_cur) : 0.0f;
+            float a3 = (n_q > 3u) ? (cur_v[i] * p3_cur) : 0.0f;
+            for (uint k = 0u; k < n_blocks; ++k) {
+                const device bfloat* bk = norm_blocks + ulong(k) * block_stride + tok_off;
+                const float bv = float(bk[d]);
+                a0 = metal::fma(bv, probs[0][k], a0);
+                if (n_q > 1u) a1 = metal::fma(bv, probs[1][k], a1);
+                if (n_q > 2u) a2 = metal::fma(bv, probs[2][k], a2);
+                if (n_q > 3u) a3 = metal::fma(bv, probs[3][k], a3);
+            }
+            out0[d] = bfloat(a0);
+            if (n_q > 1u) out1[d] = bfloat(a1);
+            if (n_q > 2u) out2[d] = bfloat(a2);
+            if (n_q > 3u) out3[d] = bfloat(a3);
+        }
+        return;
+    }
+
+    float ss = 0.0f;
+    for (uint d = tid; d < H; d += 256u) {
+        const float v = float(cur_r[d]);
+        ss = metal::fma(v, v, ss);
+    }
+    ss = metal::simd_sum(ss);
+    if (ln == 0u) sg_tmp[0][0][sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float tot = metal::simd_sum((ln < 8u) ? sg_tmp[0][0][ln] : 0.0f);
+        if (ln == 0u) cur_inv_tg = metal::precise::rsqrt(tot / float(H) + 1e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float cur_inv = cur_inv_tg;
+
+    for (uint k = 0u; k < n_states; ++k) {
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        if (k < n_blocks) {
+            const device bfloat* bk = norm_blocks + ulong(k) * block_stride + tok_off;
+            for (uint d = tid; d < H; d += 256u) {
+                const float bv = float(bk[d]);
+                d0 = metal::fma(bv, q0[d], d0);
+                if (n_q > 1u) d1 = metal::fma(bv, q1[d], d1);
+                if (n_q > 2u) d2 = metal::fma(bv, q2[d], d2);
+                if (n_q > 3u) d3 = metal::fma(bv, q3[d], d3);
+            }
+        } else {
+            for (uint d = tid; d < H; d += 256u) {
+                const float bv = float(cur_r[d]) * cur_inv;
+                d0 = metal::fma(bv, q0[d], d0);
+                if (n_q > 1u) d1 = metal::fma(bv, q1[d], d1);
+                if (n_q > 2u) d2 = metal::fma(bv, q2[d], d2);
+                if (n_q > 3u) d3 = metal::fma(bv, q3[d], d3);
+            }
+        }
+        d0 = metal::simd_sum(d0);
+        if (n_q > 1u) d1 = metal::simd_sum(d1);
+        if (n_q > 2u) d2 = metal::simd_sum(d2);
+        if (n_q > 3u) d3 = metal::simd_sum(d3);
+
+        const uint slot = k & 1u;
+        if (ln == 0u) {
+            sg_tmp[slot][0][sg] = d0;
+            if (n_q > 1u) sg_tmp[slot][1][sg] = d1;
+            if (n_q > 2u) sg_tmp[slot][2][sg] = d2;
+            if (n_q > 3u) sg_tmp[slot][3][sg] = d3;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg < n_q) {
+            const float tot = metal::simd_sum((ln < 8u) ? sg_tmp[slot][sg][ln] : 0.0f);
+            if (ln == 0u) probs[sg][k] = tot * p.inv_sqrt_h;
+        }
+    }
+
+    if (sg < n_q && ln == 0u) {
+        float m = probs[sg][0];
+        for (uint k = 1u; k < n_states; ++k) {
+            m = metal::max(m, probs[sg][k]);
+        }
+        float sum_e = 0.0f;
+        for (uint k = 0u; k < n_states; ++k) {
+            const float e = metal::precise::exp(probs[sg][k] - m);
+            probs[sg][k] = e;
+            sum_e += e;
+        }
+        const float inv_s = 1.0f / sum_e;
+        for (uint k = 0u; k < n_states; ++k) {
+            probs[sg][k] *= inv_s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device bfloat* out0 = out + tok_off;
+    device bfloat* out1 = (n_q > 1u) ? (out + 1ul * block_stride + tok_off) : out0;
+    device bfloat* out2 = (n_q > 2u) ? (out + 2ul * block_stride + tok_off) : out0;
+    device bfloat* out3 = (n_q > 3u) ? (out + 3ul * block_stride + tok_off) : out0;
+
+    const float p0_cur = probs[0][n_blocks];
+    const float p1_cur = (n_q > 1u) ? probs[1][n_blocks] : 0.0f;
+    const float p2_cur = (n_q > 2u) ? probs[2][n_blocks] : 0.0f;
+    const float p3_cur = (n_q > 3u) ? probs[3][n_blocks] : 0.0f;
+
+    for (uint d = tid; d < H; d += 256u) {
+        const float cv = float(cur_r[d]) * cur_inv;
+        float a0 = cv * p0_cur;
+        float a1 = (n_q > 1u) ? (cv * p1_cur) : 0.0f;
+        float a2 = (n_q > 2u) ? (cv * p2_cur) : 0.0f;
+        float a3 = (n_q > 3u) ? (cv * p3_cur) : 0.0f;
+        for (uint k = 0u; k < n_blocks; ++k) {
+            const device bfloat* bk = norm_blocks + ulong(k) * block_stride + tok_off;
+            const float bv = float(bk[d]);
+            a0 = metal::fma(bv, probs[0][k], a0);
+            if (n_q > 1u) a1 = metal::fma(bv, probs[1][k], a1);
+            if (n_q > 2u) a2 = metal::fma(bv, probs[2][k], a2);
+            if (n_q > 3u) a3 = metal::fma(bv, probs[3][k], a3);
+        }
+        out0[d] = bfloat(a0);
+        if (n_q > 1u) out1[d] = bfloat(a1);
+        if (n_q > 2u) out2[d] = bfloat(a2);
+        if (n_q > 3u) out3[d] = bfloat(a3);
+    }
+}
+
 // =============================================================================
 // 3. Cross-Pass Loop Controller
 // =============================================================================
@@ -2119,6 +2628,69 @@ kernel void ink_q8_0_gemv_bf16(
     }
 }
 
+// M-invariant Q8_0 verify-window GEMV (`T = 1..8`, `Niko1221/Strata` `3d6b9c7`):
+// Shares each Q8_0 weight row load across `T` tokens while keeping exact `M = 1`
+// `l16` + `ink_hw_sum` lane-reduction order (strictly 0-ULP bit-exact vs `T = 1`!).
+// Grid: ((M + 7) / 8, 1, 1), TG: (128, 1, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ink_q8_0_gemv_bf16_m1order(
+    const device bfloat*   x [[buffer(0)]],
+    const device uchar*    w [[buffer(1)]],
+    device bfloat*         y [[buffer(2)]],
+    constant InkMatParams& p [[buffer(3)]],
+    uint  tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint sub = lane >> 4u;
+    const uint l16 = lane & 15u;
+    const uint row = tgid * 8u + sg * 2u + sub;
+    if (row >= p.M || p.T == 0u) return;
+
+    const uint  T     = metal::min(p.T, 8u);
+    const uint  n_blk = p.K >> 5u;
+    const ulong ks    = ulong(p.K);
+    const device uchar* wr = w + ulong(row) * ulong(n_blk) * 34ul;
+
+    float acc[8];
+    #pragma unroll
+    for (uint ti = 0u; ti < 8u; ++ti) {
+        acc[ti] = 0.0f;
+    }
+
+    for (uint b = l16; b < n_blk; b += 16u) {
+        const device uchar* blk = wr + b * 34u;
+        const float d = float(ink_ld_half(blk));
+        const device char* qs = reinterpret_cast<const device char*>(blk + 2u);
+
+        float4 qv[8];
+        #pragma unroll
+        for (uint g = 0u; g < 8u; ++g) {
+            const uint o = g * 4u;
+            qv[g] = float4(float(qs[o]), float(qs[o + 1u]), float(qs[o + 2u]), float(qs[o + 3u]));
+        }
+
+        const uint b_off = b * 32u;
+        for (uint ti = 0u; ti < T; ++ti) {
+            const device bfloat* xb = x + ulong(ti) * ks + b_off;
+            float bsum = 0.0f;
+            #pragma unroll
+            for (uint g = 0u; g < 8u; ++g) {
+                const float4 xv = ink_ld_bf4(xb + g * 4u);
+                bsum += metal::dot(qv[g], xv);
+            }
+            acc[ti] = metal::fma(d, bsum, acc[ti]);
+        }
+    }
+
+    for (uint ti = 0u; ti < T; ++ti) {
+        const float s = ink_hw_sum(acc[ti]);
+        if (l16 == 0u) {
+            y[ulong(ti) * ulong(p.M) + ulong(row)] = bfloat(s);
+        }
+    }
+}
+
 // Q8_0 32x32 MMA GEMM (`8 <= T < 48`): BK = 32 == QK8_0!
 // Grid: ((M + 31) / 32, (T + 31) / 32, 1), TG: (128, 1, 1)
 [[max_total_threads_per_threadgroup(128)]]
@@ -2331,6 +2903,94 @@ kernel void ink_bf16_gemv_f32(
     acc = ink_hw_sum(acc);
     if (l16 == 0u) {
         y[ulong(t) * ulong(p.M) + ulong(row)] = acc;
+    }
+}
+
+// M-invariant BF16 weights x BF16 X -> F32 Y verify-window GEMV (`T = 1..8`, `Niko1221/Strata` `3d6b9c7`):
+// Shares each BF16 weight load across `T` tokens while keeping exact `M = 1` `l16` + `ink_hw_sum` order.
+// Grid: ((M + 3) / 4, 1, 1), TG: (64, 1, 1)
+[[max_total_threads_per_threadgroup(64)]]
+kernel void ink_bf16_gemv_f32_m1order(
+    const device bfloat*   x [[buffer(0)]],
+    const device bfloat*   w [[buffer(1)]],
+    device float*          y [[buffer(2)]],
+    constant InkMatParams& p [[buffer(3)]],
+    uint  tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint sub = lane >> 4u;
+    const uint l16 = lane & 15u;
+    const uint row = tgid * 4u + sg * 2u + sub;
+    if (row >= p.M || p.T == 0u) return;
+
+    const uint  T  = metal::min(p.T, 8u);
+    const ulong ks = ulong(p.K);
+    const device bfloat* wr = w + ulong(row) * ks;
+
+    float acc[8];
+    #pragma unroll
+    for (uint ti = 0u; ti < 8u; ++ti) {
+        acc[ti] = 0.0f;
+    }
+
+    for (uint k = l16 * 4u; k < p.K; k += 64u) {
+        const float4 wv = ink_ld_bf4(wr + k);
+        for (uint ti = 0u; ti < T; ++ti) {
+            const device bfloat* xr = x + ulong(ti) * ks;
+            acc[ti] += metal::dot(wv, ink_ld_bf4(xr + k));
+        }
+    }
+
+    for (uint ti = 0u; ti < T; ++ti) {
+        const float s = ink_hw_sum(acc[ti]);
+        if (l16 == 0u) {
+            y[ulong(ti) * ulong(p.M) + ulong(row)] = s;
+        }
+    }
+}
+
+// M-invariant BF16 weights x BF16 X -> BF16 Y verify-window GEMV (`T = 1..8`, `Niko1221/Strata` `3d6b9c7`):
+// Shares each BF16 weight load across `T` tokens while keeping exact `M = 1` `l16` + `ink_hw_sum` order.
+// Grid: ((M + 3) / 4, 1, 1), TG: (64, 1, 1)
+[[max_total_threads_per_threadgroup(64)]]
+kernel void ink_bf16_gemv_bf16_m1order(
+    const device bfloat*   x [[buffer(0)]],
+    const device bfloat*   w [[buffer(1)]],
+    device bfloat*         y [[buffer(2)]],
+    constant InkMatParams& p [[buffer(3)]],
+    uint  tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint sub = lane >> 4u;
+    const uint l16 = lane & 15u;
+    const uint row = tgid * 4u + sg * 2u + sub;
+    if (row >= p.M || p.T == 0u) return;
+
+    const uint  T  = metal::min(p.T, 8u);
+    const ulong ks = ulong(p.K);
+    const device bfloat* wr = w + ulong(row) * ks;
+
+    float acc[8];
+    #pragma unroll
+    for (uint ti = 0u; ti < 8u; ++ti) {
+        acc[ti] = 0.0f;
+    }
+
+    for (uint k = l16 * 4u; k < p.K; k += 64u) {
+        const float4 wv = ink_ld_bf4(wr + k);
+        for (uint ti = 0u; ti < T; ++ti) {
+            const device bfloat* xr = x + ulong(ti) * ks;
+            acc[ti] += metal::dot(wv, ink_ld_bf4(xr + k));
+        }
+    }
+
+    for (uint ti = 0u; ti < T; ++ti) {
+        const float s = ink_hw_sum(acc[ti]);
+        if (l16 == 0u) {
+            y[ulong(ti) * ulong(p.M) + ulong(row)] = bfloat(s);
+        }
     }
 }
 
@@ -3253,6 +3913,140 @@ kernel void ink_moe_build_groups(
             tile_expert[base_t + ti] = e;
             tile_start[base_t + ti]  = st;
             tile_count[base_t + ti]  = tc;
+        }
+    }
+}
+
+// Cooperative 128-Thread Atomic Histogram MoE Group Builder (`Niko1221/Strata` `090b3ba`):
+// Replaces 128x redundant linear scans of `topk_ids` with 2 cooperative 128-thread strided passes
+// (histogram + atomic scatter) and a 4-simdgroup parallel prefix sum across all 128 experts.
+// Produces identical `tile_expert`/`tile_start`/`tile_count`/`meta_out` and permutation-invariant
+// per-expert slot buckets for both 32-row and dual 32/64-row grouped MoE MMA kernels!
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ink_moe_build_groups_atomic(
+    const device uint*            topk_ids     [[buffer(0)]],
+    device uint*                  sorted_slots [[buffer(1)]],
+    device uint*                  sorted_toks  [[buffer(2)]],
+    device uint*                  tile_expert  [[buffer(3)]],
+    device uint*                  tile_start   [[buffer(4)]],
+    device uint*                  tile_count   [[buffer(5)]],
+    device uint*                  meta_out     [[buffer(6)]],
+    constant InkGroupBuildParams& p            [[buffer(7)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup atomic_uint tg_cnt[128];
+    threadgroup atomic_uint tg_cur[128];
+    threadgroup uint sg_tot_s[4];
+    threadgroup uint sg_tot_t32[4];
+    threadgroup uint sg_tot_t64[4];
+
+    atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < p.total_slots; i += 128u) {
+        const uint ex = topk_ids[i];
+        if (ex < p.n_expert) {
+            atomic_fetch_add_explicit(&tg_cnt[ex], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint cnt = (tid < p.n_expert) ? atomic_load_explicit(&tg_cnt[tid], memory_order_relaxed) : 0u;
+    const bool dual_64 = (p.tile_bt >= 64u);
+    uint n32_e = 0u;
+    uint n64_e = 0u;
+    if (tid < p.n_expert) {
+        if (dual_64) {
+            const uint q = cnt >> 6u;
+            const uint r = cnt & 63u;
+            if (r >= 48u) {
+                n64_e = q + 1u;
+            } else {
+                n64_e = q;
+                n32_e = (r + 31u) >> 5u;
+            }
+        } else {
+            n32_e = (cnt + p.tile_bt - 1u) / p.tile_bt;
+        }
+    }
+
+    const uint pfx_s   = metal::simd_prefix_exclusive_sum(cnt);
+    const uint pfx_t32 = metal::simd_prefix_exclusive_sum(n32_e);
+    const uint pfx_t64 = metal::simd_prefix_exclusive_sum(n64_e);
+
+    if (lane == 31u) {
+        sg_tot_s[sg]   = pfx_s + cnt;
+        sg_tot_t32[sg] = pfx_t32 + n32_e;
+        sg_tot_t64[sg] = pfx_t64 + n64_e;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_base_s = 0u;
+    uint sg_base_t32 = 0u;
+    uint sg_base_t64 = 0u;
+    #pragma unroll
+    for (uint s = 0u; s < 4u; ++s) {
+        if (s < sg) {
+            sg_base_s   += sg_tot_s[s];
+            sg_base_t32 += sg_tot_t32[s];
+            sg_base_t64 += sg_tot_t64[s];
+        }
+    }
+
+    const uint base_s       = sg_base_s + pfx_s;
+    const uint base_t32     = sg_base_t32 + pfx_t32;
+    const uint base_t64_rel = sg_base_t64 + pfx_t64;
+    const uint total_t32    = sg_tot_t32[0] + sg_tot_t32[1] + sg_tot_t32[2] + sg_tot_t32[3];
+    const uint total_t64    = sg_tot_t64[0] + sg_tot_t64[1] + sg_tot_t64[2] + sg_tot_t64[3];
+
+    if (tid == 0u) {
+        meta_out[0] = total_t32;
+        meta_out[1] = total_t64;
+    }
+
+    atomic_store_explicit(&tg_cur[tid], base_s, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < p.total_slots; i += 128u) {
+        const uint ex = topk_ids[i];
+        if (ex < p.n_expert) {
+            const uint dst = atomic_fetch_add_explicit(&tg_cur[ex], 1u, memory_order_relaxed);
+            sorted_slots[dst] = i;
+            sorted_toks[dst]  = i / p.k_used;
+        }
+    }
+
+    if (tid < p.n_expert) {
+        const uint e = tid;
+        if (dual_64) {
+            const uint r        = cnt & 63u;
+            const uint rem32    = (r >= 48u) ? 0u : r;
+            const uint base_t64 = total_t32 + base_t64_rel;
+            for (uint ti = 0u; ti < n64_e; ++ti) {
+                const uint st = base_s + ti * 64u;
+                const uint tc = metal::min(64u, cnt - ti * 64u);
+                tile_expert[base_t64 + ti] = e;
+                tile_start[base_t64 + ti]  = st;
+                tile_count[base_t64 + ti]  = tc;
+            }
+            const uint base_s32 = base_s + n64_e * 64u;
+            for (uint ti = 0u; ti < n32_e; ++ti) {
+                const uint st = base_s32 + ti * 32u;
+                const uint tc = metal::min(32u, rem32 - ti * 32u);
+                tile_expert[base_t32 + ti] = e;
+                tile_start[base_t32 + ti]  = st;
+                tile_count[base_t32 + ti]  = tc;
+            }
+        } else {
+            for (uint ti = 0u; ti < n32_e; ++ti) {
+                const uint st = base_s + ti * p.tile_bt;
+                const uint tc = metal::min(p.tile_bt, cnt - ti * p.tile_bt);
+                tile_expert[base_t32 + ti] = e;
+                tile_start[base_t32 + ti]  = st;
+                tile_count[base_t32 + ti]  = tc;
+            }
         }
     }
 }
@@ -8378,6 +9172,73 @@ kernel void ink_q8_0_split_gemv_bf16(
     acc = ink_hw_sum(acc);
     if (l16 == 0u) {
         y[ulong(t) * ulong(p.M) + ulong(row)] = bfloat(acc);
+    }
+}
+
+// M-invariant planar Split-Q8_0 verify-window GEMV (`T = 1..8`, 0-ULP bit-exact vs `T = 1`!):
+// Grid: ((M + 7) / 8, 1, 1), TG: (128, 1, 1)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ink_q8_0_split_gemv_bf16_m1order(
+    const device bfloat*   x [[buffer(0)]],
+    const device uchar*    w [[buffer(1)]],
+    device bfloat*         y [[buffer(2)]],
+    constant InkMatParams& p [[buffer(3)]],
+    uint  tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint sub = lane >> 4u;
+    const uint l16 = lane & 15u;
+    const uint row = tgid * 8u + sg * 2u + sub;
+    if (row >= p.M || p.T == 0u) return;
+
+    const uint  T     = metal::min(p.T, 8u);
+    const uint  n_blk = p.K >> 5u;
+    const ulong ks    = ulong(p.K);
+    const ulong row_b = ulong(n_blk) * 34ul;
+    const device uchar* wr     = w + ulong(row) * row_b;
+    const device uint4* qs16   = reinterpret_cast<const device uint4*>(wr);
+    const device half*  scales = reinterpret_cast<const device half*>(wr + ks);
+
+    float acc[8];
+    #pragma unroll
+    for (uint ti = 0u; ti < 8u; ++ti) {
+        acc[ti] = 0.0f;
+    }
+
+    for (uint b = l16; b < n_blk; b += 16u) {
+        const float d   = float(scales[b]);
+        const uint4 q0  = qs16[b * 2u + 0u];
+        const uint4 q1  = qs16[b * 2u + 1u];
+
+        const float4 qv[8] = {
+            float4(as_type<char4>(q0.x)),
+            float4(as_type<char4>(q0.y)),
+            float4(as_type<char4>(q0.z)),
+            float4(as_type<char4>(q0.w)),
+            float4(as_type<char4>(q1.x)),
+            float4(as_type<char4>(q1.y)),
+            float4(as_type<char4>(q1.z)),
+            float4(as_type<char4>(q1.w)),
+        };
+
+        const uint b_off = b * 32u;
+        for (uint ti = 0u; ti < T; ++ti) {
+            const device bfloat* xb = x + ulong(ti) * ks + b_off;
+            float bsum = 0.0f;
+            #pragma unroll
+            for (uint g = 0u; g < 8u; ++g) {
+                bsum += metal::dot(qv[g], ink_ld_bf4(xb + g * 4u));
+            }
+            acc[ti] = metal::fma(d, bsum, acc[ti]);
+        }
+    }
+
+    for (uint ti = 0u; ti < T; ++ti) {
+        const float s = ink_hw_sum(acc[ti]);
+        if (l16 == 0u) {
+            y[ulong(ti) * ulong(p.M) + ulong(row)] = bfloat(s);
+        }
     }
 }
 

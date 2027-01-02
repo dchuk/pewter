@@ -3945,3 +3945,146 @@ kernel void q8_lm_head_t1_shortk_nt(
         }
     }
 }
+
+// =============================================================================
+// Apple9+ (M3/M4/M5, arch_gen >= 15) 2-Row Shared-X Q8 GEMV (`oxinfer` `9f93f5f1`)
+// 2 output rows per TG sharing `x` across 4 SGs (128 threads), preserving exact
+// `M=1` `q8_gemv_t1` chunk-sequential FMA + simd_sum reduction order (0-ULP!).
+// =============================================================================
+// Grid: threadgroups = ((M + 1) / 2, 1, 1), threadsPerThreadgroup = (128, 1, 1)
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void q8_gemv_2row_m3(
+    const device bfloat* x   [[buffer(0)]],
+    const device uchar*  q   [[buffer(1)]],
+    const device half*   s   [[buffer(2)]],
+    device bfloat*       y   [[buffer(3)]],
+    constant Q8GemvParams& p [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    const uint row0 = tg_id * 2u;
+    if (row0 >= p.M) {
+        return;
+    }
+    const bool has_r1 = (row0 + 1u) < p.M;
+    const uint n_groups = p.N >> 7;
+    const uint n_chunks512 = p.N >> 9;
+    const uint row_u4 = p.N >> 4;
+    const uint row_u32 = p.N >> 2;
+    const uint grp_in_iter = lane >> 3;
+
+    const device uint4* q4_0 = reinterpret_cast<const device uint4*>(q) + ulong(row0) * ulong(row_u4);
+    const device uint4* q4_1 = q4_0 + ulong(row_u4);
+    const device half*  s0   = s + ulong(row0) * ulong(n_groups);
+    const device half*  s1   = s0 + ulong(n_groups);
+    const device uint4* x4   = reinterpret_cast<const device uint4*>(x);
+
+    threadgroup float tg_d0[4][32];
+    threadgroup float tg_s0[4][32];
+    threadgroup float tg_d1[4][32];
+    threadgroup float tg_s1[4][32];
+
+    float acc = 0.0f;
+
+    for (uint ch_base = 0u; ch_base < n_chunks512; ch_base += 4u) {
+        const uint ch = ch_base + sg;
+        float d0 = 0.0f;
+        float d1 = 0.0f;
+        float sc0 = 0.0f;
+        float sc1 = 0.0f;
+        if (ch < n_chunks512) {
+            const uint g = ch * 4u + grp_in_iter;
+            const uint u4_idx = ch * 32u + lane;
+            const uint4 xa = x4[ulong(u4_idx) * 2ul];
+            const uint4 xc = x4[ulong(u4_idx) * 2ul + 1ul];
+            const uint4 v0 = q4_0[u4_idx];
+            sc0 = float(s0[g]);
+            if (has_r1) {
+                const uint4 v1 = q4_1[u4_idx];
+                sc1 = float(s1[g]);
+                {
+                    const float4 xf = bf4_to_f4(xa.xy);
+                    d0 = q8_dot_u32_f4(v0.x, xf, d0);
+                    d1 = q8_dot_u32_f4(v1.x, xf, d1);
+                }
+                {
+                    const float4 xf = bf4_to_f4(xa.zw);
+                    d0 = q8_dot_u32_f4(v0.y, xf, d0);
+                    d1 = q8_dot_u32_f4(v1.y, xf, d1);
+                }
+                {
+                    const float4 xf = bf4_to_f4(xc.xy);
+                    d0 = q8_dot_u32_f4(v0.z, xf, d0);
+                    d1 = q8_dot_u32_f4(v1.z, xf, d1);
+                }
+                {
+                    const float4 xf = bf4_to_f4(xc.zw);
+                    d0 = q8_dot_u32_f4(v0.w, xf, d0);
+                    d1 = q8_dot_u32_f4(v1.w, xf, d1);
+                }
+            } else {
+                d0 = q8_dot_u32_f4(v0.x, bf4_to_f4(xa.xy), d0);
+                d0 = q8_dot_u32_f4(v0.y, bf4_to_f4(xa.zw), d0);
+                d0 = q8_dot_u32_f4(v0.z, bf4_to_f4(xc.xy), d0);
+                d0 = q8_dot_u32_f4(v0.w, bf4_to_f4(xc.zw), d0);
+            }
+        }
+        tg_d0[sg][lane] = d0;
+        tg_s0[sg][lane] = sc0;
+        if (has_r1) {
+            tg_d1[sg][lane] = d1;
+            tg_s1[sg][lane] = sc1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint valid_sgs = metal::min(4u, n_chunks512 - ch_base);
+        if (sg == 0u) {
+            for (uint k = 0u; k < valid_sgs; ++k) {
+                acc = metal::fma(tg_s0[k][lane], tg_d0[k][lane], acc);
+            }
+        } else if (sg == 1u && has_r1) {
+            for (uint k = 0u; k < valid_sgs; ++k) {
+                acc = metal::fma(tg_s1[k][lane], tg_d1[k][lane], acc);
+            }
+        }
+        if (ch_base + 4u < n_chunks512) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint g_rem_start = n_chunks512 * 4u;
+    if (g_rem_start < n_groups) {
+        const device uint2* x2 = reinterpret_cast<const device uint2*>(x);
+        if (sg == 0u) {
+            const device uint* q1_0 = reinterpret_cast<const device uint*>(q) + ulong(row0) * ulong(row_u32);
+            for (uint g = g_rem_start; g < n_groups; ++g) {
+                const uint idx = g * 32u + lane;
+                const float4 xf = bf4_to_f4(x2[idx]);
+                const float d0 = q8_dot_u32_f4(q1_0[idx], xf, 0.0f);
+                acc = metal::fma(float(s0[g]), d0, acc);
+            }
+        } else if (sg == 1u && has_r1) {
+            const device uint* q1_1 = reinterpret_cast<const device uint*>(q) + ulong(row0 + 1u) * ulong(row_u32);
+            for (uint g = g_rem_start; g < n_groups; ++g) {
+                const uint idx = g * 32u + lane;
+                const float4 xf = bf4_to_f4(x2[idx]);
+                const float d1 = q8_dot_u32_f4(q1_1[idx], xf, 0.0f);
+                acc = metal::fma(float(s1[g]), d1, acc);
+            }
+        }
+    }
+
+    if (sg == 0u) {
+        acc = metal::simd_sum(acc);
+        if (lane == 0u) {
+            y[row0] = bfloat(acc);
+        }
+    } else if (sg == 1u && has_r1) {
+        acc = metal::simd_sum(acc);
+        if (lane == 0u) {
+            y[row0 + 1u] = bfloat(acc);
+        }
+    }
+}

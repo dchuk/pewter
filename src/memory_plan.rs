@@ -23,6 +23,54 @@ pub const PERSISTENT_SCRATCH_POOL_CAP_BYTES: u64 = 16 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 
+/// Minimum macOS OS/WindowServer headroom (`4 GiB`) reserved by [`auto_metal_cache_budget_bytes`].
+pub const AUTO_CACHE_OS_HEADROOM_MIN_BYTES: u64 = 4 * GIB;
+
+/// Maximum macOS OS/WindowServer headroom (`12 GiB`) reserved by [`auto_metal_cache_budget_bytes`].
+pub const AUTO_CACHE_OS_HEADROOM_MAX_BYTES: u64 = 12 * GIB;
+
+/// Hard zero-swap reserve floor (`4 GiB`) enforced even when a user passes an explicit cache size
+/// override (`warpgrid` `013f2181d8`).
+pub const AUTO_CACHE_ZERO_SWAP_FLOOR_BYTES: u64 = 4 * GIB;
+
+/// Compute a safe unified-memory Metal cache budget from live `MTLDevice.recommendedMaxWorkingSetSize`
+/// (`warpgrid` `013f2181d8`):
+/// - Automatic mode (`user_override_mib == None`):
+///   `recommended_ws - clamp(10% of recommended_ws, 4 GiB, 12 GiB) - fixed_alloc`
+/// - Explicit user override (`user_override_mib == Some(mib)`):
+///   clamped so total resident memory never violates the hard `4 GiB` zero-swap reserve floor:
+///   `min(mib * 1 MiB, recommended_ws - 4 GiB - fixed_alloc)`.
+#[inline]
+pub fn auto_metal_cache_budget_bytes(
+    recommended_ws: u64,
+    fixed_alloc: u64,
+    user_override_mib: Option<usize>,
+) -> u64 {
+    let hard_ceiling = recommended_ws
+        .saturating_sub(AUTO_CACHE_ZERO_SWAP_FLOOR_BYTES)
+        .saturating_sub(fixed_alloc);
+    if let Some(mib) = user_override_mib {
+        let requested = (mib as u64).saturating_mul(MIB);
+        return requested.min(hard_ceiling);
+    }
+    let os_headroom = (recommended_ws / 10).clamp(
+        AUTO_CACHE_OS_HEADROOM_MIN_BYTES,
+        AUTO_CACHE_OS_HEADROOM_MAX_BYTES,
+    );
+    recommended_ws
+        .saturating_sub(os_headroom)
+        .saturating_sub(fixed_alloc)
+}
+
+/// Query live `MTLDevice.recommendedMaxWorkingSetSize()` in bytes.
+#[inline]
+pub fn live_metal_recommended_working_set_bytes(
+    device: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>,
+) -> u64 {
+    use objc2_metal::MTLDevice as _;
+    device.recommendedMaxWorkingSetSize()
+}
+
 /// Allocation residency classification for temporary prefill/decode scratch buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScratchBufferResidency {
@@ -639,6 +687,51 @@ mod tests {
         assert_eq!(
             classify_scratch_buffer_residency_with_cap(4 * MIB, 4 * MIB),
             ScratchBufferResidency::PersistentPool
+        );
+    }
+
+    #[test]
+    fn auto_metal_cache_budget_respects_headroom_clamp_and_4gib_zero_swap_floor() {
+        // 1. 16 GiB Mac (rec_ws ~ 12 GiB): 10% = 1.2 GiB -> clamps up to 4 GiB headroom.
+        //    12 GiB - 4 GiB - 2 GiB = 6 GiB.
+        assert_eq!(
+            auto_metal_cache_budget_bytes(12 * GIB, 2 * GIB, None),
+            6 * GIB
+        );
+
+        // 2. 64 GiB Mac (rec_ws ~ 48 GiB): 10% = 4.8 GiB (strictly inside [4, 12] GiB).
+        let rec_48 = 48 * GIB;
+        let expected_48 = rec_48 - (rec_48 / 10) - (10 * GIB);
+        assert_eq!(
+            auto_metal_cache_budget_bytes(rec_48, 10 * GIB, None),
+            expected_48
+        );
+
+        // 3. 192 GiB Mac Studio (rec_ws ~ 144 GiB): 10% = 14.4 GiB -> clamps down to 12 GiB headroom.
+        //    144 GiB - 12 GiB - 20 GiB = 112 GiB.
+        assert_eq!(
+            auto_metal_cache_budget_bytes(144 * GIB, 20 * GIB, None),
+            112 * GIB
+        );
+
+        // 4. User override below hard ceiling is honored verbatim.
+        assert_eq!(
+            auto_metal_cache_budget_bytes(24 * GIB, 6 * GIB, Some(8192)),
+            8192 * MIB
+        );
+
+        // 5. User override violating the hard 4 GiB zero-swap floor is clamped to
+        //    `rec_ws - 4 GiB - fixed_alloc` (24 - 4 - 6 = 14 GiB).
+        assert_eq!(
+            auto_metal_cache_budget_bytes(24 * GIB, 6 * GIB, Some(20_480)),
+            14 * GIB
+        );
+
+        // 6. Saturating underflow safety when fixed_alloc + 4 GiB >= rec_ws.
+        assert_eq!(auto_metal_cache_budget_bytes(8 * GIB, 6 * GIB, None), 0);
+        assert_eq!(
+            auto_metal_cache_budget_bytes(8 * GIB, 6 * GIB, Some(4096)),
+            0
         );
     }
 }

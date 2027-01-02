@@ -637,6 +637,109 @@ pub fn glimmer_draft_lmq_bits() -> u32 {
         .unwrap_or(0)
 }
 
+/// Block size (tokens per block) for training-free GPU-resident Block-Sparse Attention
+/// (`cglab-public/warpgrid` `48c1a5fe05`, PR #492).
+pub const BSA_BLOCK_SIZE: usize = 64;
+
+/// Top-K scored middle blocks retained per KV head by Block-Sparse Attention.
+pub const BSA_TOP_K_BLOCKS: usize = 32;
+
+/// Number of initial sink blocks retained unconditionally (`2 * 64 = 128` sink tokens).
+pub const BSA_SINK_BLOCKS: usize = 2;
+
+/// Number of trailing local blocks retained unconditionally (`16 * 64 = 1,024` local tokens).
+pub const BSA_LOCAL_BLOCKS: usize = 16;
+
+/// Minimum sequence position at which Block-Sparse Attention activates on global NoPE layers
+/// (`(2 + 32 + 16) * 64 = 3,200` tokens).
+pub const BSA_MIN_POS: usize = 3200;
+
+/// Resolve opt-in training-free GPU-resident Block-Sparse Deep-Context Attention
+/// (`GLIMMER_BLOCK_SPARSE=1|0`, default `false` opt-in).
+pub fn glimmer_block_sparse_enabled() -> bool {
+    parse_env_bool("GLIMMER_BLOCK_SPARSE").unwrap_or(false)
+}
+
+/// Decide whether Block-Sparse Attention activates for this global NoPE layer (`window == 0`)
+/// at sequence position `pos` and decode/verify batch size `t_len <= 16`.
+#[inline]
+pub fn use_glimmer_block_sparse(enabled: bool, window: u32, pos: usize, t_len: usize) -> bool {
+    enabled && window == 0 && t_len > 0 && t_len <= GLIMMER_MAX_VERIFY_T && pos > BSA_MIN_POS
+}
+
+/// Resolve opt-in Field-Denormal T=1 GEMV + Zero-LUT Quartic `IQ4_XS`
+/// (`GLIMMER_FD_GEMV=1|0`, default `false` opt-in for clean paired A/B).
+pub fn glimmer_fd_gemv_enabled() -> bool {
+    parse_env_bool("GLIMMER_FD_GEMV").unwrap_or(false)
+}
+
+/// Resolve opt-in Decode Attention strided V-load unroll factor
+/// (`GLIMMER_V_UNROLL=0|8|16`, default `0` opt-in for Apple7 A/B).
+pub fn glimmer_v_unroll() -> u32 {
+    match std::env::var("GLIMMER_V_UNROLL")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+    {
+        Some(8) => 8,
+        Some(16) => 16,
+        _ => 0,
+    }
+}
+
+/// Resolve opt-in fused decode `down_proj` SwiGLU input-staging epilogue
+/// (`GLIMMER_FUSED_EPILOGUE=1|0`, default `false` opt-in for A/B).
+pub fn glimmer_fused_epilogue_enabled() -> bool {
+    parse_env_bool("GLIMMER_FUSED_EPILOGUE").unwrap_or(false)
+}
+
+/// Exact 16-entry `IQ4_NL` non-linear codebook verified bit-for-bit by `iq_fd_probe`.
+const GLIMMER_IQ4NL_KVALUES: [f32; 16] = [
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0,
+    89.0, 113.0,
+];
+
+/// Run the 1,040-element startup hardware probe `iq_fd_probe` verifying that:
+/// 1. Elements `0..1024`: `float(as_type<half>(ushort(code))) * 2^24 == float(code)` bit-exactly
+///    (confirming the GPU preserves FP16 subnormal precision without FTZ), and
+/// 2. Elements `1024..1040`: `fd_iq4(0..15)` matches `iq_kvalues_iq4nl_h[0..15]` at **0-ULP bit-exact**.
+pub fn probe_iq_field_denormal(ctx: &MetalContext) -> bool {
+    const N_ELEMS: usize = 1040;
+    let Ok(pso) = ctx.pipeline("iq_fd_probe") else {
+        return false;
+    };
+    let Ok(out_buf) = MtlBuffer::alloc(&ctx.device, N_ELEMS * 4) else {
+        return false;
+    };
+    let cb = ctx.new_command_buffer();
+    let enc = MetalContext::new_serial_encoder(&cb);
+    MetalContext::dispatch_1d(
+        &enc,
+        pso,
+        &[(out_buf.raw(), 0)],
+        &[],
+        (N_ELEMS.div_ceil(256), 1, 1),
+        (256, 1, 1),
+    );
+    enc.endEncoding();
+    cb.commit();
+    crate::metal::wait_command_buffer(&cb);
+    if cb.error().is_some() {
+        return false;
+    }
+    let got = out_buf.as_slice::<f32>(N_ELEMS);
+    for i in 0..1024 {
+        if got[i].to_bits() != (i as f32).to_bits() {
+            return false;
+        }
+    }
+    for (q, &expected) in GLIMMER_IQ4NL_KVALUES.iter().enumerate() {
+        if got[1024 + q].to_bits() != expected.to_bits() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Pick the active Q4_K MMA kernel variant `[base, _ora, _regreuse, _ora_regreuse]` from
 /// `(GLIMMER_ORA_IQ_OPT, GLIMMER_Q4K_REG_REUSE)` with zero heap allocation on the hot path.
 #[inline]
@@ -1081,6 +1184,55 @@ struct GlimmerLmq2Params {
     softcap: f32,
     pad0: u32,
     pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GlimmerBsaSummaryParams {
+    blk_start: u32,
+    n_blocks: u32,
+    k_cap: u32,
+    num_kv_heads: u32,
+    kv_fmt: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GlimmerBsaSelectParams {
+    t: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    n_blocks: u32,
+    sink_blocks: u32,
+    top_k_blocks: u32,
+    local_start_block: u32,
+    score_stride: u32,
+    sel_stride: u32,
+    scale: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GlimmerBsaAttnParams {
+    t: u32,
+    pos0: u32,
+    k_cap: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    splits: u32,
+    has_gate: u32,
+    total_sel: u32,
+    kv_fmt: u32,
+    is_tree: u32,
+    scale: f32,
+    use_sqs: u32,
+    tree_depths: [u32; 4],
+    tree_anc_mask: [u32; 8],
 }
 
 // =============================================================================
@@ -1615,6 +1767,35 @@ pub fn choose_glimmer_bulk_copy_chunk(
     } else {
         Some((avail / 8) * 8)
     }
+}
+
+/// Clamp the `--bulk-copy` chunk budget when a reasoning-budget / think-leash limit is active
+/// (`gufo-org/gufo` `32bb4fd`), ensuring `--bulk-copy` never overshoots a forced-`</think>`
+/// transition mid-block and cleanly falls back to regular single-block verify once exhausted.
+///
+/// Because a bulk-copy chunk of length `k_bulk` can emit up to `k_bulk + 1` tokens (including the
+/// bonus token), headroom is clamped so `remaining - (k_bulk + 1) >= thinking_answer_room` and
+/// `k_bulk + 1 <= active_think_cap` whenever `in_thinking` is true.
+#[inline]
+pub fn clamp_glimmer_bulk_copy_budget_for_think_guard(
+    raw_budget: usize,
+    remaining: usize,
+    in_thinking: bool,
+    thinking_answer_room: usize,
+    active_think_cap: Option<usize>,
+) -> usize {
+    if !in_thinking {
+        return raw_budget;
+    }
+    let mut budget = raw_budget;
+    if thinking_answer_room > 0 {
+        let think_headroom = remaining.saturating_sub(thinking_answer_room.saturating_add(1));
+        budget = budget.min(think_headroom);
+    }
+    if let Some(cap_rem) = active_think_cap {
+        budget = budget.min(cap_rem.saturating_sub(1));
+    }
+    budget
 }
 
 /// Result of verifying one 8-row LM-head batch during `--bulk-copy` multi-row verification.
@@ -5140,6 +5321,10 @@ pub struct GlimmerKvLayer {
     pub k_s: MtlBuffer,
     pub v_q: MtlBuffer,
     pub v_s: MtlBuffer,
+    /// Lazy `[bsa_max_blocks, n_kv_heads, head_dim]` FP16 mean-K block centroids (`0 B` when BSA is off).
+    pub bsa_blk_k: Option<MtlBuffer>,
+    pub bsa_max_blocks: usize,
+    pub bsa_valid_blocks: usize,
 }
 
 impl GlimmerKvLayer {
@@ -5167,11 +5352,18 @@ impl GlimmerKvLayer {
             k_s: MtlBuffer::alloc(device, n_kv_heads * k_cap * k_s_row)?,
             v_q: MtlBuffer::alloc(device, n_kv_heads * k_cap * v_q_row)?,
             v_s: MtlBuffer::alloc(device, n_kv_heads * k_cap * v_s_row)?,
+            bsa_blk_k: None,
+            bsa_max_blocks: 0,
+            bsa_valid_blocks: 0,
         })
     }
 
     pub fn resident_bytes(&self) -> usize {
-        self.k_q.len() + self.k_s.len() + self.v_q.len() + self.v_s.len()
+        self.k_q.len()
+            + self.k_s.len()
+            + self.v_q.len()
+            + self.v_s.len()
+            + self.bsa_blk_k.as_ref().map_or(0, |b| b.len())
     }
 
     /// Returns `(k_q_row, k_s_row, v_q_row, v_s_row)` byte strides per `(kv_head, token)`.
@@ -5315,6 +5507,9 @@ impl GlimmerKvLayer {
         self.v_q = new_v_q;
         self.v_s = new_v_s;
         self.k_cap = new_k_cap;
+        self.bsa_blk_k = None;
+        self.bsa_max_blocks = 0;
+        self.bsa_valid_blocks = 0;
         ctx.register_resident(&[&self.k_q, &self.k_s, &self.v_q, &self.v_s]);
         Ok(())
     }
@@ -5350,6 +5545,11 @@ pub struct GlimmerScratch {
     /// Pre-transposed `XT_h16` activation scratch (`[max_K, 4]` `half4` = ~156 KB) for zero-spill `B=2..4` IQ GEMV.
     pub xt_buf: MtlBuffer,
     pub taps_verify: Option<MtlBuffer>,
+    /// Lazy Block-Sparse Attention scratch (`0 B` when `GLIMMER_BLOCK_SPARSE=0`).
+    pub bsa_scores: Option<MtlBuffer>,
+    pub bsa_selected: Option<MtlBuffer>,
+    pub bsa_score_cap: usize,
+    pub bsa_sel_cap: usize,
 }
 
 impl GlimmerScratch {
@@ -5438,6 +5638,10 @@ impl GlimmerScratch {
             argmax_out: MtlBuffer::alloc(device, GLIMMER_MAX_VERIFY_T * 4)?,
             xt_buf: MtlBuffer::alloc(device, hp.inter.max(hp.hidden).max(hp.q_dim) * 8)?,
             taps_verify,
+            bsa_scores: None,
+            bsa_selected: None,
+            bsa_score_cap: 0,
+            bsa_sel_cap: 0,
         })
     }
 
@@ -5523,6 +5727,8 @@ impl GlimmerScratch {
             + self.argmax_out.len()
             + self.xt_buf.len()
             + self.taps_verify.as_ref().map_or(0, |b| b.len())
+            + self.bsa_scores.as_ref().map_or(0, |b| b.len())
+            + self.bsa_selected.as_ref().map_or(0, |b| b.len())
     }
 }
 
@@ -5537,6 +5743,8 @@ pub struct GlimmerState {
     /// Starts at `min(max_seq, 4096)` when `GLIMMER_DYNAMIC_KV` is enabled and doubles on demand.
     pub global_alloc_ctx: usize,
     pub dynamic_kv: bool,
+    /// Opt-in GPU-resident Block-Sparse Deep-Context Attention toggle (`GLIMMER_BLOCK_SPARSE`).
+    pub block_sparse: bool,
     /// Optional FWHT-128 / 1-bit `hi_plane` cascade scratch when `GLIMMER_S3_PACK=1`.
     pub s3_scratch: Option<crate::s3_pack::S3CascadeScratch>,
 }
@@ -5610,8 +5818,65 @@ impl GlimmerState {
             max_seq,
             global_alloc_ctx,
             dynamic_kv,
+            block_sparse: glimmer_block_sparse_enabled(),
             s3_scratch: None,
         })
+    }
+
+    /// Enable or disable Block-Sparse Deep-Context Attention on this state.
+    #[inline]
+    pub fn set_block_sparse(&mut self, on: bool) {
+        self.block_sparse = on;
+    }
+
+    /// Whether Block-Sparse Deep-Context Attention is enabled on this state.
+    #[inline]
+    pub fn block_sparse(&self) -> bool {
+        self.block_sparse
+    }
+
+    /// Lazily allocate or grow GPU-resident BSA block-summary (`[max_blocks, n_kv, head_dim]` FP16)
+    /// and selection scratch buffers across global NoPE layers (`0 B` overhead when BSA is off).
+    /// If a layer was restored from checkpoint (`bsa_blk_k.is_none()` or `bsa_valid_blocks == 0`),
+    /// its summaries are rebuilt lazily on GPU from `k_cache` on the next sparse decode step.
+    pub fn ensure_bsa_buffers(
+        &mut self,
+        ctx: &MetalContext,
+        hp: &GlimmerHyperParams,
+    ) -> Result<()> {
+        let mut max_blocks_any = 0usize;
+        for kv in &mut self.kv_layers {
+            if kv.is_local {
+                continue;
+            }
+            let needed_blocks = kv.k_cap.div_ceil(BSA_BLOCK_SIZE).max(1);
+            max_blocks_any = max_blocks_any.max(needed_blocks);
+            if kv.bsa_blk_k.is_none() || kv.bsa_max_blocks < needed_blocks {
+                let buf = MtlBuffer::alloc(
+                    &ctx.device,
+                    needed_blocks * hp.n_kv_heads * hp.head_dim * 2,
+                )?;
+                ctx.register_resident(&[&buf]);
+                kv.bsa_blk_k = Some(buf);
+                kv.bsa_max_blocks = needed_blocks;
+                kv.bsa_valid_blocks = 0;
+            }
+        }
+        let needed_scores = max_blocks_any.max(1);
+        if self.scratch.bsa_scores.is_none() || self.scratch.bsa_score_cap < needed_scores {
+            let buf = MtlBuffer::alloc(&ctx.device, hp.n_kv_heads * needed_scores * 4)?;
+            ctx.register_resident(&[&buf]);
+            self.scratch.bsa_scores = Some(buf);
+            self.scratch.bsa_score_cap = needed_scores;
+        }
+        let needed_sel = (BSA_SINK_BLOCKS + BSA_TOP_K_BLOCKS + BSA_LOCAL_BLOCKS).max(64);
+        if self.scratch.bsa_selected.is_none() || self.scratch.bsa_sel_cap < needed_sel {
+            let buf = MtlBuffer::alloc(&ctx.device, hp.n_kv_heads * needed_sel * 4)?;
+            ctx.register_resident(&[&buf]);
+            self.scratch.bsa_selected = Some(buf);
+            self.scratch.bsa_sel_cap = needed_sel;
+        }
+        Ok(())
     }
 
     /// Compute the next doubled global KV capacity (`4096 -> 8192 -> 16384 -> 32768 -> max_seq`)
@@ -5713,6 +5978,9 @@ impl GlimmerState {
             kv.v_q = nvq;
             kv.v_s = nvs;
             kv.k_cap = new_cap;
+            kv.bsa_blk_k = None;
+            kv.bsa_max_blocks = 0;
+            kv.bsa_valid_blocks = 0;
         }
         self.global_alloc_ctx = new_cap;
 
@@ -5766,6 +6034,9 @@ impl GlimmerState {
     #[inline]
     pub fn reset(&mut self) {
         self.seq_pos = 0;
+        for kv in &mut self.kv_layers {
+            kv.bsa_valid_blocks = 0;
+        }
         if let Some(s3) = self.s3_scratch.as_mut() {
             s3.reset();
         }
@@ -5775,6 +6046,12 @@ impl GlimmerState {
     #[inline]
     pub fn rollback(&mut self, new_pos: usize) {
         self.seq_pos = new_pos.min(self.seq_pos);
+        let max_valid_blocks = self.seq_pos / BSA_BLOCK_SIZE;
+        for kv in &mut self.kv_layers {
+            if kv.bsa_valid_blocks > max_valid_blocks {
+                kv.bsa_valid_blocks = max_valid_blocks;
+            }
+        }
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -6068,6 +6345,10 @@ pub struct GlimmerEngine {
     ane: Option<GlimmerAneRuntime>,
     tap_layers: [usize; 5],
     tap_after: bool,
+    /// Validated at load via `iq_fd_probe` when `GLIMMER_FD_GEMV=1`.
+    fd_gemv_active: bool,
+    /// Engine-level default/override for Block-Sparse Deep-Context Attention (`GLIMMER_BLOCK_SPARSE`).
+    block_sparse: bool,
 }
 
 impl GlimmerEngine {
@@ -6088,6 +6369,21 @@ impl GlimmerEngine {
         // Upload compact 21.0 KB IQ codebook lookup tables once and register in MTLResidencySet.
         let iq_tables = MtlBuffer::from_slice(&ctx.device, &build_iq_tables_gpu_bytes())?;
         ctx.register_resident(&[&iq_tables]);
+
+        // Opt-in Field-Denormal T=1 GEMV + Zero-LUT Quartic IQ4_XS (`GLIMMER_FD_GEMV=1`):
+        // Run the 1,040-element hardware subnormal + quartic probe once at load; fall back cleanly on failure.
+        let fd_gemv_active = if glimmer_fd_gemv_enabled() {
+            let ok = probe_iq_field_denormal(&ctx);
+            if !ok {
+                eprintln!(
+                    "[glimmer-fd] Hardware subnormal probe (iq_fd_probe) failed; falling back to standard T=1 GEMV"
+                );
+            }
+            ok
+        } else {
+            false
+        };
+        let block_sparse = glimmer_block_sparse_enabled();
 
         let ssd = GgufSsdReader::open(&gguf)?;
         let emb_info = gguf.tensor("token_embd.weight")?.clone();
@@ -6388,6 +6684,8 @@ impl GlimmerEngine {
                 ane,
                 tap_layers: tap_layers.unwrap_or(GLIMMER_DEFAULT_TAP_LAYERS),
                 tap_after,
+                fd_gemv_active,
+                block_sparse,
             },
             gguf,
         ))
@@ -6395,6 +6693,24 @@ impl GlimmerEngine {
 
     pub fn set_tap_layers(&mut self, layers: [usize; 5]) {
         self.tap_layers = layers;
+    }
+
+    /// Enable or disable Block-Sparse Deep-Context Attention on this engine.
+    #[inline]
+    pub fn set_block_sparse(&mut self, on: bool) {
+        self.block_sparse = on;
+    }
+
+    /// Whether Block-Sparse Deep-Context Attention is enabled on this engine.
+    #[inline]
+    pub fn block_sparse(&self) -> bool {
+        self.block_sparse
+    }
+
+    /// Whether Field-Denormal T=1 GEMV (`GLIMMER_FD_GEMV=1`) passed `iq_fd_probe` and is active.
+    #[inline]
+    pub fn fd_gemv_active(&self) -> bool {
+        self.fd_gemv_active
     }
 
     #[inline]
@@ -6686,7 +7002,13 @@ impl GlimmerEngine {
         ];
         if b == 1 {
             let (rows_tg, tgs) = iq_t1_rows_tgs(w_dtype);
-            let pso = self.ctx.pipeline(&format!("iq_{prefix}_gemv_t1{ora_t14}"))?;
+            let use_fd = self.fd_gemv_active
+                && matches!(w_dtype, GgmlType::IQ4_XS | GgmlType::Q5_K | GgmlType::Q6_K);
+            let pso = if use_fd {
+                self.ctx.pipeline(&format!("iq_{prefix}_gemv_t1_fd"))?
+            } else {
+                self.ctx.pipeline(&format!("iq_{prefix}_gemv_t1{ora_t14}"))?
+            };
             MetalContext::dispatch_1d(
                 enc,
                 pso,
@@ -6850,11 +7172,23 @@ impl GlimmerEngine {
 
         let pso_rms = self.ctx.pipeline("glimmer_rmsnorm")?;
         let pso_post_pre = self.ctx.pipeline("glimmer_post_norm_add_prenorm")?;
+        let v_unroll = glimmer_v_unroll();
+        let (q8_1pass_name, q8_p1_name) = match v_unroll {
+            8 => (
+                "glimmer_gqa_attn_gated_1pass_vu8",
+                "glimmer_gqa_attn_gated_p1_vu8",
+            ),
+            16 => (
+                "glimmer_gqa_attn_gated_1pass_vu16",
+                "glimmer_gqa_attn_gated_p1_vu16",
+            ),
+            _ => ("glimmer_gqa_attn_gated_1pass", "glimmer_gqa_attn_gated_p1"),
+        };
         let (pso_qk_rope, pso_attn_1pass, pso_attn_p1, attn_tg) = match kv.quant {
             GlimmerKvQuant::Q8 => (
                 self.ctx.pipeline("glimmer_qk_norm_rope_kv_write")?,
-                self.ctx.pipeline("glimmer_gqa_attn_gated_1pass")?,
-                self.ctx.pipeline("glimmer_gqa_attn_gated_p1")?,
+                self.ctx.pipeline(q8_1pass_name)?,
+                self.ctx.pipeline(q8_p1_name)?,
                 (32, 4, 1),
             ),
             GlimmerKvQuant::K8V4 => (
@@ -7107,6 +7441,190 @@ impl GlimmerEngine {
         } else {
             pos0 + t_len
         };
+        let bsa_enabled = self.block_sparse || state.block_sparse;
+        let bsa_active = use_glimmer_block_sparse(bsa_enabled, kv.window, pos0, t_len)
+            && kv.bsa_blk_k.is_some()
+            && sc.bsa_scores.is_some()
+            && sc.bsa_selected.is_some();
+        if bsa_active
+            && let (Some(bsa_blk_k), Some(bsa_scores), Some(bsa_selected)) = (
+                kv.bsa_blk_k.as_ref(),
+                sc.bsa_scores.as_ref(),
+                sc.bsa_selected.as_ref(),
+            )
+        {
+            // 4-BSA. Training-Free GPU-Resident Block-Sparse Deep-Context Attention
+            //        (13 global NoPE layers, pos > 3200, decode/verify T <= 16).
+            let completed_blocks = if tree.is_some() {
+                pos0 / BSA_BLOCK_SIZE
+            } else {
+                (pos0 + t_len) / BSA_BLOCK_SIZE
+            };
+            if kv.bsa_valid_blocks < completed_blocks {
+                let n_new = completed_blocks - kv.bsa_valid_blocks;
+                let summary_p = GlimmerBsaSummaryParams {
+                    blk_start: kv.bsa_valid_blocks as u32,
+                    n_blocks: n_new as u32,
+                    k_cap: kv.k_cap as u32,
+                    num_kv_heads: hp.n_kv_heads as u32,
+                    kv_fmt: match kv.quant {
+                        GlimmerKvQuant::Q8 | GlimmerKvQuant::K8V4 => 0,
+                        GlimmerKvQuant::Tq4 => 1,
+                    },
+                    pad0: 0,
+                    pad1: 0,
+                    pad2: 0,
+                };
+                let pso_sum = self.ctx.pipeline("glimmer_bsa_update_k_summary")?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_sum,
+                    &[
+                        (kv.k_q.raw(), 0),
+                        (kv.k_s.raw(), 0),
+                        (bsa_blk_k.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&summary_p))],
+                    (n_new, hp.n_kv_heads, 1),
+                    (32, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+            }
+
+            let n_blocks = (pos0 + t_len).div_ceil(BSA_BLOCK_SIZE);
+            let sink_blocks = BSA_SINK_BLOCKS.min(n_blocks);
+            let local_start_block = n_blocks.saturating_sub(BSA_LOCAL_BLOCKS).max(sink_blocks);
+            let n_middle = local_start_block.saturating_sub(sink_blocks);
+            let k_sel = BSA_TOP_K_BLOCKS.min(n_middle);
+            let n_local = n_blocks.saturating_sub(local_start_block);
+            let total_sel = sink_blocks + k_sel + n_local;
+
+            let sel_p = GlimmerBsaSelectParams {
+                t: t_len as u32,
+                num_q_heads: hp.n_heads as u32,
+                num_kv_heads: hp.n_kv_heads as u32,
+                n_blocks: n_blocks as u32,
+                sink_blocks: sink_blocks as u32,
+                top_k_blocks: k_sel as u32,
+                local_start_block: local_start_block as u32,
+                score_stride: sc.bsa_score_cap as u32,
+                sel_stride: total_sel as u32,
+                scale: hp.attn_scale,
+                pad0: 0,
+                pad1: 0,
+            };
+            if n_middle > k_sel {
+                let pso_score = self.ctx.pipeline("glimmer_bsa_score_blocks")?;
+                MetalContext::dispatch_2d(
+                    enc,
+                    pso_score,
+                    &[
+                        (sc.q_buf.raw(), 0),
+                        (bsa_blk_k.raw(), 0),
+                        (bsa_scores.raw(), 0),
+                    ],
+                    &[(3, bytemuck::bytes_of(&sel_p))],
+                    (n_middle, hp.n_kv_heads, 1),
+                    (32, 4, 1),
+                );
+                MetalContext::barrier_all(enc);
+            }
+            let pso_topk = self.ctx.pipeline("glimmer_bsa_topk_blocks")?;
+            MetalContext::dispatch_2d(
+                enc,
+                pso_topk,
+                &[(bsa_scores.raw(), 0), (bsa_selected.raw(), 0)],
+                &[(2, bytemuck::bytes_of(&sel_p))],
+                (1, hp.n_kv_heads, 1),
+                (256, 1, 1),
+            );
+            MetalContext::barrier_all(enc);
+
+            let sparse_eff_keys = (total_sel * BSA_BLOCK_SIZE).min(eff_keys);
+            let splits = choose_glimmer_attn_splits_for_layer(t_len, sparse_eff_keys, false, false)
+                .min(total_sel as u32)
+                .max(1);
+            let bsa_attn_p = GlimmerBsaAttnParams {
+                t: t_len as u32,
+                pos0: pos0 as u32,
+                k_cap: kv.k_cap as u32,
+                num_q_heads: hp.n_heads as u32,
+                num_kv_heads: hp.n_kv_heads as u32,
+                splits,
+                has_gate: 1,
+                total_sel: total_sel as u32,
+                kv_fmt: u32::from(kv.quant == GlimmerKvQuant::K8V4),
+                is_tree: is_tree_u32,
+                scale: hp.attn_scale,
+                use_sqs: u32::from(glimmer_swa_half_splitk_enabled()),
+                tree_depths,
+                tree_anc_mask,
+            };
+            let (pso_bsa_part, bsa_tg) = match kv.quant {
+                GlimmerKvQuant::Tq4 => (
+                    self.ctx.pipeline("glimmer_attn_global_bsa_splitk_part_tq4")?,
+                    (32, 8, 1),
+                ),
+                GlimmerKvQuant::Q8 | GlimmerKvQuant::K8V4 => (
+                    self.ctx.pipeline("glimmer_attn_global_bsa_splitk_part")?,
+                    (32, 4, 1),
+                ),
+            };
+            MetalContext::dispatch_3d(
+                enc,
+                pso_bsa_part,
+                &[
+                    (sc.q_buf.raw(), 0),
+                    (kv.k_q.raw(), 0),
+                    (kv.k_s.raw(), 0),
+                    (kv.v_q.raw(), 0),
+                    (kv.v_s.raw(), 0),
+                    (sc.gate_buf.raw(), 0),
+                    (bsa_selected.raw(), 0),
+                    (sc.attn_out.raw(), 0),
+                    (sc.part_o.raw(), 0),
+                    (sc.part_m.raw(), 0),
+                    (sc.part_l.raw(), 0),
+                ],
+                &[(11, bytemuck::bytes_of(&bsa_attn_p))],
+                (1, hp.n_kv_heads, t_len * splits as usize),
+                bsa_tg,
+            );
+            MetalContext::barrier_all(enc);
+            if splits > 1 {
+                let p2_p = GlimmerGqaAttnParams {
+                    t: t_len as u32,
+                    pos0: pos0 as u32,
+                    k_cap: kv.k_cap as u32,
+                    window: 0,
+                    num_q_heads: hp.n_heads as u32,
+                    num_kv_heads: hp.n_kv_heads as u32,
+                    splits,
+                    has_gate: 1,
+                    scale: hp.attn_scale,
+                    is_tree: is_tree_u32,
+                    pad1: 0,
+                    pad2: 0,
+                    tree_depths,
+                    tree_anc_mask,
+                };
+                MetalContext::dispatch_3d(
+                    enc,
+                    pso_attn_p2,
+                    &[
+                        (sc.part_o.raw(), 0),
+                        (sc.part_m.raw(), 0),
+                        (sc.part_l.raw(), 0),
+                        (sc.gate_buf.raw(), 0),
+                        (sc.attn_out.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&p2_p))],
+                    (1, hp.n_heads, t_len),
+                    (32, 1, 1),
+                );
+                MetalContext::barrier_all(enc);
+            }
+        } else {
         let force_swa_ring4 = glimmer_swa_ring4_env_override() == Some(true)
             && use_glimmer_swa_ring4_direct_l1(
                 &self.ctx,
@@ -7271,6 +7789,7 @@ impl GlimmerEngine {
                 );
                 MetalContext::barrier_all(enc);
             }
+        }
         }
 
         // 5. o_proj -> post_attention_norm + residual add into h
@@ -7664,6 +8183,43 @@ impl GlimmerEngine {
                     t_len,
                 )?;
                 MetalContext::barrier_all(enc);
+
+                // Opt-in `GLIMMER_FUSED_EPILOGUE=1`: on non-paired T=1 paths with Q4_K down_proj,
+                // compute `bf16(silu(g)*u)` inline during `q4k_down_swiglu_t1` input staging,
+                // eliminating the separate `glimmer_swiglu` dispatch, `mlp_mid` DRAM roundtrip, and barrier!
+                if t_len == 1
+                    && dtypes.ffn_down == GgmlType::Q4_K
+                    && glimmer_fused_epilogue_enabled()
+                {
+                    let pso_down_sw = self.ctx.pipeline("q4k_down_swiglu_t1")?;
+                    let dp = Q4kGemvParams {
+                        m: hp.hidden as u32,
+                        n: hp.inter as u32,
+                        b: 1,
+                        out_f32: 0,
+                        logit_scale: 0.0,
+                        softcap: 0.0,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    MetalContext::dispatch_1d(
+                        enc,
+                        pso_down_sw,
+                        &[
+                            (sc.ffn_gate.raw(), 0),
+                            (sc.ffn_up.raw(), 0),
+                            (w_buf, w_base + offs.ffn_down),
+                            (sc.down_out.raw(), 0),
+                        ],
+                        &[(4, bytemuck::bytes_of(&dp))],
+                        (hp.hidden.div_ceil(16), 1, 1),
+                        (64, 1, 1),
+                    );
+                    MetalContext::barrier_all(enc);
+                    return self.encode_layer_post_ffw(
+                        enc, state, layer_idx, w_buf, w_base, t_len, tap_out, next_norm,
+                    );
+                }
 
                 let sw_p = GlimmerSwiGluParams {
                     t: t_len as u32,
@@ -8429,9 +8985,17 @@ impl GlimmerEngine {
             ];
             if logit_rows == 1 {
                 let (rows_tg, tgs) = iq_t1_rows_tgs(self.output_weight_dtype);
-                let pso_lm = self
-                    .ctx
-                    .pipeline(&format!("iq_{prefix}_lm_head_t1{ora_t14}"))?;
+                let use_fd = self.fd_gemv_active
+                    && matches!(
+                        self.output_weight_dtype,
+                        GgmlType::IQ4_XS | GgmlType::Q5_K | GgmlType::Q6_K
+                    );
+                let pso_lm = if use_fd {
+                    self.ctx.pipeline(&format!("iq_{prefix}_lm_head_t1_fd"))?
+                } else {
+                    self.ctx
+                        .pipeline(&format!("iq_{prefix}_lm_head_t1{ora_t14}"))?
+                };
                 MetalContext::dispatch_1d(
                     enc,
                     pso_lm,
@@ -8644,6 +9208,13 @@ impl GlimmerEngine {
 
         // Smoothly grow global-layer KV buffers (`4096 -> 8192 -> ... -> max_seq`) before write.
         state.ensure_global_kv_capacity(&self.ctx, &self.hp, pos0 + t_len)?;
+
+        // Lazily allocate GPU-resident BSA block-summary & selection buffers when active.
+        let bsa_step_active =
+            use_glimmer_block_sparse(self.block_sparse || state.block_sparse, 0, pos0, t_len);
+        if bsa_step_active {
+            state.ensure_bsa_buffers(&self.ctx, &self.hp)?;
+        }
 
         state
             .scratch
@@ -8999,6 +9570,18 @@ impl GlimmerEngine {
         }
 
         state.seq_pos = pos0 + t_len;
+        if bsa_step_active {
+            let completed_blocks = if tree.is_some() {
+                pos0 / BSA_BLOCK_SIZE
+            } else {
+                (pos0 + t_len) / BSA_BLOCK_SIZE
+            };
+            for kv in &mut state.kv_layers {
+                if !kv.is_local && kv.bsa_valid_blocks < completed_blocks {
+                    kv.bsa_valid_blocks = completed_blocks;
+                }
+            }
+        }
         let argmax_ids = if logit_rows > 0 {
             state.scratch.argmax_out.as_slice::<u32>(logit_rows).to_vec()
         } else {
@@ -13861,6 +14444,8 @@ struct GlimmerRuntime {
     draft_vocab: Option<GlimmerDraftVocabGpu>,
     context_copy_only: bool,
     bulk_copy: bool,
+    thinking_answer_room: usize,
+    active_think_cap: Option<usize>,
     timing: GlimmerTimingModel,
     dp_budget: GlimmerDpBudgetSelector,
     round_cost: GlimmerRoundCostTable,
@@ -13994,6 +14579,8 @@ impl GlimmerRuntime {
             draft_vocab,
             context_copy_only,
             bulk_copy: cfg.bulk_copy,
+            thinking_answer_room: crate::think_leash::thinking_answer_room_from_env(),
+            active_think_cap: None,
             timing,
             dp_budget,
             round_cost,
@@ -14499,12 +15086,29 @@ impl GlimmerRuntime {
             // Opt-in `--bulk-copy`: upgrade sustained exact-copy streaks (`>= 3` consecutive full
             // copy blocks, `pos >= 2051`) to 64–128-row single-pass prefill verification with
             // 8-row early-exit LM head verification and exact O(1) KV/ring rollback!
+            // Guard (`gufo-org/gufo` 32bb4fd): clamp chunk length whenever a reasoning-budget /
+            // think-leash limit is active so bulk-copy never overshoots a forced-`</think>`
+            // transition mid-block, falling back cleanly to regular single-block verify once exhausted.
             if self.bulk_copy
                 && (copy_only_active || df_active)
                 && consecutive_full_copy_blocks >= GLIMMER_BULK_COPY_TRIGGER_BLOCKS
                 && self.state.seq_pos >= GLIMMER_BULK_COPY_MIN_POS
             {
-                let bulk_budget = remaining.min(room_kv).min(GLIMMER_BULK_COPY_MAX_SPAN);
+                let raw_bulk_budget = remaining.min(room_kv).min(GLIMMER_BULK_COPY_MAX_SPAN);
+                let in_thinking = self.think_gear.phase() != crate::dflash::ThinkPhase::Answer
+                    && (self.think_gear.phase() == crate::dflash::ThinkPhase::Thinking
+                        || self.thinking_answer_room > 0
+                        || self.active_think_cap.is_some());
+                let think_cap_rem = self
+                    .active_think_cap
+                    .map(|cap| cap.saturating_sub(tokens.len()));
+                let bulk_budget = clamp_glimmer_bulk_copy_budget_for_think_guard(
+                    raw_bulk_budget,
+                    remaining,
+                    in_thinking,
+                    self.thinking_answer_room,
+                    think_cap_rem,
+                );
                 if bulk_budget >= GLIMMER_BULK_COPY_MIN_SPAN
                     && let Some((bulk_drafts, from_local_sam)) =
                         self.propose_sam_with_global(cur_tok, bulk_budget)
@@ -15658,10 +16262,19 @@ impl InferenceBackend for GlimmerBundle {
         let mut full_emitted = String::new();
         let mut emitted_len = 0usize;
         let mut hit_custom_stop = false;
-        let mut leash = crate::think_leash::ThinkLeashDetector::new(
-            crate::think_leash::ThinkLeashConfig::from_env().with_enabled(req.think_leash),
-            false,
-        );
+        let eff_answer_room = req
+            .thinking_answer_room
+            .unwrap_or_else(crate::think_leash::thinking_answer_room_from_env);
+        let leash_cfg =
+            crate::think_leash::ThinkLeashConfig::from_env().with_enabled(req.think_leash);
+        let mut leash = crate::think_leash::ThinkLeashDetector::new(leash_cfg, false)
+            .with_answer_room(eff_answer_room);
+        rt.thinking_answer_room = eff_answer_room;
+        rt.active_think_cap = if leash_cfg.enabled {
+            Some((leash_cfg.max_think_chars / 4).max(64))
+        } else {
+            None
+        };
         let t_dec = Instant::now();
         let mut token_count = 0usize;
         let mut last_tick_count = 0usize;
@@ -15691,7 +16304,10 @@ impl InferenceBackend for GlimmerBundle {
                 if !piece.is_empty() {
                     full_emitted.push_str(&piece);
 
-                    if let Some(trip) = leash.feed_delta(&piece) {
+                    if let Some(trip) = leash
+                        .feed_delta(&piece)
+                        .or_else(|| leash.check_answer_room(req.max_tokens.saturating_sub(token_count)))
+                    {
                         let tail = format!("{}\n</think>\n", &full_emitted[emitted_len..]);
                         emitted_len = full_emitted.len();
                         let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
@@ -23822,5 +24438,1185 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn glimmer_wave1_batch_c_metal31_and_metal40_compile() {
+        use objc2_metal::MTLLanguageVersion;
+
+        let Ok(mut ctx_default) = MetalContext::new() else {
+            return;
+        };
+        let sources: &[(&str, &str)] = &[
+            ("glimmer", include_str!("../shaders/glimmer.metal")),
+            ("iq_gemv", include_str!("../shaders/iq_gemv.metal")),
+            ("q4k_gemv", include_str!("../shaders/q4k_gemv.metal")),
+        ];
+        let required_kernels = [
+            "glimmer_bsa_update_k_summary",
+            "glimmer_bsa_score_blocks",
+            "glimmer_bsa_topk_blocks",
+            "glimmer_attn_global_bsa_splitk_part",
+            "glimmer_attn_global_bsa_splitk_part_tq4",
+            "glimmer_gqa_attn_gated_1pass_vu8",
+            "glimmer_gqa_attn_gated_1pass_vu16",
+            "glimmer_gqa_attn_gated_p1_vu8",
+            "glimmer_gqa_attn_gated_p1_vu16",
+            "iq_fd_probe",
+            "iq_iq4xs_gemv_t1_fd",
+            "iq_q5k_gemv_t1_fd",
+            "iq_q6k_gemv_t1_fd",
+            "iq_iq4xs_lm_head_t1_fd",
+            "iq_q5k_lm_head_t1_fd",
+            "iq_q6k_lm_head_t1_fd",
+            "q4k_down_swiglu_t1",
+        ];
+
+        // 1. Active language version (Metal 4.0 on macOS 26+ / Metal 3.1 otherwise)
+        ctx_default
+            .compile_library(sources, None)
+            .expect("Wave 1 Batch C shaders must compile cleanly on active Metal version");
+        for k in required_kernels {
+            assert!(
+                ctx_default.pipeline(k).is_ok(),
+                "Missing kernel '{k}' under active Metal version"
+            );
+        }
+
+        // 2. Explicit Metal 3.1 compilation verification
+        let mut ctx31 = MetalContext::new().expect("MetalContext::new");
+        ctx31.lang_version = MTLLanguageVersion::Version3_1;
+        ctx31.lang_version_str = "3.1";
+        ctx31
+            .compile_library(sources, None)
+            .expect("Wave 1 Batch C shaders must compile cleanly under Metal 3.1");
+        for k in required_kernels {
+            assert!(
+                ctx31.pipeline(k).is_ok(),
+                "Missing kernel '{k}' under Metal 3.1"
+            );
+        }
+
+        // 3. Explicit 0-warning check (`NSError == nil`) under BOTH Metal 3.1 and Metal 4.0
+        //    (Objective-C `newLibraryWithSource:options:error:` populates `*error` with
+        //    `MTLLibraryErrorCompileWarning` even when compilation succeeds!).
+        for (ver_name, lang_ver) in [
+            ("metal3.1", MTLLanguageVersion::Version3_1),
+            ("metal4.0", MTLLanguageVersion::Version4_0),
+        ] {
+            if lang_ver == MTLLanguageVersion::Version4_0
+                && ctx_default.lang_version != MTLLanguageVersion::Version4_0
+            {
+                continue;
+            }
+            let opts = objc2_metal::MTLCompileOptions::new();
+            opts.setMathMode(objc2_metal::MTLMathMode::Fast);
+            opts.setLanguageVersion(lang_ver);
+            for &(label, src) in sources {
+                let ns_src = objc2_foundation::NSString::from_str(src);
+                let mut err: *mut objc2_foundation::NSError = std::ptr::null_mut();
+                let lib: Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLLibrary>>> =
+                    unsafe {
+                        objc2::msg_send![
+                            &*ctx_default.device,
+                            newLibraryWithSource: &*ns_src,
+                            options: Some(&*opts),
+                            error: &mut err
+                        ]
+                    };
+                assert!(
+                    lib.is_some(),
+                    "Shader '{label}' failed to compile under {ver_name}"
+                );
+                if !err.is_null() {
+                    let msg = unsafe { (&*err).localizedDescription().to_string() };
+                    panic!(
+                        "Shader '{label}' emitted Metal compiler warnings under {ver_name}:\n{msg}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glimmer_bsa_gpu_summary_topk_and_sparse_attn_parity() {
+        // 1. Pure activation gating checks
+        assert!(!use_glimmer_block_sparse(false, 0, 4096, 1));
+        assert!(!use_glimmer_block_sparse(true, 2048, 4096, 1));
+        assert!(!use_glimmer_block_sparse(true, 0, 3200, 1));
+        assert!(!use_glimmer_block_sparse(true, 0, 4096, 17));
+        assert!(use_glimmer_block_sparse(true, 0, 3201, 1));
+        assert!(use_glimmer_block_sparse(true, 0, 4096, 16));
+
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        ctx.compile_library(&[("glimmer", include_str!("../shaders/glimmer.metal"))], None)
+            .expect("compile glimmer.metal");
+
+        let n_q = 32usize;
+        let n_kv = 2usize;
+        let d = 128usize;
+        let seq_len = 4096usize;
+        let n_blocks = seq_len / BSA_BLOCK_SIZE; // 64
+        let sink_blocks = BSA_SINK_BLOCKS; // 2
+        let top_k_blocks = BSA_TOP_K_BLOCKS; // 32
+        let local_start = n_blocks - BSA_LOCAL_BLOCKS; // 48
+        let n_middle = local_start - sink_blocks; // 46
+        let total_sel = sink_blocks + top_k_blocks + BSA_LOCAL_BLOCKS; // 50
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let needle_blocks: [usize; 4] = [7, 19, 33, 42];
+
+        let mut rng = Rng64::new(0xB5A0_4920_4096_0001u64);
+
+        // Construct Q (T=1) and K/V across 4096 tokens where needle blocks [7, 19, 33, 42],
+        // sink [0, 1], and local [48..64) align strongly with Q while other middle blocks are
+        // negatively aligned / weak so softmax mass concentrates on needle+sink+local.
+        let mut q_dir = vec![vec![0.0f32; d]; n_kv];
+        for h in 0..n_kv {
+            for c in 0..d {
+                q_dir[h][c] = if ((c + h * 17) % 4) < 2 { 1.0 } else { -1.0 };
+            }
+        }
+        let mut q_bf16 = vec![0u16; n_q * d];
+        for h in 0..n_kv {
+            for r in 0..16 {
+                let qh = h * 16 + r;
+                for c in 0..d {
+                    let v = q_dir[h][c] * 1.15 + (rng.next_f32() * 2.0 - 1.0) * 0.08;
+                    q_bf16[qh * d + c] = f32_to_bf16_rne(v);
+                }
+            }
+        }
+        let gate_bf16: Vec<u16> = (0..n_q * d)
+            .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 1.1))
+            .collect();
+
+        let mut k_f32 = vec![0.0f32; n_kv * seq_len * d];
+        let mut k_fp16 = vec![0u16; n_kv * seq_len * d];
+        let mut k_q8 = vec![0i8; n_kv * seq_len * d];
+        let mut k_s8 = vec![0u16; n_kv * seq_len * 4];
+        let mut v_q8 = vec![0i8; n_kv * seq_len * d];
+        let mut v_q4 = vec![0u8; n_kv * seq_len * (d / 2)];
+        let mut v_s8 = vec![0u16; n_kv * seq_len * 4];
+        let mut v_s4 = vec![0u16; n_kv * seq_len * 4];
+
+        for h in 0..n_kv {
+            for pos in 0..seq_len {
+                let blk = pos / BSA_BLOCK_SIZE;
+                let is_needle = needle_blocks.contains(&blk);
+                let is_sink_or_local = blk < sink_blocks || blk >= local_start;
+                let align = if is_needle {
+                    1.25f32
+                } else if is_sink_or_local {
+                    0.55f32
+                } else {
+                    -0.35f32
+                };
+                let mut krow = [0.0f32; 128];
+                let mut vrow = [0.0f32; 128];
+                for c in 0..d {
+                    let kv = q_dir[h][c] * align + (rng.next_f32() * 2.0 - 1.0) * 0.12;
+                    krow[c] = kv;
+                    k_f32[(h * seq_len + pos) * d + c] = kv;
+                    k_fp16[(h * seq_len + pos) * d + c] = f16::from_f32(kv).to_bits();
+                    vrow[c] = ((blk as f32 * 0.23 + c as f32 * 0.11).sin()) * 0.7
+                        + (rng.next_f32() * 2.0 - 1.0) * 0.15;
+                }
+                for grp in 0..4 {
+                    let mut kamax = 0.0f32;
+                    let mut vamax = 0.0f32;
+                    for j in 0..32 {
+                        kamax = kamax.max(krow[grp * 32 + j].abs());
+                        vamax = vamax.max(vrow[grp * 32 + j].abs());
+                    }
+                    let ks = f16::from_f32(kamax / 127.0);
+                    let vs8 = f16::from_f32(vamax / 127.0);
+                    let vs4 = f16::from_f32(vamax / 7.0);
+                    k_s8[(h * seq_len + pos) * 4 + grp] = ks.to_bits();
+                    v_s8[(h * seq_len + pos) * 4 + grp] = vs8.to_bits();
+                    v_s4[(h * seq_len + pos) * 4 + grp] = vs4.to_bits();
+                    let iks = if ks.to_f32() > 0.0 { 1.0 / ks.to_f32() } else { 0.0 };
+                    let ivs8 = if vs8.to_f32() > 0.0 { 1.0 / vs8.to_f32() } else { 0.0 };
+                    let ivs4 = if vs4.to_f32() > 0.0 { 1.0 / vs4.to_f32() } else { 0.0 };
+                    for j in 0..32 {
+                        let c = grp * 32 + j;
+                        k_q8[(h * seq_len + pos) * d + c] =
+                            (krow[c] * iks).round().clamp(-127.0, 127.0) as i8;
+                        v_q8[(h * seq_len + pos) * d + c] =
+                            (vrow[c] * ivs8).round().clamp(-127.0, 127.0) as i8;
+                    }
+                    for j in (0..32).step_by(2) {
+                        let c0 = grp * 32 + j;
+                        let q0 = (vrow[c0] * ivs4).round().clamp(-7.0, 7.0) as i32 & 0x0F;
+                        let q1 = (vrow[c0 + 1] * ivs4).round().clamp(-7.0, 7.0) as i32 & 0x0F;
+                        v_q4[(h * seq_len + pos) * (d / 2) + (c0 / 2)] = (q0 | (q1 << 4)) as u8;
+                    }
+                }
+            }
+        }
+
+        // Also build TQ4 KV buffers via GPU `glimmer_qk_norm_rope_kv_write_tq4`? Simpler: write
+        // directly in Rust matching `glimmer_tq4_sign` + `glimmer_fwht_64_scaled` so we test TQ4 too!
+        let tq4_sign = |g: u32| -> f32 {
+            let mut h = g.wrapping_mul(0x9E3779B9).wrapping_add(0x7F4A7C15);
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x85EBCA6B);
+            h ^= h >> 13;
+            if (h & 1) != 0 { 1.0 } else { -1.0 }
+        };
+        let fwht64 = |v: &mut [f32; 64]| {
+            let mut step = 1usize;
+            while step < 64 {
+                for i in (0..64).step_by(step * 2) {
+                    for j in 0..step {
+                        let a = v[i + j];
+                        let b = v[i + j + step];
+                        v[i + j] = a + b;
+                        v[i + j + step] = a - b;
+                    }
+                }
+                step *= 2;
+            }
+            for x in v.iter_mut() {
+                *x *= 0.125;
+            }
+        };
+        let tq4_quant = |w: f32| -> u8 {
+            let a = w.abs();
+            let mag = u32::from(a >= 0.2582217)
+                + u32::from(a >= 0.5224037)
+                + u32::from(a >= 0.7995498)
+                + u32::from(a >= 1.0992858)
+                + u32::from(a >= 1.4371388)
+                + u32::from(a >= 1.8435318)
+                + u32::from(a >= 2.4008034);
+            (if w >= 0.0 { 8 + mag } else { 7 - mag }) as u8
+        };
+        let mut k_tq4 = vec![0u8; n_kv * seq_len * 64];
+        let mut k_ts4 = vec![0u16; n_kv * seq_len * 2];
+        let mut v_tq4 = vec![0u8; n_kv * seq_len * 64];
+        let mut v_ts4 = vec![0u16; n_kv * seq_len * 2];
+        for h in 0..n_kv {
+            for pos in 0..seq_len {
+                let slot = h * seq_len + pos;
+                for blk64 in 0..2 {
+                    let mut kb = [0.0f32; 64];
+                    let mut vb = [0.0f32; 64];
+                    let mut kss = 0.0f32;
+                    let mut vss = 0.0f32;
+                    for j in 0..64 {
+                        let c = blk64 * 64 + j;
+                        let kv = k_f32[slot * d + c];
+                        let vv = (v_q8[slot * d + c] as f32)
+                            * f16::from_bits(v_s8[slot * 4 + (c / 32)]).to_f32();
+                        kb[j] = kv;
+                        vb[j] = vv;
+                        kss += kv * kv;
+                        vss += vv * vv;
+                    }
+                    let ks = f16::from_f32((kss / 64.0).sqrt() + 1e-8);
+                    let vs = f16::from_f32((vss / 64.0).sqrt() + 1e-8);
+                    k_ts4[slot * 2 + blk64] = ks.to_bits();
+                    v_ts4[slot * 2 + blk64] = vs.to_bits();
+                    let iks = 1.0 / ks.to_f32().max(1e-6);
+                    let ivs = 1.0 / vs.to_f32().max(1e-6);
+                    for j in 0..64 {
+                        let g = (blk64 * 64 + j) as u32;
+                        let sg = tq4_sign(g);
+                        kb[j] = kb[j] * iks * sg;
+                        vb[j] = vb[j] * ivs * sg;
+                    }
+                    fwht64(&mut kb);
+                    fwht64(&mut vb);
+                    for l in 0..32 {
+                        let kc0 = tq4_quant(kb[l * 2]);
+                        let kc1 = tq4_quant(kb[l * 2 + 1]);
+                        let vc0 = tq4_quant(vb[l * 2]);
+                        let vc1 = tq4_quant(vb[l * 2 + 1]);
+                        k_tq4[slot * 64 + blk64 * 32 + l] = kc0 | (kc1 << 4);
+                        v_tq4[slot * 64 + blk64 * 32 + l] = vc0 | (vc1 << 4);
+                    }
+                }
+            }
+        }
+
+        let q_buf = MtlBuffer::from_slice(&ctx.device, &q_bf16).unwrap();
+        let g_buf = MtlBuffer::from_slice(&ctx.device, &gate_bf16).unwrap();
+        let kq8_buf = MtlBuffer::from_slice(&ctx.device, &k_q8).unwrap();
+        let ks8_buf = MtlBuffer::from_slice(&ctx.device, &k_s8).unwrap();
+        let kfp16_buf = MtlBuffer::from_slice(&ctx.device, &k_fp16).unwrap();
+        let vq8_buf = MtlBuffer::from_slice(&ctx.device, &v_q8).unwrap();
+        let vs8_buf = MtlBuffer::from_slice(&ctx.device, &v_s8).unwrap();
+        let vq4_buf = MtlBuffer::from_slice(&ctx.device, &v_q4).unwrap();
+        let vs4_buf = MtlBuffer::from_slice(&ctx.device, &v_s4).unwrap();
+        let ktq4_buf = MtlBuffer::from_slice(&ctx.device, &k_tq4).unwrap();
+        let kts4_buf = MtlBuffer::from_slice(&ctx.device, &k_ts4).unwrap();
+        let vtq4_buf = MtlBuffer::from_slice(&ctx.device, &v_tq4).unwrap();
+        let vts4_buf = MtlBuffer::from_slice(&ctx.device, &v_ts4).unwrap();
+
+        let blk_k_q8 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
+        let blk_k_fp16 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
+        let blk_k_tq4 = MtlBuffer::alloc(&ctx.device, n_blocks * n_kv * d * 2).unwrap();
+        let bsa_scores = MtlBuffer::alloc(&ctx.device, n_kv * n_blocks * 4).unwrap();
+        let bsa_selected = MtlBuffer::alloc(&ctx.device, n_kv * total_sel * 4).unwrap();
+
+        let splits = 8u32;
+        let part_o = MtlBuffer::alloc(&ctx.device, n_q * splits as usize * d * 4).unwrap();
+        let part_m = MtlBuffer::alloc(&ctx.device, n_q * splits as usize * 4).unwrap();
+        let part_l = MtlBuffer::alloc(&ctx.device, n_q * splits as usize * 4).unwrap();
+        let out_full_q8 = MtlBuffer::alloc(&ctx.device, n_q * d * 2).unwrap();
+        let out_bsa_q8 = MtlBuffer::alloc(&ctx.device, n_q * d * 2).unwrap();
+        let out_full_k8v4 = MtlBuffer::alloc(&ctx.device, n_q * d * 2).unwrap();
+        let out_bsa_k8v4 = MtlBuffer::alloc(&ctx.device, n_q * d * 2).unwrap();
+        let out_full_tq4 = MtlBuffer::alloc(&ctx.device, n_q * d * 2).unwrap();
+        let out_bsa_tq4 = MtlBuffer::alloc(&ctx.device, n_q * d * 2).unwrap();
+
+        let sum_q8_p = GlimmerBsaSummaryParams {
+            blk_start: 0,
+            n_blocks: n_blocks as u32,
+            k_cap: seq_len as u32,
+            num_kv_heads: n_kv as u32,
+            kv_fmt: 0,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        let sum_tq4_p = GlimmerBsaSummaryParams { kv_fmt: 1, ..sum_q8_p };
+        let sum_fp16_p = GlimmerBsaSummaryParams { kv_fmt: 2, ..sum_q8_p };
+
+        let sel_p = GlimmerBsaSelectParams {
+            t: 1,
+            num_q_heads: n_q as u32,
+            num_kv_heads: n_kv as u32,
+            n_blocks: n_blocks as u32,
+            sink_blocks: sink_blocks as u32,
+            top_k_blocks: top_k_blocks as u32,
+            local_start_block: local_start as u32,
+            score_stride: n_blocks as u32,
+            sel_stride: total_sel as u32,
+            scale,
+            pad0: 0,
+            pad1: 0,
+        };
+        let full_ap = GlimmerGqaAttnParams {
+            t: 1,
+            pos0: (seq_len - 1) as u32,
+            k_cap: seq_len as u32,
+            window: 0,
+            num_q_heads: n_q as u32,
+            num_kv_heads: n_kv as u32,
+            splits: 1,
+            has_gate: 1,
+            scale,
+            is_tree: 0,
+            pad1: 0,
+            pad2: 0,
+            tree_depths: [0; 4],
+            tree_anc_mask: [0; 8],
+        };
+        let p2_ap = GlimmerGqaAttnParams { splits, ..full_ap };
+        let bsa_q8_p = GlimmerBsaAttnParams {
+            t: 1,
+            pos0: (seq_len - 1) as u32,
+            k_cap: seq_len as u32,
+            num_q_heads: n_q as u32,
+            num_kv_heads: n_kv as u32,
+            splits,
+            has_gate: 1,
+            total_sel: total_sel as u32,
+            kv_fmt: 0,
+            is_tree: 0,
+            scale,
+            use_sqs: 1,
+            tree_depths: [0; 4],
+            tree_anc_mask: [0; 8],
+        };
+        let bsa_k8v4_p = GlimmerBsaAttnParams { kv_fmt: 1, ..bsa_q8_p };
+
+        let cb = ctx.new_command_buffer();
+        let enc = MetalContext::new_serial_encoder(&cb);
+        let pso_sum = ctx.pipeline("glimmer_bsa_update_k_summary").unwrap();
+        let pso_score = ctx.pipeline("glimmer_bsa_score_blocks").unwrap();
+        let pso_topk = ctx.pipeline("glimmer_bsa_topk_blocks").unwrap();
+        let pso_bsa = ctx.pipeline("glimmer_attn_global_bsa_splitk_part").unwrap();
+        let pso_bsa_tq4 = ctx.pipeline("glimmer_attn_global_bsa_splitk_part_tq4").unwrap();
+        let pso_p2 = ctx.pipeline("glimmer_gqa_attn_gated_p2").unwrap();
+
+        // (a) Centroid summaries for Q8, FP16, TQ4
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_sum,
+            &[(kq8_buf.raw(), 0), (ks8_buf.raw(), 0), (blk_k_q8.raw(), 0)],
+            &[(3, bytemuck::bytes_of(&sum_q8_p))],
+            (n_blocks, n_kv, 1),
+            (32, 1, 1),
+        );
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_sum,
+            &[(kfp16_buf.raw(), 0), (ks8_buf.raw(), 0), (blk_k_fp16.raw(), 0)],
+            &[(3, bytemuck::bytes_of(&sum_fp16_p))],
+            (n_blocks, n_kv, 1),
+            (32, 1, 1),
+        );
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_sum,
+            &[(ktq4_buf.raw(), 0), (kts4_buf.raw(), 0), (blk_k_tq4.raw(), 0)],
+            &[(3, bytemuck::bytes_of(&sum_tq4_p))],
+            (n_blocks, n_kv, 1),
+            (32, 1, 1),
+        );
+
+        // (b) Block scoring + top-K selection
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_score,
+            &[(q_buf.raw(), 0), (blk_k_q8.raw(), 0), (bsa_scores.raw(), 0)],
+            &[(3, bytemuck::bytes_of(&sel_p))],
+            (n_middle, n_kv, 1),
+            (32, 4, 1),
+        );
+        MetalContext::dispatch_2d(
+            &enc,
+            pso_topk,
+            &[(bsa_scores.raw(), 0), (bsa_selected.raw(), 0)],
+            &[(2, bytemuck::bytes_of(&sel_p))],
+            (1, n_kv, 1),
+            (256, 1, 1),
+        );
+
+        // (c) Sparse vs Full Attention: Q8, K8V4, TQ4
+        MetalContext::dispatch_3d(
+            &enc,
+            ctx.pipeline("glimmer_gqa_attn_gated_1pass").unwrap(),
+            &[
+                (q_buf.raw(), 0),
+                (kq8_buf.raw(), 0),
+                (ks8_buf.raw(), 0),
+                (vq8_buf.raw(), 0),
+                (vs8_buf.raw(), 0),
+                (g_buf.raw(), 0),
+                (out_full_q8.raw(), 0),
+            ],
+            &[(7, bytemuck::bytes_of(&full_ap))],
+            (1, n_kv, 1),
+            (32, 4, 1),
+        );
+        MetalContext::dispatch_3d(
+            &enc,
+            pso_bsa,
+            &[
+                (q_buf.raw(), 0),
+                (kq8_buf.raw(), 0),
+                (ks8_buf.raw(), 0),
+                (vq8_buf.raw(), 0),
+                (vs8_buf.raw(), 0),
+                (g_buf.raw(), 0),
+                (bsa_selected.raw(), 0),
+                (out_bsa_q8.raw(), 0),
+                (part_o.raw(), 0),
+                (part_m.raw(), 0),
+                (part_l.raw(), 0),
+            ],
+            &[(11, bytemuck::bytes_of(&bsa_q8_p))],
+            (1, n_kv, splits as usize),
+            (32, 4, 1),
+        );
+        MetalContext::dispatch_3d(
+            &enc,
+            pso_p2,
+            &[
+                (part_o.raw(), 0),
+                (part_m.raw(), 0),
+                (part_l.raw(), 0),
+                (g_buf.raw(), 0),
+                (out_bsa_q8.raw(), 0),
+            ],
+            &[(5, bytemuck::bytes_of(&p2_ap))],
+            (1, n_q, 1),
+            (32, 1, 1),
+        );
+
+        // K8V4
+        MetalContext::dispatch_3d(
+            &enc,
+            ctx.pipeline("glimmer_gqa_attn_gated_k8v4_1pass").unwrap(),
+            &[
+                (q_buf.raw(), 0),
+                (kq8_buf.raw(), 0),
+                (ks8_buf.raw(), 0),
+                (vq4_buf.raw(), 0),
+                (vs4_buf.raw(), 0),
+                (g_buf.raw(), 0),
+                (out_full_k8v4.raw(), 0),
+            ],
+            &[(7, bytemuck::bytes_of(&full_ap))],
+            (1, n_kv, 1),
+            (32, 4, 1),
+        );
+        MetalContext::dispatch_3d(
+            &enc,
+            pso_bsa,
+            &[
+                (q_buf.raw(), 0),
+                (kq8_buf.raw(), 0),
+                (ks8_buf.raw(), 0),
+                (vq4_buf.raw(), 0),
+                (vs4_buf.raw(), 0),
+                (g_buf.raw(), 0),
+                (bsa_selected.raw(), 0),
+                (out_bsa_k8v4.raw(), 0),
+                (part_o.raw(), 0),
+                (part_m.raw(), 0),
+                (part_l.raw(), 0),
+            ],
+            &[(11, bytemuck::bytes_of(&bsa_k8v4_p))],
+            (1, n_kv, splits as usize),
+            (32, 4, 1),
+        );
+        MetalContext::dispatch_3d(
+            &enc,
+            pso_p2,
+            &[
+                (part_o.raw(), 0),
+                (part_m.raw(), 0),
+                (part_l.raw(), 0),
+                (g_buf.raw(), 0),
+                (out_bsa_k8v4.raw(), 0),
+            ],
+            &[(5, bytemuck::bytes_of(&p2_ap))],
+            (1, n_q, 1),
+            (32, 1, 1),
+        );
+
+        // TQ4
+        MetalContext::dispatch_3d(
+            &enc,
+            ctx.pipeline("glimmer_gqa_attn_gated_tq4_1pass").unwrap(),
+            &[
+                (q_buf.raw(), 0),
+                (ktq4_buf.raw(), 0),
+                (kts4_buf.raw(), 0),
+                (vtq4_buf.raw(), 0),
+                (vts4_buf.raw(), 0),
+                (g_buf.raw(), 0),
+                (out_full_tq4.raw(), 0),
+            ],
+            &[(7, bytemuck::bytes_of(&full_ap))],
+            (1, n_kv, 1),
+            (32, 8, 1),
+        );
+        MetalContext::dispatch_3d(
+            &enc,
+            pso_bsa_tq4,
+            &[
+                (q_buf.raw(), 0),
+                (ktq4_buf.raw(), 0),
+                (kts4_buf.raw(), 0),
+                (vtq4_buf.raw(), 0),
+                (vts4_buf.raw(), 0),
+                (g_buf.raw(), 0),
+                (bsa_selected.raw(), 0),
+                (out_bsa_tq4.raw(), 0),
+                (part_o.raw(), 0),
+                (part_m.raw(), 0),
+                (part_l.raw(), 0),
+            ],
+            &[(11, bytemuck::bytes_of(&bsa_q8_p))],
+            (1, n_kv, splits as usize),
+            (32, 8, 1),
+        );
+        MetalContext::dispatch_3d(
+            &enc,
+            pso_p2,
+            &[
+                (part_o.raw(), 0),
+                (part_m.raw(), 0),
+                (part_l.raw(), 0),
+                (g_buf.raw(), 0),
+                (out_bsa_tq4.raw(), 0),
+            ],
+            &[(5, bytemuck::bytes_of(&p2_ap))],
+            (1, n_q, 1),
+            (32, 1, 1),
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert!(cb.error().is_none(), "Metal error in BSA test: {:?}", cb.error());
+
+        // Verify (a): centroid summary accuracy for Q8, FP16, and TQ4
+        let got_q8 = blk_k_q8.as_slice::<u16>(n_blocks * n_kv * d);
+        let got_fp16 = blk_k_fp16.as_slice::<u16>(n_blocks * n_kv * d);
+        let got_tq4 = blk_k_tq4.as_slice::<u16>(n_blocks * n_kv * d);
+        let mut max_err_q8 = 0.0f32;
+        let mut max_err_fp16 = 0.0f32;
+        let mut tq4_dot = 0.0f64;
+        let mut tq4_na = 0.0f64;
+        let mut tq4_nb = 0.0f64;
+        for blk in 0..n_blocks {
+            for h in 0..n_kv {
+                for c in 0..d {
+                    let mut sum_f = 0.0f64;
+                    let mut sum_q8 = 0.0f64;
+                    for t in 0..BSA_BLOCK_SIZE {
+                        let pos = blk * BSA_BLOCK_SIZE + t;
+                        sum_f += k_f32[(h * seq_len + pos) * d + c] as f64;
+                        let dq = (k_q8[(h * seq_len + pos) * d + c] as f32)
+                            * f16::from_bits(k_s8[(h * seq_len + pos) * 4 + (c / 32)]).to_f32();
+                        sum_q8 += dq as f64;
+                    }
+                    let ref_f = (sum_f / BSA_BLOCK_SIZE as f64) as f32;
+                    let ref_q8 = (sum_q8 / BSA_BLOCK_SIZE as f64) as f32;
+                    let idx = (blk * n_kv + h) * d + c;
+                    max_err_q8 = max_err_q8.max((f16::from_bits(got_q8[idx]).to_f32() - ref_q8).abs());
+                    max_err_fp16 = max_err_fp16.max((f16::from_bits(got_fp16[idx]).to_f32() - ref_f).abs());
+                    let gtq = f16::from_bits(got_tq4[idx]).to_f32() as f64;
+                    tq4_dot += gtq * (ref_f as f64);
+                    tq4_na += gtq * gtq;
+                    tq4_nb += (ref_f as f64) * (ref_f as f64);
+                }
+            }
+        }
+        assert!(max_err_q8 < 5e-3, "BSA Q8 centroid max err too high: {max_err_q8}");
+        assert!(max_err_fp16 < 5e-3, "BSA FP16 centroid max err too high: {max_err_fp16}");
+        let tq4_cos = tq4_dot / (tq4_na.sqrt() * tq4_nb.sqrt()).max(1e-12);
+        assert!(tq4_cos > 0.99, "BSA TQ4 centroid cosine too low: {tq4_cos:.5}");
+
+        // Verify (b): top-K selection picks ALL injected needle blocks and emits sorted [sink, top_k, local]
+        let sel = bsa_selected.as_slice::<u32>(n_kv * total_sel);
+        for h in 0..n_kv {
+            let row = &sel[h * total_sel..(h + 1) * total_sel];
+            assert_eq!(row[0], 0);
+            assert_eq!(row[1], 1);
+            for w in row.windows(2) {
+                assert!(w[0] < w[1], "selected_blocks not strictly sorted for kv_h={h}: {:?}", row);
+            }
+            for &nb in &needle_blocks {
+                assert!(
+                    row.contains(&(nb as u32)),
+                    "BSA top-K missed injected needle block {nb} for kv_h={h}: {:?}",
+                    row
+                );
+            }
+            for i in 0..BSA_LOCAL_BLOCKS {
+                assert_eq!(row[sink_blocks + top_k_blocks + i], (local_start + i) as u32);
+            }
+        }
+
+        // Verify (c): sparse attention matches full attention (cos > 0.999) for Q8, K8V4, and TQ4!
+        let bf16_cos = |a: &[u16], b: &[u16]| -> f64 {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&au, &bu) in a.iter().zip(b.iter()) {
+                let x = bf16_to_f32(au) as f64;
+                let y = bf16_to_f32(bu) as f64;
+                assert!(x.is_finite() && y.is_finite());
+                dot += x * y;
+                na += x * x;
+                nb += y * y;
+            }
+            dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+        };
+        let cos_q8 = bf16_cos(
+            out_full_q8.as_slice::<u16>(n_q * d),
+            out_bsa_q8.as_slice::<u16>(n_q * d),
+        );
+        let cos_k8v4 = bf16_cos(
+            out_full_k8v4.as_slice::<u16>(n_q * d),
+            out_bsa_k8v4.as_slice::<u16>(n_q * d),
+        );
+        let cos_tq4 = bf16_cos(
+            out_full_tq4.as_slice::<u16>(n_q * d),
+            out_bsa_tq4.as_slice::<u16>(n_q * d),
+        );
+        assert!(cos_q8 > 0.999, "BSA Q8 sparse vs full cos={cos_q8:.6} (expected > 0.999)");
+        assert!(cos_k8v4 > 0.999, "BSA K8V4 sparse vs full cos={cos_k8v4:.6} (expected > 0.999)");
+        assert!(cos_tq4 > 0.999, "BSA TQ4 sparse vs full cos={cos_tq4:.6} (expected > 0.999)");
+    }
+
+    #[test]
+    fn glimmer_fd_gemv_probe_quartic_and_t1_parity() {
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        ctx.compile_library(&[("iq_gemv", include_str!("../shaders/iq_gemv.metal"))], None)
+            .expect("compile iq_gemv.metal");
+
+        // 1. Hardware subnormal + quartic probe (1,040 elements) must pass bit-exactly!
+        assert!(
+            probe_iq_field_denormal(&ctx),
+            "iq_fd_probe must pass on Apple Silicon GPU (all 1,024 FP16 subnormals + 16 IQ4_NL codes)"
+        );
+
+        let iq_tables = MtlBuffer::from_slice(&ctx.device, &build_iq_tables_gpu_bytes()).unwrap();
+        let mut rng = Rng64::new(0xFD00_9FBC_6AB0_32FCu64);
+        let m = 64usize;
+        let n = 1024usize;
+        let n_sb = n / 256;
+
+        let x_bf16: Vec<u16> = (0..n)
+            .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 0.9))
+            .collect();
+        let x_buf = MtlBuffer::from_slice(&ctx.device, &x_bf16).unwrap();
+
+        let p_gemv = Q4kGemvParams {
+            m: m as u32,
+            n: n as u32,
+            b: 1,
+            out_f32: 0,
+            logit_scale: 0.0,
+            softcap: 0.0,
+            pad0: 0,
+            pad1: 0,
+        };
+        let p_lm = Q4kGemvParams {
+            out_f32: 1,
+            logit_scale: 0.25,
+            softcap: 20.0,
+            ..p_gemv
+        };
+
+        // Test IQ4_XS (136 B), Q5_K (176 B), and Q6_K (210 B)
+        let specs: [(&str, usize, usize); 3] = [
+            ("iq4xs", 136, 0),
+            ("q5k", 176, 0),
+            ("q6k", 210, 208),
+        ];
+        for (prefix, blk_bytes, d_off) in specs {
+            let mut raw = vec![0u8; m * n_sb * blk_bytes];
+            for bi in 0..(m * n_sb) {
+                let blk = &mut raw[bi * blk_bytes..(bi + 1) * blk_bytes];
+                for byte in blk.iter_mut() {
+                    *byte = (rng.next_u64() & 0xFF) as u8;
+                }
+                let d_bits = f16::from_f32(0.002 + rng.next_f32() * 0.004).to_bits();
+                blk[d_off..d_off + 2].copy_from_slice(&d_bits.to_le_bytes());
+                if prefix == "q5k" {
+                    let dm_bits = f16::from_f32(0.001 + rng.next_f32() * 0.003).to_bits();
+                    blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                }
+            }
+            let w_buf = MtlBuffer::from_slice(&ctx.device, &raw).unwrap();
+            let y_base = MtlBuffer::alloc(&ctx.device, m * 2).unwrap();
+            let y_fd = MtlBuffer::alloc(&ctx.device, m * 2).unwrap();
+            let l_base = MtlBuffer::alloc(&ctx.device, m * 4).unwrap();
+            let l_fd = MtlBuffer::alloc(&ctx.device, m * 4).unwrap();
+
+            let pso_base = ctx.pipeline(&format!("iq_{prefix}_gemv_t1")).unwrap();
+            let pso_fd = ctx.pipeline(&format!("iq_{prefix}_gemv_t1_fd")).unwrap();
+            let pso_lm_base = ctx.pipeline(&format!("iq_{prefix}_lm_head_t1")).unwrap();
+            let pso_lm_fd = ctx.pipeline(&format!("iq_{prefix}_lm_head_t1_fd")).unwrap();
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            for (pso, out, params) in [
+                (pso_base, &y_base, &p_gemv),
+                (pso_fd, &y_fd, &p_gemv),
+                (pso_lm_base, &l_base, &p_lm),
+                (pso_lm_fd, &l_fd, &p_lm),
+            ] {
+                MetalContext::dispatch_1d(
+                    &enc,
+                    pso,
+                    &[
+                        (x_buf.raw(), 0),
+                        (w_buf.raw(), 0),
+                        (out.raw(), 0),
+                        (iq_tables.raw(), 0),
+                    ],
+                    &[(4, bytemuck::bytes_of(params))],
+                    (m.div_ceil(16), 1, 1),
+                    (64, 1, 1),
+                );
+            }
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error in fd_gemv {prefix}: {:?}", cb.error());
+
+            // Check BF16 GEMV parity (0-ULP or < 1e-4)
+            let yb = y_base.as_slice::<u16>(m);
+            let yf = y_fd.as_slice::<u16>(m);
+            let mut max_bf_diff = 0.0f32;
+            let mut sq_err = 0.0f64;
+            let mut sq_ref = 0.0f64;
+            for i in 0..m {
+                let a = bf16_to_f32(yb[i]);
+                let b = bf16_to_f32(yf[i]);
+                assert!(a.is_finite() && b.is_finite());
+                let diff = (a - b).abs();
+                max_bf_diff = max_bf_diff.max(diff);
+                sq_err += (diff as f64) * (diff as f64);
+                sq_ref += (a as f64) * (a as f64);
+            }
+            let rel_l2_bf = (sq_err / sq_ref.max(1e-12)).sqrt();
+            assert!(
+                rel_l2_bf < 1e-4 && max_bf_diff < 1e-4,
+                "iq_{prefix}_gemv_t1_fd BF16 mismatch: rel_l2={rel_l2_bf:.3e}, max_diff={max_bf_diff:.3e}"
+            );
+
+            // Check FP32 LM-head parity (< 1e-4)
+            let lb = l_base.as_slice::<f32>(m);
+            let lf = l_fd.as_slice::<f32>(m);
+            let mut max_f32_diff = 0.0f32;
+            let mut sq_err_l = 0.0f64;
+            let mut sq_ref_l = 0.0f64;
+            for i in 0..m {
+                assert!(lb[i].is_finite() && lf[i].is_finite());
+                let diff = (lb[i] - lf[i]).abs();
+                max_f32_diff = max_f32_diff.max(diff);
+                sq_err_l += (diff as f64) * (diff as f64);
+                sq_ref_l += (lb[i] as f64) * (lb[i] as f64);
+            }
+            let rel_l2_f32 = (sq_err_l / sq_ref_l.max(1e-12)).sqrt();
+            assert!(
+                rel_l2_f32 < 1e-4 && max_f32_diff < 1e-4,
+                "iq_{prefix}_lm_head_t1_fd FP32 mismatch: rel_l2={rel_l2_f32:.3e}, max_diff={max_f32_diff:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn glimmer_v_unroll_and_fused_down_swiglu_gpu_parity() {
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
+        };
+        ctx.compile_library(
+            &[
+                ("glimmer", include_str!("../shaders/glimmer.metal")),
+                ("q4k_gemv", include_str!("../shaders/q4k_gemv.metal")),
+            ],
+            None,
+        )
+        .expect("compile glimmer.metal + q4k_gemv.metal");
+
+        let mut rng = Rng64::new(0x9F31_034C_157F_8BDEu64);
+
+        // 1. Decode Attention Strided V-Load Unroll (`vu8` & `vu16`) parity on 1pass and Split-K p1
+        {
+            let n_q = 32usize;
+            let n_kv = 2usize;
+            let d = 128usize;
+            let scale = 1.0f32 / (d as f32).sqrt();
+            let k_cap = 512usize;
+            let pos0 = 400usize;
+            let t_len = 4usize;
+
+            let q_bf16: Vec<u16> = (0..t_len * n_q * d)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 0.9))
+                .collect();
+            let g_bf16: Vec<u16> = (0..t_len * n_q * d)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 1.1))
+                .collect();
+            let k_q: Vec<i8> = (0..n_kv * k_cap * d)
+                .map(|_| ((rng.next_f32() * 2.0 - 1.0) * 115.0).round() as i8)
+                .collect();
+            let v_q: Vec<i8> = (0..n_kv * k_cap * d)
+                .map(|_| ((rng.next_f32() * 2.0 - 1.0) * 115.0).round() as i8)
+                .collect();
+            let k_s: Vec<u16> = (0..n_kv * k_cap * 4)
+                .map(|_| f16::from_f32(0.006 + rng.next_f32() * 0.008).to_bits())
+                .collect();
+            let v_s: Vec<u16> = (0..n_kv * k_cap * 4)
+                .map(|_| f16::from_f32(0.005 + rng.next_f32() * 0.007).to_bits())
+                .collect();
+
+            let q_buf = MtlBuffer::from_slice(&ctx.device, &q_bf16).unwrap();
+            let g_buf = MtlBuffer::from_slice(&ctx.device, &g_bf16).unwrap();
+            let kq_buf = MtlBuffer::from_slice(&ctx.device, &k_q).unwrap();
+            let ks_buf = MtlBuffer::from_slice(&ctx.device, &k_s).unwrap();
+            let vq_buf = MtlBuffer::from_slice(&ctx.device, &v_q).unwrap();
+            let vs_buf = MtlBuffer::from_slice(&ctx.device, &v_s).unwrap();
+
+            let n_elem = t_len * n_q * d;
+            let out_1p_ref = MtlBuffer::alloc(&ctx.device, n_elem * 2).unwrap();
+            let out_1p_vu8 = MtlBuffer::alloc(&ctx.device, n_elem * 2).unwrap();
+            let out_1p_vu16 = MtlBuffer::alloc(&ctx.device, n_elem * 2).unwrap();
+            let out_p1_ref = MtlBuffer::alloc(&ctx.device, n_elem * 2).unwrap();
+            let out_p1_vu8 = MtlBuffer::alloc(&ctx.device, n_elem * 2).unwrap();
+            let out_p1_vu16 = MtlBuffer::alloc(&ctx.device, n_elem * 2).unwrap();
+
+            let splits = 4u32;
+            let part_o = MtlBuffer::alloc(&ctx.device, n_q * t_len * splits as usize * d * 4).unwrap();
+            let part_m = MtlBuffer::alloc(&ctx.device, n_q * t_len * splits as usize * 4).unwrap();
+            let part_l = MtlBuffer::alloc(&ctx.device, n_q * t_len * splits as usize * 4).unwrap();
+
+            let ap_1p = GlimmerGqaAttnParams {
+                t: t_len as u32,
+                pos0: pos0 as u32,
+                k_cap: k_cap as u32,
+                window: 0,
+                num_q_heads: n_q as u32,
+                num_kv_heads: n_kv as u32,
+                splits: 1,
+                has_gate: 1,
+                scale,
+                is_tree: 0,
+                pad1: 0,
+                pad2: 0,
+                tree_depths: [0; 4],
+                tree_anc_mask: [0; 8],
+            };
+            let ap_p1 = GlimmerGqaAttnParams { splits, ..ap_1p };
+            let pso_p2 = ctx.pipeline("glimmer_gqa_attn_gated_p2").unwrap();
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            for (kname, out) in [
+                ("glimmer_gqa_attn_gated_1pass", &out_1p_ref),
+                ("glimmer_gqa_attn_gated_1pass_vu8", &out_1p_vu8),
+                ("glimmer_gqa_attn_gated_1pass_vu16", &out_1p_vu16),
+            ] {
+                MetalContext::dispatch_3d(
+                    &enc,
+                    ctx.pipeline(kname).unwrap(),
+                    &[
+                        (q_buf.raw(), 0),
+                        (kq_buf.raw(), 0),
+                        (ks_buf.raw(), 0),
+                        (vq_buf.raw(), 0),
+                        (vs_buf.raw(), 0),
+                        (g_buf.raw(), 0),
+                        (out.raw(), 0),
+                    ],
+                    &[(7, bytemuck::bytes_of(&ap_1p))],
+                    (1, n_kv, t_len),
+                    (32, 4, 1),
+                );
+            }
+            for (kname, out) in [
+                ("glimmer_gqa_attn_gated_p1", &out_p1_ref),
+                ("glimmer_gqa_attn_gated_p1_vu8", &out_p1_vu8),
+                ("glimmer_gqa_attn_gated_p1_vu16", &out_p1_vu16),
+            ] {
+                MetalContext::dispatch_3d(
+                    &enc,
+                    ctx.pipeline(kname).unwrap(),
+                    &[
+                        (q_buf.raw(), 0),
+                        (kq_buf.raw(), 0),
+                        (ks_buf.raw(), 0),
+                        (vq_buf.raw(), 0),
+                        (vs_buf.raw(), 0),
+                        (g_buf.raw(), 0),
+                        (out.raw(), 0),
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                    ],
+                    &[(10, bytemuck::bytes_of(&ap_p1))],
+                    (1, n_kv, t_len * splits as usize),
+                    (32, 4, 1),
+                );
+                MetalContext::dispatch_3d(
+                    &enc,
+                    pso_p2,
+                    &[
+                        (part_o.raw(), 0),
+                        (part_m.raw(), 0),
+                        (part_l.raw(), 0),
+                        (g_buf.raw(), 0),
+                        (out.raw(), 0),
+                    ],
+                    &[(5, bytemuck::bytes_of(&ap_p1))],
+                    (1, n_q, t_len),
+                    (32, 1, 1),
+                );
+            }
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error in V-unroll test: {:?}", cb.error());
+
+            for (tag, ref_buf, got_buf) in [
+                ("1pass_vu8", &out_1p_ref, &out_1p_vu8),
+                ("1pass_vu16", &out_1p_ref, &out_1p_vu16),
+                ("p1_vu8", &out_p1_ref, &out_p1_vu8),
+                ("p1_vu16", &out_p1_ref, &out_p1_vu16),
+            ] {
+                let a = ref_buf.as_slice::<u16>(n_elem);
+                let b = got_buf.as_slice::<u16>(n_elem);
+                let mut sq_err = 0.0f64;
+                let mut sq_ref = 0.0f64;
+                for (&au, &bu) in a.iter().zip(b.iter()) {
+                    let fa = bf16_to_f32(au);
+                    let fb = bf16_to_f32(bu);
+                    assert!(fa.is_finite() && fb.is_finite());
+                    let df = (fa - fb) as f64;
+                    sq_err += df * df;
+                    sq_ref += (fa as f64) * (fa as f64);
+                }
+                let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
+                assert!(rel_l2 < 1e-4, "V-unroll {tag} rel_l2={rel_l2:.3e}");
+            }
+        }
+
+        // 2. Fused Decode `q4k_down_swiglu_t1` vs separate `glimmer_swiglu` + `q4k_gemv_t1`: 0-ULP BF16!
+        {
+            let m = 256usize;
+            let n = 1024usize;
+            let n_sb = n / 256;
+            let g_bf16: Vec<u16> = (0..n)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 2.0))
+                .collect();
+            let u_bf16: Vec<u16> = (0..n)
+                .map(|_| f32_to_bf16_rne((rng.next_f32() * 2.0 - 1.0) * 1.5))
+                .collect();
+            let mut raw_q4k = vec![0u8; m * n_sb * 144];
+            for bi in 0..(m * n_sb) {
+                let blk = &mut raw_q4k[bi * 144..(bi + 1) * 144];
+                for byte in blk.iter_mut() {
+                    *byte = (rng.next_u64() & 0xFF) as u8;
+                }
+                let d_bits = f16::from_f32(0.002 + rng.next_f32() * 0.003).to_bits();
+                let dm_bits = f16::from_f32(0.001 + rng.next_f32() * 0.002).to_bits();
+                blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+            }
+
+            let g_buf = MtlBuffer::from_slice(&ctx.device, &g_bf16).unwrap();
+            let u_buf = MtlBuffer::from_slice(&ctx.device, &u_bf16).unwrap();
+            let mid_buf = MtlBuffer::alloc(&ctx.device, n * 2).unwrap();
+            let w_buf = MtlBuffer::from_slice(&ctx.device, &raw_q4k).unwrap();
+            let y_ref = MtlBuffer::alloc(&ctx.device, m * 2).unwrap();
+            let y_fused = MtlBuffer::alloc(&ctx.device, m * 2).unwrap();
+
+            let sw_p = GlimmerSwiGluParams {
+                t: 1,
+                inter: n as u32,
+                gate_stride: n as u32,
+                up_stride: n as u32,
+            };
+            let gp = Q4kGemvParams {
+                m: m as u32,
+                n: n as u32,
+                b: 1,
+                out_f32: 0,
+                logit_scale: 0.0,
+                softcap: 0.0,
+                pad0: 0,
+                pad1: 0,
+            };
+
+            let cb = ctx.new_command_buffer();
+            let enc = MetalContext::new_serial_encoder(&cb);
+            MetalContext::dispatch_2d(
+                &enc,
+                ctx.pipeline("glimmer_swiglu").unwrap(),
+                &[(g_buf.raw(), 0), (u_buf.raw(), 0), (mid_buf.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&sw_p))],
+                (n.div_ceil(256), 1, 1),
+                (256, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                &enc,
+                ctx.pipeline("q4k_gemv_t1").unwrap(),
+                &[(mid_buf.raw(), 0), (w_buf.raw(), 0), (y_ref.raw(), 0)],
+                &[(3, bytemuck::bytes_of(&gp))],
+                (m.div_ceil(16), 1, 1),
+                (64, 1, 1),
+            );
+            MetalContext::dispatch_1d(
+                &enc,
+                ctx.pipeline("q4k_down_swiglu_t1").unwrap(),
+                &[
+                    (g_buf.raw(), 0),
+                    (u_buf.raw(), 0),
+                    (w_buf.raw(), 0),
+                    (y_fused.raw(), 0),
+                ],
+                &[(4, bytemuck::bytes_of(&gp))],
+                (m.div_ceil(16), 1, 1),
+                (64, 1, 1),
+            );
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "Metal error in q4k_down_swiglu_t1: {:?}", cb.error());
+
+            assert_eq!(
+                y_fused.as_slice::<u16>(m),
+                y_ref.as_slice::<u16>(m),
+                "q4k_down_swiglu_t1 must be 0-ULP bit-exact BF16 with separate glimmer_swiglu + q4k_gemv_t1"
+            );
+        }
+    }
+
+    #[test]
+    fn glimmer_bulk_copy_think_budget_guard_clamps_and_falls_back() {
+        // 1. No active think budget -> full 128-token bulk-copy untouched
+        let b_unclamped = clamp_glimmer_bulk_copy_budget_for_think_guard(128, 200, true, 0, None);
+        assert_eq!(b_unclamped, 128);
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 3000, GLIMMER_BULK_COPY_MIN_POS, 128, b_unclamped),
+            Some(128)
+        );
+
+        // 2. Active thinking_answer_room = 100 while in_thinking = true:
+        //    - remaining = 260 -> headroom = 260 - 101 = 159 -> raw 128 allowed (leaves 131 > 100)
+        let b_wide = clamp_glimmer_bulk_copy_budget_for_think_guard(128, 260, true, 100, None);
+        assert_eq!(b_wide, 128);
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 3000, GLIMMER_BULK_COPY_MIN_POS, 128, b_wide),
+            Some(128)
+        );
+
+        //    - remaining = 180 -> headroom = 79 -> clamped from 128 to 64 (leaves >= 115 > 100)
+        let b_mid = clamp_glimmer_bulk_copy_budget_for_think_guard(128, 180, true, 100, None);
+        assert_eq!(b_mid, 79);
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 3000, GLIMMER_BULK_COPY_MIN_POS, 128, b_mid),
+            Some(64)
+        );
+
+        //    - remaining = 140 -> headroom = 39 -> clamped to 32 (8-aligned, 32+1=33, leaves 107 > 100)
+        let b_tight = clamp_glimmer_bulk_copy_budget_for_think_guard(128, 140, true, 100, None);
+        assert_eq!(b_tight, 39);
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 3000, GLIMMER_BULK_COPY_MIN_POS, 128, b_tight),
+            Some(32)
+        );
+
+        //    - remaining = 115 -> headroom = 14 < GLIMMER_BULK_COPY_MIN_SPAN (16) -> fallback to None!
+        let b_low = clamp_glimmer_bulk_copy_budget_for_think_guard(128, 115, true, 100, None);
+        assert_eq!(b_low, 14);
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 3000, GLIMMER_BULK_COPY_MIN_POS, 128, b_low),
+            None
+        );
+
+        //    - remaining = 100 (exhausted!) -> headroom = 0 -> fallback to None!
+        let b_zero = clamp_glimmer_bulk_copy_budget_for_think_guard(128, 100, true, 100, None);
+        assert_eq!(b_zero, 0);
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 3000, GLIMMER_BULK_COPY_MIN_POS, 128, b_zero),
+            None
+        );
+
+        // 3. Active think cap (e.g. think leash cap): clamps to cap_rem - 1 and falls back once < 16
+        let b_cap25 = clamp_glimmer_bulk_copy_budget_for_think_guard(128, 500, true, 0, Some(25));
+        assert_eq!(b_cap25, 24);
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 3000, GLIMMER_BULK_COPY_MIN_POS, 128, b_cap25),
+            Some(24)
+        );
+        let b_cap16 = clamp_glimmer_bulk_copy_budget_for_think_guard(128, 500, true, 0, Some(16));
+        assert_eq!(b_cap16, 15);
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 3000, GLIMMER_BULK_COPY_MIN_POS, 128, b_cap16),
+            None
+        );
+
+        // 4. Once out of `<think>` (in_thinking == false, answer phase), full bulk-copy resumes!
+        let b_answer = clamp_glimmer_bulk_copy_budget_for_think_guard(128, 115, false, 100, Some(0));
+        assert_eq!(b_answer, 128);
+        assert_eq!(
+            choose_glimmer_bulk_copy_chunk(true, 3, 3000, GLIMMER_BULK_COPY_MIN_POS, 128, b_answer),
+            Some(128)
+        );
     }
 }

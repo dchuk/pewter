@@ -20,6 +20,8 @@ use std::fs;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,6 +60,321 @@ pub const SHALLOW_PREFIX_MIN_PROMPT_MULT: usize = 2;
 /// pure-MIT `gufo-org/gufo` PR #2756 & #2757) so macOS does not immediately re-thrash memory
 /// after pressure-driven idle-tail checkpoint eviction.
 pub const DEFAULT_REFILL_PAUSE_SECS: u64 = 5;
+
+/// Apple Silicon page alignment (16 KiB) for direct `F_NOCACHE` windowed checkpoint reads.
+pub const ALIGNED_NOCACHE_ALIGNMENT: usize = 16 * 1024;
+
+/// Default 8 MiB windowed read buffer for `AlignedNoCacheReader` (`quench` `241ad13d`).
+pub const ALIGNED_NOCACHE_WINDOW_BYTES: usize = 8 * 1024 * 1024;
+
+/// Parse `PEWTER_ALIGNED_NOCACHE` (`0` / `false` / `no` / `off` disables; default `true` ON).
+pub fn parse_aligned_nocache_env(raw: Option<&str>) -> bool {
+    opt_out_env_enabled(raw)
+}
+
+/// Returns `true` when 16 KiB-aligned 8 MiB windowed `F_NOCACHE` checkpoint restore is enabled
+/// (`PEWTER_ALIGNED_NOCACHE=1|0`, default `true` ON).
+pub fn aligned_nocache_enabled() -> bool {
+    let raw = std::env::var("PEWTER_ALIGNED_NOCACHE").ok();
+    parse_aligned_nocache_env(raw.as_deref())
+}
+
+/// 16 KiB-aligned, 8 MiB windowed `F_NOCACHE` sequential reader (`quench` `241ad13d`).
+///
+/// Sets `fcntl(fd, F_NOCACHE, 1)` on macOS so restoring multi-megabyte `.pupcp` checkpoints
+/// leaves 0 B in the OS unified buffer cache, while issuing large page-aligned sequential
+/// reads into a 16 KiB-aligned staging buffer and slicing arbitrary `std::io::Read` calls
+/// out of it.
+pub struct AlignedNoCacheReader {
+    file: fs::File,
+    buf_ptr: *mut u8,
+    buf_cap: usize,
+    layout: std::alloc::Layout,
+    pos: usize,
+    filled: usize,
+    eof: bool,
+    nocache_applied: bool,
+    total_bytes_read: u64,
+}
+
+// SAFETY: `buf_ptr` is uniquely owned by `AlignedNoCacheReader` and never aliased.
+unsafe impl Send for AlignedNoCacheReader {}
+
+impl Drop for AlignedNoCacheReader {
+    fn drop(&mut self) {
+        if !self.buf_ptr.is_null() {
+            // SAFETY: `buf_ptr` was allocated with `std::alloc::alloc(self.layout)`.
+            unsafe {
+                std::alloc::dealloc(self.buf_ptr, self.layout);
+            }
+            self.buf_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+impl AlignedNoCacheReader {
+    /// Open `path` with an 8 MiB, 16 KiB-aligned `F_NOCACHE` staging buffer.
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        let file = fs::File::open(path)?;
+        Self::new(file)
+    }
+
+    /// Wrap an open `file` at offset 0 with the default 8 MiB, 16 KiB-aligned `F_NOCACHE` buffer.
+    pub fn new(file: fs::File) -> std::io::Result<Self> {
+        Self::with_window_bytes(file, ALIGNED_NOCACHE_WINDOW_BYTES)
+    }
+
+    /// Wrap an open `file` with a custom window size (rounded up to a multiple of 16 KiB).
+    pub fn with_window_bytes(file: fs::File, window_bytes: usize) -> std::io::Result<Self> {
+        let aligned_cap = window_bytes
+            .max(ALIGNED_NOCACHE_ALIGNMENT)
+            .div_ceil(ALIGNED_NOCACHE_ALIGNMENT)
+            .saturating_mul(ALIGNED_NOCACHE_ALIGNMENT);
+        let layout = std::alloc::Layout::from_size_align(aligned_cap, ALIGNED_NOCACHE_ALIGNMENT)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        // SAFETY: `aligned_cap >= 16384 > 0` and alignment is power-of-two 16384.
+        let buf_ptr = unsafe { std::alloc::alloc(layout) };
+        if buf_ptr.is_null() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "failed to allocate 16 KiB-aligned F_NOCACHE staging buffer",
+            ));
+        }
+
+        #[cfg(target_os = "macos")]
+        let nocache_applied = {
+            let fd = file.as_raw_fd();
+            // SAFETY: valid open file descriptor; `F_NOCACHE` disables OS page-cache retention.
+            let rc = unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) };
+            let _ = unsafe { libc::fcntl(fd, libc::F_RDAHEAD, 0) };
+            rc == 0
+        };
+        #[cfg(not(target_os = "macos"))]
+        let nocache_applied = false;
+
+        Ok(Self {
+            file,
+            buf_ptr,
+            buf_cap: aligned_cap,
+            layout,
+            pos: 0,
+            filled: 0,
+            eof: false,
+            nocache_applied,
+            total_bytes_read: 0,
+        })
+    }
+
+    /// Returns `true` iff the staging buffer base pointer is 16 KiB aligned.
+    #[inline]
+    pub fn is_16k_aligned(&self) -> bool {
+        (self.buf_ptr as usize).is_multiple_of(ALIGNED_NOCACHE_ALIGNMENT)
+    }
+
+    /// Staging window capacity in bytes (default 8 MiB).
+    #[inline]
+    pub fn window_bytes(&self) -> usize {
+        self.buf_cap
+    }
+
+    /// Returns `true` if `fcntl(fd, F_NOCACHE, 1)` succeeded on macOS.
+    #[inline]
+    pub fn nocache_applied(&self) -> bool {
+        self.nocache_applied
+    }
+
+    /// Total raw bytes read from the underlying file descriptor so far.
+    #[inline]
+    pub fn total_bytes_read(&self) -> u64 {
+        self.total_bytes_read
+    }
+
+    fn refill(&mut self) -> std::io::Result<usize> {
+        if self.eof {
+            return Ok(0);
+        }
+        self.pos = 0;
+        self.filled = 0;
+        // SAFETY: `self.buf_ptr` is valid for `self.buf_cap` bytes and exclusively owned.
+        let staging = unsafe { std::slice::from_raw_parts_mut(self.buf_ptr, self.buf_cap) };
+        while self.filled < self.buf_cap {
+            match self.file.read(&mut staging[self.filled..]) {
+                Ok(0) => {
+                    self.eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    self.filled += n;
+                    self.total_bytes_read += n as u64;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(self.filled)
+    }
+}
+
+impl Read for AlignedNoCacheReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos >= self.filled {
+            let n = self.refill()?;
+            if n == 0 {
+                return Ok(0);
+            }
+        }
+        let avail = self.filled - self.pos;
+        let to_copy = avail.min(out.len());
+        // SAFETY: `self.pos + to_copy <= self.filled <= self.buf_cap`.
+        let src = unsafe { std::slice::from_raw_parts(self.buf_ptr.add(self.pos), to_copy) };
+        out[..to_copy].copy_from_slice(src);
+        self.pos += to_copy;
+        Ok(to_copy)
+    }
+}
+
+enum DiskStreamReader {
+    Aligned(AlignedNoCacheReader),
+    Buffered(std::io::BufReader<fs::File>),
+}
+
+impl Read for DiskStreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Aligned(r) => r.read(buf),
+            Self::Buffered(r) => r.read(buf),
+        }
+    }
+}
+
+/// Lightweight header-only preflight check for a `.pupcp` disk checkpoint file (`TensorFold` `39c23e5a`).
+///
+/// Called *before* evicting a warm RAM slot on cold disk restore so corrupt, truncated,
+/// uncommitted, or stale-fingerprint disk files never destroy a valid warm RAM entry.
+pub fn preflight_disk_checkpoint_header(
+    path: &Path,
+    expected_fingerprint: Option<&str>,
+) -> std::io::Result<()> {
+    let meta = fs::metadata(path)?;
+    let file_len = meta.len();
+    if file_len < 8 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "pupcp checkpoint file shorter than 8-byte magic",
+        ));
+    }
+    let mut f = fs::File::open(path)?;
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic)?;
+    if &magic == SESSION_GEN_HEADER_MAGIC {
+        if file_len < SESSION_GEN_HEADER_BYTES as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated PUPGH001 generation header",
+            ));
+        }
+        let mut hdr_buf = [0u8; SESSION_GEN_HEADER_BYTES];
+        hdr_buf[..8].copy_from_slice(&magic);
+        f.read_exact(&mut hdr_buf[8..])?;
+        let header = GenerationHeader::from_bytes(&hdr_buf)?;
+        if header.committed != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "uncommitted PUPGH001 generation header",
+            ));
+        }
+        if let Some(fp) = expected_fingerprint
+            && !fp.is_empty()
+            && header.model_fingerprint_hash != model_fingerprint_hash(fp)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "PUPGH001 model fingerprint mismatch",
+            ));
+        }
+        let actual_payload_len = file_len - SESSION_GEN_HEADER_BYTES as u64;
+        if header.payload_len != actual_payload_len || header.token_count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "PUPGH001 payload_len or token_count invalid",
+            ));
+        }
+        let mut inner_magic = [0u8; 8];
+        f.read_exact(&mut inner_magic)?;
+        if &inner_magic == DISK_MAGIC || &inner_magic == DISK_MAGIC_V1 {
+            let n_tok = read_u32(&mut f)?;
+            if n_tok != header.token_count
+                || (n_tok as u64).saturating_mul(4).saturating_add(12) > header.payload_len
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "PUPGH001 inner token_count mismatch",
+                ));
+            }
+            return Ok(());
+        }
+        if &inner_magic == PUPCP_MAGIC_ENC {
+            if actual_payload_len < (8 + 12 + 16) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truncated encrypted PUPCP003 payload",
+                ));
+            }
+            return Ok(());
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid inner pupcp magic after PUPGH001 header",
+        ));
+    }
+    if &magic == PUPCP_MAGIC_ENC {
+        if file_len < (8 + 12 + 16) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated encrypted PUPCP003 checkpoint",
+            ));
+        }
+        return Ok(());
+    }
+    if &magic == DISK_MAGIC || &magic == DISK_MAGIC_V1 {
+        let n_tok = read_u32(&mut f)? as u64;
+        if n_tok == 0 || n_tok.saturating_mul(4).saturating_add(12) > file_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid or truncated pupcp token header",
+            ));
+        }
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "invalid pupcp magic",
+    ))
+}
+
+/// Metadata for an idle checkpoint segment surrendered under macOS memory pressure (`gufo` `5233917`),
+/// tracked for contiguous recommit when memory demand rebounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurrenderedTailSegment {
+    pub tokens_hash: u64,
+    pub token_count: usize,
+    pub byte_size: usize,
+    pub parked_path: Option<PathBuf>,
+    pub last_used_tick: u64,
+    pub is_shallow: bool,
+}
+
+/// Summary returned by [`PrefixCheckpointBank::recommit_surrendered_tail`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecommitReport {
+    pub recommitted_segments: usize,
+    pub recommitted_bytes: usize,
+    pub skipped_corrupt: usize,
+    pub remaining_surrendered: usize,
+}
 
 /// Parse `PEWTER_REFILL_PAUSE_SECS` (`0` disables post-release refill pause; default `5` s).
 pub fn parse_refill_pause_secs(raw: Option<&str>) -> u64 {
@@ -1011,6 +1328,7 @@ struct PrefixCheckpoint {
     pinned: bool,
     completed_turn: bool,
     is_shallow: bool,
+    is_side_request: bool,
     last_used_tick: u64,
     hits: u64,
     byte_size: usize,
@@ -1832,7 +2150,17 @@ fn restore_disk_streamed_inner(
 ) -> std::io::Result<Vec<u32>> {
     let file = fs::File::open(path)?;
     let file_len = file.metadata()?.len();
-    let mut f = std::io::BufReader::with_capacity(1 << 20, file);
+    let mut f = if aligned_nocache_enabled() {
+        match AlignedNoCacheReader::new(file) {
+            Ok(aligned) => DiskStreamReader::Aligned(aligned),
+            Err(_) => {
+                let fallback = fs::File::open(path)?;
+                DiskStreamReader::Buffered(std::io::BufReader::with_capacity(1 << 20, fallback))
+            }
+        }
+    } else {
+        DiskStreamReader::Buffered(std::io::BufReader::with_capacity(1 << 20, file))
+    };
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)?;
     if &magic == SESSION_GEN_HEADER_MAGIC {
@@ -2191,6 +2519,14 @@ pub struct PrefixCheckpointBank {
     refill_pause_skips: u64,
     /// Total mid-speculative-block stop prefixes preserved cleanly without invalidating Session Bank.
     mid_spec_block_preservations: u64,
+    /// Number of times a short side-request was prevented from evicting a long agent session (`Strata` `64b74b5`).
+    side_request_eviction_blocks: u64,
+    /// Number of cold disk restores aborted during header preflight before evicting any warm RAM slot.
+    preflight_disk_rejections: u64,
+    /// Pressure-trimmed idle tail segments tracked for contiguous recommit when memory demand rebounds (`gufo` `5233917`).
+    surrendered_tail: Vec<SurrenderedTailSegment>,
+    /// Cumulative count of surrendered idle segments recommitted on memory rebound.
+    total_surrendered_recommits: u64,
 }
 
 impl Drop for PrefixCheckpointBank {
@@ -2356,6 +2692,10 @@ impl PrefixCheckpointBank {
             idle_tail_trims: 0,
             refill_pause_skips: 0,
             mid_spec_block_preservations: 0,
+            side_request_eviction_blocks: 0,
+            preflight_disk_rejections: 0,
+            surrendered_tail: Vec::new(),
+            total_surrendered_recommits: 0,
         }
     }
 
@@ -3207,19 +3547,178 @@ impl PrefixCheckpointBank {
         self.mid_spec_block_preservations
     }
 
+    /// Number of times bounded side-request isolation prevented a short side-request from
+    /// evicting a long agent session.
+    pub fn side_request_eviction_blocks(&self) -> u64 {
+        self.side_request_eviction_blocks
+    }
+
+    /// Number of corrupt/stale cold disk restores rejected by [`preflight_disk_checkpoint_header`]
+    /// before touching or evicting any warm RAM slot.
+    pub fn preflight_disk_rejections(&self) -> u64 {
+        self.preflight_disk_rejections
+    }
+
+    /// Number of in-RAM slots currently marked `is_side_request == true`.
+    pub fn side_request_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_side_request).count()
+    }
+
+    /// Returns `true` if `tokens` is currently resident in RAM and tagged `is_side_request == true`.
+    pub fn is_side_request_slot(&self, tokens: &[u32]) -> bool {
+        let h = fnv1a_tokens(tokens);
+        self.slots.iter().any(|s| {
+            s.tokens.len() == tokens.len()
+                && s.tokens_hash == h
+                && s.tokens.as_slice() == tokens
+                && s.is_side_request
+        })
+    }
+
+    /// Number of pressure-surrendered idle tail segments currently tracked for rebound recommit.
+    pub fn surrendered_tail_len(&self) -> usize {
+        self.surrendered_tail.len()
+    }
+
+    /// Total surrendered bytes tracked in the idle tail queue.
+    pub fn surrendered_tail_bytes(&self) -> usize {
+        self.surrendered_tail.iter().map(|s| s.byte_size).sum()
+    }
+
+    /// Cumulative number of surrendered idle tail segments recommitted on memory rebound.
+    pub fn total_surrendered_recommits(&self) -> u64 {
+        self.total_surrendered_recommits
+    }
+
+    fn record_surrendered_segment(&mut self, removed: &PrefixCheckpoint) {
+        let parked_path = self
+            .disk_entries
+            .iter()
+            .find(|e| e.tokens_hash == removed.tokens_hash && e.tokens.len() == removed.tokens.len())
+            .map(|e| e.path.clone());
+        self.surrendered_tail.push(SurrenderedTailSegment {
+            tokens_hash: removed.tokens_hash,
+            token_count: removed.tokens.len(),
+            byte_size: removed.byte_size,
+            parked_path,
+            last_used_tick: removed.last_used_tick,
+            is_shallow: removed.is_shallow,
+        });
+        let cap = self.max_slots.max(1).saturating_mul(4);
+        if self.surrendered_tail.len() > cap {
+            let drain_n = self.surrendered_tail.len() - cap;
+            self.surrendered_tail.drain(..drain_n);
+        }
+    }
+
+    /// Contiguously recommit up to `max_segments` previously pressure-surrendered idle tail
+    /// segments when macOS memory demand rebounds (`gufo` `5233917`).
+    pub fn recommit_surrendered_tail(
+        &mut self,
+        max_segments: usize,
+        pressure_level: u32,
+    ) -> RecommitReport {
+        self.recommit_surrendered_tail_at(max_segments, pressure_level, Instant::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::recommit_surrendered_tail`].
+    pub fn recommit_surrendered_tail_at(
+        &mut self,
+        max_segments: usize,
+        pressure_level: u32,
+        now: Instant,
+    ) -> RecommitReport {
+        if pressure_level > 0
+            || max_segments == 0
+            || self.surrendered_tail.is_empty()
+            || self.is_refill_paused_at(now)
+        {
+            return RecommitReport {
+                recommitted_segments: 0,
+                recommitted_bytes: 0,
+                skipped_corrupt: 0,
+                remaining_surrendered: self.surrendered_tail.len(),
+            };
+        }
+        let avail_slots = self.max_slots.saturating_sub(self.slots.len());
+        let budget = max_segments.min(avail_slots);
+        if budget == 0 {
+            return RecommitReport {
+                recommitted_segments: 0,
+                recommitted_bytes: 0,
+                skipped_corrupt: 0,
+                remaining_surrendered: self.surrendered_tail.len(),
+            };
+        }
+
+        let expected_fp = if self.session_dir.is_some() && !self.model_fingerprint.is_empty() {
+            Some(self.model_fingerprint.as_str())
+        } else {
+            None
+        };
+
+        let mut recommitted_segments = 0usize;
+        let mut recommitted_bytes = 0usize;
+        let mut skipped_corrupt = 0usize;
+
+        // Recommit contiguously from the tail (LIFO: most-recently surrendered segments first).
+        while recommitted_segments < budget {
+            let Some(seg) = self.surrendered_tail.pop() else {
+                break;
+            };
+            if let Some(ref p) = seg.parked_path {
+                if preflight_disk_checkpoint_header(p, expected_fp).is_err() {
+                    skipped_corrupt += 1;
+                    self.preflight_disk_rejections += 1;
+                    continue;
+                }
+            }
+            recommitted_segments += 1;
+            recommitted_bytes += seg.byte_size;
+            self.total_surrendered_recommits += 1;
+        }
+
+        RecommitReport {
+            recommitted_segments,
+            recommitted_bytes,
+            skipped_corrupt,
+            remaining_surrendered: self.surrendered_tail.len(),
+        }
+    }
+
     /// Select the preferred unpinned eviction victim.
     ///
-    /// Preserves any active live frontier slot while non-frontier unpinned candidates exist.
-    /// When `PEWTER_PROTECT_RECENT_TURNS` is enabled and at least one unpinned slot is a
-    /// completed multi-turn conversation, prefer evicting shorter unmarked/auxiliary slots
-    /// (`!completed_turn && tokens.len() < max_completed_len`, ordered by LRU then shortest
-    /// token length) before evicting a longer recent completed turn.
+    /// Priority order (highest protection first):
+    /// 1. Live frontier slot is preserved whenever any non-frontier unpinned candidate exists.
+    /// 2. Short side-request slots (`is_side_request == true`) are evicted FIRST before any
+    ///    long agent session (`Strata` `64b74b5`).
+    /// 3. Under `PEWTER_PROTECT_RECENT_TURNS`, shorter unmarked non-shared leaf slots are
+    ///    evicted before longer completed turns.
+    /// 4. Even in the pure-LRU fallback path, unexpired shared shallow prefixes
+    ///    (`is_shallow && hits > 0`) are protected ahead of single-session leaf entries
+    ///    (`TensorFold` `a4d11a6c`).
+    ///
     /// Returns `(slot_index, protected_older_completed_turn)`.
     fn select_unpinned_eviction_victim(&self) -> Option<(usize, bool)> {
         let has_non_frontier_unpinned = self
             .slots
             .iter()
             .any(|s| !s.pinned && !self.slot_is_live_frontier(s));
+
+        // 1. Prefer evicting bounded side-request slots ahead of any agent session.
+        if let Some((side_idx, _)) = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                !s.pinned
+                    && s.is_side_request
+                    && (!has_non_frontier_unpinned || !self.slot_is_live_frontier(s))
+            })
+            .min_by_key(|(_, s)| s.last_used_tick)
+        {
+            return Some((side_idx, false));
+        }
 
         let pure_lru = self
             .slots
@@ -3258,6 +3757,24 @@ impl PrefixCheckpointBank {
                         && short_slot.last_used_tick > lru_slot.last_used_tick;
                     return Some((short_idx, protected));
                 }
+            }
+        }
+
+        // Pure-LRU fallback shared-prefix guard: protect unexpired shared shallow prefixes
+        // (`s.is_shallow && s.hits > 0`) ahead of single-session leaf entries.
+        if lru_slot.is_shallow && lru_slot.hits > 0 {
+            if let Some((leaf_idx, _)) = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    !s.pinned
+                        && (!has_non_frontier_unpinned || !self.slot_is_live_frontier(s))
+                        && !(s.is_shallow && s.hits > 0)
+                })
+                .min_by_key(|(_, s)| s.last_used_tick)
+            {
+                return Some((leaf_idx, false));
             }
         }
         Some((lru_idx, false))
@@ -3339,6 +3856,7 @@ impl PrefixCheckpointBank {
             } else if self.disk_dir.is_some() && self.max_disk_bytes > 0 {
                 self.ssd_spills_skipped_cold += 1;
             }
+            self.record_surrendered_segment(&removed);
             freed_bytes += removed.byte_size;
             evicted += 1;
         }
@@ -3363,6 +3881,7 @@ impl PrefixCheckpointBank {
             } else if self.disk_dir.is_some() && self.max_disk_bytes > 0 {
                 self.ssd_spills_skipped_cold += 1;
             }
+            self.record_surrendered_segment(&removed);
             freed_bytes += removed.byte_size;
             evicted += 1;
         }
@@ -3500,8 +4019,8 @@ impl PrefixCheckpointBank {
         &mut self,
         prompt_ids: &[u32],
         state: &mut ModelState,
-        df_ring: Option<&mut DFlashRingState>,
-        df_shortlist: Option<&mut DFlashShortlist>,
+        mut df_ring: Option<&mut DFlashRingState>,
+        mut df_shortlist: Option<&mut DFlashShortlist>,
     ) -> Option<(Vec<u32>, bool)> {
         if self.max_slots == 0 || prompt_ids.is_empty() {
             return None;
@@ -3525,6 +4044,25 @@ impl PrefixCheckpointBank {
             (Some((ri, _)), None) => Some((self.restore(ri, state, df_ring, df_shortlist), false)),
             (_, Some((di, _))) => {
                 let path = self.disk_entries[di].path.clone();
+                let expected_fp_str = if self.session_dir.is_some() && !self.model_fingerprint.is_empty() {
+                    Some(self.model_fingerprint.as_str())
+                } else {
+                    None
+                };
+                // Header-only preflight BEFORE touching state or evicting any warm RAM slot:
+                // corrupt/truncated/stale-fingerprint disk files fail fast and preserve warm RAM!
+                if preflight_disk_checkpoint_header(&path, expected_fp_str).is_err() {
+                    self.preflight_disk_rejections += 1;
+                    if self.session_dir.is_some() {
+                        let _ = quarantine_corrupt_file(&path);
+                        self.disk_entries.swap_remove(di);
+                        let _ = self.flush_session_index();
+                    }
+                    if let Some((ri, _)) = ram_best {
+                        return Some((self.restore(ri, state, df_ring, df_shortlist), false));
+                    }
+                    return None;
+                }
                 self.tick += 1;
                 let tick = self.tick;
                 let expected_fp = self
@@ -3536,8 +4074,8 @@ impl PrefixCheckpointBank {
                 if let Ok(toks) = restore_disk_streamed_checked(
                     &path,
                     state,
-                    df_ring,
-                    df_shortlist,
+                    df_ring.as_deref_mut(),
+                    df_shortlist.as_deref_mut(),
                     self.aead_key.as_ref(),
                     expected_fp,
                 ) {
@@ -3560,6 +4098,9 @@ impl PrefixCheckpointBank {
                         self.disk_entries.swap_remove(di);
                         let _ = self.flush_session_index();
                     }
+                    if let Some((ri, _)) = ram_best {
+                        return Some((self.restore(ri, state, df_ring, df_shortlist), false));
+                    }
                     None
                 }
             }
@@ -3567,8 +4108,68 @@ impl PrefixCheckpointBank {
         }
     }
 
-    fn insert_ram_slot(&mut self, cp: PrefixCheckpoint) {
+    /// Preflight a disk checkpoint file header before promoting it into RAM (which would
+    /// otherwise evict a warm RAM slot). Corrupt or stale-fingerprint files fail cleanly without
+    /// evicting any warm RAM entry (`TensorFold` `39c23e5a`).
+    pub fn restore_disk_and_promote_to_ram(
+        &mut self,
+        path: &Path,
+        state: &mut ModelState,
+        mut df_ring: Option<&mut DFlashRingState>,
+        mut df_shortlist: Option<&mut DFlashShortlist>,
+    ) -> std::io::Result<Vec<u32>> {
+        let expected_fp_str = if self.session_dir.is_some() && !self.model_fingerprint.is_empty() {
+            Some(self.model_fingerprint.as_str())
+        } else {
+            None
+        };
+        if let Err(e) = preflight_disk_checkpoint_header(path, expected_fp_str) {
+            self.preflight_disk_rejections += 1;
+            return Err(e);
+        }
+        let expected_fp = self
+            .session_dir
+            .as_ref()
+            .map(|_| self.model_fingerprint_hash);
+        let toks = restore_disk_streamed_checked(
+            path,
+            state,
+            df_ring.as_deref_mut(),
+            df_shortlist.as_deref_mut(),
+            self.aead_key.as_ref(),
+            expected_fp,
+        )?;
+        self.capture_and_store_with_pressure_level(
+            &toks,
+            false,
+            false,
+            state,
+            df_ring.as_deref(),
+            df_shortlist.as_deref(),
+            0,
+        );
+        Ok(toks)
+    }
+
+    fn insert_ram_slot(&mut self, cp: PrefixCheckpoint) -> bool {
         if self.slots.len() >= self.max_slots {
+            // Bounded side-request isolation (`Strata` `64b74b5`): a short autocomplete/title/summary
+            // side-request may replace another side-request slot, but MUST NEVER evict a long agent session!
+            if cp.is_side_request {
+                if let Some((side_idx, _)) = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.pinned && s.is_side_request && !self.slot_is_live_frontier(s))
+                    .min_by_key(|(_, s)| s.last_used_tick)
+                {
+                    let _ = self.slots.swap_remove(side_idx);
+                    self.slots.push(cp);
+                    return true;
+                }
+                self.side_request_eviction_blocks += 1;
+                return false;
+            }
             let evict_choice = self.select_unpinned_eviction_victim().or_else(|| {
                 self.slots
                     .iter()
@@ -3583,7 +4184,9 @@ impl PrefixCheckpointBank {
                 let evicted = self.slots.swap_remove(i);
                 // RAM-first selective persistence: only spill evicted slots to SSD when
                 // reused (`hits >= 1`), pinned, or explicitly persisted via `--session-dir`.
-                if self.session_dir.is_some() || evicted.pinned || evicted.hits >= 1 {
+                if !evicted.is_side_request
+                    && (self.session_dir.is_some() || evicted.pinned || evicted.hits >= 1)
+                {
                     self.park_to_disk(&evicted);
                 } else if self.disk_dir.is_some() && self.max_disk_bytes > 0 {
                     self.ssd_spills_skipped_cold += 1;
@@ -3591,6 +4194,7 @@ impl PrefixCheckpointBank {
             }
         }
         self.slots.push(cp);
+        true
     }
 
     /// Find the in-RAM checkpoint with the longest strict prefix matching `prompt_ids`.
@@ -3738,6 +4342,48 @@ impl PrefixCheckpointBank {
             false,
             false,
             true,
+            false,
+            state,
+            df_ring,
+            df_shortlist,
+            pressure_level,
+        )
+    }
+
+    /// Capture and store a bounded auxiliary/side-request checkpoint (autocomplete/title/summary)
+    /// tagged `is_side_request = true` so it can never evict long agent sessions (`Strata` `64b74b5`).
+    pub fn capture_side_request(
+        &mut self,
+        tokens: &[u32],
+        state: &ModelState,
+        df_ring: Option<&DFlashRingState>,
+        df_shortlist: Option<&DFlashShortlist>,
+    ) -> bool {
+        let pressure_level = crate::sysmon::macos_memory_pressure_level();
+        self.capture_side_request_with_pressure_level(
+            tokens,
+            state,
+            df_ring,
+            df_shortlist,
+            pressure_level,
+        )
+    }
+
+    /// Deterministic testable entry point for bounded side-request checkpoint capture.
+    pub fn capture_side_request_with_pressure_level(
+        &mut self,
+        tokens: &[u32],
+        state: &ModelState,
+        df_ring: Option<&DFlashRingState>,
+        df_shortlist: Option<&DFlashShortlist>,
+        pressure_level: u32,
+    ) -> bool {
+        self.capture_and_store_internal(
+            tokens,
+            false,
+            false,
+            false,
+            true,
             state,
             df_ring,
             df_shortlist,
@@ -3762,6 +4408,7 @@ impl PrefixCheckpointBank {
             pinned,
             completed_turn,
             false,
+            false,
             state,
             df_ring,
             df_shortlist,
@@ -3776,6 +4423,7 @@ impl PrefixCheckpointBank {
         pinned: bool,
         completed_turn: bool,
         is_shallow: bool,
+        is_side_request: bool,
         state: &ModelState,
         df_ring: Option<&DFlashRingState>,
         df_shortlist: Option<&DFlashShortlist>,
@@ -3801,6 +4449,9 @@ impl PrefixCheckpointBank {
             if !is_shallow {
                 existing.is_shallow = false;
             }
+            if !is_side_request {
+                existing.is_side_request = false;
+            }
             return true;
         }
 
@@ -3815,6 +4466,18 @@ impl PrefixCheckpointBank {
                 tokens.len(),
                 self.pressure_skipped_saves
             );
+            return false;
+        }
+
+        // Fast-path isolation check: avoid capturing state if a side-request cannot enter a full bank.
+        if is_side_request
+            && self.slots.len() >= self.max_slots
+            && !self
+                .slots
+                .iter()
+                .any(|s| !s.pinned && s.is_side_request && !self.slot_is_live_frontier(s))
+        {
+            self.side_request_eviction_blocks += 1;
             return false;
         }
 
@@ -3835,6 +4498,7 @@ impl PrefixCheckpointBank {
             pinned,
             completed_turn,
             is_shallow,
+            is_side_request,
             last_used_tick: self.tick,
             hits: 0,
             byte_size,
@@ -3844,11 +4508,10 @@ impl PrefixCheckpointBank {
         if is_shallow {
             self.shallow_captures += 1;
         }
-        if pinned || self.session_dir.is_some() {
+        if !is_side_request && (pinned || self.session_dir.is_some()) {
             self.park_to_disk(&cp);
         }
-        self.insert_ram_slot(cp);
-        true
+        self.insert_ram_slot(cp)
     }
 
     /// Commit and preserve the valid prefix up to a stop/tool-call sequence discovered mid-block
@@ -5595,5 +6258,301 @@ mod tests {
         assert_eq!(ev2, 1);
         assert!(bank.has_exact(&frontier));
         assert!(!bank.has_exact(&idle_a));
+    }
+
+    #[test]
+    fn aligned_nocache_reader_16k_alignment_and_arbitrary_reads() {
+        assert!(parse_aligned_nocache_env(None));
+        assert!(parse_aligned_nocache_env(Some("1")));
+        assert!(!parse_aligned_nocache_env(Some("0")));
+        assert!(!parse_aligned_nocache_env(Some("false")));
+
+        let scratch_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_aligned_nocache");
+        let _ = fs::create_dir_all(&scratch_dir);
+        let file_path = scratch_dir.join("window_test.bin");
+
+        // 100 KiB payload (> 3x 32 KiB test window) with deterministic non-repeating bytes.
+        let total = 100 * 1024 + 317;
+        let expected: Vec<u8> = (0..total)
+            .map(|i: usize| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        fs::write(&file_path, &expected).unwrap();
+
+        let f = fs::File::open(&file_path).unwrap();
+        let mut reader = AlignedNoCacheReader::with_window_bytes(f, 32 * 1024).unwrap();
+        assert!(reader.is_16k_aligned(), "staging buffer must be 16 KiB aligned");
+        assert_eq!(reader.window_bytes(), 32 * 1024);
+        #[cfg(target_os = "macos")]
+        assert!(reader.nocache_applied(), "F_NOCACHE must succeed on macOS");
+
+        // Slice arbitrary odd-sized reads across window boundaries.
+        let mut got = Vec::with_capacity(total);
+        let chunk_sizes = [1usize, 7, 13, 4093, 16384, 257, 33333, 509];
+        let mut ci = 0usize;
+        loop {
+            let sz = chunk_sizes[ci % chunk_sizes.len()];
+            ci += 1;
+            let mut tmp = vec![0u8; sz];
+            let n = reader.read(&mut tmp).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(got, expected);
+        assert_eq!(reader.total_bytes_read(), total as u64);
+
+        let _ = fs::remove_dir_all(&scratch_dir);
+    }
+
+    #[test]
+    fn pure_lru_protects_shared_shallow_prefix_ahead_of_single_session_leaf() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+
+        // Disable `protect_recent_turns` to explicitly exercise the pure-LRU fallback path!
+        let mut bank = PrefixCheckpointBank::new(2);
+        bank.set_prefix_pressure_guard(false);
+        bank.set_protect_recent_turns(false);
+
+        let shared_shallow = vec![10u32, 20, 30, 40];
+        let leaf_a = vec![10u32, 20, 30, 40, 50, 60];
+        let leaf_b = vec![99u32, 98, 97, 96];
+
+        assert!(bank.capture_shallow_checkpoint_with_pressure_level(
+            &shared_shallow,
+            &state,
+            None,
+            None,
+            0
+        ));
+        // Hit the shared shallow prefix once so `hits > 0`.
+        let restored = bank.restore_longest_prefix(&[10, 20, 30, 40, 77], &mut state, None, None);
+        assert!(restored.is_some());
+
+        // Insert leaf_a at a newer tick so `shared_shallow` is older (strictly lower `last_used_tick`).
+        assert!(bank.capture_and_store_with_pressure_level(
+            &leaf_a,
+            false,
+            false,
+            &state,
+            None,
+            None,
+            0
+        ));
+        assert_eq!(bank.len(), 2);
+
+        // Inserting leaf_b into the full 2-slot bank under pure-LRU MUST evict `leaf_a` and keep `shared_shallow`!
+        assert!(bank.capture_and_store_with_pressure_level(
+            &leaf_b,
+            false,
+            false,
+            &state,
+            None,
+            None,
+            0
+        ));
+        assert!(
+            bank.has_exact(&shared_shallow),
+            "unexpired shared shallow prefix (hits > 0) must survive pure-LRU eviction"
+        );
+        assert!(bank.has_exact(&leaf_b));
+        assert!(!bank.has_exact(&leaf_a), "single-session leaf must be evicted first");
+    }
+
+    #[test]
+    fn preflight_disk_checkpoint_header_protects_warm_ram_from_corrupt_or_stale_disk() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let scratch_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch/test_preflight_disk");
+        let _ = fs::remove_dir_all(&scratch_dir);
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let mut state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        state.seq_pos = 4;
+
+        let mut bank = PrefixCheckpointBank::new(1);
+        bank.set_prefix_pressure_guard(false);
+        let fp = "fp-model-alpha-1234";
+        let _ = bank
+            .set_session_dir(scratch_dir.clone(), fp.to_string())
+            .unwrap();
+
+        let warm_toks = vec![1u32, 2, 3, 4];
+        assert!(bank.capture_and_store_with_pressure_level(
+            &warm_toks,
+            false,
+            true,
+            &state,
+            None,
+            None,
+            0
+        ));
+        assert_eq!(bank.len(), 1);
+        assert!(bank.has_exact(&warm_toks));
+
+        // Create a valid persisted file and verify preflight accepts matching fp and rejects stale fp.
+        let valid_path = scratch_dir.join("valid_check.pupcp");
+        let (model_snap, byte_size) = ModelStateSnap::capture(&state);
+        let cp = PrefixCheckpoint {
+            tokens: vec![1, 2, 3, 4, 5, 6],
+            tokens_hash: fnv1a_tokens(&[1, 2, 3, 4, 5, 6]),
+            pinned: false,
+            completed_turn: false,
+            is_shallow: false,
+            is_side_request: false,
+            last_used_tick: 1,
+            hits: 0,
+            byte_size,
+            model: model_snap,
+            dflash: None,
+        };
+        save_persistent_checkpoint_file(&valid_path, &cp, 1, model_fingerprint_hash(fp)).unwrap();
+        assert!(preflight_disk_checkpoint_header(&valid_path, Some(fp)).is_ok());
+        assert!(preflight_disk_checkpoint_header(&valid_path, Some("stale-other-model")).is_err());
+
+        // Corrupt file must fail preflight AND leave the warm RAM slot untouched!
+        let corrupt_path = scratch_dir.join("corrupt.pupcp");
+        fs::write(&corrupt_path, b"NOT_A_VALID_PUPCP_HEADER").unwrap();
+        assert!(preflight_disk_checkpoint_header(&corrupt_path, Some(fp)).is_err());
+
+        let mut dst_state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+        let res = bank.restore_disk_and_promote_to_ram(&corrupt_path, &mut dst_state, None, None);
+        assert!(res.is_err());
+        assert_eq!(bank.preflight_disk_rejections(), 1);
+        assert!(
+            bank.has_exact(&warm_toks),
+            "corrupt disk preflight failure MUST NOT evict warm RAM slot"
+        );
+
+        let _ = fs::remove_dir_all(&scratch_dir);
+    }
+
+    #[test]
+    fn side_request_isolation_cannot_evict_long_agent_sessions() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+
+        let mut bank = PrefixCheckpointBank::new(2);
+        bank.set_prefix_pressure_guard(false);
+
+        let agent_a: Vec<u32> = (100..200).collect();
+        let agent_b: Vec<u32> = (300..400).collect();
+        let side_title = vec![7u32, 8, 9];
+
+        assert!(bank.capture_and_store_with_pressure_level(
+            &agent_a, false, true, &state, None, None, 0
+        ));
+        assert!(bank.capture_and_store_with_pressure_level(
+            &agent_b, false, true, &state, None, None, 0
+        ));
+        assert_eq!(bank.len(), 2);
+
+        // Full bank of long agent sessions: side-request MUST NOT evict either agent session!
+        assert!(!bank.capture_side_request_with_pressure_level(
+            &side_title,
+            &state,
+            None,
+            None,
+            0
+        ));
+        assert_eq!(bank.side_request_eviction_blocks(), 1);
+        assert!(bank.has_exact(&agent_a));
+        assert!(bank.has_exact(&agent_b));
+        assert!(!bank.has_exact(&side_title));
+
+        // When space exists, a side-request can occupy a slot, and another side-request replaces
+        // ONLY the side-request slot — while a new agent session evicts the side-request first!
+        let mut bank2 = PrefixCheckpointBank::new(2);
+        bank2.set_prefix_pressure_guard(false);
+        assert!(bank2.capture_and_store_with_pressure_level(
+            &agent_a, false, true, &state, None, None, 0
+        ));
+        assert!(bank2.capture_side_request_with_pressure_level(
+            &side_title,
+            &state,
+            None,
+            None,
+            0
+        ));
+        assert_eq!(bank2.side_request_count(), 1);
+        assert!(bank2.is_side_request_slot(&side_title));
+
+        let side_summary = vec![11u32, 12, 13];
+        assert!(bank2.capture_side_request_with_pressure_level(
+            &side_summary,
+            &state,
+            None,
+            None,
+            0
+        ));
+        assert!(bank2.has_exact(&agent_a));
+        assert!(bank2.has_exact(&side_summary));
+        assert!(!bank2.has_exact(&side_title));
+
+        // Inserting agent_b evicts side_summary (not agent_a)!
+        assert!(bank2.capture_and_store_with_pressure_level(
+            &agent_b, false, true, &state, None, None, 0
+        ));
+        assert!(bank2.has_exact(&agent_a));
+        assert!(bank2.has_exact(&agent_b));
+        assert_eq!(bank2.side_request_count(), 0);
+    }
+
+    #[test]
+    fn surrendered_tail_recommit_on_memory_rebound() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let state = ModelState::new_with_options(&ctx.device, 4, 64, 128, false).unwrap();
+
+        let mut bank = PrefixCheckpointBank::new(4);
+        bank.set_prefix_pressure_guard(false);
+        bank.set_refill_pause_secs(5);
+
+        let frontier = vec![1u32, 2, 3, 4];
+        let idle_1 = vec![10u32, 11, 12];
+        let idle_2 = vec![20u32, 21, 22];
+        let idle_3 = vec![30u32, 31, 32];
+
+        bank.capture_and_store_with_pressure_level(&frontier, false, true, &state, None, None, 0);
+        bank.capture_and_store_with_pressure_level(&idle_1, false, false, &state, None, None, 0);
+        bank.capture_and_store_with_pressure_level(&idle_2, false, false, &state, None, None, 0);
+        bank.capture_and_store_with_pressure_level(&idle_3, false, false, &state, None, None, 0);
+        bank.mark_live_frontier(&frontier);
+
+        let t0 = Instant::now();
+        let (evicted, freed) = bank.trim_idle_tail_for_pressure_at(false, t0);
+        assert_eq!(evicted, 3);
+        assert_eq!(bank.surrendered_tail_len(), 3);
+        assert_eq!(bank.surrendered_tail_bytes(), freed);
+
+        // During refill pause OR under pressure > 0: recommit must not fire.
+        let r_paused = bank.recommit_surrendered_tail_at(2, 0, t0 + Duration::from_secs(2));
+        assert_eq!(r_paused.recommitted_segments, 0);
+        assert_eq!(r_paused.remaining_surrendered, 3);
+
+        let r_pressured = bank.recommit_surrendered_tail_at(2, 1, t0 + Duration::from_secs(10));
+        assert_eq!(r_pressured.recommitted_segments, 0);
+        assert_eq!(r_pressured.remaining_surrendered, 3);
+
+        // Once pressure clears and refill pause elapses, contiguous tail segments recommit!
+        let r_ok = bank.recommit_surrendered_tail_at(2, 0, t0 + Duration::from_secs(6));
+        assert_eq!(r_ok.recommitted_segments, 2);
+        assert!(r_ok.recommitted_bytes > 0);
+        assert_eq!(r_ok.remaining_surrendered, 1);
+        assert_eq!(bank.total_surrendered_recommits(), 2);
+
+        let r_rest = bank.recommit_surrendered_tail_at(4, 0, t0 + Duration::from_secs(7));
+        assert_eq!(r_rest.recommitted_segments, 1);
+        assert_eq!(r_rest.remaining_surrendered, 0);
+        assert_eq!(bank.total_surrendered_recommits(), 3);
     }
 }

@@ -791,15 +791,162 @@ fn system_swap_gb() -> (f64, f64) {
 }
 
 /// macOS thermal pressure state via `NSProcessInfo.processInfo.thermalState`.
-fn thermal_state_label() -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ThermalLevel {
+    Nominal = 0,
+    Fair = 1,
+    Serious = 2,
+    Critical = 3,
+}
+
+/// Live macOS thermal pressure level (`NSProcessInfo.processInfo.thermalState`).
+#[cfg(target_os = "macos")]
+pub fn current_thermal_level() -> ThermalLevel {
     use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
     let info = NSProcessInfo::processInfo();
     match info.thermalState() {
-        NSProcessInfoThermalState::Nominal => "Nominal".to_string(),
-        NSProcessInfoThermalState::Fair => "Fair".to_string(),
-        NSProcessInfoThermalState::Serious => "Serious".to_string(),
-        NSProcessInfoThermalState::Critical => "Critical".to_string(),
-        _ => "Unknown".to_string(),
+        NSProcessInfoThermalState::Nominal => ThermalLevel::Nominal,
+        NSProcessInfoThermalState::Fair => ThermalLevel::Fair,
+        NSProcessInfoThermalState::Serious => ThermalLevel::Serious,
+        NSProcessInfoThermalState::Critical => ThermalLevel::Critical,
+        _ => ThermalLevel::Nominal,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn current_thermal_level() -> ThermalLevel {
+    ThermalLevel::Nominal
+}
+
+/// Minimum stepped-down prefill chunk size under RAM or thermal pressure (`warpgrid` `f93a67d052`).
+pub const PREFILL_STRESS_MIN_CHUNK: usize = 128;
+
+/// Free-RAM recovery hysteresis (`+0.5 GiB`) to prevent prefill chunk oscillation near threshold.
+pub const PREFILL_STRESS_MEM_HYSTERESIS_GB: f64 = 0.5;
+
+/// Default minimum free Unified RAM threshold (`2.0 GiB`) before stepping down prefill chunks.
+pub const DEFAULT_PREFILL_MIN_FREE_MEM_GB: f64 = 2.0;
+
+/// Default thermal cooldown duration (`50 ms`) between chunks when `thermalState >= Serious`.
+pub const DEFAULT_PREFILL_THERMAL_COOLDOWN_MS: u64 = 50;
+
+/// Recommended prefill chunk size and optional cooldown returned by [`PrefillStressGuard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillChunkAction {
+    pub chunk_size: usize,
+    pub cooldown_ms: u64,
+    pub low_mem_throttled: bool,
+    pub thermal_throttled: bool,
+}
+
+/// Graceful thermal and free-RAM prefill chunk step-down guard (`warpgrid` `f93a67d052`).
+///
+/// - When available RAM drops below `min_free_mem_gb`, steps chunk size down to
+///   `max(128, base_chunk / 4)` (clamped to `<= base_chunk`) and stays stepped down until
+///   available RAM recovers to at least `min_free_mem_gb + 0.5 GiB` (`+0.5 GiB` hysteresis).
+/// - When `thermalState >= Serious`, steps chunk size down to `max(128, base_chunk / 2)`
+///   (clamped to `<= base_chunk`) and requests `thermal_cooldown_ms` cooldown between chunks.
+/// - When both conditions hold, applies the stricter chunk size (`chunk / 4`) and cooldown.
+#[derive(Debug, Clone)]
+pub struct PrefillStressGuard {
+    pub min_free_mem_gb: f64,
+    pub thermal_cooldown_ms: u64,
+    low_mem_active: bool,
+}
+
+impl Default for PrefillStressGuard {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_PREFILL_MIN_FREE_MEM_GB,
+            DEFAULT_PREFILL_THERMAL_COOLDOWN_MS,
+        )
+    }
+}
+
+impl PrefillStressGuard {
+    pub fn new(min_free_mem_gb: f64, thermal_cooldown_ms: u64) -> Self {
+        let clean_min = if min_free_mem_gb.is_finite() && min_free_mem_gb > 0.0 {
+            min_free_mem_gb
+        } else {
+            DEFAULT_PREFILL_MIN_FREE_MEM_GB
+        };
+        Self {
+            min_free_mem_gb: clean_min,
+            thermal_cooldown_ms,
+            low_mem_active: false,
+        }
+    }
+
+    #[inline]
+    pub fn is_low_mem_active(&self) -> bool {
+        self.low_mem_active
+    }
+
+    pub fn reset(&mut self) {
+        self.low_mem_active = false;
+    }
+
+    /// Evaluate prefill chunk step-down and thermal cooldown for explicit `(avail_mem_gb, thermal)`.
+    pub fn evaluate(
+        &mut self,
+        base_chunk: usize,
+        avail_mem_gb: f64,
+        thermal: ThermalLevel,
+    ) -> PrefillChunkAction {
+        if avail_mem_gb.is_finite() {
+            if !self.low_mem_active && avail_mem_gb < self.min_free_mem_gb {
+                self.low_mem_active = true;
+            } else if self.low_mem_active
+                && avail_mem_gb >= self.min_free_mem_gb + PREFILL_STRESS_MEM_HYSTERESIS_GB
+            {
+                self.low_mem_active = false;
+            }
+        }
+
+        let thermal_throttled = thermal >= ThermalLevel::Serious;
+        let low_mem_throttled = self.low_mem_active;
+
+        let mut chunk_size = base_chunk;
+        if thermal_throttled {
+            let half = (base_chunk / 2)
+                .max(PREFILL_STRESS_MIN_CHUNK)
+                .min(base_chunk);
+            chunk_size = chunk_size.min(half);
+        }
+        if low_mem_throttled {
+            let quarter = (base_chunk / 4)
+                .max(PREFILL_STRESS_MIN_CHUNK)
+                .min(base_chunk);
+            chunk_size = chunk_size.min(quarter);
+        }
+
+        let cooldown_ms = if thermal_throttled {
+            self.thermal_cooldown_ms
+        } else {
+            0
+        };
+
+        PrefillChunkAction {
+            chunk_size,
+            cooldown_ms,
+            low_mem_throttled,
+            thermal_throttled,
+        }
+    }
+
+    /// Evaluate prefill chunk step-down against live macOS available Unified RAM and thermal state.
+    pub fn evaluate_live(&mut self, base_chunk: usize) -> PrefillChunkAction {
+        self.evaluate(base_chunk, macos_available_ram_gb(), current_thermal_level())
+    }
+}
+
+/// macOS thermal pressure state label via `NSProcessInfo.processInfo.thermalState`.
+fn thermal_state_label() -> String {
+    match current_thermal_level() {
+        ThermalLevel::Nominal => "Nominal".to_string(),
+        ThermalLevel::Fair => "Fair".to_string(),
+        ThermalLevel::Serious => "Serious".to_string(),
+        ThermalLevel::Critical => "Critical".to_string(),
     }
 }
 
@@ -1139,5 +1286,57 @@ mod tests {
             16.0,
         );
         assert!((clamped - 16.0).abs() < 1e-9, "expected clamped 16.0 GiB, got {clamped}");
+    }
+
+    #[test]
+    fn prefill_stress_guard_steps_down_on_low_ram_hysteresis_and_thermal_pressure() {
+        let mut guard = PrefillStressGuard::new(2.0, 75);
+
+        // 1. Nominal + ample RAM -> full chunk, zero cooldown.
+        let a0 = guard.evaluate(2048, 4.0, ThermalLevel::Nominal);
+        assert_eq!(a0.chunk_size, 2048);
+        assert_eq!(a0.cooldown_ms, 0);
+        assert!(!a0.low_mem_throttled);
+        assert!(!a0.thermal_throttled);
+
+        // 2. Fair thermal stays unthrottled; Serious halves chunk and requests cooldown.
+        let a_fair = guard.evaluate(2048, 4.0, ThermalLevel::Fair);
+        assert_eq!(a_fair.chunk_size, 2048);
+        assert_eq!(a_fair.cooldown_ms, 0);
+
+        let a_serious = guard.evaluate(2048, 4.0, ThermalLevel::Serious);
+        assert_eq!(a_serious.chunk_size, 1024);
+        assert_eq!(a_serious.cooldown_ms, 75);
+        assert!(a_serious.thermal_throttled);
+        assert!(!a_serious.low_mem_throttled);
+
+        // 3. Low free RAM (< 2.0 GiB) steps down to max(128, chunk / 4) = 512.
+        let a_low = guard.evaluate(2048, 1.8, ThermalLevel::Nominal);
+        assert_eq!(a_low.chunk_size, 512);
+        assert_eq!(a_low.cooldown_ms, 0);
+        assert!(a_low.low_mem_throttled);
+        assert!(guard.is_low_mem_active());
+
+        // 4. +0.5 GiB hysteresis: at 2.2 GiB (< 2.5 GiB) stays throttled; at 2.5 GiB recovers!
+        let a_hyst_hold = guard.evaluate(2048, 2.2, ThermalLevel::Nominal);
+        assert_eq!(a_hyst_hold.chunk_size, 512);
+        assert!(a_hyst_hold.low_mem_throttled);
+
+        let a_hyst_clear = guard.evaluate(2048, 2.5, ThermalLevel::Nominal);
+        assert_eq!(a_hyst_clear.chunk_size, 2048);
+        assert!(!a_hyst_clear.low_mem_throttled);
+        assert!(!guard.is_low_mem_active());
+
+        // 5. Combined low RAM + Critical thermal applies stricter chunk/4 AND cooldown, with 128 floor.
+        let a_both = guard.evaluate(256, 1.0, ThermalLevel::Critical);
+        assert_eq!(a_both.chunk_size, PREFILL_STRESS_MIN_CHUNK);
+        assert_eq!(a_both.cooldown_ms, 75);
+        assert!(a_both.low_mem_throttled);
+        assert!(a_both.thermal_throttled);
+
+        // 6. Never inflates chunks smaller than 128.
+        let a_tiny = guard.evaluate(64, 1.0, ThermalLevel::Serious);
+        assert_eq!(a_tiny.chunk_size, 64);
+        assert_eq!(a_tiny.cooldown_ms, 75);
     }
 }

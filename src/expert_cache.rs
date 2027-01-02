@@ -275,6 +275,31 @@ fn expert_coact_enabled() -> bool {
         .unwrap_or(true)
 }
 
+pub(crate) fn parse_post_layer_prefetch_env(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Whether post-layer-L `L+1` expert prefetch scheduling (`PEWTER_POST_LAYER_PREFETCH`,
+/// opt-in default `false` on Apple7 M1 Pro after `-5.45%` prefill / `+0.74%` decode A/B;
+/// set `=1` to gate speculative `L+1` background NVMe prefetch reads until current layer `L`'s
+/// mandatory miss reads have drained, `AmaFloat` `24e9e5f1`).
+pub fn post_layer_prefetch_enabled() -> bool {
+    std::env::var("PEWTER_POST_LAYER_PREFETCH")
+        .ok()
+        .map(|v| parse_post_layer_prefetch_env(&v))
+        .unwrap_or(false)
+}
+
+/// Upper logit-bias ceiling used by [`RouterGapBiasAuto::compute_row_biases`] (`sushi` `2050c555`).
+pub const ROUTER_ROW_BIAS_SCALE_MAX: f32 = 1.0;
+
+/// Freed-KV / workspace temporary SLRU slab loan ceiling fraction (`75%`, `RustingStrata` `0152807`).
+pub const SLAB_LOAN_FRACTION_NUM: usize = 3;
+pub const SLAB_LOAN_FRACTION_DEN: usize = 4;
+
 /// Minimum prefill token count to trigger end-of-prefill SLRU expert seeding
 /// (`oy-ai/konyok` `e9b00b72`).
 pub const DEFAULT_PREFILL_SEED_MIN_TOKENS: usize = 512;
@@ -547,6 +572,84 @@ impl RouterGapBiasAuto {
             return 0.0;
         }
         self.base_bias * self.layer_ratio(layer)
+    }
+
+    /// Read-only helper returning the up-to-date normalized ratio `r_l` for `layer` without
+    /// mutating `self` (matches [`Self::layer_ratio`] even if `self.dirty` is set).
+    fn current_layer_ratio(&self, layer: usize) -> f32 {
+        if layer >= self.num_layers {
+            return 1.0;
+        }
+        if !self.dirty {
+            return self.ratios[layer];
+        }
+        let mut scratch = [0.0f32; ROUTER_GAP_SAMPLE_CAP];
+        let mut sum_med = 0.0f64;
+        let mut active_layers = 0usize;
+        let mut target_med = 0.0f32;
+        for l in 0..self.num_layers {
+            let s = &self.samples[l];
+            if s.is_empty() {
+                continue;
+            }
+            let n = s.len().min(ROUTER_GAP_SAMPLE_CAP);
+            scratch[..n].copy_from_slice(&s[..n]);
+            scratch[..n].sort_unstable_by(|a, b| a.total_cmp(b));
+            let med = if n % 2 == 1 {
+                scratch[n / 2]
+            } else {
+                0.5 * (scratch[n / 2 - 1] + scratch[n / 2])
+            };
+            if l == layer {
+                target_med = med;
+            }
+            if med > 0.0 {
+                sum_med += med as f64;
+                active_layers += 1;
+            }
+        }
+        if active_layers > 0 && target_med > 0.0 {
+            let mean_med = (sum_med / (active_layers as f64)) as f32;
+            if mean_med > 1e-12 {
+                return (target_med / mean_med).clamp(ROUTER_GAP_RATIO_MIN, ROUTER_GAP_RATIO_MAX);
+            }
+        }
+        1.0
+    }
+
+    /// Compute per-row confidence-adjusted resident-expert router biases (`sushi` `2050c555`
+    /// `armRows`/`rowShift`) for a draft/verify batch with token acceptance probabilities
+    /// `draft_probs`:
+    /// - `open = 1.15 - p.clamp(0.0, 1.0)`
+    /// - `reach[r] = prod_{i < r} p[i]`
+    /// - `row_shift = 0.25 * (0.3 / (open * reach.max(0.05))).ln()`
+    /// - `deltas[r] = (delta + row_shift).clamp(0.0, delta.max(ROUTER_ROW_BIAS_SCALE_MAX))`
+    ///
+    /// High-confidence and low-reach tail rows lean harder toward cached experts, while uncertain
+    /// frontier rows drop toward `0.0`. Returns all `0.0` when disabled.
+    pub fn compute_row_biases(&self, layer: usize, draft_probs: &[f32]) -> Vec<f32> {
+        if draft_probs.is_empty() {
+            return Vec::new();
+        }
+        if !self.is_enabled() || layer >= self.num_layers {
+            return vec![0.0; draft_probs.len()];
+        }
+        let delta = self.base_bias * self.current_layer_ratio(layer);
+        let hi = delta.max(ROUTER_ROW_BIAS_SCALE_MAX);
+        let mut deltas = Vec::with_capacity(draft_probs.len());
+        let mut reach = 1.0f32;
+        for &raw_p in draft_probs {
+            let p = if raw_p.is_finite() {
+                raw_p.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let open = 1.15 - p;
+            let row_shift = 0.25 * (0.3 / (open * reach.max(0.05))).ln();
+            deltas.push((delta + row_shift).clamp(0.0, hi));
+            reach *= p;
+        }
+        deltas
     }
 
     #[inline]
@@ -878,6 +981,84 @@ pub fn high_prio_nvme_preempt_count() -> u64 {
     NVME_HIGH_PRIO_PREEMPT_COUNT.load(Ordering::Relaxed)
 }
 
+/// Post-layer-L mandatory miss drain gate (`PEWTER_POST_LAYER_PREFETCH`, `AmaFloat` `24e9e5f1`):
+/// holds speculative `L+1` background NVMe prefetch dispatches until current layer `L`'s mandatory
+/// miss reads (`to_load` + `inflight_queue` + `fallback_loads`) have completely drained, eliminating
+/// NVMe queue contention with zero busy-spin.
+struct LayerMissGate {
+    pending: AtomicU32,
+    mu: Mutex<u32>,
+    cv: Condvar,
+    waits: AtomicU64,
+}
+
+impl LayerMissGate {
+    fn new() -> Self {
+        Self {
+            pending: AtomicU32::new(0),
+            mu: Mutex::new(0),
+            cv: Condvar::new(),
+            waits: AtomicU64::new(0),
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> LayerMissGateGuard {
+        let mut count = self.mu.lock().unwrap();
+        *count = count.saturating_add(1);
+        self.pending.store(*count, Ordering::Release);
+        LayerMissGateGuard {
+            gate: Arc::clone(self),
+        }
+    }
+
+    #[inline]
+    fn notify_all(&self) {
+        let _guard = self.mu.lock().unwrap();
+        self.cv.notify_all();
+    }
+
+    /// Block on `cv` until all mandatory miss guards for layer `L` have dropped or `should_abort()`
+    /// becomes true. Returns `true` if aborted.
+    fn wait_drained(&self, should_abort: impl Fn() -> bool) -> bool {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return should_abort();
+        }
+        let mut count = self.mu.lock().unwrap();
+        let mut recorded = false;
+        while *count > 0 {
+            if should_abort() {
+                return true;
+            }
+            if !recorded {
+                self.waits.fetch_add(1, Ordering::Relaxed);
+                recorded = true;
+            }
+            count = self.cv.wait(count).unwrap();
+        }
+        should_abort()
+    }
+
+    #[inline]
+    fn waits(&self) -> u64 {
+        self.waits.load(Ordering::Relaxed)
+    }
+}
+
+struct LayerMissGateGuard {
+    gate: Arc<LayerMissGate>,
+}
+
+impl Drop for LayerMissGateGuard {
+    fn drop(&mut self) {
+        let mut count = self.gate.mu.lock().unwrap();
+        *count = count.saturating_sub(1);
+        self.gate.pending.store(*count, Ordering::Release);
+        if *count == 0 {
+            self.gate.cv.notify_all();
+        }
+    }
+}
+
 /// RAII guard marking active foreground demand NVMe reads so background speculative prefetchers
 /// and warm-start threads yield immediately and never contend with the critical decode path.
 struct DemandIoGuard {
@@ -1142,6 +1323,14 @@ fn pread_expert_run(
     let file_off = experts_base_offset
         + (layer as u64) * (LAYER_EXPERTS_BYTES as u64)
         + (start_expert as u64) * (EXPERT_STRIDE_BYTES as u64);
+    if crate::gguf::aligned_nocache_enabled() {
+        return crate::gguf::pread_aligned_nocache(fd, file_off, dst).map_err(|err| {
+            anyhow!(
+                "pread_aligned_nocache failed for layer={layer} expert={start_expert}..{}: {err}",
+                (start_expert as usize) + count
+            )
+        });
+    }
     let mut done = 0usize;
     while done < total_bytes {
         let to_read = (total_bytes - done).min(MAX_PREAD_CHUNK_BYTES);
@@ -1207,6 +1396,13 @@ fn pread_expert_slice(
         + (layer as u64) * (LAYER_EXPERTS_BYTES as u64)
         + (expert as u64) * (EXPERT_STRIDE_BYTES as u64)
         + (slice_off as u64);
+    if crate::gguf::aligned_nocache_enabled() {
+        return crate::gguf::pread_aligned_nocache(fd, file_off, dst).map_err(|err| {
+            anyhow!(
+                "pread_aligned_nocache slice failed for layer={layer} expert={expert} off={slice_off} len={total_bytes}: {err}"
+            )
+        });
+    }
     let mut done = 0usize;
     while done < total_bytes {
         let to_read = (total_bytes - done).min(MAX_PREAD_CHUNK_BYTES);
@@ -3163,6 +3359,8 @@ struct PrefetchShared {
     router_hint_masks: Vec<[AtomicU64; 4]>,
     latest_gen: AtomicU64,
     demand_io_active: Arc<AtomicU32>,
+    layer_miss_gate: Arc<LayerMissGate>,
+    post_layer_prefetch: Arc<AtomicBool>,
     coact_prefetches: Arc<AtomicU64>,
     job_mu: Mutex<PrefetchJobState>,
     job_cv: Condvar,
@@ -3183,6 +3381,8 @@ impl PrefetchEngine {
         bank_bases: [usize; 2],
         io_pool: Arc<rayon::ThreadPool>,
         demand_io_active: Arc<AtomicU32>,
+        layer_miss_gate: Arc<LayerMissGate>,
+        post_layer_prefetch: Arc<AtomicBool>,
         coact_prefetches: Arc<AtomicU64>,
     ) -> Self {
         assert!(
@@ -3199,6 +3399,8 @@ impl PrefetchEngine {
             router_hint_masks,
             latest_gen: AtomicU64::new(0),
             demand_io_active,
+            layer_miss_gate,
+            post_layer_prefetch,
             coact_prefetches,
             job_mu: Mutex::new(PrefetchJobState {
                 pending: None,
@@ -3422,6 +3624,18 @@ impl PrefetchEngine {
                         continue;
                     }
 
+                    // Post-layer-L scheduling gate (`PEWTER_POST_LAYER_PREFETCH`, `AmaFloat` `24e9e5f1`):
+                    // CPU router lookahead scoring above already overlapped with Layer L, while
+                    // speculative L+1 NVMe reads wait here until Layer L's mandatory miss reads
+                    // have completely drained (zero NVMe queue contention!).
+                    if worker_shared.post_layer_prefetch.load(Ordering::Acquire)
+                        && worker_shared
+                            .layer_miss_gate
+                            .wait_drained(|| worker_shared.latest_gen.load(Ordering::Acquire) != gen_id)
+                    {
+                        continue;
+                    }
+
                     // 1. Prefetch Layer L+1 (`next_layer`) into `transient_bank[next_layer & 1]`.
                     if count > 0 {
                         let bank_idx = (next_layer as usize) & 1;
@@ -3484,12 +3698,14 @@ impl PrefetchEngine {
     #[inline]
     fn cancel_pending(&self) {
         self.shared.latest_gen.fetch_add(1, Ordering::AcqRel);
+        self.shared.layer_miss_gate.notify_all();
     }
 
     /// Cancel any pending work, wait for all in-flight `QD=4` workers to go idle, and clear both
     /// transient banks to `Empty` (used before double-buffered prefill streaming).
     fn cancel_and_drain(&self) {
         self.shared.latest_gen.fetch_add(1, Ordering::AcqRel);
+        self.shared.layer_miss_gate.notify_all();
         {
             let mut st = self.shared.job_mu.lock().unwrap();
             st.pending = None;
@@ -3621,6 +3837,7 @@ impl PrefetchEngine {
 impl Drop for PrefetchEngine {
     fn drop(&mut self) {
         self.shared.latest_gen.fetch_add(1, Ordering::AcqRel);
+        self.shared.layer_miss_gate.notify_all();
         {
             let mut st = self.shared.job_mu.lock().unwrap();
             st.shutdown = true;
@@ -3761,6 +3978,7 @@ pub struct ColdMissPlan {
     last_top1: Option<u16>,
     last_active_experts: [u16; 64],
     last_active_len: usize,
+    _miss_gate_guard: Option<LayerMissGateGuard>,
 }
 
 impl ColdMissPlan {
@@ -3820,6 +4038,7 @@ pub struct ColdMissDnStage {
     last_top1: Option<u16>,
     last_active_experts: [u16; 64],
     last_active_len: usize,
+    _miss_gate_guard: Option<LayerMissGateGuard>,
 }
 
 /// Hard-bounded fixed-RAM Metal slab pool (`--expert-cache-mib`) with per-layer partitioned
@@ -3833,6 +4052,9 @@ pub struct BoundedExpertCache {
     slab_buf: MtlBuffer,
     slab_backing: Arc<SlabBacking>,
     max_slots: usize,
+    base_budget_bytes: usize,
+    loaned_budget_bytes: usize,
+    loan_absorbed_active: bool,
     bank_bases: [usize; 2],
     policy: PartitionPolicy,
     predictor: TransitionPredictor,
@@ -3851,6 +4073,8 @@ pub struct BoundedExpertCache {
     io_pool: Arc<rayon::ThreadPool>,
     demand_io_pool: rayon::ThreadPool,
     demand_io_active: Arc<AtomicU32>,
+    layer_miss_gate: Arc<LayerMissGate>,
+    post_layer_prefetch: Arc<AtomicBool>,
     prefetch: Option<PrefetchEngine>,
     bg_warm: Option<BackgroundWarmStart>,
     absorb_bypass_enabled: bool,
@@ -3948,6 +4172,8 @@ impl BoundedExpertCache {
         };
 
         let demand_io_active = Arc::new(AtomicU32::new(0));
+        let layer_miss_gate = Arc::new(LayerMissGate::new());
+        let post_layer_prefetch = Arc::new(AtomicBool::new(post_layer_prefetch_enabled()));
         let mut warm_started_slots = 0usize;
         let mut bg_warm: Option<BackgroundWarmStart> = None;
         let warm_source: Option<(Vec<f32>, String)> = if let Some(ref ppath) = profile_path {
@@ -4029,6 +4255,8 @@ impl BoundedExpertCache {
             bank_bases,
             Arc::clone(&io_pool),
             Arc::clone(&demand_io_active),
+            Arc::clone(&layer_miss_gate),
+            Arc::clone(&post_layer_prefetch),
             Arc::clone(&coact_prefetches),
         ));
 
@@ -4039,6 +4267,9 @@ impl BoundedExpertCache {
             slab_buf,
             slab_backing,
             max_slots,
+            base_budget_bytes: slab_bytes,
+            loaned_budget_bytes: 0,
+            loan_absorbed_active: false,
             bank_bases,
             policy,
             predictor: TransitionPredictor::new(eff_layers),
@@ -4055,6 +4286,8 @@ impl BoundedExpertCache {
             io_pool,
             demand_io_pool,
             demand_io_active,
+            layer_miss_gate,
+            post_layer_prefetch,
             prefetch,
             bg_warm,
             absorb_bypass_enabled: absorb_bypass_env_enabled(),
@@ -4078,6 +4311,93 @@ impl BoundedExpertCache {
 
     pub fn capacity_bytes(&self) -> usize {
         self.max_slots * EXPERT_STRIDE_BYTES
+    }
+
+    /// Base SLRU slab budget in bytes configured at open time (excluding temporary freed-KV loans).
+    #[inline]
+    pub fn base_budget_bytes(&self) -> usize {
+        self.base_budget_bytes
+    }
+
+    /// Currently active temporary freed-KV/workspace slab loan ceiling in bytes (`<= 75%` of freed).
+    #[inline]
+    pub fn loaned_budget_bytes(&self) -> usize {
+        self.loaned_budget_bytes
+    }
+
+    /// Effective SLRU slab budget ceiling (`base_budget_bytes() + loaned_budget_bytes()`).
+    #[inline]
+    pub fn effective_budget_bytes(&self) -> usize {
+        self.base_budget_bytes
+            .saturating_add(self.loaned_budget_bytes)
+    }
+
+    /// Whole expert slots covered by the active temporary freed-KV/workspace slab loan ceiling.
+    #[inline]
+    pub fn loaned_slot_ceiling(&self) -> usize {
+        self.loaned_budget_bytes / EXPERT_STRIDE_BYTES
+    }
+
+    /// Temporarily loan up to `75%` of `freed_bytes` (e.g., freed KV cache or ephemeral prefill
+    /// workspace) into the SLRU slab budget ceiling (`RustingStrata` `0152807`), quantized down to
+    /// whole `EXPERT_STRIDE_BYTES` expert slots. When bypass absorption is enabled and prefill
+    /// streaming is inactive, opportunistically absorbs idle bypass slots up to the loaned slot
+    /// count while retaining `DECODE_T1_TRANSIENT_RESERVE` slots per bank for prefetching.
+    ///
+    /// Returns the exact newly loaned byte ceiling (`<= freed_bytes * 3 / 4`, multiple of
+    /// `EXPERT_STRIDE_BYTES`). Call [`Self::restore_base_budget`] when the loaned memory is needed back.
+    pub fn loan_freed_bytes(&mut self, freed_bytes: usize) -> usize {
+        let ceiling_bytes = ((freed_bytes as u128)
+            .saturating_mul(SLAB_LOAN_FRACTION_NUM as u128)
+            / (SLAB_LOAN_FRACTION_DEN as u128)) as usize;
+        let loan_slots = ceiling_bytes / EXPERT_STRIDE_BYTES;
+        let loan_bytes = loan_slots.saturating_mul(EXPERT_STRIDE_BYTES);
+        if loan_bytes == 0 {
+            return 0;
+        }
+        self.loaned_budget_bytes = self.loaned_budget_bytes.saturating_add(loan_bytes);
+
+        if self.absorb_bypass_enabled && !self.prefill_stream_active {
+            let total_loan_slots = self.loaned_budget_bytes / EXPERT_STRIDE_BYTES;
+            let max_absorbable_per_bank =
+                TRANSIENT_BANK_SLOTS.saturating_sub(DECODE_T1_TRANSIENT_RESERVE);
+            let want_per_bank = total_loan_slots.div_ceil(2).min(max_absorbable_per_bank);
+            let reserve = TRANSIENT_BANK_SLOTS.saturating_sub(want_per_bank);
+            if self.enter_decode_mode_with_reserve(reserve) > 0 {
+                self.loan_absorbed_active = true;
+            }
+        }
+        loan_bytes
+    }
+
+    /// Revoke all temporary freed-KV/workspace slab loans (`RustingStrata` `0152807`), restoring
+    /// the effective budget back to [`Self::base_budget_bytes`] and reclaiming any loan-absorbed
+    /// tail bypass slots back to the transient pool.
+    pub fn restore_base_budget(&mut self) {
+        self.loaned_budget_bytes = 0;
+        if self.loan_absorbed_active {
+            self.loan_absorbed_active = false;
+            self.enter_prefill_mode();
+        }
+    }
+
+    /// Returns `true` when post-layer-L `L+1` prefetch gating (`PEWTER_POST_LAYER_PREFETCH`) is ON.
+    #[inline]
+    pub fn post_layer_prefetch_enabled(&self) -> bool {
+        self.post_layer_prefetch.load(Ordering::Acquire)
+    }
+
+    /// Enable or disable post-layer-L `L+1` prefetch gating at runtime (for paired A/B testing).
+    pub fn set_post_layer_prefetch_enabled(&self, enabled: bool) {
+        self.post_layer_prefetch.store(enabled, Ordering::Release);
+        self.layer_miss_gate.notify_all();
+    }
+
+    /// Number of times speculative `L+1` background prefetch waited for Layer `L`'s mandatory miss
+    /// reads to drain before starting NVMe reads (`PEWTER_POST_LAYER_PREFETCH`).
+    #[inline]
+    pub fn post_layer_prefetch_waits(&self) -> u64 {
+        self.layer_miss_gate.waits()
     }
 
     /// Returns `true` if dynamic decode-time absorption of prefill bypass slots is enabled
@@ -5112,6 +5432,12 @@ impl BoundedExpertCache {
             self.last_active_len = last_active_len;
         }
 
+        let miss_gate_guard = if has_misses {
+            Some(self.layer_miss_gate.enter())
+        } else {
+            None
+        };
+
         Ok(ColdMissPlan {
             layer,
             to_load,
@@ -5124,6 +5450,7 @@ impl BoundedExpertCache {
             last_top1,
             last_active_experts,
             last_active_len,
+            _miss_gate_guard: miss_gate_guard,
         })
     }
 
@@ -5142,6 +5469,7 @@ impl BoundedExpertCache {
             last_top1,
             last_active_experts,
             last_active_len,
+            _miss_gate_guard,
             ..
         } = plan;
         let base_ptr = self.slab_buf.contents_ptr() as *mut u8;
@@ -5307,6 +5635,7 @@ impl BoundedExpertCache {
             last_top1,
             last_active_experts,
             last_active_len,
+            _miss_gate_guard,
             ..
         } = plan;
         let base_ptr = self.slab_buf.contents_ptr() as *mut u8;
@@ -5352,6 +5681,7 @@ impl BoundedExpertCache {
             last_top1,
             last_active_experts,
             last_active_len,
+            _miss_gate_guard,
         })
     }
 
@@ -5369,6 +5699,7 @@ impl BoundedExpertCache {
             last_top1,
             last_active_experts,
             last_active_len,
+            _miss_gate_guard,
         } = stage;
         let base_ptr = self.slab_buf.contents_ptr() as *mut u8;
 
@@ -5957,6 +6288,8 @@ mod tests {
                 bank_bases,
                 pool,
                 Arc::new(AtomicU32::new(0)),
+                Arc::new(LayerMissGate::new()),
+                Arc::new(AtomicBool::new(true)),
                 Arc::new(AtomicU64::new(0)),
             );
             engine.submit(1, [3, 5, 0, 0], 2);
@@ -7661,5 +7994,155 @@ mod tests {
         assert_eq!(EXPERT_GU_BYTES + EXPERT_DN_BYTES, EXPERT_STRIDE_BYTES);
         assert_eq!(EXPERT_GU_BYTES % 4096, 0, "GU prefix must be 4KB page aligned");
         assert_eq!(EXPERT_DN_BYTES % 4096, 0, "DN suffix must be 4KB page aligned");
+    }
+
+    #[test]
+    fn router_gap_bias_auto_compute_row_biases_arm_rows_and_row_shift() {
+        // 1. Disabled controller always returns zeros.
+        let disabled = RouterGapBiasAuto::new(4, 0.0);
+        assert_eq!(
+            disabled.compute_row_biases(0, &[0.95, 0.8, 0.2]),
+            vec![0.0, 0.0, 0.0]
+        );
+
+        // 2. Enabled controller: verify exact armRows/rowShift formula & directional invariants.
+        let mut bias = RouterGapBiasAuto::new(4, 0.2);
+        assert!(bias.record_flip_gap(0, 0, 2.0));
+        assert!(bias.record_flip_gap(7, 1, 2.0));
+        // Unrecomputed `dirty == true` must still yield exact ratio 1.0 -> delta = 0.2.
+        let probs = [0.20f32, 0.98, 0.95, 0.85, 0.80];
+        let row_biases = bias.compute_row_biases(0, &probs);
+        assert_eq!(row_biases.len(), probs.len());
+
+        // Verify exact formula at every row.
+        let delta = 0.2f32;
+        let hi = delta.max(ROUTER_ROW_BIAS_SCALE_MAX);
+        let mut reach = 1.0f32;
+        for (r, &p) in probs.iter().enumerate() {
+            let open = 1.15 - p.clamp(0.0, 1.0);
+            let row_shift = 0.25 * (0.3 / (open * reach.max(0.05))).ln();
+            let expected = (delta + row_shift).clamp(0.0, hi);
+            assert!(
+                (row_biases[r] - expected).abs() < 1e-6,
+                "row {r}: got {} expected {expected}",
+                row_biases[r]
+            );
+            reach *= p;
+        }
+
+        // Uncertain frontier row (r=0, p=0.20, reach=1.0) drops to 0.0!
+        assert_eq!(row_biases[0], 0.0, "uncertain frontier row must drop toward 0");
+
+        // High-confidence row (r=0, p=0.98) leans harder than base delta (0.2).
+        let confident_first = bias.compute_row_biases(0, &[0.98, 0.98, 0.98]);
+        assert!(
+            confident_first[0] > delta,
+            "high-confidence row must lean harder than delta ({} <= {delta})",
+            confident_first[0]
+        );
+
+        // Tail row with low reach leans harder than an identical-probability frontier row.
+        let tail_curve = bias.compute_row_biases(0, &[0.6, 0.6, 0.6, 0.6, 0.6, 0.6]);
+        assert!(
+            tail_curve[5] > tail_curve[0],
+            "low-reach tail row ({}) must lean harder than frontier row ({})",
+            tail_curve[5],
+            tail_curve[0]
+        );
+    }
+
+    #[test]
+    fn post_layer_prefetch_gate_waits_for_layer_l_misses_and_freed_kv_slab_loan() {
+        assert!(parse_post_layer_prefetch_env("1"));
+        assert!(parse_post_layer_prefetch_env("true"));
+        assert!(!parse_post_layer_prefetch_env("0"));
+        assert!(!parse_post_layer_prefetch_env("false"));
+
+        let Ok(ctx) = crate::metal::MetalContext::new() else {
+            return;
+        };
+        let scratch_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let tmp = scratch_dir.join(format!("wave1_post_loan_{}.bin", std::process::id()));
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .unwrap();
+            for l in 0..2u64 {
+                for e in [1u64, 3, 5, 7] {
+                    let off = l * (LAYER_EXPERTS_BYTES as u64) + e * (EXPERT_STRIDE_BYTES as u64);
+                    f.seek(SeekFrom::Start(off)).unwrap();
+                    let pat = vec![((l * 17 + e * 13 + 1) & 0xFF) as u8; EXPERT_STRIDE_BYTES];
+                    f.write_all(&pat).unwrap();
+                }
+            }
+            f.flush().unwrap();
+        }
+
+        {
+            let mut cache =
+                BoundedExpertCache::open_with_layers(&tmp, 0, 4, 1, &ctx.device).unwrap();
+            cache.set_post_layer_prefetch_enabled(true);
+
+            // 1. Freed-KV SLRU slab loan ceiling (75% of freed_bytes, whole expert slots).
+            let base_bytes = cache.base_budget_bytes();
+            let base_persist = cache.base_persistent_capacity();
+            assert_eq!(cache.effective_budget_bytes(), base_bytes);
+            assert_eq!(cache.loaned_budget_bytes(), 0);
+            // Tiny freed amount (< 4/3 * EXPERT_STRIDE_BYTES) loans 0 bytes.
+            assert_eq!(cache.loan_freed_bytes(500_000), 0);
+
+            let freed = 64 * 1024 * 1024; // 64 MiB -> 75% ceiling = 48 MiB -> 55 expert slots
+            let loaned = cache.loan_freed_bytes(freed);
+            let max_allowed = (freed * SLAB_LOAN_FRACTION_NUM) / SLAB_LOAN_FRACTION_DEN;
+            assert!(loaned > 0 && loaned <= max_allowed);
+            assert_eq!(loaned % EXPERT_STRIDE_BYTES, 0);
+            assert_eq!(cache.loaned_budget_bytes(), loaned);
+            assert_eq!(cache.effective_budget_bytes(), base_bytes + loaned);
+            assert_eq!(cache.loaned_slot_ceiling(), loaned / EXPERT_STRIDE_BYTES);
+            if cache.absorb_bypass_enabled() {
+                assert!(cache.persistent_capacity() > base_persist);
+            }
+
+            cache.restore_base_budget();
+            assert_eq!(cache.loaned_budget_bytes(), 0);
+            assert_eq!(cache.effective_budget_bytes(), base_bytes);
+            assert_eq!(cache.persistent_capacity(), base_persist);
+
+            // 2. Post-layer-L L+1 prefetch scheduling: while Layer 0's ColdMissPlan is in flight,
+            //    a speculative Layer 1 prefetch waits on `layer_miss_gate` until `load_split_misses`
+            //    drains Layer 0's mandatory misses, then loads Layer 1 cleanly!
+            let mut sm_hit = [UNMAPPED_SLOT; 256];
+            let miss_plan = cache.plan_split_experts(0, &[1, 3], &mut sm_hit).unwrap();
+            assert!(miss_plan.has_misses);
+
+            let waits_before = cache.post_layer_prefetch_waits();
+            cache.trigger_prefetch(1, [5, 7, 0, 0], 2);
+            // Give the background prefetch worker time to hit the gate while Layer 0 is pending.
+            thread::sleep(Duration::from_millis(20));
+            assert!(
+                cache.post_layer_prefetch_waits() > waits_before,
+                "L+1 speculative prefetch must wait on Layer L miss drain gate"
+            );
+
+            // Drain Layer 0 mandatory misses -> gate opens -> Layer 1 prefetch completes!
+            cache.load_split_misses(miss_plan).unwrap();
+            if let Some(ref pf) = cache.prefetch {
+                pf.wait_idle();
+                let bank1 = &pf.shared.banks[1];
+                let slots1 = bank1.slots.lock().unwrap();
+                for e in [5u16, 7] {
+                    assert!(
+                        slots1.contains(&BankSlotState::Ready(pack_key(1, e))),
+                        "expected Layer 1 expert {e} Ready after Layer 0 miss gate drained"
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }
